@@ -9,6 +9,7 @@ from pathlib import Path
 import re
 from typing import Any
 
+from huaxia.context_engine import _amounts, _rates, _source_tenors
 from huaxia.context_workflow import prepare_context
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -18,8 +19,15 @@ _ORAL_REPO_DEAL_RE = re.compile(
     re.I,
 )
 _REPO_DEAL_NEG_GUARD_RE = re.compile(r'[?？]|吗|未成交|没成交|不成交|不能成交|撤回|取消|作废')
-_REPO_WITHDRAW_DEAL_RE = re.compile(r'^\s*\[withdraw msg\]|(?:撤销|作废|取消)\s*成交|成交\s*(?:撤销|作废|取消)', re.I)
+_REPO_CHAT_WITHDRAW_RE = re.compile(r'^\s*\[withdraw msg\]\s*', re.I)
+_REPO_WITHDRAW_DEAL_RE = re.compile(r'(?:撤销|作废|取消)\s*成交|成交\s*(?:撤销|作废|取消)', re.I)
 _SETTLEMENT_SPEED_RE = re.compile(r'(?<![0-9A-Za-z])(T\s*\+\s*[01]|明天\s*\+\s*0|今天\s*\+\s*0|\+[01])(?![0-9A-Za-z])', re.I)
+_INLINE_COLLATERAL_REQ_RE = re.compile(
+    r'(?:押券|质押券|押|压|质押)(?:\s*(?:改(?:成|为)?|换(?:成|为)?|调整为|用))?\s*[:：]?\s*'
+    r'((?:AAA|AA\+|AA)?\s*(?:上清|中债|银行间)?(?:利率债?|信用债?|同业存单|存单|CD|商金债?|地方债?|国开债?|国债)'
+    r'(?:\s*[/、或及+]\s*(?:AAA|AA\+|AA)?\s*(?:上清|中债|银行间)?(?:利率债?|信用债?|同业存单|存单|CD|商金债?|地方债?|国开债?|国债))*)',
+    re.I,
+)
 
 _DEAL_COMPARE_KEYS: tuple[str, ...] = (
     'funding_direction',
@@ -28,6 +36,8 @@ _DEAL_COMPARE_KEYS: tuple[str, ...] = (
     'amount_wan',
     'our_account_raw',
     'counterparty_account_raw',
+    'settlement_speed',
+    'collateral_summary',
 )
 
 
@@ -39,16 +49,154 @@ def _num_same(a: Any, b: Any) -> bool:
     return a == b
 
 
-def _extract_settlement_speed(raw_text: str) -> str:
+def _extract_explicit_settlement_speed(raw_text: str) -> str | None:
     m = _SETTLEMENT_SPEED_RE.search(raw_text or '')
     if not m:
-        return 'T+0'
+        return None
     tok = re.sub(r'\s+', '', m.group(1)).upper()
     if tok in ('+0', '今天+0'):
         return 'T+0'
     if tok in ('+1', '明天+0'):
         return 'T+1'
     return tok
+
+
+def _extract_settlement_speed(raw_text: str) -> str:
+    return _extract_explicit_settlement_speed(raw_text) or 'T+0'
+
+
+def _extract_reply_mid(message: dict[str, Any]) -> str:
+    direct = str(message.get('reply_to_message_id') or message.get('replyToMessageId') or message.get('withdrawn_message_id') or '').strip()
+    if direct:
+        return direct
+    ref = message.get('reply_reference')
+    if isinstance(ref, dict):
+        rmid = str(ref.get('message_id') or '').strip()
+        if rmid:
+            return rmid
+    segs = message.get('message')
+    if isinstance(segs, list):
+        for seg in segs:
+            if isinstance(seg, dict) and seg.get('type') == 'reply':
+                d = seg.get('data') if isinstance(seg.get('data'), dict) else {}
+                rid = str(d.get('id') or '').strip()
+                if rid:
+                    return rid
+    return ''
+
+
+def _deal_matches_text_terms(
+    deal_obj: dict[str, Any],
+    *,
+    tenors: list[str],
+    amounts: list[float],
+    rates: list[float],
+    mentioned_accounts: list[str],
+) -> bool:
+    df = deal_obj.get('fields') or {}
+    if tenors and str(df.get('tenor') or '') not in tenors:
+        return False
+    if amounts and not any(_num_same(df.get('amount_wan'), a) for a in amounts):
+        return False
+    if rates and not any(_num_same(df.get('rate_pct'), r) for r in rates):
+        return False
+    if mentioned_accounts:
+        d_accts = {
+            str(df.get('our_account_raw') or '').strip(),
+            str(df.get('counterparty_account_raw') or '').strip(),
+        } - {''}
+        if not all(acc in d_accts for acc in mentioned_accounts):
+            return False
+    return True
+
+
+def _build_deal_collateral_summary(
+    inq: dict[str, Any],
+    *,
+    existing_deal: dict[str, Any] | None,
+    result: dict[str, Any],
+    message: dict[str, Any],
+    sole_active_deal: bool,
+) -> str:
+    inf = inq.get('fields') or {}
+    mid = str(message.get('message_id') or '')
+    raw_text = str(message.get('raw_text') or '').strip()
+
+    base_parts: list[str] = []
+    col_types = inf.get('collateral_types') or []
+    if isinstance(col_types, list) and col_types:
+        joined = '/'.join(str(x) for x in col_types if x)
+        if joined:
+            base_parts.append(joined)
+    rating = str(inf.get('rating_requirement_raw') or '').strip()
+    if rating and rating not in base_parts:
+        base_parts.append(rating)
+    inq_base = ' '.join(base_parts).strip()
+
+    # 检查本轮触达的押券清单（collateral_results）
+    turn_bond_summary = ''
+    for col in (result.get('collateral_results') or []):
+        if not isinstance(col, dict):
+            continue
+        touched_col = (
+            str(col.get('source_message_id') or '') == mid
+            or mid in (col.get('source_message_ids') or [])
+        )
+        if not touched_col:
+            continue
+        b_acct = str(col.get('borrower_account_raw') or '').strip()
+        l_acct = str(col.get('lender_account_raw') or '').strip()
+        c_tenor = str(col.get('tenor') or '').strip()
+        acct_match = (
+            (not b_acct or not inf.get('our_account_raw') or b_acct == inf.get('our_account_raw'))
+            and (not l_acct or not inf.get('counterparty_account_raw') or l_acct == inf.get('counterparty_account_raw'))
+            and (not c_tenor or not inf.get('tenor') or c_tenor == inf.get('tenor'))
+        )
+        has_explicit_link = bool(b_acct or l_acct or c_tenor)
+        if not (acct_match and (sole_active_deal or has_explicit_link)):
+            continue
+        bonds = [b for b in (col.get('bond_items') or []) if isinstance(b, dict)]
+        if bonds:
+            labels = [
+                str(b.get('bond_name_raw') or b.get('bond_code') or '').strip()
+                for b in bonds[:3]
+                if str(b.get('bond_name_raw') or b.get('bond_code') or '').strip()
+            ]
+            head = ','.join(labels)
+            if len(bonds) > 3:
+                head += f'等{len(bonds)}只'
+            turn_bond_summary = head or f'{len(bonds)}只押券'
+
+    # 检查本轮纯文本补充/修改质押要求（如成交后发 "押AAA存单"、"上面这笔改成押利率债"）
+    inline_req = ''
+    if raw_text and not _REPO_CHAT_WITHDRAW_RE.match(raw_text) and not _REPO_WITHDRAW_DEAL_RE.search(raw_text):
+        m_inline = _INLINE_COLLATERAL_REQ_RE.search(raw_text)
+        if m_inline:
+            explicit_ref = bool(
+                (inf.get('our_account_raw') and str(inf['our_account_raw']) in raw_text)
+                or (inf.get('counterparty_account_raw') and str(inf['counterparty_account_raw']) in raw_text)
+                or re.search(r'这笔|上面|刚才', raw_text)
+            )
+            if sole_active_deal or explicit_ref or str(inq.get('updated_message_id') or '') == mid or str(inq.get('created_message_id') or '') == mid:
+                inline_req = re.sub(r'\s+', '', m_inline.group(1))
+                # 同步回写询价 collateral_types 以便业务视图一致展示
+                inf['collateral_types'] = [inline_req]
+
+    prev_f = (existing_deal.get('fields') or {}) if isinstance(existing_deal, dict) else {}
+    prev_sum = str(prev_f.get('collateral_summary') or '').strip()
+
+    if inline_req and turn_bond_summary:
+        return f'{inline_req} ({turn_bond_summary})'
+    if inline_req:
+        return inline_req
+    if turn_bond_summary:
+        prefix = inq_base
+        return f'{prefix} ({turn_bond_summary})'.strip() if prefix else turn_bond_summary
+    if inq_base:
+        if prev_sum and '(' in prev_sum and prev_sum.startswith(inq_base):
+            return prev_sum
+        return inq_base
+    return prev_sum
 
 
 def _alloc_repo_deal_id(state: dict[str, Any], conversation_id: str) -> str:
@@ -75,41 +223,206 @@ def sync_repo_deals(
     if int(state.get('deal_seq') or 0) < int(prev_deal_seq):
         state['deal_seq'] = int(prev_deal_seq)
     state['deals'] = deals
+    withdrawn_map: dict[str, int] = state.setdefault('withdrawn_deal_inquiries', {})
 
     if result.get('processing_status') in ('security_blocked', 'duplicate'):
         result.setdefault('deal_results', [])
         return []
 
     inquiries = list(state.get('inquiries') or [])
+    inq_by_id: dict[str, dict[str, Any]] = {
+        str(i.get('inquiry_id')): i
+        for i in inquiries
+        if isinstance(i, dict) and i.get('inquiry_id')
+    }
     active_by_inq: dict[str, dict[str, Any]] = {
         str(d.get('inquiry_id')): d
         for d in deals
         if isinstance(d, dict) and d.get('inquiry_id') and d.get('status') == 'confirmed'
     }
     deal_results: list[dict[str, Any]] = []
+    ref_mid = _extract_reply_mid(message)
+
+    # 0. 聊天撤回 [withdraw msg] 严格与显式「撤销成交」隔离：
+    #    - 裸 "[withdraw msg]" 保持纯空操作（不撤成交、更不重签新成交）；
+    #    - 仅当指向原成交消息 ID，或附带被撤正文且至少命中 2 项具体成交要素并唯一匹配活跃成交时才撤回对应成交，且当轮直接返回不重开。
+    if _REPO_CHAT_WITHDRAW_RE.match(raw_text):
+        w_body = _REPO_CHAT_WITHDRAW_RE.sub('', raw_text).strip()
+        target_wd = None
+        active_deals_now = [d for d in deals if isinstance(d, dict) and d.get('status') == 'confirmed']
+        if ref_mid:
+            by_ref = [
+                d for d in active_deals_now
+                if ref_mid in (str(d.get('source_message_id') or ''), str(d.get('updated_message_id') or ''))
+            ]
+            if len(by_ref) == 1:
+                target_wd = by_ref[0]
+        if target_wd is None and w_body and active_deals_now:
+            w_tenors = list(_source_tenors(w_body))
+            w_amts = [float(a[0] if isinstance(a, (tuple, list)) else a) for a in _amounts(w_body)]
+            w_rates = [float(r[0] if isinstance(r, (tuple, list)) else r) for r in _rates(w_body)]
+            known_accts = {
+                str((d.get('fields') or {}).get(k) or '').strip()
+                for d in deals
+                for k in ('our_account_raw', 'counterparty_account_raw')
+            } - {''}
+            w_accts = [acc for acc in known_accts if acc in w_body]
+            clue_count = sum(bool(x) for x in (w_tenors, w_amts, w_rates, w_accts))
+            if clue_count >= 2:
+                cands_wd = [
+                    d for d in active_deals_now
+                    if _deal_matches_text_terms(d, tenors=w_tenors, amounts=w_amts, rates=w_rates, mentioned_accounts=w_accts)
+                ]
+                if len(cands_wd) == 1:
+                    target_wd = cands_wd[0]
+        if target_wd is not None:
+            t_iid = str(target_wd.get('inquiry_id') or '')
+            target_wd['status'] = 'withdrawn'
+            target_wd['version'] = int(target_wd.get('version') or 1) + 1
+            target_wd['updated_message_id'] = mid
+            if t_iid and t_iid in inq_by_id:
+                inq_by_id[t_iid]['status'] = 'cancelled'
+                withdrawn_map[t_iid] = int(inq_by_id[t_iid].get('version') or 1)
+            elif t_iid:
+                withdrawn_map[t_iid] = 1
+            deal_results.append(copy.deepcopy(target_wd))
+            intents = list(result.get('message_intents') or [])
+            if 'CANCEL_DEAL' not in intents and 'CANCEL' not in intents:
+                intents.append('CANCEL')
+            result['message_intents'] = intents
+        result['deal_results'] = deal_results
+        return deal_results
+
+    changes = [ch for ch in (result.get('changes') or []) if isinstance(ch, dict)]
+    turn_cancelled_iids = {
+        str(ch.get('inquiry_id'))
+        for ch in changes
+        if ch.get('event_type') == 'cancel' and ch.get('inquiry_id')
+    }
+    for inq in inquiries:
+        if isinstance(inq, dict) and inq.get('status') == 'cancelled' and str(inq.get('updated_message_id') or '') == mid:
+            turn_cancelled_iids.add(str(inq.get('inquiry_id') or ''))
+
+    touched_non_cancel_iids = {
+        str(ch.get('inquiry_id'))
+        for ch in changes
+        if ch.get('event_type') not in ('cancel', 'noop', 'ack', '') and ch.get('inquiry_id')
+    }
+    for inq in inquiries:
+        if not isinstance(inq, dict) or inq.get('status') == 'cancelled':
+            continue
+        iid_cur = str(inq.get('inquiry_id') or '')
+        if iid_cur and (str(inq.get('created_message_id') or '') == mid or str(inq.get('updated_message_id') or '') == mid):
+            touched_non_cancel_iids.add(iid_cur)
+        # 若此前撤过成交的询价在本轮发生显式更新/重开且版本提升，解除撤单冻结锁
+        if iid_cur in withdrawn_map and iid_cur in touched_non_cancel_iids:
+            if int(inq.get('version') or 1) > int(withdrawn_map[iid_cur]):
+                withdrawn_map.pop(iid_cur, None)
 
     is_explicit_withdraw = bool(_REPO_WITHDRAW_DEAL_RE.search(raw_text))
     is_oral_deal = bool(_ORAL_REPO_DEAL_RE.search(raw_text) and not _REPO_DEAL_NEG_GUARD_RE.search(raw_text))
-    speed = _extract_settlement_speed(raw_text)
+    explicit_speed = _extract_explicit_settlement_speed(raw_text)
+    default_speed = explicit_speed or 'T+0'
 
-    # 1. 若是显式撤回成交指令且当前无对应 cancelled 询价，直接撤回最近一笔活跃成交
-    if is_explicit_withdraw and deals:
-        cancelled_iids = {str(i.get('inquiry_id')) for i in inquiries if i.get('status') == 'cancelled'}
+    # 1. 显式「撤销成交」指令：严格限定目标，找不到对应活跃成交时绝不回退误撤另一笔无关活跃成交！
+    if is_explicit_withdraw:
+        active_deals = [d for d in deals if isinstance(d, dict) and d.get('status') == 'confirmed']
         target_d = None
-        for d in reversed(deals):
-            if d.get('status') == 'confirmed' and (not cancelled_iids or str(d.get('inquiry_id')) in cancelled_iids):
-                target_d = d
-                break
-        if target_d is None:
-            target_d = next((d for d in reversed(deals) if d.get('status') == 'confirmed'), None)
+        if active_deals:
+            if turn_cancelled_iids:
+                cands = [d for d in reversed(active_deals) if str(d.get('inquiry_id') or '') in turn_cancelled_iids]
+                if len(cands) == 1:
+                    target_d = cands[0]
+            elif ref_mid:
+                cands = []
+                for d in reversed(active_deals):
+                    diid = str(d.get('inquiry_id') or '')
+                    linq = inq_by_id.get(diid) or {}
+                    linq_srcs = set((linq.get('field_sources') or {}).keys())
+                    src_mids = {
+                        str(d.get('source_message_id') or ''),
+                        str(d.get('updated_message_id') or ''),
+                        str(linq.get('created_message_id') or ''),
+                        str(linq.get('updated_message_id') or ''),
+                    }
+                    for fs_v in (linq.get('field_sources') or {}).values():
+                        if isinstance(fs_v, dict):
+                            src_mids.update(str(x) for x in (fs_v.get('message_ids') or []))
+                    del linq_srcs
+                    if ref_mid in src_mids:
+                        cands.append(d)
+                if len(cands) == 1:
+                    target_d = cands[0]
+            else:
+                q_tenors = list(_source_tenors(raw_text))
+                q_amts = [float(a[0] if isinstance(a, (tuple, list)) else a) for a in _amounts(raw_text)]
+                q_rates = [float(r[0] if isinstance(r, (tuple, list)) else r) for r in _rates(raw_text)]
+                all_known_accounts = {
+                    str((i.get('fields') or {}).get(k) or '').strip()
+                    for i in inquiries
+                    if isinstance(i, dict)
+                    for k in ('our_account_raw', 'counterparty_account_raw')
+                } | {
+                    str((d.get('fields') or {}).get(k) or '').strip()
+                    for d in deals
+                    if isinstance(d, dict)
+                    for k in ('our_account_raw', 'counterparty_account_raw')
+                }
+                all_known_accounts.discard('')
+                q_accts = [acc for acc in all_known_accounts if acc in raw_text]
+                has_explicit_filter = bool(q_tenors or q_amts or q_rates or q_accts)
+
+                if has_explicit_filter:
+                    cands = [
+                        d for d in active_deals
+                        if _deal_matches_text_terms(d, tenors=q_tenors, amounts=q_amts, rates=q_rates, mentioned_accounts=q_accts)
+                    ]
+                    if len(cands) == 1:
+                        target_d = cands[0]
+                elif len(active_deals) == 1:
+                    cand_only = active_deals[0]
+                    cand_iid = str(cand_only.get('inquiry_id') or '')
+                    # 仅当该唯一活跃成交就是账本最新一笔（后面没有更新近已撤成交），且其后没有新开仍在谈的另一笔询价时才允许无限定撤单
+                    is_latest_deal = bool(deals and deals[-1] is cand_only)
+                    inq_ids_order = [str(i.get('inquiry_id') or '') for i in inquiries if isinstance(i, dict)]
+                    has_newer_live_inq = False
+                    if cand_iid in inq_ids_order:
+                        idx_c = inq_ids_order.index(cand_iid)
+                        for later_inq in inquiries[idx_c + 1 :]:
+                            if isinstance(later_inq, dict) and later_inq.get('status') != 'cancelled':
+                                has_newer_live_inq = True
+                                break
+                    if is_latest_deal and not has_newer_live_inq:
+                        target_d = cand_only
+
         if target_d is not None:
+            t_iid = str(target_d.get('inquiry_id') or '')
             target_d['status'] = 'withdrawn'
             target_d['version'] = int(target_d.get('version') or 1) + 1
             target_d['updated_message_id'] = mid
-            active_by_inq.pop(str(target_d.get('inquiry_id')), None)
+            active_by_inq.pop(t_iid, None)
+            if t_iid and t_iid in inq_by_id:
+                inq_by_id[t_iid]['status'] = 'cancelled'
+                withdrawn_map[t_iid] = int(inq_by_id[t_iid].get('version') or 1)
+            elif t_iid:
+                withdrawn_map[t_iid] = 1
+            for cur_i in (result.get('current_results') or []):
+                if isinstance(cur_i, dict) and str(cur_i.get('inquiry_id') or '') == t_iid:
+                    cur_i['status'] = 'cancelled'
+            result['final_results'] = [
+                i for i in (result.get('final_results') or [])
+                if not (isinstance(i, dict) and str(i.get('inquiry_id') or '') == t_iid)
+            ]
             deal_results.append(copy.deepcopy(target_d))
+            intents = list(result.get('message_intents') or [])
+            if 'CANCEL_DEAL' not in intents and 'CANCEL' not in intents:
+                intents.append('CANCEL')
+            result['message_intents'] = intents
+        result['deal_results'] = deal_results
+        return deal_results
 
-    # 2. 遍历询价单同步：新增成交（confirmed 六要素齐备）、修改成交、撤单联动撤销成交
+    # 2. 遍历询价单同步：新增成交（仅限本轮触达且未撤单冻结的 confirmed 询价）、修改成交（含押券与清算速度变更）、撤单联动撤销成交
+    sole_active_deal_flag = (len(active_by_inq) == 1)
     live_oral_candidates: list[dict[str, Any]] = []
     for inq in inquiries:
         if not isinstance(inq, dict):
@@ -127,6 +440,7 @@ def sync_repo_deals(
                 existing_deal['version'] = int(existing_deal.get('version') or 1) + 1
                 existing_deal['updated_message_id'] = mid
                 active_by_inq.pop(iid, None)
+                withdrawn_map[iid] = int(inq.get('version') or 1)
                 deal_results.append(copy.deepcopy(existing_deal))
             continue
 
@@ -136,11 +450,18 @@ def sync_repo_deals(
             and set(inq.get('issues') or ()) <= {'AMENDMENT_REVIEW_REQUIRED', 'UNAPPLIED_MESSAGE_REQUIRES_REVIEW'}
         )
 
-        if st == 'confirmed' or is_amended_existing_deal:
-            col_types = inf.get('collateral_types') or []
-            col_sum = '/'.join(str(x) for x in col_types if x) if isinstance(col_types, list) else ''
+        if existing_deal is not None and (st == 'confirmed' or is_amended_existing_deal):
+            col_sum = _build_deal_collateral_summary(
+                inq,
+                existing_deal=existing_deal,
+                result=result,
+                message=message,
+                sole_active_deal=sole_active_deal_flag,
+            )
             f_dir = inf.get('funding_direction')
             r_dir = inf.get('huaxia_repo_direction') or ('正回购' if f_dir == '借' else ('逆回购' if f_dir == '出' else None))
+            old_f = existing_deal.get('fields') or {}
+            eff_speed = explicit_speed or str(old_f.get('settlement_speed') or inf.get('settlement_speed') or 'T+0')
             new_fields = {
                 'funding_direction': f_dir,
                 'huaxia_repo_direction': r_dir,
@@ -149,13 +470,48 @@ def sync_repo_deals(
                 'amount_wan': inf.get('amount_wan'),
                 'our_account_raw': inf.get('our_account_raw'),
                 'counterparty_account_raw': inf.get('counterparty_account_raw'),
-                'counterparty_institution_raw': inf.get('counterparty_institution_raw') or message.get('counterparty_name'),
-                'our_trader_raw': inf.get('our_trader_raw') or message.get('our_trader_name'),
-                'counterparty_trader_raw': inf.get('counterparty_trader_raw'),
-                'settlement_speed': (existing_deal.get('fields') or {}).get('settlement_speed') if existing_deal else speed,
+                'counterparty_institution_raw': inf.get('counterparty_institution_raw') or old_f.get('counterparty_institution_raw') or message.get('counterparty_name'),
+                'our_trader_raw': inf.get('our_trader_raw') or old_f.get('our_trader_raw') or message.get('our_trader_name'),
+                'counterparty_trader_raw': inf.get('counterparty_trader_raw') or old_f.get('counterparty_trader_raw'),
+                'settlement_speed': eff_speed,
                 'collateral_summary': col_sum,
             }
-            if existing_deal is None:
+            changed = any(not _num_same(old_f.get(k), new_fields.get(k)) for k in _DEAL_COMPARE_KEYS)
+            promoted_oral = bool(is_oral_deal and existing_deal.get('confirmation_stage') != 'oral_done')
+            if changed or promoted_oral:
+                if changed:
+                    existing_deal['fields'] = new_fields
+                    existing_deal['version'] = int(existing_deal.get('version') or 1) + 1
+                    existing_deal['is_modified'] = True
+                if promoted_oral:
+                    existing_deal['confirmation_stage'] = 'oral_done'
+                existing_deal['updated_message_id'] = mid
+                deal_results.append(copy.deepcopy(existing_deal))
+        elif existing_deal is None and iid not in withdrawn_map:
+            if st == 'confirmed' and iid in touched_non_cancel_iids:
+                col_sum = _build_deal_collateral_summary(
+                    inq,
+                    existing_deal=None,
+                    result=result,
+                    message=message,
+                    sole_active_deal=(len(inquiries) == 1),
+                )
+                f_dir = inf.get('funding_direction')
+                r_dir = inf.get('huaxia_repo_direction') or ('正回购' if f_dir == '借' else ('逆回购' if f_dir == '出' else None))
+                new_fields = {
+                    'funding_direction': f_dir,
+                    'huaxia_repo_direction': r_dir,
+                    'tenor': inf.get('tenor'),
+                    'rate_pct': inf.get('rate_pct'),
+                    'amount_wan': inf.get('amount_wan'),
+                    'our_account_raw': inf.get('our_account_raw'),
+                    'counterparty_account_raw': inf.get('counterparty_account_raw'),
+                    'counterparty_institution_raw': inf.get('counterparty_institution_raw') or message.get('counterparty_name'),
+                    'our_trader_raw': inf.get('our_trader_raw') or message.get('our_trader_name'),
+                    'counterparty_trader_raw': inf.get('counterparty_trader_raw'),
+                    'settlement_speed': explicit_speed or str(inf.get('settlement_speed') or default_speed),
+                    'collateral_summary': col_sum,
+                }
                 did = _alloc_repo_deal_id(state, conv_id)
                 deal_obj = {
                     'deal_id': did,
@@ -172,29 +528,42 @@ def sync_repo_deals(
                 deals.append(deal_obj)
                 active_by_inq[iid] = deal_obj
                 deal_results.append(copy.deepcopy(deal_obj))
-            else:
-                old_f = existing_deal.get('fields') or {}
-                changed = any(not _num_same(old_f.get(k), new_fields.get(k)) for k in _DEAL_COMPARE_KEYS)
-                promoted_oral = bool(is_oral_deal and existing_deal.get('confirmation_stage') != 'oral_done')
-                if changed or promoted_oral:
-                    if changed:
-                        existing_deal['fields'] = new_fields
-                        existing_deal['version'] = int(existing_deal.get('version') or 1) + 1
-                        existing_deal['is_modified'] = True
-                    if promoted_oral:
-                        existing_deal['confirmation_stage'] = 'oral_done'
-                    existing_deal['updated_message_id'] = mid
-                    deal_results.append(copy.deepcopy(existing_deal))
-        elif is_oral_deal and existing_deal is None:
-            if all(inf.get(k) is not None for k in ('funding_direction', 'tenor', 'amount_wan', 'rate_pct')):
-                live_oral_candidates.append(inq)
+            elif is_oral_deal:
+                if all(inf.get(k) is not None for k in ('funding_direction', 'tenor', 'amount_wan', 'rate_pct')):
+                    live_oral_candidates.append(inq)
 
-    # 3. 唯一活跃询价四要素齐备且明确口头成交确认（如尚未发对手产品户时的“好，成交 / done”）
-    if is_oral_deal and len(live_oral_candidates) == 1:
-        inq = live_oral_candidates[0]
+    # 3. 唯一活跃询价（或被引用唯一锁定的一笔）四要素齐备且明确口头成交确认（如“好，成交 / done”）
+    selected_oral_inq: dict[str, Any] | None = None
+    if is_oral_deal and live_oral_candidates:
+        if len(live_oral_candidates) == 1:
+            selected_oral_inq = live_oral_candidates[0]
+        elif ref_mid:
+            ref_cands = []
+            for cand_i in live_oral_candidates:
+                src_mids = {
+                    str(cand_i.get('created_message_id') or ''),
+                    str(cand_i.get('updated_message_id') or ''),
+                }
+                for fs_v in (cand_i.get('field_sources') or {}).values():
+                    if isinstance(fs_v, dict):
+                        src_mids.update(str(x) for x in (fs_v.get('message_ids') or []))
+                if ref_mid in src_mids:
+                    ref_cands.append(cand_i)
+            if len(ref_cands) == 1:
+                selected_oral_inq = ref_cands[0]
+
+    if selected_oral_inq is not None:
+        inq = selected_oral_inq
         iid = str(inq['inquiry_id'])
-        if iid not in active_by_inq:
+        if iid not in active_by_inq and iid not in withdrawn_map:
             inf = inq.get('fields') or {}
+            col_sum = _build_deal_collateral_summary(
+                inq,
+                existing_deal=None,
+                result=result,
+                message=message,
+                sole_active_deal=(len(live_oral_candidates) == 1),
+            )
             f_dir = inf.get('funding_direction')
             r_dir = inf.get('huaxia_repo_direction') or ('正回购' if f_dir == '借' else ('逆回购' if f_dir == '出' else None))
             did = _alloc_repo_deal_id(state, conv_id)
@@ -219,8 +588,8 @@ def sync_repo_deals(
                     'counterparty_institution_raw': inf.get('counterparty_institution_raw') or message.get('counterparty_name'),
                     'our_trader_raw': inf.get('our_trader_raw') or message.get('our_trader_name'),
                     'counterparty_trader_raw': inf.get('counterparty_trader_raw'),
-                    'settlement_speed': speed,
-                    'collateral_summary': '',
+                    'settlement_speed': explicit_speed or str(inf.get('settlement_speed') or default_speed),
+                    'collateral_summary': col_sum,
                 },
             }
             deals.append(deal_obj)

@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 from decimal import Decimal, InvalidOperation
+import re
 from typing import Any
 
 REPO_BUSINESS_COLUMNS: tuple[tuple[str, str], ...] = (
@@ -67,6 +68,7 @@ def build_repo_business_rows(
 ) -> list[dict[str, Any]]:
     """将资金单轮解析结果转化为精简业务可感知记录列表（含模糊匹配标准化产品户、资管计划、机构、债券代码）。"""
     msg = message or {}
+    raw_txt = str(msg.get('raw_text') or '').strip()
     direction = str(msg.get('message_direction') or 'received').strip().lower()
     is_sent = (direction == 'sent')
     actor_lbl = '我方' if is_sent else '对方'
@@ -74,10 +76,16 @@ def build_repo_business_rows(
     changes = list(engine_result.get('changes') or [])
     collaterals = list(engine_result.get('collateral_results') or [])
 
+    if re.match(r'^\s*\[withdraw msg\]', raw_txt, re.I) and not (engine_result.get('deal_results') or []) and not changes:
+        return []
+
     es_info = es_resolved or engine_result.get('es_entity_recognitions') or {}
-    our_ent = es_info.get('our_account_entity') if isinstance(es_info.get('our_account_entity'), dict) else {}
-    cp_ent = es_info.get('counterparty_account_entity') if isinstance(es_info.get('counterparty_account_entity'), dict) else {}
-    cp_inst_ent = es_info.get('counterparty_institution_entity') if isinstance(es_info.get('counterparty_institution_entity'), dict) else {}
+    raw_our_ent = es_info.get('our_account_entity')
+    raw_cp_ent = es_info.get('counterparty_account_entity')
+    raw_cp_inst = es_info.get('counterparty_institution_entity')
+    our_ent = raw_our_ent if (isinstance(raw_our_ent, dict) and raw_our_ent.get('match_status') != 'ambiguous') else {}
+    cp_ent = raw_cp_ent if (isinstance(raw_cp_ent, dict) and raw_cp_ent.get('match_status') != 'ambiguous') else {}
+    cp_inst_ent = raw_cp_inst if (isinstance(raw_cp_inst, dict) and raw_cp_inst.get('match_status') != 'ambiguous') else {}
 
     our_std_code = str(our_ent.get('code') or '')
     cp_std_code = str(cp_ent.get('code') or cp_inst_ent.get('code') or '')
@@ -159,8 +167,6 @@ def build_repo_business_rows(
         ev_kind = changed_inq_events.get(iid, '')
         is_touched = bool(ev_kind) or str(inq.get('updated_message_id') or '') == mid or str(inq.get('created_message_id') or '') == mid
         if not is_touched:
-            continue
-        if iid in deal_inq_ids and ev_kind != 'cancel':
             continue
         inf = inq.get('fields') or {}
         st_val = str(inq.get('status') or 'draft')

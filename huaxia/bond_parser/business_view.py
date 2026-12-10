@@ -145,7 +145,7 @@ class BondIdentityResolver:
     def __init__(self, *, fuzzy_service: Any | None = None, entity_index_path: Path | None = None) -> None:
         self.fuzzy_service = fuzzy_service
         self._code_to_name: dict[str, tuple[str, str]] = {}
-        self._name_to_code: dict[str, str] = {}
+        self._name_to_code: dict[str, str | None] = {}
         self._loaded = False
         self._lock = threading.Lock()
         self._index_path = Path(entity_index_path) if entity_index_path else (ROOT / 'deploy' / 'intranet' / 'runtime' / 'entity_index.json')
@@ -176,12 +176,14 @@ class BondIdentityResolver:
                         eff_m = mkt or infer_market(c_clean)
                         full_c = f'{c_clean}.{eff_m}' if eff_m else c_clean
                         self._code_to_name.setdefault(c_clean, (name_raw, full_c))
-                        nk_strict = _norm_short_name_strict(name_raw)
-                        if nk_strict:
-                            self._name_to_code.setdefault(nk_strict, full_c)
-                        nk_loose = _norm_short_name(name_raw)
-                        if nk_loose:
-                            self._name_to_code.setdefault(nk_loose, full_c)
+                        for nk_cand in (_norm_short_name_strict(name_raw), _norm_short_name(name_raw)):
+                            if not nk_cand:
+                                continue
+                            if nk_cand not in self._name_to_code:
+                                self._name_to_code[nk_cand] = full_c
+                            elif self._name_to_code[nk_cand] is not None and self._name_to_code[nk_cand] != full_c:
+                                # 同名不同码视为平局歧义，禁止按排序盲填第一只
+                                self._name_to_code[nk_cand] = None
                 except Exception:  # noqa: BLE001
                     pass
 
@@ -242,33 +244,49 @@ class BondIdentityResolver:
                 full_code = full_c
         elif name_str and not clean_code:
             nk = _norm_short_name_strict(name_str)
-            if nk in self._name_to_code:
+            if self._name_to_code.get(nk):
                 full_code = self._name_to_code[nk]
 
-        # 3. ES 模糊匹配服务补全（若已挂载 EsFuzzyService，含裸代码补齐 .MARKET 后缀）
+        # 3. ES 模糊匹配服务补全（若已挂载 EsFuzzyService，含裸代码补齐 .MARKET 后缀；平局 ambiguous 一律禁止落标）
         if self.fuzzy_service is not None and (not full_code or not name_str or (full_code and '.' not in full_code)):
             query = full_code or clean_code or name_str
             if query:
                 try:
+                    is_ambig_hit = False
                     if hasattr(self.fuzzy_service, 'lookup_best_entity'):
                         best_hit = self.fuzzy_service.lookup_best_entity(query, ('bond',))
                         if best_hit is None and clean_code and query != clean_code:
                             best_hit = self.fuzzy_service.lookup_best_entity(clean_code, ('bond',))
-                        hits = [best_hit] if isinstance(best_hit, dict) else []
+                        if isinstance(best_hit, dict) and best_hit.get('match_status') == 'ambiguous':
+                            is_ambig_hit = True
+                            hits = []
+                        else:
+                            hits = [best_hit] if isinstance(best_hit, dict) else []
                     elif hasattr(self.fuzzy_service, 'fuzzy_match'):
-                        fm = self.fuzzy_service.fuzzy_match({'text': query, 'entity_types': ['bond'], 'size': 3})
+                        fm = self.fuzzy_service.fuzzy_match({'text': query, 'entity_types': ['bond'], 'size': 5})
                         hits = (fm.get('matches') or []) if isinstance(fm, dict) else []
                     elif hasattr(self.fuzzy_service, 'search_entities'):
-                        hits = self.fuzzy_service.search_entities(query, entity_types=['bond'], top_k=1)
+                        hits = self.fuzzy_service.search_entities(query, entity_types=['bond'], top_k=3)
                     elif hasattr(self.fuzzy_service, 'search'):
-                        res = self.fuzzy_service.search(query, category='bond', size=1)
+                        res = self.fuzzy_service.search(query, category='bond', size=3)
                         hits = res.get('items') or res.get('hits') or [] if isinstance(res, dict) else res
                     else:
                         hits = []
-                    if hits and isinstance(hits[0], dict):
+                    if not is_ambig_hit and len(hits) >= 2 and isinstance(hits[0], dict) and isinstance(hits[1], dict):
+                        s0 = float(hits[0].get('score') or hits[0].get('_score') or 1.0)
+                        s1 = float(hits[1].get('score') or hits[1].get('_score') or 1.0)
+                        c0 = split_code_market(str(hits[0].get('code') or hits[0].get('bond_code') or hits[0].get('entity_code') or ''))[0]
+                        c1 = split_code_market(str(hits[1].get('code') or hits[1].get('bond_code') or hits[1].get('entity_code') or ''))[0]
+                        sp0 = (hits[0].get('start'), hits[0].get('end'))
+                        sp1 = (hits[1].get('start'), hits[1].get('end'))
+                        if abs(s0 - s1) <= 1e-9 and sp0 == sp1 and c0 != c1:
+                            is_ambig_hit = True
+                    if not is_ambig_hit and hits and isinstance(hits[0], dict):
                         top = hits[0]
-                        score = float(top.get('score') or top.get('_score') or 1.0)
-                        if score >= 0.72:
+                        if top.get('match_status') == 'ambiguous':
+                            top = {}
+                        score = float(top.get('score') or top.get('_score') or 0.0)
+                        if top and score >= 0.72:
                             hc = str(top.get('code') or top.get('bond_code') or top.get('entity_code') or '').strip()
                             hn = str(top.get('short_name') or top.get('name') or top.get('bond_name') or top.get('full_name') or top.get('entity_name') or '').strip()
                             if hc and (not full_code or '.' not in full_code):

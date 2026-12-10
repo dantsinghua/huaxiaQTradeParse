@@ -27,6 +27,24 @@ _ACTION_FOLLOW_RE = re.compile(r'^\s*[，,]?\s*(?:借|出|融入|融出|正回�
 _COLLATERAL_PREFIX_RE = re.compile(r'(?:押券|质押券|券清单|债券清单|押|质押|担保券|对券|验券)\s*[:：]?\s*[^，,。；;\n]{0,24}$')
 _COLLATERAL_DOC_HEADER_RE = re.compile(r'(?:押券|质押券|券清单|债券清单|对券|验券|质押|担保券)')
 _COLLATERAL_SUFFIX_RE = re.compile(r'^\s*(?:可押|不可押|可以押|不能押|可质押|不可质押|通过|不通过|合格|不合格|待核验|待查|\d{2}(?:\.\d+)?\s*折)')
+_APPROVAL_OR_CHANNEL_PASS_NOISE_RE = re.compile(
+    r'(?:经理|领导|行长|总|风控|信评|法务|合规|后台|内部|流程|审批|审核|签字|上会|申请|权限|授信|额度)[^，,。；;\n]{0,8}(?:不)?通过'
+    r'|通过\s*(?:微信|企微|企业微信|邮件|邮箱|系统|平台|线下|电话|QTrade|群|截图|图片|表格|附件)'
+    r'|(?:等|待|若|如果|要是|先等)[^，,。；;\n]{0,14}(?:通过|批准|批复|同意)(?:后|了|之后|以后|再)?',
+    re.I,
+)
+_EXPLICIT_VERIFY_PASS_RE = re.compile(
+    r'(?<!不)可押|(?<!不)可以押|(?<!不)可质押|(?<!不)可以质押|(?:验券|核验|对券|看券|准入|质押|押券)\s*(?:已\s*)?通过',
+)
+_EXPLICIT_VERIFY_FAIL_RE = re.compile(
+    r'不可押|不能押|押不了|不可质押|不能质押|(?:验券|核验|对券|看券|准入|质押|押券)\s*不通过',
+)
+_POST_BOND_BARE_PASS_RE = re.compile(
+    r'^\s*[:：\-—]?\s*(?:全部|都|均|也|已)?\s*(?<!不)(?:通过|合格)(?!(?:微信|企微|邮件|系统|平台|线下|电话|后|之后|再))',
+)
+_POST_BOND_BARE_FAIL_RE = re.compile(
+    r'^\s*[:：\-—]?\s*(?:全部|都|均|也)?\s*(?:不通过|不合格)',
+)
 
 
 def _classify_repo_entity_role(raw_text: str, match: dict[str, Any], *, message_direction: str) -> str:
@@ -127,10 +145,30 @@ def enrich_repo_result_with_fuzzy_entities(
     institutions: list[dict[str, Any]] = []
     bonds: list[dict[str, Any]] = []
 
-    for m in fuzzy_resp.get('matches') or []:
-        if not isinstance(m, dict):
-            continue
+    raw_matches = [m for m in (fuzzy_resp.get('matches') or []) if isinstance(m, dict)]
+    span_top_entities: dict[tuple[int, int, str], set[str]] = {}
+    span_max_score: dict[tuple[int, int, str], float] = {}
+    for m in raw_matches:
+        s_key = (int(m.get('start') or 0), int(m.get('end') or 0), str(m.get('entity_type') or ''))
+        sc = float(m.get('score') or 0.0)
+        prev_sc = span_max_score.get(s_key)
+        if prev_sc is None or sc > prev_sc + 1e-9:
+            span_max_score[s_key] = sc
+            span_top_entities[s_key] = {str(m.get('entity_id') or '')}
+        elif abs(sc - prev_sc) <= 1e-9:
+            span_top_entities.setdefault(s_key, set()).add(str(m.get('entity_id') or ''))
+
+    for m in raw_matches:
         item = copy.deepcopy(m)
+        s_key = (int(item.get('start') or 0), int(item.get('end') or 0), str(item.get('entity_type') or ''))
+        sc = float(item.get('score') or 0.0)
+        is_tied_span = (
+            abs(sc - span_max_score.get(s_key, sc)) <= 1e-9
+            and len(span_top_entities.get(s_key, set()) - {''}) > 1
+        )
+        if is_tied_span:
+            item['match_status'] = 'ambiguous'
+            item['review_required'] = True
         role = _classify_repo_entity_role(raw_text, item, message_direction=msg_dir)
         item['repo_role'] = role
         annotated_matches.append(item)
@@ -144,12 +182,18 @@ def enrich_repo_result_with_fuzzy_entities(
         elif et == 'bond':
             bonds.append(item)
 
-    # 2. 对当前活跃询价中规则未捕获的空账户/对手机构/押券槽位，利用非否定模糊匹配角色安全回填（绝不覆盖已有非空规则值）
+    # 2. 对当前活跃询价中规则未捕获的空账户/对手机构/押券槽位，利用非否定且非平局歧义模糊匹配角色安全回填（绝不覆盖已有非空规则值）
     state = res.get('state') if isinstance(res.get('state'), dict) else {}
     mid = str(message.get('message_id') or '')
     slot_backfilled = False
+    collateral_enriched = False
 
-    active_accounts = [x for x in annotated_matches if x.get('entity_type') in ('product', 'plan') and x.get('repo_role') != 'excluded_target']
+    active_accounts = [
+        x for x in annotated_matches
+        if x.get('entity_type') in ('product', 'plan')
+        and x.get('repo_role') != 'excluded_target'
+        and x.get('match_status') != 'ambiguous'
+    ]
     our_acc_cand = next((x for x in active_accounts if x.get('repo_role') == 'our_account'), None)
     cp_acc_cand = next((x for x in active_accounts if x.get('repo_role') == 'counterparty_account'), None)
     if our_acc_cand is None and cp_acc_cand is None and len(active_accounts) == 1:
@@ -163,7 +207,7 @@ def enrich_repo_result_with_fuzzy_entities(
     cp_inst_cand = None
     for role_prio in ('counterparty_institution', 'account_manager_institution', 'mentioned_institution'):
         cp_inst_cand = next(
-            (x for x in institutions if x.get('repo_role') == role_prio),
+            (x for x in institutions if x.get('repo_role') == role_prio and x.get('match_status') != 'ambiguous'),
             None,
         )
         if cp_inst_cand is not None:
@@ -214,7 +258,7 @@ def enrich_repo_result_with_fuzzy_entities(
     # 若文本识别到质押券（含无市场后缀的纯数字券码列表或逐券验券回复），而规则层未提取到具体 bond_items，补充结构化押券识别项
     # 严格遵循《Kafka与数据同步改造说明及计划》第 263 行：每只券按其所属子句独立提取结论，未给出可押结论时绝不伪造 eligibility
     col_bonds = sorted(
-        [b for b in bonds if b.get('repo_role') == 'collateral_bond'],
+        [b for b in bonds if b.get('repo_role') == 'collateral_bond' and b.get('match_status') != 'ambiguous'],
         key=lambda x: (int(x.get('start') or 0), int(x.get('end') or 0)),
     )
     existing_cols = [c for c in (res.get('collateral_results') or []) if isinstance(c, dict)]
@@ -239,16 +283,21 @@ def enrich_repo_result_with_fuzzy_entities(
             b_start = int(cb.get('start') or 0)
             b_end = int(cb.get('end') or 0)
             local_clause = raw_text
+            clause_end = len(raw_text)
             for cs, ce_pos, ctxt in clauses_with_spans:
                 if cs <= b_start and b_end <= ce_pos:
                     local_clause = ctxt
+                    clause_end = ce_pos
                     break
+            after_bond_in_clause = raw_text[b_end:clause_end]
+            cleaned_clause = _APPROVAL_OR_CHANNEL_PASS_NOISE_RE.sub(' ', local_clause)
+            cleaned_after = _APPROVAL_OR_CHANNEL_PASS_NOISE_RE.sub(' ', after_bond_in_clause)
 
             b_elig: str | None = None
             if not re.search(r'[?？]|可以吗|能押吗|可押吗|行吗|待核验|待查', local_clause):
-                if re.search(r'不可押|不能押|押不了|不通过|不合格', local_clause):
+                if _EXPLICIT_VERIFY_FAIL_RE.search(cleaned_clause) or _POST_BOND_BARE_FAIL_RE.search(cleaned_after):
                     b_elig = '不通过'
-                elif re.search(r'(?<!不)可押|(?<!不)可以押|(?<!不)可质押|验券通过|(?<!不)通过', local_clause):
+                elif _EXPLICIT_VERIFY_PASS_RE.search(cleaned_clause) or _POST_BOND_BARE_PASS_RE.search(cleaned_after):
                     b_elig = '通过'
             disc_m = re.search(r'(?<!\d)(\d{2}(?:\.\d+)?)\s*折', local_clause)
             disc_raw = disc_m.group(1) if disc_m else None
@@ -281,8 +330,9 @@ def enrich_repo_result_with_fuzzy_entities(
                 'bond_items': bond_items,
             })
             res['collateral_results'] = existing_cols
+        collateral_enriched = True
 
-    if slot_backfilled:
+    if slot_backfilled or collateral_enriched:
         res['current_results'] = copy.deepcopy(state.get('inquiries') or [])
         res['final_results'] = [copy.deepcopy(i) for i in res['current_results'] if i.get('status') == 'confirmed']
         sync_repo_deals(

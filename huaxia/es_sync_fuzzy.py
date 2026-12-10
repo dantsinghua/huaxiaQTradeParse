@@ -4038,10 +4038,11 @@ class EsFuzzyService:
             match_status = 'review_required'
             review_required = True
 
+        is_ambig = (len(tied) > 1)
         out = {
             'raw_mention': mention,
-            'entity_id': best['entity_id'],
-            'primary_key': best.get('primary_key', best.get('code') or best['entity_id']),
+            'entity_id': '' if is_ambig else best['entity_id'],
+            'primary_key': '' if is_ambig else best.get('primary_key', best.get('code') or best['entity_id']),
             'entity_type': best['entity_type'],
             'entity_type_label': best['entity_type_label'],
             'matched_on': best['matched_on'],
@@ -4051,9 +4052,9 @@ class EsFuzzyService:
             'match_stage_label': best['match_stage_label'],
             'match_status': match_status,
             'review_required': review_required,
-            'full_name': best['full_name'],
-            'short_name': best['short_name'],
-            'code': best['code'],
+            'full_name': '' if is_ambig else best['full_name'],
+            'short_name': '' if is_ambig else best['short_name'],
+            'code': '' if is_ambig else best['code'],
             'score': best['score'],
         }
         if len(tied) > 1:
@@ -4090,6 +4091,9 @@ class EsFuzzyService:
         }
         bond_lookup: dict[str, dict] = {}
 
+        def _is_unambiguous(rec_obj: dict | None) -> bool:
+            return bool(isinstance(rec_obj, dict) and rec_obj.get('match_status') != 'ambiguous' and rec_obj.get('entity_id'))
+
         def _register(role_code: str, role_label: str, hit: dict | None, raw_override: str = '') -> dict | None:
             if not hit:
                 return None
@@ -4099,7 +4103,8 @@ class EsFuzzyService:
                 'role_label': role_label,
                 'raw_mention': raw_override or hit.get('raw_mention') or hit.get('matched_value') or '',
             }
-            dedup_key = (role_code, rec['entity_id'])
+            dedup_id = rec['entity_id'] or f"AMBIG:{rec['entity_type']}:{rec['raw_mention']}"
+            dedup_key = (role_code, dedup_id)
             if dedup_key not in seen_keys:
                 seen_keys.add(dedup_key)
                 recognitions.append(rec)
@@ -4123,21 +4128,21 @@ class EsFuzzyService:
                 if our_raw:
                     hit = self.lookup_best_entity(our_raw, ('product', 'plan', 'institution'))
                     rec = _register('our_account', '本方产品/账户', hit, our_raw)
-                    if rec and slots['our_account'] is None:
+                    if _is_unambiguous(rec) and slots['our_account'] is None:
                         slots['our_account'] = rec
 
                 cp_raw = str(inf.get('counterparty_account_raw') or '').strip()
                 if cp_raw:
                     hit = self.lookup_best_entity(cp_raw, ('plan', 'product', 'institution'))
                     rec = _register('counterparty_account', '对手资管/产品户', hit, cp_raw)
-                    if rec and slots['counterparty_account'] is None:
+                    if _is_unambiguous(rec) and slots['counterparty_account'] is None:
                         slots['counterparty_account'] = rec
 
                 inst_raw = str(inf.get('counterparty_institution_raw') or '').strip()
                 if inst_raw:
                     hit = self.lookup_best_entity(inst_raw, ('institution', 'plan', 'product'))
                     rec = _register('counterparty_institution', '对手机构', hit, inst_raw)
-                    if rec and slots['counterparty_institution'] is None:
+                    if _is_unambiguous(rec) and slots['counterparty_institution'] is None:
                         slots['counterparty_institution'] = rec
 
             # 2. 识别验券 / 对券与质押债券清单中的每一只债券（即使仅输入纯数字代码如 1105001 或简称如 11工行01 也能自动补齐 ES 全称/简称/代码.市场）
@@ -4145,12 +4150,12 @@ class EsFuzzyService:
                 b_acct = str(col.get('borrower_account_raw') or '').strip()
                 if b_acct and slots['our_account'] is None:
                     rec = _register('our_account', '融入方产品/账户', self.lookup_best_entity(b_acct, ('product', 'plan', 'institution')), b_acct)
-                    if rec:
+                    if _is_unambiguous(rec):
                         slots['our_account'] = rec
                 l_acct = str(col.get('lender_account_raw') or '').strip()
                 if l_acct and slots['counterparty_account'] is None:
                     rec = _register('counterparty_account', '融出方资管/产品户', self.lookup_best_entity(l_acct, ('plan', 'product', 'institution')), l_acct)
-                    if rec:
+                    if _is_unambiguous(rec):
                         slots['counterparty_account'] = rec
 
                 for b in (col.get('bond_items') or []):
@@ -4167,11 +4172,12 @@ class EsFuzzyService:
                         hit = self.lookup_best_entity(b_name, ('bond',))
                     if hit:
                         raw_disp = combined or b_code or b_name
-                        _register('collateral_bond', '质押/验券债券', hit, raw_disp)
-                        raw_pair = f'{b_code}.{b_mkt}' if (b_code and b_mkt and '.' not in b_code) else ''
-                        for k in (combined, raw_pair, b_code, b_name):
-                            if k:
-                                bond_lookup[k] = hit
+                        rec_b = _register('collateral_bond', '质押/验券债券', hit, raw_disp)
+                        if _is_unambiguous(rec_b):
+                            raw_pair = f'{b_code}.{b_mkt}' if (b_code and b_mkt and '.' not in b_code) else ''
+                            for k in (combined, raw_pair, b_code, b_name):
+                                if k:
+                                    bond_lookup[k] = hit
         else:
             # 现券场景 (spot_bond)：识别询价/报价/成交中的目标现券、本方产品户、对手方与经纪商机构
             cur_inqs = engine_out.get('current_results') or []
@@ -4187,12 +4193,13 @@ class EsFuzzyService:
                 hit = (self.lookup_best_entity(bc, ('bond',)) if bc else None) or (self.lookup_best_entity(bn, ('bond',)) if bn else None)
                 if hit:
                     rec = _register('deal_bond', '成交现券', hit, bc or bn)
-                    if slots['focus_bond'] is None:
-                        slots['focus_bond'] = rec
-                    raw_pair = f'{d_code_raw}.{d_mkt_raw}' if (d_code_raw and d_mkt_raw and '.' not in d_code_raw) else ''
-                    for k in (bc, raw_pair, d_code_raw, bn):
-                        if k:
-                            bond_lookup[k] = hit
+                    if _is_unambiguous(rec):
+                        if slots['focus_bond'] is None:
+                            slots['focus_bond'] = rec
+                        raw_pair = f'{d_code_raw}.{d_mkt_raw}' if (d_code_raw and d_mkt_raw and '.' not in d_code_raw) else ''
+                        for k in (bc, raw_pair, d_code_raw, bn):
+                            if k:
+                                bond_lookup[k] = hit
                 for cp_fld, r_code, r_lbl in (
                     (df.get('counterparty_name'), 'counterparty_institution', '成交对手方'),
                     (df.get('our_party_name'), 'our_account', '成交本方机构/产品'),
@@ -4211,16 +4218,17 @@ class EsFuzzyService:
                 hit = (self.lookup_best_entity(bc, ('bond',)) if bc else None) or (self.lookup_best_entity(bn, ('bond',)) if bn else None)
                 if hit:
                     rec = _register('inquiry_bond', '询价现券', hit, bc or bn)
-                    if slots['focus_bond'] is None:
-                        slots['focus_bond'] = rec
-                    raw_pair = f'{i_code_raw}.{i_mkt_raw}' if (i_code_raw and i_mkt_raw and '.' not in i_code_raw) else ''
-                    for k in (bc, raw_pair, i_code_raw, bn):
-                        if k:
-                            bond_lookup[k] = hit
+                    if _is_unambiguous(rec):
+                        if slots['focus_bond'] is None:
+                            slots['focus_bond'] = rec
+                        raw_pair = f'{i_code_raw}.{i_mkt_raw}' if (i_code_raw and i_mkt_raw and '.' not in i_code_raw) else ''
+                        for k in (bc, raw_pair, i_code_raw, bn):
+                            if k:
+                                bond_lookup[k] = hit
                 our_acct = str(inf.get('our_account_raw') or '').strip()
                 if our_acct:
                     rec = _register('our_account', '本方产品/账户', self.lookup_best_entity(our_acct, ('product', 'plan', 'institution')), our_acct)
-                    if rec and slots['our_account'] is None:
+                    if _is_unambiguous(rec) and slots['our_account'] is None:
                         slots['our_account'] = rec
 
             for q in quotes[:100]:
@@ -4232,12 +4240,13 @@ class EsFuzzyService:
                 hit = (self.lookup_best_entity(bc, ('bond',)) if bc else None) or (self.lookup_best_entity(bn, ('bond',)) if bn else None)
                 if hit:
                     rec = _register('quote_bond', '报价现券', hit, bc or bn)
-                    if slots['focus_bond'] is None:
-                        slots['focus_bond'] = rec
-                    raw_pair = f'{q_code_raw}.{q_mkt_raw}' if (q_code_raw and q_mkt_raw and '.' not in q_code_raw) else ''
-                    for k in (bc, raw_pair, q_code_raw, bn):
-                        if k:
-                            bond_lookup[k] = hit
+                    if _is_unambiguous(rec):
+                        if slots['focus_bond'] is None:
+                            slots['focus_bond'] = rec
+                        raw_pair = f'{q_code_raw}.{q_mkt_raw}' if (q_code_raw and q_mkt_raw and '.' not in q_code_raw) else ''
+                        for k in (bc, raw_pair, q_code_raw, bn):
+                            if k:
+                                bond_lookup[k] = hit
 
         # 3. 对当前消息原文补充一次四类全自动分词扫描（捕捉尚未落槽位的资管产品/理财产品/债券/机构提及）
         if raw_text and len(raw_text) <= 600:
@@ -4268,8 +4277,8 @@ class EsFuzzyService:
                         f"原文识别({m['entity_type_label']})",
                         {
                             'raw_mention': m['text'],
-                            'entity_id': m['entity_id'],
-                            'primary_key': m.get('primary_key', m.get('code') or m['entity_id']),
+                            'entity_id': '' if m_status == 'ambiguous' else m['entity_id'],
+                            'primary_key': '' if m_status == 'ambiguous' else m.get('primary_key', m.get('code') or m['entity_id']),
                             'entity_type': m['entity_type'],
                             'entity_type_label': m['entity_type_label'],
                             'matched_on': m['matched_on'],
@@ -4279,9 +4288,9 @@ class EsFuzzyService:
                             'match_stage_label': m['match_stage_label'],
                             'match_status': m_status,
                             'review_required': m_review,
-                            'full_name': m['full_name'],
-                            'short_name': m['short_name'],
-                            'code': m['code'],
+                            'full_name': '' if m_status == 'ambiguous' else m['full_name'],
+                            'short_name': '' if m_status == 'ambiguous' else m['short_name'],
+                            'code': '' if m_status == 'ambiguous' else m['code'],
                             'score': m['score'],
                         },
                         m['text'],
@@ -4292,8 +4301,9 @@ class EsFuzzyService:
         by_category_counts = {t: 0 for t in ENABLED_ENTITY_TYPES}
         seen_unique_entities: set[str] = set()
         for r in recognitions:
-            if r['entity_id'] not in seen_unique_entities:
-                seen_unique_entities.add(r['entity_id'])
+            u_eid = r['entity_id'] or f"AMBIG:{r.get('entity_type')}:{r.get('raw_mention')}"
+            if u_eid not in seen_unique_entities:
+                seen_unique_entities.add(u_eid)
                 et = r.get('entity_type')
                 if et in by_category_counts:
                     by_category_counts[et] += 1

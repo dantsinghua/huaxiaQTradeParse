@@ -309,6 +309,8 @@ class RepoPipeline:
                     rf[field] = l_val
                     if field == 'funding_direction':
                         rf['huaxia_repo_direction'] = '正回购' if l_val == '借' else '逆回购'
+                    r_inq['updated_message_id'] = str(message.get('message_id') or '')
+                    r_inq['version'] = int(r_inq.get('version') or 1) + 1
                     mutated = True
 
         if mutated:

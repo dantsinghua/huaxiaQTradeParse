@@ -178,15 +178,15 @@ def _resolve_entity_alignment(
 ) -> tuple[str, str, str]:
     """返回 `(对齐后标准名称, 业务库主键 primary_key, 标准代码 code)`。"""
     raw_clean = str(raw_name or '').strip()
-    ent = slot_entity
+    ent = slot_entity if (isinstance(slot_entity, dict) and slot_entity.get('match_status') != 'ambiguous') else None
     if ent is None and raw_clean and fuzzy_service is not None and hasattr(fuzzy_service, 'lookup_best_entity'):
         try:
             cand = fuzzy_service.lookup_best_entity(raw_clean, preferred_types)
-            if isinstance(cand, dict) and float(cand.get('score') or 0.0) >= 0.80:
+            if isinstance(cand, dict) and cand.get('match_status') != 'ambiguous' and float(cand.get('score') or 0.0) >= 0.80:
                 ent = cand
         except Exception:  # noqa: BLE001
             ent = None
-    if isinstance(ent, dict):
+    if isinstance(ent, dict) and ent.get('match_status') != 'ambiguous':
         std_name = _entity_standard_name(ent, raw_clean)
         pk = _entity_primary_key(ent)
         code = str(ent.get('code') or '').strip()
@@ -669,17 +669,19 @@ def build_repo_mq_messages(
             comb_code = f'{raw_bcode}.{raw_bmkt}' if (raw_bcode and raw_bmkt and '.' not in raw_bcode) else raw_bcode
 
             b_ent = b.get('es_entity') or bond_lookup.get(comb_code) or bond_lookup.get(raw_bcode) or bond_lookup.get(raw_bname)
+            if isinstance(b_ent, dict) and b_ent.get('match_status') == 'ambiguous':
+                b_ent = None
             if b_ent is None and fuzzy_service is not None and hasattr(fuzzy_service, 'lookup_best_entity'):
                 q_tok = comb_code or raw_bcode or raw_bname
                 if q_tok:
                     try:
                         cand_b = fuzzy_service.lookup_best_entity(q_tok, ('bond',))
-                        if isinstance(cand_b, dict) and float(cand_b.get('score') or 0.0) >= 0.75:
+                        if isinstance(cand_b, dict) and cand_b.get('match_status') != 'ambiguous' and float(cand_b.get('score') or 0.0) >= 0.75:
                             b_ent = cand_b
                     except Exception:  # noqa: BLE001
                         b_ent = None
 
-            if isinstance(b_ent, dict):
+            if isinstance(b_ent, dict) and b_ent.get('match_status') != 'ambiguous':
                 std_bcode = str(b_ent.get('code') or comb_code).strip()
                 std_bname = _entity_standard_name(b_ent, raw_bname)
                 b_pk = _entity_primary_key(b_ent)

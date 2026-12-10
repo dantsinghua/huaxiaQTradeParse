@@ -3290,6 +3290,8 @@ class SessionEngineHub:
         self._im_session_barriers: dict[tuple[str, str], dict[str, tuple[int, int]]] = {}
         self._im_inline_held: dict[tuple[str, str], list[tuple[int, int, str, str, dict]]] = {}
         self._repo_raw_msg_lock = threading.Lock()
+        self._repo_raw_msg_cond = threading.Condition(self._repo_raw_msg_lock)
+        self._repo_raw_msg_inflight: set[tuple[str, str]] = set()
         self._repo_raw_msg_emitted: OrderedDict[tuple[str, str], bool] = OrderedDict()
         self._metrics_lock = threading.Lock()
         self._active_sessions = 0
@@ -3446,17 +3448,56 @@ class SessionEngineHub:
             return []
         mid = str(item.get('message_id') or '').strip()
         dedup_key = (str(session_id), mid)
-        with self._repo_raw_msg_lock:
+        with self._repo_raw_msg_cond:
+            while dedup_key in self._repo_raw_msg_inflight:
+                self._repo_raw_msg_cond.wait()
             if dedup_key in self._repo_raw_msg_emitted:
                 return []
-            self._put_lru(self._repo_raw_msg_emitted, dedup_key, True, 20_000)
-        return self.mq_publisher.enqueue_prebuilt_messages(
-            domain='money_market',
-            session_id=session_id,
-            session_epoch=session_epoch,
-            turn_no=max(1, int(seq_hint)),
-            mq_messages=[item],
-        )
+            self._repo_raw_msg_inflight.add(dedup_key)
+
+        try:
+            has_transport = bool(
+                getattr(self.mq_publisher, 'kafka_producer', None) is not None
+                or callable(getattr(self.mq_publisher, 'transport', None))
+            )
+            if self.db_store is not None and hasattr(self.db_store, 'find_repo_raw_message_outbox'):
+                existing_raw = self.db_store.find_repo_raw_message_outbox(str(session_id), mid)
+                if existing_raw is not None:
+                    ex_st = str(existing_raw.get('status') or '')
+                    if ex_st == 'published' or (not has_transport and ex_st in ('staged', 'pending')):
+                        with self._repo_raw_msg_cond:
+                            self._put_lru(self._repo_raw_msg_emitted, dedup_key, True, 20_000)
+                        return []
+                    if ex_st in ('pending', 'staged', 'retry_pending') and has_transport and hasattr(self.mq_publisher, 'publish_existing_record'):
+                        retried = self.mq_publisher.publish_existing_record(existing_raw)
+                        with self._repo_raw_msg_cond:
+                            self._put_lru(self._repo_raw_msg_emitted, dedup_key, True, 20_000)
+                        return [retried]
+                    with self._repo_raw_msg_cond:
+                        self._put_lru(self._repo_raw_msg_emitted, dedup_key, True, 20_000)
+                    return []
+
+            recs = self.mq_publisher.enqueue_prebuilt_messages(
+                domain='money_market',
+                session_id=session_id,
+                session_epoch=session_epoch,
+                turn_no=max(1, int(seq_hint)),
+                mq_messages=[item],
+            )
+            # 仅在成功落入持久 Outbox（或无 DB 模式下成功投递/暂存）后才登记内存去重，异常绝不污染去重表
+            can_mark_emitted = bool(
+                self.db_store is not None
+                or not has_transport
+                or (recs and str(recs[0].get('status') or '') == 'published')
+            )
+            if can_mark_emitted:
+                with self._repo_raw_msg_cond:
+                    self._put_lru(self._repo_raw_msg_emitted, dedup_key, True, 20_000)
+            return recs
+        finally:
+            with self._repo_raw_msg_cond:
+                self._repo_raw_msg_inflight.discard(dedup_key)
+                self._repo_raw_msg_cond.notify_all()
 
     def receive_collector_raw_message(
         self,

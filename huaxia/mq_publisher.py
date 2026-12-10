@@ -504,20 +504,31 @@ class MqQueuePublisher:
             mq_id = str(item['mq_message_id'])
             partition_key = str(item.get('partition_key') or f'{domain}::{session_id}')
             message_id = str(item.get('message_id') or '')
+            has_active_transport = bool(self.kafka_producer is not None or callable(self.transport))
 
-            status, attempts, last_error, published_at, next_retry_ms, k_part, k_off = self._deliver_raw_bytes(
-                mq_message_id=mq_id,
-                domain=domain,
-                route=route,
-                session_id=session_id,
-                topic=topic,
-                partition_key=partition_key,
-                raw_bytes=raw_bytes,
-                payload_sha256=payload_sha256,
-                send_time_ms=send_time_ms,
-                prior_attempts=0,
-            )
+            # 0. 持久/内存幂等拦截：若该 mq_message_id 已落库或已投递成功，绝不重复向 Kafka 发送第二次
+            existing_rec: dict[str, Any] | None = None
+            if self.db_store is not None and hasattr(self.db_store, 'get_mq_outbox_record'):
+                existing_rec = self.db_store.get_mq_outbox_record(mq_id)
+            elif self.db_store is None:
+                with self._lock:
+                    cached = self._by_id.get(mq_id)
+                    existing_rec = copy.deepcopy(cached) if cached is not None else None
+            if existing_rec is not None:
+                ex_status = str(existing_rec.get('status') or '')
+                if ex_status == 'published':
+                    with self._lock:
+                        self._by_id[mq_id] = existing_rec
+                    records.append(copy.deepcopy(existing_rec))
+                    continue
+                if ex_status in ('pending', 'staged', 'retry_pending') and has_active_transport:
+                    records.append(self.publish_existing_record(existing_rec))
+                    continue
+                records.append(copy.deepcopy(existing_rec))
+                continue
 
+            # 1. 标准 Outbox 先落库后投递：先写入 hx_mq_outbox (pending / staged)，落库若失败则不发 Kafka、不写内存缓存
+            initial_status = 'pending' if has_active_transport else 'staged'
             rec = {
                 'mq_message_id': mq_id,
                 'event_id': mq_id,
@@ -531,23 +542,52 @@ class MqQueuePublisher:
                 'message_id': message_id,
                 'partition_key': partition_key,
                 'send_time_ms': send_time_ms,
-                'kafka_partition': k_part,
-                'kafka_offset': k_off,
+                'kafka_partition': None,
+                'kafka_offset': None,
                 'payload_json': payload_json,
                 'payload_sha256': payload_sha256,
                 'payload': payload_view,
-                'status': status,
-                'attempts': attempts,
+                'status': initial_status,
+                'attempts': 0,
                 'max_attempts': self.max_attempts,
-                'next_retry_at_ms': next_retry_ms,
-                'last_error': last_error,
+                'next_retry_at_ms': 0,
+                'last_error': None,
                 'created_at': now_iso,
-                'published_at': published_at,
+                'published_at': None,
                 'updated_at': now_iso,
             }
 
             if self.db_store is not None and hasattr(self.db_store, 'save_mq_outbox_record'):
                 self.db_store.save_mq_outbox_record(rec)
+
+            # 2. 落库成功后再执行网络投递（Kafka / 自定义 Transport），并回写最终投递状态
+            if has_active_transport:
+                status, attempts, last_error, published_at, next_retry_ms, k_part, k_off = self._deliver_raw_bytes(
+                    mq_message_id=mq_id,
+                    domain=domain,
+                    route=route,
+                    session_id=session_id,
+                    topic=topic,
+                    partition_key=partition_key,
+                    raw_bytes=raw_bytes,
+                    payload_sha256=payload_sha256,
+                    send_time_ms=send_time_ms,
+                    prior_attempts=0,
+                )
+                rec.update({
+                    'kafka_partition': k_part,
+                    'kafka_offset': k_off,
+                    'status': status,
+                    'attempts': attempts,
+                    'next_retry_at_ms': next_retry_ms,
+                    'last_error': last_error,
+                    'published_at': published_at,
+                    'updated_at': _utc_now_iso(),
+                })
+                if self.db_store is not None and hasattr(self.db_store, 'update_mq_outbox_delivery_state'):
+                    self.db_store.update_mq_outbox_delivery_state(rec)
+            else:
+                status = initial_status
 
             if self.spool_path is not None:
                 with self._lock:
@@ -617,6 +657,10 @@ class MqQueuePublisher:
             self.db_store.update_mq_outbox_delivery_state(updated)
         with self._lock:
             self._by_id[mq_id] = updated
+            for idx_r, r_old in enumerate(self._recent):
+                if str(r_old.get('mq_message_id') or '') == mq_id:
+                    self._recent[idx_r] = updated
+                    break
             self._counts[f"{updated['topic']}:{status}"] = self._counts.get(f"{updated['topic']}:{status}", 0) + 1
         if self.ws_hub is not None and hasattr(self.ws_hub, 'ingest_local_record'):
             self.ws_hub.ingest_local_record(updated)
@@ -654,7 +698,7 @@ class MqQueuePublisher:
                     copy.deepcopy(x)
                     for x in reversed(self._recent)
                     if x.get('route') != 'staging'
-                    and x.get('status') in ('staged', 'retry_pending')
+                    and x.get('status') in ('pending', 'staged', 'retry_pending')
                     and int(x.get('next_retry_at_ms') or 0) <= now_ms
                 ][:limit]
             candidates.sort(key=lambda r: _extract_send_time_ms(str(r.get('payload_json') or '{}'), r.get('send_time_ms')))

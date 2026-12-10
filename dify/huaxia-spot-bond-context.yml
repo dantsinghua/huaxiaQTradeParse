@@ -1075,23 +1075,32 @@ workflow:
           \ = a.startswith(b) and len(stored_text) >= 100\n            diverged = not (a == b or truncated_prefix)\n    elif\
           \ stored_text.strip():\n        text, source = stored_text, 'state_source'\n    elif rctx and str(rctx.get('raw_text')\
           \ or '').strip():\n        text, source = str(rctx['raw_text']), 'reply_context'\n    linked_ids = list((state.get('message_quote_links')\
-          \ or {}).get(ref_mid, [])) if ref_mid else []\n    if not linked_ids and rctx:\n        for key, id_key in (('inquiries',\
-          \ 'inquiry_id'), ('quotes', 'quote_id'), ('deals', 'inquiry_id')):\n            for item in rctx.get(key) or []:\n\
-          \                if isinstance(item, dict) and item.get(id_key) and item[id_key] not in linked_ids:\n          \
-          \          linked_ids.append(item[id_key])\n    return {\n        'ref_message_id': ref_mid,\n        'has_reference':\
-          \ bool(ref_mid or text.strip()),\n        'text': text,\n        'text_source': source,\n        'linked_ids': linked_ids,\n\
-          \        'diverged': diverged,\n        'context': rctx,\n    }\n\n\ndef _reference_bond_keys(state: dict, reference:\
-          \ dict | None) -> set[str]:\n    \"\"\"被引消息涉及的债券键：被引消息链接的询价/报价 + 被引原文里能识别出的已知债券。\"\"\"\n    if not reference or\
-          \ not reference.get('has_reference'):\n        return set()\n    bkeys: set[str] = set()\n    ids = set(reference.get('linked_ids')\
-          \ or [])\n    for inq in state.get('inquiries', []):\n        if inq.get('inquiry_id') in ids or ids & set(inq.get('related_quote_ids')\
+          \ or {}).get(ref_mid, [])) if ref_mid else []\n    if not linked_ids and rctx:\n        for key, id_keys in (('inquiries',\
+          \ ('inquiry_id',)), ('quotes', ('quote_id',)), ('deals', ('deal_id', 'inquiry_id'))):\n            for item in rctx.get(key)\
+          \ or []:\n                if isinstance(item, dict):\n                    for id_key in id_keys:\n             \
+          \           if item.get(id_key) and item[id_key] not in linked_ids:\n                            linked_ids.append(item[id_key])\n\
+          \    return {\n        'ref_message_id': ref_mid,\n        'has_reference': bool(ref_mid or text.strip()),\n   \
+          \     'text': text,\n        'text_source': source,\n        'linked_ids': linked_ids,\n        'diverged': diverged,\n\
+          \        'context': rctx,\n    }\n\n\ndef _reference_bond_keys(state: dict, reference: dict | None) -> set[str]:\n\
+          \    \"\"\"被引消息涉及的债券键：被引消息链接的询价/报价 + 被引原文里能识别出的已知债券。\"\"\"\n    if not reference or not reference.get('has_reference'):\n\
+          \        return set()\n    bkeys: set[str] = set()\n    ids = set(reference.get('linked_ids') or [])\n    for inq\
+          \ in state.get('inquiries', []):\n        if inq.get('inquiry_id') in ids or ids & set(inq.get('related_quote_ids')\
           \ or []):\n            bkeys.add(_bond_key(inq['fields'].get('bond_code'), inq['fields'].get('bond_name')))\n  \
           \  for q in state.get('quotes', []):\n        if q.get('quote_id') in ids:\n            bkeys.add(_bond_key(q['fields'].get('bond_code'),\
-          \ q['fields'].get('bond_name')))\n    text = norm_spot_text(reference.get('text') or '')\n    if text:\n       \
-          \ ancs, _ = _match_explicit_bonds_in_text(state, text)\n        bkeys.update(a['bond_key'] for a in ancs if a.get('bond_key'))\n\
-          \        for ln in text.splitlines():\n            code, _, name, _ = _extract_new_bond_from_line(ln)\n        \
-          \    if code or name:\n                k = _find_anchor_key(state, code, name)\n                if k:\n        \
-          \            bkeys.add(k)\n    # 债券键在锚点表里可能已从 NAME:xxx 升级为 CODE:xxx，统一映射到锚点主键\n    normalized: set[str] = set()\n\
-          \    for k in bkeys:\n        anc = (state.get('bond_anchors') or {}).get(k)\n        normalized.add(anc['bond_key']\
+          \ q['fields'].get('bond_name')))\n    for d in state.get('deals', []):\n        if d.get('deal_id') in ids or (d.get('inquiry_id')\
+          \ and d.get('inquiry_id') in ids):\n            df = d.get('fields') or {}\n            if df.get('bond_code') or\
+          \ df.get('bond_name'):\n                bkeys.add(_bond_key(df.get('bond_code'), df.get('bond_name')))\n    rctx\
+          \ = reference.get('context') if isinstance(reference.get('context'), dict) else None\n    if rctx:\n        for\
+          \ key in ('inquiries', 'quotes', 'deals'):\n            for item in rctx.get(key) or []:\n                if not\
+          \ isinstance(item, dict):\n                    continue\n                if any(item.get(ik) in ids for ik in ('deal_id',\
+          \ 'inquiry_id', 'quote_id')):\n                    if_src = item.get('fields') if isinstance(item.get('fields'),\
+          \ dict) else item\n                    if if_src.get('bond_code') or if_src.get('bond_name'):\n                \
+          \        bkeys.add(_bond_key(if_src.get('bond_code'), if_src.get('bond_name')))\n    text = norm_spot_text(reference.get('text')\
+          \ or '')\n    if text:\n        ancs, _ = _match_explicit_bonds_in_text(state, text)\n        bkeys.update(a['bond_key']\
+          \ for a in ancs if a.get('bond_key'))\n        for ln in text.splitlines():\n            code, _, name, _ = _extract_new_bond_from_line(ln)\n\
+          \            if code or name:\n                k = _find_anchor_key(state, code, name)\n                if k:\n\
+          \                    bkeys.add(k)\n    # 债券键在锚点表里可能已从 NAME:xxx 升级为 CODE:xxx，统一映射到锚点主键\n    normalized: set[str]\
+          \ = set()\n    for k in bkeys:\n        anc = (state.get('bond_anchors') or {}).get(k)\n        normalized.add(anc['bond_key']\
           \ if anc else k)\n    return normalized\n\n\ndef _reference_price_for_anchor(reference: dict | None, anchor: dict\
           \ | None) -> float | None:\n    \"\"\"有引用时尾数的锚点：被引消息里该券的价格（被引原文优先，其次被引消息识别结果）。\"\"\"\n    if not reference or not\
           \ anchor:\n        return None\n    text = norm_spot_text(reference.get('text') or '')\n    aliases = sorted(\n\
@@ -1106,10 +1115,11 @@ workflow:
           \ isinstance(reference.get('context'), dict) else None\n    if rctx:\n        akey = anchor.get('bond_key')\n  \
           \      for key, fields in (('inquiries', ('yield_pct', 'counter_yield_pct')), ('quotes', ('ofr_yield_pct', 'bid_yield_pct')),\
           \ ('deals', ('yield_pct',))):\n            for item in rctx.get(key) or []:\n                if not isinstance(item,\
-          \ dict):\n                    continue\n                if _bond_key(item.get('bond_code'), item.get('bond_name'))\
-          \ != akey and not (\n                    item.get('bond_name') and item.get('bond_name') == anchor.get('bond_name')\n\
-          \                ):\n                    continue\n                for fk in fields:\n                    if isinstance(item.get(fk),\
-          \ (int, float)) and 0.3 <= float(item[fk]) <= 15.0:\n                        return float(item[fk])\n    return\
+          \ dict):\n                    continue\n                item_f = item.get('fields') if isinstance(item.get('fields'),\
+          \ dict) else item\n                if _bond_key(item_f.get('bond_code'), item_f.get('bond_name')) != akey and not\
+          \ (\n                    item_f.get('bond_name') and item_f.get('bond_name') == anchor.get('bond_name')\n      \
+          \          ):\n                    continue\n                for fk in fields:\n                    if isinstance(item_f.get(fk),\
+          \ (int, float)) and 0.3 <= float(item_f[fk]) <= 15.0:\n                        return float(item_f[fk])\n    return\
           \ None\n\n\ndef _maybe_replay_reply_snapshot(state: dict, message: dict) -> dict:\n    \"\"\"被引消息不在会话里、且快照涉及的债券在会话中完全未知时，先把快照原文作为前序消息重放建态。\n\
           \n    只在「补齐缺失上下文」时重放：快照涉及的债券只要已在会话中出现，就只把快照当引用依据，绝不改写现有询价。\n    \"\"\"\n    snap = message.get('reply_snapshot')\
           \ if isinstance(message.get('reply_snapshot'), dict) else None\n    if not snap:\n        return state\n    smid\
@@ -1639,20 +1649,53 @@ workflow:
           \    linked_ids = []\n    if explicit_qid:\n        linked_ids.append(explicit_qid)\n    elif ref_mid and ref_mid\
           \ in state.get('message_quote_links', {}):\n        linked_ids.extend(state['message_quote_links'][ref_mid])\n \
           \   elif reference is not None and reference.get('linked_ids'):\n        linked_ids.extend(reference['linked_ids'])\n\
-          \n    linked_by_bkey: dict[str, tuple[dict | None, dict | None, str]] = {}\n    if linked_ids:\n        for lid\
-          \ in linked_ids:\n            for inq in reversed(state['inquiries']):\n                if inq.get('status') in\
-          \ ('cancelled', 'expired', 'filled'):\n                    continue\n                if inq['inquiry_id'] == lid\
-          \ or lid in inq.get('related_quote_ids', []):\n                    bkey = _bond_key(inq['fields'].get('bond_code'),\
+          \n    linked_by_bkey: dict[str, tuple[dict | None, dict | None, str]] = {}\n    is_pure_supplement_or_cancel = bool(\n\
+          \        not raw_decimal_yields\n        and not raw_digit_tokens\n        and not re.search(r'(\\d+(?:\\.\\d+)?)\\\
+          s*(?:kw|k|ed|e|w|千万|亿元|万元|亿|万)|(?<![0-9.])([1-9]\\d*00)(?![0-9.%])', line, re.I)\n    )\n    if linked_ids:\n  \
+          \      for lid in linked_ids:\n            for inq in reversed(state['inquiries']):\n                if inq.get('status')\
+          \ in ('cancelled', 'expired'):\n                    continue\n                if inq.get('status') == 'filled' and\
+          \ not is_pure_supplement_or_cancel:\n                    continue\n                if inq['inquiry_id'] == lid or\
+          \ lid in inq.get('related_quote_ids', []):\n                    bkey = _bond_key(inq['fields'].get('bond_code'),\
           \ inq['fields'].get('bond_name'))\n                    anc_k = _find_anchor_key(state, inq['fields'].get('bond_code'),\
           \ inq['fields'].get('bond_name'))\n                    anc = state['bond_anchors'].get(anc_k) if anc_k else None\n\
-          \                    linked_by_bkey[bkey] = (inq, anc, lid)\n            for q in reversed(state['quotes']):\n \
-          \               if q['quote_id'] == lid and q.get('status') != 'cancelled':\n                    bkey = _bond_key(q['fields'].get('bond_code'),\
+          \                    eff_inq = inq if (not _is_focus_closed(state, inq) or is_pure_supplement_or_cancel) else None\n\
+          \                    linked_by_bkey[bkey] = (eff_inq, anc, lid)\n            for q in reversed(state['quotes']):\n\
+          \                if q['quote_id'] == lid and q.get('status') != 'cancelled':\n                    bkey = _bond_key(q['fields'].get('bond_code'),\
           \ q['fields'].get('bond_name'))\n                    anc_k = _find_anchor_key(state, q['fields'].get('bond_code'),\
           \ q['fields'].get('bond_name'))\n                    anc = state['bond_anchors'].get(anc_k) if anc_k else None\n\
           \                    inq_for_q = find_inq_for_anchor(anc) if anc else None\n                    if bkey not in linked_by_bkey\
           \ or (linked_by_bkey[bkey][0] is None and inq_for_q is not None):\n                        linked_by_bkey[bkey]\
-          \ = (inq_for_q, anc, lid)\n\n    # L2 兜底：被引消息不在 message_quote_links（如会话压缩、历史窗口外、采集端只给快照）时，用被引原文里的已知债券定位\n    if\
-          \ not linked_by_bkey and not explicit_qid and reference is not None and reference.get('text'):\n        ref_text\
+          \ = (inq_for_q, anc, lid)\n            for d in reversed(state.get('deals', [])):\n                if d.get('deal_id')\
+          \ == lid or (d.get('inquiry_id') and d.get('inquiry_id') == lid):\n                    df = d.get('fields') or {}\n\
+          \                    d_code, d_name = df.get('bond_code'), df.get('bond_name')\n                    if not (d_code\
+          \ or d_name):\n                        continue\n                    bkey = _bond_key(d_code, d_name)\n        \
+          \            anc_k = _find_anchor_key(state, d_code, d_name)\n                    anc = state['bond_anchors'].get(anc_k)\
+          \ if anc_k else None\n                    if anc is None:\n                        anc = {\n                   \
+          \         'bond_key': bkey,\n                            'bond_code': d_code,\n                            'market':\
+          \ df.get('market') or infer_market(d_code or ''),\n                            'bond_name': d_name,\n          \
+          \                  'last_yield_pct': df.get('yield_pct'),\n                            'net_price': df.get('net_price'),\n\
+          \                            'full_price': df.get('full_price'),\n                            'aliases': _build_bond_aliases(d_name,\
+          \ d_code),\n                        }\n                    inq_for_d = find_inq_for_anchor(anc)\n              \
+          \      if inq_for_d is None and is_pure_supplement_or_cancel and d.get('inquiry_id'):\n                        closed_inq\
+          \ = next(\n                            (\n                                i for i in reversed(state['inquiries'])\n\
+          \                                if i.get('inquiry_id') == d.get('inquiry_id') and i.get('status') not in ('cancelled',\
+          \ 'expired')\n                            ),\n                            None,\n                        )\n   \
+          \                     inq_for_d = closed_inq\n                    if bkey not in linked_by_bkey or (linked_by_bkey[bkey][0]\
+          \ is None and inq_for_d is not None):\n                        linked_by_bkey[bkey] = (inq_for_d, anc, lid)\n  \
+          \          rctx_obj = reference.get('context') if (isinstance(reference, dict) and isinstance(reference.get('context'),\
+          \ dict)) else None\n            if rctx_obj:\n                for rc_d in (rctx_obj.get('deals') or []):\n     \
+          \               if not isinstance(rc_d, dict):\n                        continue\n                    if lid in\
+          \ (rc_d.get('deal_id'), rc_d.get('inquiry_id')):\n                        rc_f = rc_d.get('fields') if isinstance(rc_d.get('fields'),\
+          \ dict) else rc_d\n                        d_code, d_name = rc_f.get('bond_code'), rc_f.get('bond_name')\n     \
+          \                   if not (d_code or d_name):\n                            continue\n                        bkey\
+          \ = _bond_key(d_code, d_name)\n                        if bkey in linked_by_bkey:\n                            continue\n\
+          \                        anc_k = _find_anchor_key(state, d_code, d_name)\n                        anc = state['bond_anchors'].get(anc_k)\
+          \ if anc_k else {\n                            'bond_key': bkey,\n                            'bond_code': d_code,\n\
+          \                            'market': rc_f.get('market') or infer_market(d_code or ''),\n                     \
+          \       'bond_name': d_name,\n                            'last_yield_pct': rc_f.get('yield_pct'),\n           \
+          \                 'aliases': _build_bond_aliases(d_name, d_code),\n                        }\n                 \
+          \       linked_by_bkey[bkey] = (find_inq_for_anchor(anc), anc, lid)\n\n    # L2 兜底：被引消息不在 message_quote_links（如会话压缩、历史窗口外、采集端只给快照）时，用被引原文里的已知债券定位\n\
+          \    if not linked_by_bkey and not explicit_qid and reference is not None and reference.get('text'):\n        ref_text\
           \ = norm_spot_text(reference['text'])\n        ref_ancs, _ = _match_explicit_bonds_in_text(state, ref_text)\n  \
           \      seen_ref_keys = {a['bond_key'] for a in ref_ancs}\n        for ln in ref_text.splitlines():\n           \
           \ r_code, _, r_name, _ = _extract_new_bond_from_line(ln)\n            if r_code or r_name:\n                rk =\
@@ -1665,7 +1708,9 @@ workflow:
           \ = _disambiguate_anchors_by_price(cands, raw_decimal_yields, raw_digit_tokens)\n            if disamb_anc is not\
           \ None:\n                inq = find_inq_for_anchor(disamb_anc)\n                return inq, disamb_anc, 'L1_EXPLICIT_BOND',\
           \ f\"显式提及债券并价格消歧：{disamb_rsn}\"\n            active_cands = [a for a in cands if find_inq_for_anchor(a) is not None]\n\
-          \            anc = active_cands[0] if len(active_cands) == 1 else cands[0]\n        else:\n            anc = cands[0]\n\
+          \            if len(active_cands) == 1:\n                anc = active_cands[0]\n            else:\n            \
+          \    for ca in (active_cands or cands):\n                    _add_cand(find_inq_for_anchor(ca))\n              \
+          \  return None, None, 'UNRESOLVED', f\"显式提及 {len(cands)} 只候选债券且无法唯一消歧\"\n        else:\n            anc = cands[0]\n\
           \        inq = find_inq_for_anchor(anc)\n        return inq, anc, 'L1_EXPLICIT_BOND', f\"显式提及债券 {anc.get('bond_code')\
           \ or ''} {anc.get('bond_name') or ''}\".strip()\n\n    # L2: 引用回复消息 ID 或显式指定 target_quote_id\n    if linked_by_bkey:\n\
           \        if len(linked_by_bkey) == 1:\n            inq, anc, lid = next(iter(linked_by_bkey.values()))\n       \
@@ -2001,20 +2046,25 @@ workflow:
           \ += 1\n                        q['updated_message_id'] = mid\n                        if state.get('focus_quote_id')\
           \ == q['quote_id']:\n                            state['focus_quote_id'] = None\n                        quote_results.append(copy.deepcopy(q))\n\
           \                        target_quote_ids.append(q['quote_id'])\n                        _link_message_entity(state,\
-          \ mid, q['quote_id'])\n                        cancelled_any = True\n            if not cancelled_any and (bcode\
-          \ or bname):\n                # 独立撤单语料（如 A006 之前无前序状态）：生成一条完整标准字段的 status='cancelled' 报价记录体现撤单结果\n             \
-          \   qid = _alloc_id(state, 'quote', 'sq')\n                ym = re.search(r'(\\d+\\.\\d+)%?', ln)\n            \
-          \    y_val = float(ym.group(1)) if ym else None\n                c_side = 'bid' if re.search(r'(?<![A-Za-z])bid(?![A-Za-z])',\
-          \ ln, re.I) else 'ofr'\n                c_fields = _default_quote_fields(\n                    bond_code=bcode,\n\
-          \                    market=bmkt or infer_market(bcode or ''),\n                    bond_name=bname,\n         \
-          \           quote_side=c_side,\n                    bid_yield_pct=y_val if c_side == 'bid' else None,\n        \
-          \            ofr_yield_pct=y_val if c_side != 'bid' else None,\n                    bid_volume_wan=0.0 if c_side\
-          \ == 'bid' else None,\n                    ofr_volume_wan=0.0 if c_side != 'bid' else None,\n                  \
-          \  yield_pct=y_val,\n                    volume_wan=0.0,\n                    price_notation='ABSOLUTE',\n     \
-          \               raw_price_token=ym.group(1) if ym else None,\n                    anchor_yield_pct=y_val,\n    \
-          \            )\n                enrich_delivery_date_fields(c_fields, message.get('message_time'))\n           \
-          \     q_cancel = {\n                    'quote_id': qid,\n                    'version': 1,\n                  \
-          \  'status': 'cancelled',\n                    'source_message_id': mid,\n                    'updated_message_id':\
+          \ mid, q['quote_id'])\n                        cancelled_any = True\n                ref_lids = set((reference or\
+          \ {}).get('linked_ids') or []) if isinstance(reference, dict) else set()\n                if ref_lids:\n       \
+          \             for d_item in reversed(state.get('deals', [])):\n                        if d_item.get('deal_id')\
+          \ in ref_lids and d_item.get('status') in ('confirmed', 'matched'):\n                            d_item['status']\
+          \ = 'withdrawn'\n                            if deal_results is not None:\n                                deal_results.append(copy.deepcopy(d_item))\n\
+          \                            _link_message_entity(state, mid, d_item['deal_id'])\n                            cancelled_any\
+          \ = True\n            if not cancelled_any and (bcode or bname):\n                # 独立撤单语料（如 A006 之前无前序状态）：生成一条完整标准字段的\
+          \ status='cancelled' 报价记录体现撤单结果\n                qid = _alloc_id(state, 'quote', 'sq')\n                ym = re.search(r'(\\\
+          d+\\.\\d+)%?', ln)\n                y_val = float(ym.group(1)) if ym else None\n                c_side = 'bid' if\
+          \ re.search(r'(?<![A-Za-z])bid(?![A-Za-z])', ln, re.I) else 'ofr'\n                c_fields = _default_quote_fields(\n\
+          \                    bond_code=bcode,\n                    market=bmkt or infer_market(bcode or ''),\n         \
+          \           bond_name=bname,\n                    quote_side=c_side,\n                    bid_yield_pct=y_val if\
+          \ c_side == 'bid' else None,\n                    ofr_yield_pct=y_val if c_side != 'bid' else None,\n          \
+          \          bid_volume_wan=0.0 if c_side == 'bid' else None,\n                    ofr_volume_wan=0.0 if c_side !=\
+          \ 'bid' else None,\n                    yield_pct=y_val,\n                    volume_wan=0.0,\n                \
+          \    price_notation='ABSOLUTE',\n                    raw_price_token=ym.group(1) if ym else None,\n            \
+          \        anchor_yield_pct=y_val,\n                )\n                enrich_delivery_date_fields(c_fields, message.get('message_time'))\n\
+          \                q_cancel = {\n                    'quote_id': qid,\n                    'version': 1,\n       \
+          \             'status': 'cancelled',\n                    'source_message_id': mid,\n                    'updated_message_id':\
           \ mid,\n                    'source_message_ids': [mid],\n                    'sender_id': message.get('sender_id'),\n\
           \                    'message_direction': direction,\n                    'fields': c_fields,\n                \
           \    'evidence_text': str(raw_ln)[:200],\n                }\n                state['quotes'].append(q_cancel)\n\
@@ -2565,9 +2615,10 @@ workflow:
           \ ln, re.I)))\n            )\n        )\n\n        is_standalone_trade_tuple = bool(\n            not state.get('bond_anchors')\n\
           \            and not state.get('inquiries')\n            and '继续' not in ln\n            and (yield_pct is not None\
           \ or net_price is not None or full_price is not None)\n            and (volume_wan is not None or settlement_raw\
-          \ is not None or explicit_int_exercise is not None)\n        )\n        if attr_level == 'UNRESOLVED' and not (new_code\
-          \ or new_name) and (yield_pct is not None or decimal_yields) and not is_standalone_trade_tuple:\n            if\
-          \ rep is not None:\n                if len(cand_refs_line) >= 2:\n                    rep.mark_ambiguous(cand_refs_line)\n\
+          \ is not None or explicit_int_exercise is not None)\n        )\n        if (\n            attr_level == 'UNRESOLVED'\n\
+          \            and not (new_code or new_name)\n            and (yield_pct is not None or decimal_yields or digit_tokens\
+          \ or len(explicit_ancs) > 1)\n            and not is_standalone_trade_tuple\n        ):\n            if rep is not\
+          \ None:\n                if len(cand_refs_line) >= 2:\n                    rep.mark_ambiguous(cand_refs_line)\n\
           \                else:\n                    rep.gate('NO_TARGET')\n            attribution_records.append((attr_level,\
           \ attr_reason))\n            if 'CHAT' not in intents and not intents:\n                intents.append('CHAT')\n\
           \            continue\n\n        has_any_slot = any(\n            x is not None\n            for x in (\n      \
@@ -4768,23 +4819,32 @@ workflow:
           \ = a.startswith(b) and len(stored_text) >= 100\n            diverged = not (a == b or truncated_prefix)\n    elif\
           \ stored_text.strip():\n        text, source = stored_text, 'state_source'\n    elif rctx and str(rctx.get('raw_text')\
           \ or '').strip():\n        text, source = str(rctx['raw_text']), 'reply_context'\n    linked_ids = list((state.get('message_quote_links')\
-          \ or {}).get(ref_mid, [])) if ref_mid else []\n    if not linked_ids and rctx:\n        for key, id_key in (('inquiries',\
-          \ 'inquiry_id'), ('quotes', 'quote_id'), ('deals', 'inquiry_id')):\n            for item in rctx.get(key) or []:\n\
-          \                if isinstance(item, dict) and item.get(id_key) and item[id_key] not in linked_ids:\n          \
-          \          linked_ids.append(item[id_key])\n    return {\n        'ref_message_id': ref_mid,\n        'has_reference':\
-          \ bool(ref_mid or text.strip()),\n        'text': text,\n        'text_source': source,\n        'linked_ids': linked_ids,\n\
-          \        'diverged': diverged,\n        'context': rctx,\n    }\n\n\ndef _reference_bond_keys(state: dict, reference:\
-          \ dict | None) -> set[str]:\n    \"\"\"被引消息涉及的债券键：被引消息链接的询价/报价 + 被引原文里能识别出的已知债券。\"\"\"\n    if not reference or\
-          \ not reference.get('has_reference'):\n        return set()\n    bkeys: set[str] = set()\n    ids = set(reference.get('linked_ids')\
-          \ or [])\n    for inq in state.get('inquiries', []):\n        if inq.get('inquiry_id') in ids or ids & set(inq.get('related_quote_ids')\
+          \ or {}).get(ref_mid, [])) if ref_mid else []\n    if not linked_ids and rctx:\n        for key, id_keys in (('inquiries',\
+          \ ('inquiry_id',)), ('quotes', ('quote_id',)), ('deals', ('deal_id', 'inquiry_id'))):\n            for item in rctx.get(key)\
+          \ or []:\n                if isinstance(item, dict):\n                    for id_key in id_keys:\n             \
+          \           if item.get(id_key) and item[id_key] not in linked_ids:\n                            linked_ids.append(item[id_key])\n\
+          \    return {\n        'ref_message_id': ref_mid,\n        'has_reference': bool(ref_mid or text.strip()),\n   \
+          \     'text': text,\n        'text_source': source,\n        'linked_ids': linked_ids,\n        'diverged': diverged,\n\
+          \        'context': rctx,\n    }\n\n\ndef _reference_bond_keys(state: dict, reference: dict | None) -> set[str]:\n\
+          \    \"\"\"被引消息涉及的债券键：被引消息链接的询价/报价 + 被引原文里能识别出的已知债券。\"\"\"\n    if not reference or not reference.get('has_reference'):\n\
+          \        return set()\n    bkeys: set[str] = set()\n    ids = set(reference.get('linked_ids') or [])\n    for inq\
+          \ in state.get('inquiries', []):\n        if inq.get('inquiry_id') in ids or ids & set(inq.get('related_quote_ids')\
           \ or []):\n            bkeys.add(_bond_key(inq['fields'].get('bond_code'), inq['fields'].get('bond_name')))\n  \
           \  for q in state.get('quotes', []):\n        if q.get('quote_id') in ids:\n            bkeys.add(_bond_key(q['fields'].get('bond_code'),\
-          \ q['fields'].get('bond_name')))\n    text = norm_spot_text(reference.get('text') or '')\n    if text:\n       \
-          \ ancs, _ = _match_explicit_bonds_in_text(state, text)\n        bkeys.update(a['bond_key'] for a in ancs if a.get('bond_key'))\n\
-          \        for ln in text.splitlines():\n            code, _, name, _ = _extract_new_bond_from_line(ln)\n        \
-          \    if code or name:\n                k = _find_anchor_key(state, code, name)\n                if k:\n        \
-          \            bkeys.add(k)\n    # 债券键在锚点表里可能已从 NAME:xxx 升级为 CODE:xxx，统一映射到锚点主键\n    normalized: set[str] = set()\n\
-          \    for k in bkeys:\n        anc = (state.get('bond_anchors') or {}).get(k)\n        normalized.add(anc['bond_key']\
+          \ q['fields'].get('bond_name')))\n    for d in state.get('deals', []):\n        if d.get('deal_id') in ids or (d.get('inquiry_id')\
+          \ and d.get('inquiry_id') in ids):\n            df = d.get('fields') or {}\n            if df.get('bond_code') or\
+          \ df.get('bond_name'):\n                bkeys.add(_bond_key(df.get('bond_code'), df.get('bond_name')))\n    rctx\
+          \ = reference.get('context') if isinstance(reference.get('context'), dict) else None\n    if rctx:\n        for\
+          \ key in ('inquiries', 'quotes', 'deals'):\n            for item in rctx.get(key) or []:\n                if not\
+          \ isinstance(item, dict):\n                    continue\n                if any(item.get(ik) in ids for ik in ('deal_id',\
+          \ 'inquiry_id', 'quote_id')):\n                    if_src = item.get('fields') if isinstance(item.get('fields'),\
+          \ dict) else item\n                    if if_src.get('bond_code') or if_src.get('bond_name'):\n                \
+          \        bkeys.add(_bond_key(if_src.get('bond_code'), if_src.get('bond_name')))\n    text = norm_spot_text(reference.get('text')\
+          \ or '')\n    if text:\n        ancs, _ = _match_explicit_bonds_in_text(state, text)\n        bkeys.update(a['bond_key']\
+          \ for a in ancs if a.get('bond_key'))\n        for ln in text.splitlines():\n            code, _, name, _ = _extract_new_bond_from_line(ln)\n\
+          \            if code or name:\n                k = _find_anchor_key(state, code, name)\n                if k:\n\
+          \                    bkeys.add(k)\n    # 债券键在锚点表里可能已从 NAME:xxx 升级为 CODE:xxx，统一映射到锚点主键\n    normalized: set[str]\
+          \ = set()\n    for k in bkeys:\n        anc = (state.get('bond_anchors') or {}).get(k)\n        normalized.add(anc['bond_key']\
           \ if anc else k)\n    return normalized\n\n\ndef _reference_price_for_anchor(reference: dict | None, anchor: dict\
           \ | None) -> float | None:\n    \"\"\"有引用时尾数的锚点：被引消息里该券的价格（被引原文优先，其次被引消息识别结果）。\"\"\"\n    if not reference or not\
           \ anchor:\n        return None\n    text = norm_spot_text(reference.get('text') or '')\n    aliases = sorted(\n\
@@ -4799,10 +4859,11 @@ workflow:
           \ isinstance(reference.get('context'), dict) else None\n    if rctx:\n        akey = anchor.get('bond_key')\n  \
           \      for key, fields in (('inquiries', ('yield_pct', 'counter_yield_pct')), ('quotes', ('ofr_yield_pct', 'bid_yield_pct')),\
           \ ('deals', ('yield_pct',))):\n            for item in rctx.get(key) or []:\n                if not isinstance(item,\
-          \ dict):\n                    continue\n                if _bond_key(item.get('bond_code'), item.get('bond_name'))\
-          \ != akey and not (\n                    item.get('bond_name') and item.get('bond_name') == anchor.get('bond_name')\n\
-          \                ):\n                    continue\n                for fk in fields:\n                    if isinstance(item.get(fk),\
-          \ (int, float)) and 0.3 <= float(item[fk]) <= 15.0:\n                        return float(item[fk])\n    return\
+          \ dict):\n                    continue\n                item_f = item.get('fields') if isinstance(item.get('fields'),\
+          \ dict) else item\n                if _bond_key(item_f.get('bond_code'), item_f.get('bond_name')) != akey and not\
+          \ (\n                    item_f.get('bond_name') and item_f.get('bond_name') == anchor.get('bond_name')\n      \
+          \          ):\n                    continue\n                for fk in fields:\n                    if isinstance(item_f.get(fk),\
+          \ (int, float)) and 0.3 <= float(item_f[fk]) <= 15.0:\n                        return float(item_f[fk])\n    return\
           \ None\n\n\ndef _maybe_replay_reply_snapshot(state: dict, message: dict) -> dict:\n    \"\"\"被引消息不在会话里、且快照涉及的债券在会话中完全未知时，先把快照原文作为前序消息重放建态。\n\
           \n    只在「补齐缺失上下文」时重放：快照涉及的债券只要已在会话中出现，就只把快照当引用依据，绝不改写现有询价。\n    \"\"\"\n    snap = message.get('reply_snapshot')\
           \ if isinstance(message.get('reply_snapshot'), dict) else None\n    if not snap:\n        return state\n    smid\
@@ -5332,20 +5393,53 @@ workflow:
           \    linked_ids = []\n    if explicit_qid:\n        linked_ids.append(explicit_qid)\n    elif ref_mid and ref_mid\
           \ in state.get('message_quote_links', {}):\n        linked_ids.extend(state['message_quote_links'][ref_mid])\n \
           \   elif reference is not None and reference.get('linked_ids'):\n        linked_ids.extend(reference['linked_ids'])\n\
-          \n    linked_by_bkey: dict[str, tuple[dict | None, dict | None, str]] = {}\n    if linked_ids:\n        for lid\
-          \ in linked_ids:\n            for inq in reversed(state['inquiries']):\n                if inq.get('status') in\
-          \ ('cancelled', 'expired', 'filled'):\n                    continue\n                if inq['inquiry_id'] == lid\
-          \ or lid in inq.get('related_quote_ids', []):\n                    bkey = _bond_key(inq['fields'].get('bond_code'),\
+          \n    linked_by_bkey: dict[str, tuple[dict | None, dict | None, str]] = {}\n    is_pure_supplement_or_cancel = bool(\n\
+          \        not raw_decimal_yields\n        and not raw_digit_tokens\n        and not re.search(r'(\\d+(?:\\.\\d+)?)\\\
+          s*(?:kw|k|ed|e|w|千万|亿元|万元|亿|万)|(?<![0-9.])([1-9]\\d*00)(?![0-9.%])', line, re.I)\n    )\n    if linked_ids:\n  \
+          \      for lid in linked_ids:\n            for inq in reversed(state['inquiries']):\n                if inq.get('status')\
+          \ in ('cancelled', 'expired'):\n                    continue\n                if inq.get('status') == 'filled' and\
+          \ not is_pure_supplement_or_cancel:\n                    continue\n                if inq['inquiry_id'] == lid or\
+          \ lid in inq.get('related_quote_ids', []):\n                    bkey = _bond_key(inq['fields'].get('bond_code'),\
           \ inq['fields'].get('bond_name'))\n                    anc_k = _find_anchor_key(state, inq['fields'].get('bond_code'),\
           \ inq['fields'].get('bond_name'))\n                    anc = state['bond_anchors'].get(anc_k) if anc_k else None\n\
-          \                    linked_by_bkey[bkey] = (inq, anc, lid)\n            for q in reversed(state['quotes']):\n \
-          \               if q['quote_id'] == lid and q.get('status') != 'cancelled':\n                    bkey = _bond_key(q['fields'].get('bond_code'),\
+          \                    eff_inq = inq if (not _is_focus_closed(state, inq) or is_pure_supplement_or_cancel) else None\n\
+          \                    linked_by_bkey[bkey] = (eff_inq, anc, lid)\n            for q in reversed(state['quotes']):\n\
+          \                if q['quote_id'] == lid and q.get('status') != 'cancelled':\n                    bkey = _bond_key(q['fields'].get('bond_code'),\
           \ q['fields'].get('bond_name'))\n                    anc_k = _find_anchor_key(state, q['fields'].get('bond_code'),\
           \ q['fields'].get('bond_name'))\n                    anc = state['bond_anchors'].get(anc_k) if anc_k else None\n\
           \                    inq_for_q = find_inq_for_anchor(anc) if anc else None\n                    if bkey not in linked_by_bkey\
           \ or (linked_by_bkey[bkey][0] is None and inq_for_q is not None):\n                        linked_by_bkey[bkey]\
-          \ = (inq_for_q, anc, lid)\n\n    # L2 兜底：被引消息不在 message_quote_links（如会话压缩、历史窗口外、采集端只给快照）时，用被引原文里的已知债券定位\n    if\
-          \ not linked_by_bkey and not explicit_qid and reference is not None and reference.get('text'):\n        ref_text\
+          \ = (inq_for_q, anc, lid)\n            for d in reversed(state.get('deals', [])):\n                if d.get('deal_id')\
+          \ == lid or (d.get('inquiry_id') and d.get('inquiry_id') == lid):\n                    df = d.get('fields') or {}\n\
+          \                    d_code, d_name = df.get('bond_code'), df.get('bond_name')\n                    if not (d_code\
+          \ or d_name):\n                        continue\n                    bkey = _bond_key(d_code, d_name)\n        \
+          \            anc_k = _find_anchor_key(state, d_code, d_name)\n                    anc = state['bond_anchors'].get(anc_k)\
+          \ if anc_k else None\n                    if anc is None:\n                        anc = {\n                   \
+          \         'bond_key': bkey,\n                            'bond_code': d_code,\n                            'market':\
+          \ df.get('market') or infer_market(d_code or ''),\n                            'bond_name': d_name,\n          \
+          \                  'last_yield_pct': df.get('yield_pct'),\n                            'net_price': df.get('net_price'),\n\
+          \                            'full_price': df.get('full_price'),\n                            'aliases': _build_bond_aliases(d_name,\
+          \ d_code),\n                        }\n                    inq_for_d = find_inq_for_anchor(anc)\n              \
+          \      if inq_for_d is None and is_pure_supplement_or_cancel and d.get('inquiry_id'):\n                        closed_inq\
+          \ = next(\n                            (\n                                i for i in reversed(state['inquiries'])\n\
+          \                                if i.get('inquiry_id') == d.get('inquiry_id') and i.get('status') not in ('cancelled',\
+          \ 'expired')\n                            ),\n                            None,\n                        )\n   \
+          \                     inq_for_d = closed_inq\n                    if bkey not in linked_by_bkey or (linked_by_bkey[bkey][0]\
+          \ is None and inq_for_d is not None):\n                        linked_by_bkey[bkey] = (inq_for_d, anc, lid)\n  \
+          \          rctx_obj = reference.get('context') if (isinstance(reference, dict) and isinstance(reference.get('context'),\
+          \ dict)) else None\n            if rctx_obj:\n                for rc_d in (rctx_obj.get('deals') or []):\n     \
+          \               if not isinstance(rc_d, dict):\n                        continue\n                    if lid in\
+          \ (rc_d.get('deal_id'), rc_d.get('inquiry_id')):\n                        rc_f = rc_d.get('fields') if isinstance(rc_d.get('fields'),\
+          \ dict) else rc_d\n                        d_code, d_name = rc_f.get('bond_code'), rc_f.get('bond_name')\n     \
+          \                   if not (d_code or d_name):\n                            continue\n                        bkey\
+          \ = _bond_key(d_code, d_name)\n                        if bkey in linked_by_bkey:\n                            continue\n\
+          \                        anc_k = _find_anchor_key(state, d_code, d_name)\n                        anc = state['bond_anchors'].get(anc_k)\
+          \ if anc_k else {\n                            'bond_key': bkey,\n                            'bond_code': d_code,\n\
+          \                            'market': rc_f.get('market') or infer_market(d_code or ''),\n                     \
+          \       'bond_name': d_name,\n                            'last_yield_pct': rc_f.get('yield_pct'),\n           \
+          \                 'aliases': _build_bond_aliases(d_name, d_code),\n                        }\n                 \
+          \       linked_by_bkey[bkey] = (find_inq_for_anchor(anc), anc, lid)\n\n    # L2 兜底：被引消息不在 message_quote_links（如会话压缩、历史窗口外、采集端只给快照）时，用被引原文里的已知债券定位\n\
+          \    if not linked_by_bkey and not explicit_qid and reference is not None and reference.get('text'):\n        ref_text\
           \ = norm_spot_text(reference['text'])\n        ref_ancs, _ = _match_explicit_bonds_in_text(state, ref_text)\n  \
           \      seen_ref_keys = {a['bond_key'] for a in ref_ancs}\n        for ln in ref_text.splitlines():\n           \
           \ r_code, _, r_name, _ = _extract_new_bond_from_line(ln)\n            if r_code or r_name:\n                rk =\
@@ -5358,7 +5452,9 @@ workflow:
           \ = _disambiguate_anchors_by_price(cands, raw_decimal_yields, raw_digit_tokens)\n            if disamb_anc is not\
           \ None:\n                inq = find_inq_for_anchor(disamb_anc)\n                return inq, disamb_anc, 'L1_EXPLICIT_BOND',\
           \ f\"显式提及债券并价格消歧：{disamb_rsn}\"\n            active_cands = [a for a in cands if find_inq_for_anchor(a) is not None]\n\
-          \            anc = active_cands[0] if len(active_cands) == 1 else cands[0]\n        else:\n            anc = cands[0]\n\
+          \            if len(active_cands) == 1:\n                anc = active_cands[0]\n            else:\n            \
+          \    for ca in (active_cands or cands):\n                    _add_cand(find_inq_for_anchor(ca))\n              \
+          \  return None, None, 'UNRESOLVED', f\"显式提及 {len(cands)} 只候选债券且无法唯一消歧\"\n        else:\n            anc = cands[0]\n\
           \        inq = find_inq_for_anchor(anc)\n        return inq, anc, 'L1_EXPLICIT_BOND', f\"显式提及债券 {anc.get('bond_code')\
           \ or ''} {anc.get('bond_name') or ''}\".strip()\n\n    # L2: 引用回复消息 ID 或显式指定 target_quote_id\n    if linked_by_bkey:\n\
           \        if len(linked_by_bkey) == 1:\n            inq, anc, lid = next(iter(linked_by_bkey.values()))\n       \
@@ -5694,20 +5790,25 @@ workflow:
           \ += 1\n                        q['updated_message_id'] = mid\n                        if state.get('focus_quote_id')\
           \ == q['quote_id']:\n                            state['focus_quote_id'] = None\n                        quote_results.append(copy.deepcopy(q))\n\
           \                        target_quote_ids.append(q['quote_id'])\n                        _link_message_entity(state,\
-          \ mid, q['quote_id'])\n                        cancelled_any = True\n            if not cancelled_any and (bcode\
-          \ or bname):\n                # 独立撤单语料（如 A006 之前无前序状态）：生成一条完整标准字段的 status='cancelled' 报价记录体现撤单结果\n             \
-          \   qid = _alloc_id(state, 'quote', 'sq')\n                ym = re.search(r'(\\d+\\.\\d+)%?', ln)\n            \
-          \    y_val = float(ym.group(1)) if ym else None\n                c_side = 'bid' if re.search(r'(?<![A-Za-z])bid(?![A-Za-z])',\
-          \ ln, re.I) else 'ofr'\n                c_fields = _default_quote_fields(\n                    bond_code=bcode,\n\
-          \                    market=bmkt or infer_market(bcode or ''),\n                    bond_name=bname,\n         \
-          \           quote_side=c_side,\n                    bid_yield_pct=y_val if c_side == 'bid' else None,\n        \
-          \            ofr_yield_pct=y_val if c_side != 'bid' else None,\n                    bid_volume_wan=0.0 if c_side\
-          \ == 'bid' else None,\n                    ofr_volume_wan=0.0 if c_side != 'bid' else None,\n                  \
-          \  yield_pct=y_val,\n                    volume_wan=0.0,\n                    price_notation='ABSOLUTE',\n     \
-          \               raw_price_token=ym.group(1) if ym else None,\n                    anchor_yield_pct=y_val,\n    \
-          \            )\n                enrich_delivery_date_fields(c_fields, message.get('message_time'))\n           \
-          \     q_cancel = {\n                    'quote_id': qid,\n                    'version': 1,\n                  \
-          \  'status': 'cancelled',\n                    'source_message_id': mid,\n                    'updated_message_id':\
+          \ mid, q['quote_id'])\n                        cancelled_any = True\n                ref_lids = set((reference or\
+          \ {}).get('linked_ids') or []) if isinstance(reference, dict) else set()\n                if ref_lids:\n       \
+          \             for d_item in reversed(state.get('deals', [])):\n                        if d_item.get('deal_id')\
+          \ in ref_lids and d_item.get('status') in ('confirmed', 'matched'):\n                            d_item['status']\
+          \ = 'withdrawn'\n                            if deal_results is not None:\n                                deal_results.append(copy.deepcopy(d_item))\n\
+          \                            _link_message_entity(state, mid, d_item['deal_id'])\n                            cancelled_any\
+          \ = True\n            if not cancelled_any and (bcode or bname):\n                # 独立撤单语料（如 A006 之前无前序状态）：生成一条完整标准字段的\
+          \ status='cancelled' 报价记录体现撤单结果\n                qid = _alloc_id(state, 'quote', 'sq')\n                ym = re.search(r'(\\\
+          d+\\.\\d+)%?', ln)\n                y_val = float(ym.group(1)) if ym else None\n                c_side = 'bid' if\
+          \ re.search(r'(?<![A-Za-z])bid(?![A-Za-z])', ln, re.I) else 'ofr'\n                c_fields = _default_quote_fields(\n\
+          \                    bond_code=bcode,\n                    market=bmkt or infer_market(bcode or ''),\n         \
+          \           bond_name=bname,\n                    quote_side=c_side,\n                    bid_yield_pct=y_val if\
+          \ c_side == 'bid' else None,\n                    ofr_yield_pct=y_val if c_side != 'bid' else None,\n          \
+          \          bid_volume_wan=0.0 if c_side == 'bid' else None,\n                    ofr_volume_wan=0.0 if c_side !=\
+          \ 'bid' else None,\n                    yield_pct=y_val,\n                    volume_wan=0.0,\n                \
+          \    price_notation='ABSOLUTE',\n                    raw_price_token=ym.group(1) if ym else None,\n            \
+          \        anchor_yield_pct=y_val,\n                )\n                enrich_delivery_date_fields(c_fields, message.get('message_time'))\n\
+          \                q_cancel = {\n                    'quote_id': qid,\n                    'version': 1,\n       \
+          \             'status': 'cancelled',\n                    'source_message_id': mid,\n                    'updated_message_id':\
           \ mid,\n                    'source_message_ids': [mid],\n                    'sender_id': message.get('sender_id'),\n\
           \                    'message_direction': direction,\n                    'fields': c_fields,\n                \
           \    'evidence_text': str(raw_ln)[:200],\n                }\n                state['quotes'].append(q_cancel)\n\
@@ -6258,9 +6359,10 @@ workflow:
           \ ln, re.I)))\n            )\n        )\n\n        is_standalone_trade_tuple = bool(\n            not state.get('bond_anchors')\n\
           \            and not state.get('inquiries')\n            and '继续' not in ln\n            and (yield_pct is not None\
           \ or net_price is not None or full_price is not None)\n            and (volume_wan is not None or settlement_raw\
-          \ is not None or explicit_int_exercise is not None)\n        )\n        if attr_level == 'UNRESOLVED' and not (new_code\
-          \ or new_name) and (yield_pct is not None or decimal_yields) and not is_standalone_trade_tuple:\n            if\
-          \ rep is not None:\n                if len(cand_refs_line) >= 2:\n                    rep.mark_ambiguous(cand_refs_line)\n\
+          \ is not None or explicit_int_exercise is not None)\n        )\n        if (\n            attr_level == 'UNRESOLVED'\n\
+          \            and not (new_code or new_name)\n            and (yield_pct is not None or decimal_yields or digit_tokens\
+          \ or len(explicit_ancs) > 1)\n            and not is_standalone_trade_tuple\n        ):\n            if rep is not\
+          \ None:\n                if len(cand_refs_line) >= 2:\n                    rep.mark_ambiguous(cand_refs_line)\n\
           \                else:\n                    rep.gate('NO_TARGET')\n            attribution_records.append((attr_level,\
           \ attr_reason))\n            if 'CHAT' not in intents and not intents:\n                intents.append('CHAT')\n\
           \            continue\n\n        has_any_slot = any(\n            x is not None\n            for x in (\n      \
@@ -8549,23 +8651,32 @@ workflow:
           \ = a.startswith(b) and len(stored_text) >= 100\n            diverged = not (a == b or truncated_prefix)\n    elif\
           \ stored_text.strip():\n        text, source = stored_text, 'state_source'\n    elif rctx and str(rctx.get('raw_text')\
           \ or '').strip():\n        text, source = str(rctx['raw_text']), 'reply_context'\n    linked_ids = list((state.get('message_quote_links')\
-          \ or {}).get(ref_mid, [])) if ref_mid else []\n    if not linked_ids and rctx:\n        for key, id_key in (('inquiries',\
-          \ 'inquiry_id'), ('quotes', 'quote_id'), ('deals', 'inquiry_id')):\n            for item in rctx.get(key) or []:\n\
-          \                if isinstance(item, dict) and item.get(id_key) and item[id_key] not in linked_ids:\n          \
-          \          linked_ids.append(item[id_key])\n    return {\n        'ref_message_id': ref_mid,\n        'has_reference':\
-          \ bool(ref_mid or text.strip()),\n        'text': text,\n        'text_source': source,\n        'linked_ids': linked_ids,\n\
-          \        'diverged': diverged,\n        'context': rctx,\n    }\n\n\ndef _reference_bond_keys(state: dict, reference:\
-          \ dict | None) -> set[str]:\n    \"\"\"被引消息涉及的债券键：被引消息链接的询价/报价 + 被引原文里能识别出的已知债券。\"\"\"\n    if not reference or\
-          \ not reference.get('has_reference'):\n        return set()\n    bkeys: set[str] = set()\n    ids = set(reference.get('linked_ids')\
-          \ or [])\n    for inq in state.get('inquiries', []):\n        if inq.get('inquiry_id') in ids or ids & set(inq.get('related_quote_ids')\
+          \ or {}).get(ref_mid, [])) if ref_mid else []\n    if not linked_ids and rctx:\n        for key, id_keys in (('inquiries',\
+          \ ('inquiry_id',)), ('quotes', ('quote_id',)), ('deals', ('deal_id', 'inquiry_id'))):\n            for item in rctx.get(key)\
+          \ or []:\n                if isinstance(item, dict):\n                    for id_key in id_keys:\n             \
+          \           if item.get(id_key) and item[id_key] not in linked_ids:\n                            linked_ids.append(item[id_key])\n\
+          \    return {\n        'ref_message_id': ref_mid,\n        'has_reference': bool(ref_mid or text.strip()),\n   \
+          \     'text': text,\n        'text_source': source,\n        'linked_ids': linked_ids,\n        'diverged': diverged,\n\
+          \        'context': rctx,\n    }\n\n\ndef _reference_bond_keys(state: dict, reference: dict | None) -> set[str]:\n\
+          \    \"\"\"被引消息涉及的债券键：被引消息链接的询价/报价 + 被引原文里能识别出的已知债券。\"\"\"\n    if not reference or not reference.get('has_reference'):\n\
+          \        return set()\n    bkeys: set[str] = set()\n    ids = set(reference.get('linked_ids') or [])\n    for inq\
+          \ in state.get('inquiries', []):\n        if inq.get('inquiry_id') in ids or ids & set(inq.get('related_quote_ids')\
           \ or []):\n            bkeys.add(_bond_key(inq['fields'].get('bond_code'), inq['fields'].get('bond_name')))\n  \
           \  for q in state.get('quotes', []):\n        if q.get('quote_id') in ids:\n            bkeys.add(_bond_key(q['fields'].get('bond_code'),\
-          \ q['fields'].get('bond_name')))\n    text = norm_spot_text(reference.get('text') or '')\n    if text:\n       \
-          \ ancs, _ = _match_explicit_bonds_in_text(state, text)\n        bkeys.update(a['bond_key'] for a in ancs if a.get('bond_key'))\n\
-          \        for ln in text.splitlines():\n            code, _, name, _ = _extract_new_bond_from_line(ln)\n        \
-          \    if code or name:\n                k = _find_anchor_key(state, code, name)\n                if k:\n        \
-          \            bkeys.add(k)\n    # 债券键在锚点表里可能已从 NAME:xxx 升级为 CODE:xxx，统一映射到锚点主键\n    normalized: set[str] = set()\n\
-          \    for k in bkeys:\n        anc = (state.get('bond_anchors') or {}).get(k)\n        normalized.add(anc['bond_key']\
+          \ q['fields'].get('bond_name')))\n    for d in state.get('deals', []):\n        if d.get('deal_id') in ids or (d.get('inquiry_id')\
+          \ and d.get('inquiry_id') in ids):\n            df = d.get('fields') or {}\n            if df.get('bond_code') or\
+          \ df.get('bond_name'):\n                bkeys.add(_bond_key(df.get('bond_code'), df.get('bond_name')))\n    rctx\
+          \ = reference.get('context') if isinstance(reference.get('context'), dict) else None\n    if rctx:\n        for\
+          \ key in ('inquiries', 'quotes', 'deals'):\n            for item in rctx.get(key) or []:\n                if not\
+          \ isinstance(item, dict):\n                    continue\n                if any(item.get(ik) in ids for ik in ('deal_id',\
+          \ 'inquiry_id', 'quote_id')):\n                    if_src = item.get('fields') if isinstance(item.get('fields'),\
+          \ dict) else item\n                    if if_src.get('bond_code') or if_src.get('bond_name'):\n                \
+          \        bkeys.add(_bond_key(if_src.get('bond_code'), if_src.get('bond_name')))\n    text = norm_spot_text(reference.get('text')\
+          \ or '')\n    if text:\n        ancs, _ = _match_explicit_bonds_in_text(state, text)\n        bkeys.update(a['bond_key']\
+          \ for a in ancs if a.get('bond_key'))\n        for ln in text.splitlines():\n            code, _, name, _ = _extract_new_bond_from_line(ln)\n\
+          \            if code or name:\n                k = _find_anchor_key(state, code, name)\n                if k:\n\
+          \                    bkeys.add(k)\n    # 债券键在锚点表里可能已从 NAME:xxx 升级为 CODE:xxx，统一映射到锚点主键\n    normalized: set[str]\
+          \ = set()\n    for k in bkeys:\n        anc = (state.get('bond_anchors') or {}).get(k)\n        normalized.add(anc['bond_key']\
           \ if anc else k)\n    return normalized\n\n\ndef _reference_price_for_anchor(reference: dict | None, anchor: dict\
           \ | None) -> float | None:\n    \"\"\"有引用时尾数的锚点：被引消息里该券的价格（被引原文优先，其次被引消息识别结果）。\"\"\"\n    if not reference or not\
           \ anchor:\n        return None\n    text = norm_spot_text(reference.get('text') or '')\n    aliases = sorted(\n\
@@ -8580,10 +8691,11 @@ workflow:
           \ isinstance(reference.get('context'), dict) else None\n    if rctx:\n        akey = anchor.get('bond_key')\n  \
           \      for key, fields in (('inquiries', ('yield_pct', 'counter_yield_pct')), ('quotes', ('ofr_yield_pct', 'bid_yield_pct')),\
           \ ('deals', ('yield_pct',))):\n            for item in rctx.get(key) or []:\n                if not isinstance(item,\
-          \ dict):\n                    continue\n                if _bond_key(item.get('bond_code'), item.get('bond_name'))\
-          \ != akey and not (\n                    item.get('bond_name') and item.get('bond_name') == anchor.get('bond_name')\n\
-          \                ):\n                    continue\n                for fk in fields:\n                    if isinstance(item.get(fk),\
-          \ (int, float)) and 0.3 <= float(item[fk]) <= 15.0:\n                        return float(item[fk])\n    return\
+          \ dict):\n                    continue\n                item_f = item.get('fields') if isinstance(item.get('fields'),\
+          \ dict) else item\n                if _bond_key(item_f.get('bond_code'), item_f.get('bond_name')) != akey and not\
+          \ (\n                    item_f.get('bond_name') and item_f.get('bond_name') == anchor.get('bond_name')\n      \
+          \          ):\n                    continue\n                for fk in fields:\n                    if isinstance(item_f.get(fk),\
+          \ (int, float)) and 0.3 <= float(item_f[fk]) <= 15.0:\n                        return float(item_f[fk])\n    return\
           \ None\n\n\ndef _maybe_replay_reply_snapshot(state: dict, message: dict) -> dict:\n    \"\"\"被引消息不在会话里、且快照涉及的债券在会话中完全未知时，先把快照原文作为前序消息重放建态。\n\
           \n    只在「补齐缺失上下文」时重放：快照涉及的债券只要已在会话中出现，就只把快照当引用依据，绝不改写现有询价。\n    \"\"\"\n    snap = message.get('reply_snapshot')\
           \ if isinstance(message.get('reply_snapshot'), dict) else None\n    if not snap:\n        return state\n    smid\
@@ -9113,20 +9225,53 @@ workflow:
           \    linked_ids = []\n    if explicit_qid:\n        linked_ids.append(explicit_qid)\n    elif ref_mid and ref_mid\
           \ in state.get('message_quote_links', {}):\n        linked_ids.extend(state['message_quote_links'][ref_mid])\n \
           \   elif reference is not None and reference.get('linked_ids'):\n        linked_ids.extend(reference['linked_ids'])\n\
-          \n    linked_by_bkey: dict[str, tuple[dict | None, dict | None, str]] = {}\n    if linked_ids:\n        for lid\
-          \ in linked_ids:\n            for inq in reversed(state['inquiries']):\n                if inq.get('status') in\
-          \ ('cancelled', 'expired', 'filled'):\n                    continue\n                if inq['inquiry_id'] == lid\
-          \ or lid in inq.get('related_quote_ids', []):\n                    bkey = _bond_key(inq['fields'].get('bond_code'),\
+          \n    linked_by_bkey: dict[str, tuple[dict | None, dict | None, str]] = {}\n    is_pure_supplement_or_cancel = bool(\n\
+          \        not raw_decimal_yields\n        and not raw_digit_tokens\n        and not re.search(r'(\\d+(?:\\.\\d+)?)\\\
+          s*(?:kw|k|ed|e|w|千万|亿元|万元|亿|万)|(?<![0-9.])([1-9]\\d*00)(?![0-9.%])', line, re.I)\n    )\n    if linked_ids:\n  \
+          \      for lid in linked_ids:\n            for inq in reversed(state['inquiries']):\n                if inq.get('status')\
+          \ in ('cancelled', 'expired'):\n                    continue\n                if inq.get('status') == 'filled' and\
+          \ not is_pure_supplement_or_cancel:\n                    continue\n                if inq['inquiry_id'] == lid or\
+          \ lid in inq.get('related_quote_ids', []):\n                    bkey = _bond_key(inq['fields'].get('bond_code'),\
           \ inq['fields'].get('bond_name'))\n                    anc_k = _find_anchor_key(state, inq['fields'].get('bond_code'),\
           \ inq['fields'].get('bond_name'))\n                    anc = state['bond_anchors'].get(anc_k) if anc_k else None\n\
-          \                    linked_by_bkey[bkey] = (inq, anc, lid)\n            for q in reversed(state['quotes']):\n \
-          \               if q['quote_id'] == lid and q.get('status') != 'cancelled':\n                    bkey = _bond_key(q['fields'].get('bond_code'),\
+          \                    eff_inq = inq if (not _is_focus_closed(state, inq) or is_pure_supplement_or_cancel) else None\n\
+          \                    linked_by_bkey[bkey] = (eff_inq, anc, lid)\n            for q in reversed(state['quotes']):\n\
+          \                if q['quote_id'] == lid and q.get('status') != 'cancelled':\n                    bkey = _bond_key(q['fields'].get('bond_code'),\
           \ q['fields'].get('bond_name'))\n                    anc_k = _find_anchor_key(state, q['fields'].get('bond_code'),\
           \ q['fields'].get('bond_name'))\n                    anc = state['bond_anchors'].get(anc_k) if anc_k else None\n\
           \                    inq_for_q = find_inq_for_anchor(anc) if anc else None\n                    if bkey not in linked_by_bkey\
           \ or (linked_by_bkey[bkey][0] is None and inq_for_q is not None):\n                        linked_by_bkey[bkey]\
-          \ = (inq_for_q, anc, lid)\n\n    # L2 兜底：被引消息不在 message_quote_links（如会话压缩、历史窗口外、采集端只给快照）时，用被引原文里的已知债券定位\n    if\
-          \ not linked_by_bkey and not explicit_qid and reference is not None and reference.get('text'):\n        ref_text\
+          \ = (inq_for_q, anc, lid)\n            for d in reversed(state.get('deals', [])):\n                if d.get('deal_id')\
+          \ == lid or (d.get('inquiry_id') and d.get('inquiry_id') == lid):\n                    df = d.get('fields') or {}\n\
+          \                    d_code, d_name = df.get('bond_code'), df.get('bond_name')\n                    if not (d_code\
+          \ or d_name):\n                        continue\n                    bkey = _bond_key(d_code, d_name)\n        \
+          \            anc_k = _find_anchor_key(state, d_code, d_name)\n                    anc = state['bond_anchors'].get(anc_k)\
+          \ if anc_k else None\n                    if anc is None:\n                        anc = {\n                   \
+          \         'bond_key': bkey,\n                            'bond_code': d_code,\n                            'market':\
+          \ df.get('market') or infer_market(d_code or ''),\n                            'bond_name': d_name,\n          \
+          \                  'last_yield_pct': df.get('yield_pct'),\n                            'net_price': df.get('net_price'),\n\
+          \                            'full_price': df.get('full_price'),\n                            'aliases': _build_bond_aliases(d_name,\
+          \ d_code),\n                        }\n                    inq_for_d = find_inq_for_anchor(anc)\n              \
+          \      if inq_for_d is None and is_pure_supplement_or_cancel and d.get('inquiry_id'):\n                        closed_inq\
+          \ = next(\n                            (\n                                i for i in reversed(state['inquiries'])\n\
+          \                                if i.get('inquiry_id') == d.get('inquiry_id') and i.get('status') not in ('cancelled',\
+          \ 'expired')\n                            ),\n                            None,\n                        )\n   \
+          \                     inq_for_d = closed_inq\n                    if bkey not in linked_by_bkey or (linked_by_bkey[bkey][0]\
+          \ is None and inq_for_d is not None):\n                        linked_by_bkey[bkey] = (inq_for_d, anc, lid)\n  \
+          \          rctx_obj = reference.get('context') if (isinstance(reference, dict) and isinstance(reference.get('context'),\
+          \ dict)) else None\n            if rctx_obj:\n                for rc_d in (rctx_obj.get('deals') or []):\n     \
+          \               if not isinstance(rc_d, dict):\n                        continue\n                    if lid in\
+          \ (rc_d.get('deal_id'), rc_d.get('inquiry_id')):\n                        rc_f = rc_d.get('fields') if isinstance(rc_d.get('fields'),\
+          \ dict) else rc_d\n                        d_code, d_name = rc_f.get('bond_code'), rc_f.get('bond_name')\n     \
+          \                   if not (d_code or d_name):\n                            continue\n                        bkey\
+          \ = _bond_key(d_code, d_name)\n                        if bkey in linked_by_bkey:\n                            continue\n\
+          \                        anc_k = _find_anchor_key(state, d_code, d_name)\n                        anc = state['bond_anchors'].get(anc_k)\
+          \ if anc_k else {\n                            'bond_key': bkey,\n                            'bond_code': d_code,\n\
+          \                            'market': rc_f.get('market') or infer_market(d_code or ''),\n                     \
+          \       'bond_name': d_name,\n                            'last_yield_pct': rc_f.get('yield_pct'),\n           \
+          \                 'aliases': _build_bond_aliases(d_name, d_code),\n                        }\n                 \
+          \       linked_by_bkey[bkey] = (find_inq_for_anchor(anc), anc, lid)\n\n    # L2 兜底：被引消息不在 message_quote_links（如会话压缩、历史窗口外、采集端只给快照）时，用被引原文里的已知债券定位\n\
+          \    if not linked_by_bkey and not explicit_qid and reference is not None and reference.get('text'):\n        ref_text\
           \ = norm_spot_text(reference['text'])\n        ref_ancs, _ = _match_explicit_bonds_in_text(state, ref_text)\n  \
           \      seen_ref_keys = {a['bond_key'] for a in ref_ancs}\n        for ln in ref_text.splitlines():\n           \
           \ r_code, _, r_name, _ = _extract_new_bond_from_line(ln)\n            if r_code or r_name:\n                rk =\
@@ -9139,7 +9284,9 @@ workflow:
           \ = _disambiguate_anchors_by_price(cands, raw_decimal_yields, raw_digit_tokens)\n            if disamb_anc is not\
           \ None:\n                inq = find_inq_for_anchor(disamb_anc)\n                return inq, disamb_anc, 'L1_EXPLICIT_BOND',\
           \ f\"显式提及债券并价格消歧：{disamb_rsn}\"\n            active_cands = [a for a in cands if find_inq_for_anchor(a) is not None]\n\
-          \            anc = active_cands[0] if len(active_cands) == 1 else cands[0]\n        else:\n            anc = cands[0]\n\
+          \            if len(active_cands) == 1:\n                anc = active_cands[0]\n            else:\n            \
+          \    for ca in (active_cands or cands):\n                    _add_cand(find_inq_for_anchor(ca))\n              \
+          \  return None, None, 'UNRESOLVED', f\"显式提及 {len(cands)} 只候选债券且无法唯一消歧\"\n        else:\n            anc = cands[0]\n\
           \        inq = find_inq_for_anchor(anc)\n        return inq, anc, 'L1_EXPLICIT_BOND', f\"显式提及债券 {anc.get('bond_code')\
           \ or ''} {anc.get('bond_name') or ''}\".strip()\n\n    # L2: 引用回复消息 ID 或显式指定 target_quote_id\n    if linked_by_bkey:\n\
           \        if len(linked_by_bkey) == 1:\n            inq, anc, lid = next(iter(linked_by_bkey.values()))\n       \
@@ -9475,20 +9622,25 @@ workflow:
           \ += 1\n                        q['updated_message_id'] = mid\n                        if state.get('focus_quote_id')\
           \ == q['quote_id']:\n                            state['focus_quote_id'] = None\n                        quote_results.append(copy.deepcopy(q))\n\
           \                        target_quote_ids.append(q['quote_id'])\n                        _link_message_entity(state,\
-          \ mid, q['quote_id'])\n                        cancelled_any = True\n            if not cancelled_any and (bcode\
-          \ or bname):\n                # 独立撤单语料（如 A006 之前无前序状态）：生成一条完整标准字段的 status='cancelled' 报价记录体现撤单结果\n             \
-          \   qid = _alloc_id(state, 'quote', 'sq')\n                ym = re.search(r'(\\d+\\.\\d+)%?', ln)\n            \
-          \    y_val = float(ym.group(1)) if ym else None\n                c_side = 'bid' if re.search(r'(?<![A-Za-z])bid(?![A-Za-z])',\
-          \ ln, re.I) else 'ofr'\n                c_fields = _default_quote_fields(\n                    bond_code=bcode,\n\
-          \                    market=bmkt or infer_market(bcode or ''),\n                    bond_name=bname,\n         \
-          \           quote_side=c_side,\n                    bid_yield_pct=y_val if c_side == 'bid' else None,\n        \
-          \            ofr_yield_pct=y_val if c_side != 'bid' else None,\n                    bid_volume_wan=0.0 if c_side\
-          \ == 'bid' else None,\n                    ofr_volume_wan=0.0 if c_side != 'bid' else None,\n                  \
-          \  yield_pct=y_val,\n                    volume_wan=0.0,\n                    price_notation='ABSOLUTE',\n     \
-          \               raw_price_token=ym.group(1) if ym else None,\n                    anchor_yield_pct=y_val,\n    \
-          \            )\n                enrich_delivery_date_fields(c_fields, message.get('message_time'))\n           \
-          \     q_cancel = {\n                    'quote_id': qid,\n                    'version': 1,\n                  \
-          \  'status': 'cancelled',\n                    'source_message_id': mid,\n                    'updated_message_id':\
+          \ mid, q['quote_id'])\n                        cancelled_any = True\n                ref_lids = set((reference or\
+          \ {}).get('linked_ids') or []) if isinstance(reference, dict) else set()\n                if ref_lids:\n       \
+          \             for d_item in reversed(state.get('deals', [])):\n                        if d_item.get('deal_id')\
+          \ in ref_lids and d_item.get('status') in ('confirmed', 'matched'):\n                            d_item['status']\
+          \ = 'withdrawn'\n                            if deal_results is not None:\n                                deal_results.append(copy.deepcopy(d_item))\n\
+          \                            _link_message_entity(state, mid, d_item['deal_id'])\n                            cancelled_any\
+          \ = True\n            if not cancelled_any and (bcode or bname):\n                # 独立撤单语料（如 A006 之前无前序状态）：生成一条完整标准字段的\
+          \ status='cancelled' 报价记录体现撤单结果\n                qid = _alloc_id(state, 'quote', 'sq')\n                ym = re.search(r'(\\\
+          d+\\.\\d+)%?', ln)\n                y_val = float(ym.group(1)) if ym else None\n                c_side = 'bid' if\
+          \ re.search(r'(?<![A-Za-z])bid(?![A-Za-z])', ln, re.I) else 'ofr'\n                c_fields = _default_quote_fields(\n\
+          \                    bond_code=bcode,\n                    market=bmkt or infer_market(bcode or ''),\n         \
+          \           bond_name=bname,\n                    quote_side=c_side,\n                    bid_yield_pct=y_val if\
+          \ c_side == 'bid' else None,\n                    ofr_yield_pct=y_val if c_side != 'bid' else None,\n          \
+          \          bid_volume_wan=0.0 if c_side == 'bid' else None,\n                    ofr_volume_wan=0.0 if c_side !=\
+          \ 'bid' else None,\n                    yield_pct=y_val,\n                    volume_wan=0.0,\n                \
+          \    price_notation='ABSOLUTE',\n                    raw_price_token=ym.group(1) if ym else None,\n            \
+          \        anchor_yield_pct=y_val,\n                )\n                enrich_delivery_date_fields(c_fields, message.get('message_time'))\n\
+          \                q_cancel = {\n                    'quote_id': qid,\n                    'version': 1,\n       \
+          \             'status': 'cancelled',\n                    'source_message_id': mid,\n                    'updated_message_id':\
           \ mid,\n                    'source_message_ids': [mid],\n                    'sender_id': message.get('sender_id'),\n\
           \                    'message_direction': direction,\n                    'fields': c_fields,\n                \
           \    'evidence_text': str(raw_ln)[:200],\n                }\n                state['quotes'].append(q_cancel)\n\
@@ -10039,9 +10191,10 @@ workflow:
           \ ln, re.I)))\n            )\n        )\n\n        is_standalone_trade_tuple = bool(\n            not state.get('bond_anchors')\n\
           \            and not state.get('inquiries')\n            and '继续' not in ln\n            and (yield_pct is not None\
           \ or net_price is not None or full_price is not None)\n            and (volume_wan is not None or settlement_raw\
-          \ is not None or explicit_int_exercise is not None)\n        )\n        if attr_level == 'UNRESOLVED' and not (new_code\
-          \ or new_name) and (yield_pct is not None or decimal_yields) and not is_standalone_trade_tuple:\n            if\
-          \ rep is not None:\n                if len(cand_refs_line) >= 2:\n                    rep.mark_ambiguous(cand_refs_line)\n\
+          \ is not None or explicit_int_exercise is not None)\n        )\n        if (\n            attr_level == 'UNRESOLVED'\n\
+          \            and not (new_code or new_name)\n            and (yield_pct is not None or decimal_yields or digit_tokens\
+          \ or len(explicit_ancs) > 1)\n            and not is_standalone_trade_tuple\n        ):\n            if rep is not\
+          \ None:\n                if len(cand_refs_line) >= 2:\n                    rep.mark_ambiguous(cand_refs_line)\n\
           \                else:\n                    rep.gate('NO_TARGET')\n            attribution_records.append((attr_level,\
           \ attr_reason))\n            if 'CHAT' not in intents and not intents:\n                intents.append('CHAT')\n\
           \            continue\n\n        has_any_slot = any(\n            x is not None\n            for x in (\n      \
@@ -12124,23 +12277,32 @@ workflow:
           \ = a.startswith(b) and len(stored_text) >= 100\n            diverged = not (a == b or truncated_prefix)\n    elif\
           \ stored_text.strip():\n        text, source = stored_text, 'state_source'\n    elif rctx and str(rctx.get('raw_text')\
           \ or '').strip():\n        text, source = str(rctx['raw_text']), 'reply_context'\n    linked_ids = list((state.get('message_quote_links')\
-          \ or {}).get(ref_mid, [])) if ref_mid else []\n    if not linked_ids and rctx:\n        for key, id_key in (('inquiries',\
-          \ 'inquiry_id'), ('quotes', 'quote_id'), ('deals', 'inquiry_id')):\n            for item in rctx.get(key) or []:\n\
-          \                if isinstance(item, dict) and item.get(id_key) and item[id_key] not in linked_ids:\n          \
-          \          linked_ids.append(item[id_key])\n    return {\n        'ref_message_id': ref_mid,\n        'has_reference':\
-          \ bool(ref_mid or text.strip()),\n        'text': text,\n        'text_source': source,\n        'linked_ids': linked_ids,\n\
-          \        'diverged': diverged,\n        'context': rctx,\n    }\n\n\ndef _reference_bond_keys(state: dict, reference:\
-          \ dict | None) -> set[str]:\n    \"\"\"被引消息涉及的债券键：被引消息链接的询价/报价 + 被引原文里能识别出的已知债券。\"\"\"\n    if not reference or\
-          \ not reference.get('has_reference'):\n        return set()\n    bkeys: set[str] = set()\n    ids = set(reference.get('linked_ids')\
-          \ or [])\n    for inq in state.get('inquiries', []):\n        if inq.get('inquiry_id') in ids or ids & set(inq.get('related_quote_ids')\
+          \ or {}).get(ref_mid, [])) if ref_mid else []\n    if not linked_ids and rctx:\n        for key, id_keys in (('inquiries',\
+          \ ('inquiry_id',)), ('quotes', ('quote_id',)), ('deals', ('deal_id', 'inquiry_id'))):\n            for item in rctx.get(key)\
+          \ or []:\n                if isinstance(item, dict):\n                    for id_key in id_keys:\n             \
+          \           if item.get(id_key) and item[id_key] not in linked_ids:\n                            linked_ids.append(item[id_key])\n\
+          \    return {\n        'ref_message_id': ref_mid,\n        'has_reference': bool(ref_mid or text.strip()),\n   \
+          \     'text': text,\n        'text_source': source,\n        'linked_ids': linked_ids,\n        'diverged': diverged,\n\
+          \        'context': rctx,\n    }\n\n\ndef _reference_bond_keys(state: dict, reference: dict | None) -> set[str]:\n\
+          \    \"\"\"被引消息涉及的债券键：被引消息链接的询价/报价 + 被引原文里能识别出的已知债券。\"\"\"\n    if not reference or not reference.get('has_reference'):\n\
+          \        return set()\n    bkeys: set[str] = set()\n    ids = set(reference.get('linked_ids') or [])\n    for inq\
+          \ in state.get('inquiries', []):\n        if inq.get('inquiry_id') in ids or ids & set(inq.get('related_quote_ids')\
           \ or []):\n            bkeys.add(_bond_key(inq['fields'].get('bond_code'), inq['fields'].get('bond_name')))\n  \
           \  for q in state.get('quotes', []):\n        if q.get('quote_id') in ids:\n            bkeys.add(_bond_key(q['fields'].get('bond_code'),\
-          \ q['fields'].get('bond_name')))\n    text = norm_spot_text(reference.get('text') or '')\n    if text:\n       \
-          \ ancs, _ = _match_explicit_bonds_in_text(state, text)\n        bkeys.update(a['bond_key'] for a in ancs if a.get('bond_key'))\n\
-          \        for ln in text.splitlines():\n            code, _, name, _ = _extract_new_bond_from_line(ln)\n        \
-          \    if code or name:\n                k = _find_anchor_key(state, code, name)\n                if k:\n        \
-          \            bkeys.add(k)\n    # 债券键在锚点表里可能已从 NAME:xxx 升级为 CODE:xxx，统一映射到锚点主键\n    normalized: set[str] = set()\n\
-          \    for k in bkeys:\n        anc = (state.get('bond_anchors') or {}).get(k)\n        normalized.add(anc['bond_key']\
+          \ q['fields'].get('bond_name')))\n    for d in state.get('deals', []):\n        if d.get('deal_id') in ids or (d.get('inquiry_id')\
+          \ and d.get('inquiry_id') in ids):\n            df = d.get('fields') or {}\n            if df.get('bond_code') or\
+          \ df.get('bond_name'):\n                bkeys.add(_bond_key(df.get('bond_code'), df.get('bond_name')))\n    rctx\
+          \ = reference.get('context') if isinstance(reference.get('context'), dict) else None\n    if rctx:\n        for\
+          \ key in ('inquiries', 'quotes', 'deals'):\n            for item in rctx.get(key) or []:\n                if not\
+          \ isinstance(item, dict):\n                    continue\n                if any(item.get(ik) in ids for ik in ('deal_id',\
+          \ 'inquiry_id', 'quote_id')):\n                    if_src = item.get('fields') if isinstance(item.get('fields'),\
+          \ dict) else item\n                    if if_src.get('bond_code') or if_src.get('bond_name'):\n                \
+          \        bkeys.add(_bond_key(if_src.get('bond_code'), if_src.get('bond_name')))\n    text = norm_spot_text(reference.get('text')\
+          \ or '')\n    if text:\n        ancs, _ = _match_explicit_bonds_in_text(state, text)\n        bkeys.update(a['bond_key']\
+          \ for a in ancs if a.get('bond_key'))\n        for ln in text.splitlines():\n            code, _, name, _ = _extract_new_bond_from_line(ln)\n\
+          \            if code or name:\n                k = _find_anchor_key(state, code, name)\n                if k:\n\
+          \                    bkeys.add(k)\n    # 债券键在锚点表里可能已从 NAME:xxx 升级为 CODE:xxx，统一映射到锚点主键\n    normalized: set[str]\
+          \ = set()\n    for k in bkeys:\n        anc = (state.get('bond_anchors') or {}).get(k)\n        normalized.add(anc['bond_key']\
           \ if anc else k)\n    return normalized\n\n\ndef _reference_price_for_anchor(reference: dict | None, anchor: dict\
           \ | None) -> float | None:\n    \"\"\"有引用时尾数的锚点：被引消息里该券的价格（被引原文优先，其次被引消息识别结果）。\"\"\"\n    if not reference or not\
           \ anchor:\n        return None\n    text = norm_spot_text(reference.get('text') or '')\n    aliases = sorted(\n\
@@ -12155,10 +12317,11 @@ workflow:
           \ isinstance(reference.get('context'), dict) else None\n    if rctx:\n        akey = anchor.get('bond_key')\n  \
           \      for key, fields in (('inquiries', ('yield_pct', 'counter_yield_pct')), ('quotes', ('ofr_yield_pct', 'bid_yield_pct')),\
           \ ('deals', ('yield_pct',))):\n            for item in rctx.get(key) or []:\n                if not isinstance(item,\
-          \ dict):\n                    continue\n                if _bond_key(item.get('bond_code'), item.get('bond_name'))\
-          \ != akey and not (\n                    item.get('bond_name') and item.get('bond_name') == anchor.get('bond_name')\n\
-          \                ):\n                    continue\n                for fk in fields:\n                    if isinstance(item.get(fk),\
-          \ (int, float)) and 0.3 <= float(item[fk]) <= 15.0:\n                        return float(item[fk])\n    return\
+          \ dict):\n                    continue\n                item_f = item.get('fields') if isinstance(item.get('fields'),\
+          \ dict) else item\n                if _bond_key(item_f.get('bond_code'), item_f.get('bond_name')) != akey and not\
+          \ (\n                    item_f.get('bond_name') and item_f.get('bond_name') == anchor.get('bond_name')\n      \
+          \          ):\n                    continue\n                for fk in fields:\n                    if isinstance(item_f.get(fk),\
+          \ (int, float)) and 0.3 <= float(item_f[fk]) <= 15.0:\n                        return float(item_f[fk])\n    return\
           \ None\n\n\ndef _maybe_replay_reply_snapshot(state: dict, message: dict) -> dict:\n    \"\"\"被引消息不在会话里、且快照涉及的债券在会话中完全未知时，先把快照原文作为前序消息重放建态。\n\
           \n    只在「补齐缺失上下文」时重放：快照涉及的债券只要已在会话中出现，就只把快照当引用依据，绝不改写现有询价。\n    \"\"\"\n    snap = message.get('reply_snapshot')\
           \ if isinstance(message.get('reply_snapshot'), dict) else None\n    if not snap:\n        return state\n    smid\
@@ -12688,20 +12851,53 @@ workflow:
           \    linked_ids = []\n    if explicit_qid:\n        linked_ids.append(explicit_qid)\n    elif ref_mid and ref_mid\
           \ in state.get('message_quote_links', {}):\n        linked_ids.extend(state['message_quote_links'][ref_mid])\n \
           \   elif reference is not None and reference.get('linked_ids'):\n        linked_ids.extend(reference['linked_ids'])\n\
-          \n    linked_by_bkey: dict[str, tuple[dict | None, dict | None, str]] = {}\n    if linked_ids:\n        for lid\
-          \ in linked_ids:\n            for inq in reversed(state['inquiries']):\n                if inq.get('status') in\
-          \ ('cancelled', 'expired', 'filled'):\n                    continue\n                if inq['inquiry_id'] == lid\
-          \ or lid in inq.get('related_quote_ids', []):\n                    bkey = _bond_key(inq['fields'].get('bond_code'),\
+          \n    linked_by_bkey: dict[str, tuple[dict | None, dict | None, str]] = {}\n    is_pure_supplement_or_cancel = bool(\n\
+          \        not raw_decimal_yields\n        and not raw_digit_tokens\n        and not re.search(r'(\\d+(?:\\.\\d+)?)\\\
+          s*(?:kw|k|ed|e|w|千万|亿元|万元|亿|万)|(?<![0-9.])([1-9]\\d*00)(?![0-9.%])', line, re.I)\n    )\n    if linked_ids:\n  \
+          \      for lid in linked_ids:\n            for inq in reversed(state['inquiries']):\n                if inq.get('status')\
+          \ in ('cancelled', 'expired'):\n                    continue\n                if inq.get('status') == 'filled' and\
+          \ not is_pure_supplement_or_cancel:\n                    continue\n                if inq['inquiry_id'] == lid or\
+          \ lid in inq.get('related_quote_ids', []):\n                    bkey = _bond_key(inq['fields'].get('bond_code'),\
           \ inq['fields'].get('bond_name'))\n                    anc_k = _find_anchor_key(state, inq['fields'].get('bond_code'),\
           \ inq['fields'].get('bond_name'))\n                    anc = state['bond_anchors'].get(anc_k) if anc_k else None\n\
-          \                    linked_by_bkey[bkey] = (inq, anc, lid)\n            for q in reversed(state['quotes']):\n \
-          \               if q['quote_id'] == lid and q.get('status') != 'cancelled':\n                    bkey = _bond_key(q['fields'].get('bond_code'),\
+          \                    eff_inq = inq if (not _is_focus_closed(state, inq) or is_pure_supplement_or_cancel) else None\n\
+          \                    linked_by_bkey[bkey] = (eff_inq, anc, lid)\n            for q in reversed(state['quotes']):\n\
+          \                if q['quote_id'] == lid and q.get('status') != 'cancelled':\n                    bkey = _bond_key(q['fields'].get('bond_code'),\
           \ q['fields'].get('bond_name'))\n                    anc_k = _find_anchor_key(state, q['fields'].get('bond_code'),\
           \ q['fields'].get('bond_name'))\n                    anc = state['bond_anchors'].get(anc_k) if anc_k else None\n\
           \                    inq_for_q = find_inq_for_anchor(anc) if anc else None\n                    if bkey not in linked_by_bkey\
           \ or (linked_by_bkey[bkey][0] is None and inq_for_q is not None):\n                        linked_by_bkey[bkey]\
-          \ = (inq_for_q, anc, lid)\n\n    # L2 兜底：被引消息不在 message_quote_links（如会话压缩、历史窗口外、采集端只给快照）时，用被引原文里的已知债券定位\n    if\
-          \ not linked_by_bkey and not explicit_qid and reference is not None and reference.get('text'):\n        ref_text\
+          \ = (inq_for_q, anc, lid)\n            for d in reversed(state.get('deals', [])):\n                if d.get('deal_id')\
+          \ == lid or (d.get('inquiry_id') and d.get('inquiry_id') == lid):\n                    df = d.get('fields') or {}\n\
+          \                    d_code, d_name = df.get('bond_code'), df.get('bond_name')\n                    if not (d_code\
+          \ or d_name):\n                        continue\n                    bkey = _bond_key(d_code, d_name)\n        \
+          \            anc_k = _find_anchor_key(state, d_code, d_name)\n                    anc = state['bond_anchors'].get(anc_k)\
+          \ if anc_k else None\n                    if anc is None:\n                        anc = {\n                   \
+          \         'bond_key': bkey,\n                            'bond_code': d_code,\n                            'market':\
+          \ df.get('market') or infer_market(d_code or ''),\n                            'bond_name': d_name,\n          \
+          \                  'last_yield_pct': df.get('yield_pct'),\n                            'net_price': df.get('net_price'),\n\
+          \                            'full_price': df.get('full_price'),\n                            'aliases': _build_bond_aliases(d_name,\
+          \ d_code),\n                        }\n                    inq_for_d = find_inq_for_anchor(anc)\n              \
+          \      if inq_for_d is None and is_pure_supplement_or_cancel and d.get('inquiry_id'):\n                        closed_inq\
+          \ = next(\n                            (\n                                i for i in reversed(state['inquiries'])\n\
+          \                                if i.get('inquiry_id') == d.get('inquiry_id') and i.get('status') not in ('cancelled',\
+          \ 'expired')\n                            ),\n                            None,\n                        )\n   \
+          \                     inq_for_d = closed_inq\n                    if bkey not in linked_by_bkey or (linked_by_bkey[bkey][0]\
+          \ is None and inq_for_d is not None):\n                        linked_by_bkey[bkey] = (inq_for_d, anc, lid)\n  \
+          \          rctx_obj = reference.get('context') if (isinstance(reference, dict) and isinstance(reference.get('context'),\
+          \ dict)) else None\n            if rctx_obj:\n                for rc_d in (rctx_obj.get('deals') or []):\n     \
+          \               if not isinstance(rc_d, dict):\n                        continue\n                    if lid in\
+          \ (rc_d.get('deal_id'), rc_d.get('inquiry_id')):\n                        rc_f = rc_d.get('fields') if isinstance(rc_d.get('fields'),\
+          \ dict) else rc_d\n                        d_code, d_name = rc_f.get('bond_code'), rc_f.get('bond_name')\n     \
+          \                   if not (d_code or d_name):\n                            continue\n                        bkey\
+          \ = _bond_key(d_code, d_name)\n                        if bkey in linked_by_bkey:\n                            continue\n\
+          \                        anc_k = _find_anchor_key(state, d_code, d_name)\n                        anc = state['bond_anchors'].get(anc_k)\
+          \ if anc_k else {\n                            'bond_key': bkey,\n                            'bond_code': d_code,\n\
+          \                            'market': rc_f.get('market') or infer_market(d_code or ''),\n                     \
+          \       'bond_name': d_name,\n                            'last_yield_pct': rc_f.get('yield_pct'),\n           \
+          \                 'aliases': _build_bond_aliases(d_name, d_code),\n                        }\n                 \
+          \       linked_by_bkey[bkey] = (find_inq_for_anchor(anc), anc, lid)\n\n    # L2 兜底：被引消息不在 message_quote_links（如会话压缩、历史窗口外、采集端只给快照）时，用被引原文里的已知债券定位\n\
+          \    if not linked_by_bkey and not explicit_qid and reference is not None and reference.get('text'):\n        ref_text\
           \ = norm_spot_text(reference['text'])\n        ref_ancs, _ = _match_explicit_bonds_in_text(state, ref_text)\n  \
           \      seen_ref_keys = {a['bond_key'] for a in ref_ancs}\n        for ln in ref_text.splitlines():\n           \
           \ r_code, _, r_name, _ = _extract_new_bond_from_line(ln)\n            if r_code or r_name:\n                rk =\
@@ -12714,7 +12910,9 @@ workflow:
           \ = _disambiguate_anchors_by_price(cands, raw_decimal_yields, raw_digit_tokens)\n            if disamb_anc is not\
           \ None:\n                inq = find_inq_for_anchor(disamb_anc)\n                return inq, disamb_anc, 'L1_EXPLICIT_BOND',\
           \ f\"显式提及债券并价格消歧：{disamb_rsn}\"\n            active_cands = [a for a in cands if find_inq_for_anchor(a) is not None]\n\
-          \            anc = active_cands[0] if len(active_cands) == 1 else cands[0]\n        else:\n            anc = cands[0]\n\
+          \            if len(active_cands) == 1:\n                anc = active_cands[0]\n            else:\n            \
+          \    for ca in (active_cands or cands):\n                    _add_cand(find_inq_for_anchor(ca))\n              \
+          \  return None, None, 'UNRESOLVED', f\"显式提及 {len(cands)} 只候选债券且无法唯一消歧\"\n        else:\n            anc = cands[0]\n\
           \        inq = find_inq_for_anchor(anc)\n        return inq, anc, 'L1_EXPLICIT_BOND', f\"显式提及债券 {anc.get('bond_code')\
           \ or ''} {anc.get('bond_name') or ''}\".strip()\n\n    # L2: 引用回复消息 ID 或显式指定 target_quote_id\n    if linked_by_bkey:\n\
           \        if len(linked_by_bkey) == 1:\n            inq, anc, lid = next(iter(linked_by_bkey.values()))\n       \
@@ -13050,20 +13248,25 @@ workflow:
           \ += 1\n                        q['updated_message_id'] = mid\n                        if state.get('focus_quote_id')\
           \ == q['quote_id']:\n                            state['focus_quote_id'] = None\n                        quote_results.append(copy.deepcopy(q))\n\
           \                        target_quote_ids.append(q['quote_id'])\n                        _link_message_entity(state,\
-          \ mid, q['quote_id'])\n                        cancelled_any = True\n            if not cancelled_any and (bcode\
-          \ or bname):\n                # 独立撤单语料（如 A006 之前无前序状态）：生成一条完整标准字段的 status='cancelled' 报价记录体现撤单结果\n             \
-          \   qid = _alloc_id(state, 'quote', 'sq')\n                ym = re.search(r'(\\d+\\.\\d+)%?', ln)\n            \
-          \    y_val = float(ym.group(1)) if ym else None\n                c_side = 'bid' if re.search(r'(?<![A-Za-z])bid(?![A-Za-z])',\
-          \ ln, re.I) else 'ofr'\n                c_fields = _default_quote_fields(\n                    bond_code=bcode,\n\
-          \                    market=bmkt or infer_market(bcode or ''),\n                    bond_name=bname,\n         \
-          \           quote_side=c_side,\n                    bid_yield_pct=y_val if c_side == 'bid' else None,\n        \
-          \            ofr_yield_pct=y_val if c_side != 'bid' else None,\n                    bid_volume_wan=0.0 if c_side\
-          \ == 'bid' else None,\n                    ofr_volume_wan=0.0 if c_side != 'bid' else None,\n                  \
-          \  yield_pct=y_val,\n                    volume_wan=0.0,\n                    price_notation='ABSOLUTE',\n     \
-          \               raw_price_token=ym.group(1) if ym else None,\n                    anchor_yield_pct=y_val,\n    \
-          \            )\n                enrich_delivery_date_fields(c_fields, message.get('message_time'))\n           \
-          \     q_cancel = {\n                    'quote_id': qid,\n                    'version': 1,\n                  \
-          \  'status': 'cancelled',\n                    'source_message_id': mid,\n                    'updated_message_id':\
+          \ mid, q['quote_id'])\n                        cancelled_any = True\n                ref_lids = set((reference or\
+          \ {}).get('linked_ids') or []) if isinstance(reference, dict) else set()\n                if ref_lids:\n       \
+          \             for d_item in reversed(state.get('deals', [])):\n                        if d_item.get('deal_id')\
+          \ in ref_lids and d_item.get('status') in ('confirmed', 'matched'):\n                            d_item['status']\
+          \ = 'withdrawn'\n                            if deal_results is not None:\n                                deal_results.append(copy.deepcopy(d_item))\n\
+          \                            _link_message_entity(state, mid, d_item['deal_id'])\n                            cancelled_any\
+          \ = True\n            if not cancelled_any and (bcode or bname):\n                # 独立撤单语料（如 A006 之前无前序状态）：生成一条完整标准字段的\
+          \ status='cancelled' 报价记录体现撤单结果\n                qid = _alloc_id(state, 'quote', 'sq')\n                ym = re.search(r'(\\\
+          d+\\.\\d+)%?', ln)\n                y_val = float(ym.group(1)) if ym else None\n                c_side = 'bid' if\
+          \ re.search(r'(?<![A-Za-z])bid(?![A-Za-z])', ln, re.I) else 'ofr'\n                c_fields = _default_quote_fields(\n\
+          \                    bond_code=bcode,\n                    market=bmkt or infer_market(bcode or ''),\n         \
+          \           bond_name=bname,\n                    quote_side=c_side,\n                    bid_yield_pct=y_val if\
+          \ c_side == 'bid' else None,\n                    ofr_yield_pct=y_val if c_side != 'bid' else None,\n          \
+          \          bid_volume_wan=0.0 if c_side == 'bid' else None,\n                    ofr_volume_wan=0.0 if c_side !=\
+          \ 'bid' else None,\n                    yield_pct=y_val,\n                    volume_wan=0.0,\n                \
+          \    price_notation='ABSOLUTE',\n                    raw_price_token=ym.group(1) if ym else None,\n            \
+          \        anchor_yield_pct=y_val,\n                )\n                enrich_delivery_date_fields(c_fields, message.get('message_time'))\n\
+          \                q_cancel = {\n                    'quote_id': qid,\n                    'version': 1,\n       \
+          \             'status': 'cancelled',\n                    'source_message_id': mid,\n                    'updated_message_id':\
           \ mid,\n                    'source_message_ids': [mid],\n                    'sender_id': message.get('sender_id'),\n\
           \                    'message_direction': direction,\n                    'fields': c_fields,\n                \
           \    'evidence_text': str(raw_ln)[:200],\n                }\n                state['quotes'].append(q_cancel)\n\
@@ -13614,9 +13817,10 @@ workflow:
           \ ln, re.I)))\n            )\n        )\n\n        is_standalone_trade_tuple = bool(\n            not state.get('bond_anchors')\n\
           \            and not state.get('inquiries')\n            and '继续' not in ln\n            and (yield_pct is not None\
           \ or net_price is not None or full_price is not None)\n            and (volume_wan is not None or settlement_raw\
-          \ is not None or explicit_int_exercise is not None)\n        )\n        if attr_level == 'UNRESOLVED' and not (new_code\
-          \ or new_name) and (yield_pct is not None or decimal_yields) and not is_standalone_trade_tuple:\n            if\
-          \ rep is not None:\n                if len(cand_refs_line) >= 2:\n                    rep.mark_ambiguous(cand_refs_line)\n\
+          \ is not None or explicit_int_exercise is not None)\n        )\n        if (\n            attr_level == 'UNRESOLVED'\n\
+          \            and not (new_code or new_name)\n            and (yield_pct is not None or decimal_yields or digit_tokens\
+          \ or len(explicit_ancs) > 1)\n            and not is_standalone_trade_tuple\n        ):\n            if rep is not\
+          \ None:\n                if len(cand_refs_line) >= 2:\n                    rep.mark_ambiguous(cand_refs_line)\n\
           \                else:\n                    rep.gate('NO_TARGET')\n            attribution_records.append((attr_level,\
           \ attr_reason))\n            if 'CHAT' not in intents and not intents:\n                intents.append('CHAT')\n\
           \            continue\n\n        has_any_slot = any(\n            x is not None\n            for x in (\n      \
@@ -15806,23 +16010,32 @@ workflow:
           \ = a.startswith(b) and len(stored_text) >= 100\n            diverged = not (a == b or truncated_prefix)\n    elif\
           \ stored_text.strip():\n        text, source = stored_text, 'state_source'\n    elif rctx and str(rctx.get('raw_text')\
           \ or '').strip():\n        text, source = str(rctx['raw_text']), 'reply_context'\n    linked_ids = list((state.get('message_quote_links')\
-          \ or {}).get(ref_mid, [])) if ref_mid else []\n    if not linked_ids and rctx:\n        for key, id_key in (('inquiries',\
-          \ 'inquiry_id'), ('quotes', 'quote_id'), ('deals', 'inquiry_id')):\n            for item in rctx.get(key) or []:\n\
-          \                if isinstance(item, dict) and item.get(id_key) and item[id_key] not in linked_ids:\n          \
-          \          linked_ids.append(item[id_key])\n    return {\n        'ref_message_id': ref_mid,\n        'has_reference':\
-          \ bool(ref_mid or text.strip()),\n        'text': text,\n        'text_source': source,\n        'linked_ids': linked_ids,\n\
-          \        'diverged': diverged,\n        'context': rctx,\n    }\n\n\ndef _reference_bond_keys(state: dict, reference:\
-          \ dict | None) -> set[str]:\n    \"\"\"被引消息涉及的债券键：被引消息链接的询价/报价 + 被引原文里能识别出的已知债券。\"\"\"\n    if not reference or\
-          \ not reference.get('has_reference'):\n        return set()\n    bkeys: set[str] = set()\n    ids = set(reference.get('linked_ids')\
-          \ or [])\n    for inq in state.get('inquiries', []):\n        if inq.get('inquiry_id') in ids or ids & set(inq.get('related_quote_ids')\
+          \ or {}).get(ref_mid, [])) if ref_mid else []\n    if not linked_ids and rctx:\n        for key, id_keys in (('inquiries',\
+          \ ('inquiry_id',)), ('quotes', ('quote_id',)), ('deals', ('deal_id', 'inquiry_id'))):\n            for item in rctx.get(key)\
+          \ or []:\n                if isinstance(item, dict):\n                    for id_key in id_keys:\n             \
+          \           if item.get(id_key) and item[id_key] not in linked_ids:\n                            linked_ids.append(item[id_key])\n\
+          \    return {\n        'ref_message_id': ref_mid,\n        'has_reference': bool(ref_mid or text.strip()),\n   \
+          \     'text': text,\n        'text_source': source,\n        'linked_ids': linked_ids,\n        'diverged': diverged,\n\
+          \        'context': rctx,\n    }\n\n\ndef _reference_bond_keys(state: dict, reference: dict | None) -> set[str]:\n\
+          \    \"\"\"被引消息涉及的债券键：被引消息链接的询价/报价 + 被引原文里能识别出的已知债券。\"\"\"\n    if not reference or not reference.get('has_reference'):\n\
+          \        return set()\n    bkeys: set[str] = set()\n    ids = set(reference.get('linked_ids') or [])\n    for inq\
+          \ in state.get('inquiries', []):\n        if inq.get('inquiry_id') in ids or ids & set(inq.get('related_quote_ids')\
           \ or []):\n            bkeys.add(_bond_key(inq['fields'].get('bond_code'), inq['fields'].get('bond_name')))\n  \
           \  for q in state.get('quotes', []):\n        if q.get('quote_id') in ids:\n            bkeys.add(_bond_key(q['fields'].get('bond_code'),\
-          \ q['fields'].get('bond_name')))\n    text = norm_spot_text(reference.get('text') or '')\n    if text:\n       \
-          \ ancs, _ = _match_explicit_bonds_in_text(state, text)\n        bkeys.update(a['bond_key'] for a in ancs if a.get('bond_key'))\n\
-          \        for ln in text.splitlines():\n            code, _, name, _ = _extract_new_bond_from_line(ln)\n        \
-          \    if code or name:\n                k = _find_anchor_key(state, code, name)\n                if k:\n        \
-          \            bkeys.add(k)\n    # 债券键在锚点表里可能已从 NAME:xxx 升级为 CODE:xxx，统一映射到锚点主键\n    normalized: set[str] = set()\n\
-          \    for k in bkeys:\n        anc = (state.get('bond_anchors') or {}).get(k)\n        normalized.add(anc['bond_key']\
+          \ q['fields'].get('bond_name')))\n    for d in state.get('deals', []):\n        if d.get('deal_id') in ids or (d.get('inquiry_id')\
+          \ and d.get('inquiry_id') in ids):\n            df = d.get('fields') or {}\n            if df.get('bond_code') or\
+          \ df.get('bond_name'):\n                bkeys.add(_bond_key(df.get('bond_code'), df.get('bond_name')))\n    rctx\
+          \ = reference.get('context') if isinstance(reference.get('context'), dict) else None\n    if rctx:\n        for\
+          \ key in ('inquiries', 'quotes', 'deals'):\n            for item in rctx.get(key) or []:\n                if not\
+          \ isinstance(item, dict):\n                    continue\n                if any(item.get(ik) in ids for ik in ('deal_id',\
+          \ 'inquiry_id', 'quote_id')):\n                    if_src = item.get('fields') if isinstance(item.get('fields'),\
+          \ dict) else item\n                    if if_src.get('bond_code') or if_src.get('bond_name'):\n                \
+          \        bkeys.add(_bond_key(if_src.get('bond_code'), if_src.get('bond_name')))\n    text = norm_spot_text(reference.get('text')\
+          \ or '')\n    if text:\n        ancs, _ = _match_explicit_bonds_in_text(state, text)\n        bkeys.update(a['bond_key']\
+          \ for a in ancs if a.get('bond_key'))\n        for ln in text.splitlines():\n            code, _, name, _ = _extract_new_bond_from_line(ln)\n\
+          \            if code or name:\n                k = _find_anchor_key(state, code, name)\n                if k:\n\
+          \                    bkeys.add(k)\n    # 债券键在锚点表里可能已从 NAME:xxx 升级为 CODE:xxx，统一映射到锚点主键\n    normalized: set[str]\
+          \ = set()\n    for k in bkeys:\n        anc = (state.get('bond_anchors') or {}).get(k)\n        normalized.add(anc['bond_key']\
           \ if anc else k)\n    return normalized\n\n\ndef _reference_price_for_anchor(reference: dict | None, anchor: dict\
           \ | None) -> float | None:\n    \"\"\"有引用时尾数的锚点：被引消息里该券的价格（被引原文优先，其次被引消息识别结果）。\"\"\"\n    if not reference or not\
           \ anchor:\n        return None\n    text = norm_spot_text(reference.get('text') or '')\n    aliases = sorted(\n\
@@ -15837,10 +16050,11 @@ workflow:
           \ isinstance(reference.get('context'), dict) else None\n    if rctx:\n        akey = anchor.get('bond_key')\n  \
           \      for key, fields in (('inquiries', ('yield_pct', 'counter_yield_pct')), ('quotes', ('ofr_yield_pct', 'bid_yield_pct')),\
           \ ('deals', ('yield_pct',))):\n            for item in rctx.get(key) or []:\n                if not isinstance(item,\
-          \ dict):\n                    continue\n                if _bond_key(item.get('bond_code'), item.get('bond_name'))\
-          \ != akey and not (\n                    item.get('bond_name') and item.get('bond_name') == anchor.get('bond_name')\n\
-          \                ):\n                    continue\n                for fk in fields:\n                    if isinstance(item.get(fk),\
-          \ (int, float)) and 0.3 <= float(item[fk]) <= 15.0:\n                        return float(item[fk])\n    return\
+          \ dict):\n                    continue\n                item_f = item.get('fields') if isinstance(item.get('fields'),\
+          \ dict) else item\n                if _bond_key(item_f.get('bond_code'), item_f.get('bond_name')) != akey and not\
+          \ (\n                    item_f.get('bond_name') and item_f.get('bond_name') == anchor.get('bond_name')\n      \
+          \          ):\n                    continue\n                for fk in fields:\n                    if isinstance(item_f.get(fk),\
+          \ (int, float)) and 0.3 <= float(item_f[fk]) <= 15.0:\n                        return float(item_f[fk])\n    return\
           \ None\n\n\ndef _maybe_replay_reply_snapshot(state: dict, message: dict) -> dict:\n    \"\"\"被引消息不在会话里、且快照涉及的债券在会话中完全未知时，先把快照原文作为前序消息重放建态。\n\
           \n    只在「补齐缺失上下文」时重放：快照涉及的债券只要已在会话中出现，就只把快照当引用依据，绝不改写现有询价。\n    \"\"\"\n    snap = message.get('reply_snapshot')\
           \ if isinstance(message.get('reply_snapshot'), dict) else None\n    if not snap:\n        return state\n    smid\
@@ -16370,20 +16584,53 @@ workflow:
           \    linked_ids = []\n    if explicit_qid:\n        linked_ids.append(explicit_qid)\n    elif ref_mid and ref_mid\
           \ in state.get('message_quote_links', {}):\n        linked_ids.extend(state['message_quote_links'][ref_mid])\n \
           \   elif reference is not None and reference.get('linked_ids'):\n        linked_ids.extend(reference['linked_ids'])\n\
-          \n    linked_by_bkey: dict[str, tuple[dict | None, dict | None, str]] = {}\n    if linked_ids:\n        for lid\
-          \ in linked_ids:\n            for inq in reversed(state['inquiries']):\n                if inq.get('status') in\
-          \ ('cancelled', 'expired', 'filled'):\n                    continue\n                if inq['inquiry_id'] == lid\
-          \ or lid in inq.get('related_quote_ids', []):\n                    bkey = _bond_key(inq['fields'].get('bond_code'),\
+          \n    linked_by_bkey: dict[str, tuple[dict | None, dict | None, str]] = {}\n    is_pure_supplement_or_cancel = bool(\n\
+          \        not raw_decimal_yields\n        and not raw_digit_tokens\n        and not re.search(r'(\\d+(?:\\.\\d+)?)\\\
+          s*(?:kw|k|ed|e|w|千万|亿元|万元|亿|万)|(?<![0-9.])([1-9]\\d*00)(?![0-9.%])', line, re.I)\n    )\n    if linked_ids:\n  \
+          \      for lid in linked_ids:\n            for inq in reversed(state['inquiries']):\n                if inq.get('status')\
+          \ in ('cancelled', 'expired'):\n                    continue\n                if inq.get('status') == 'filled' and\
+          \ not is_pure_supplement_or_cancel:\n                    continue\n                if inq['inquiry_id'] == lid or\
+          \ lid in inq.get('related_quote_ids', []):\n                    bkey = _bond_key(inq['fields'].get('bond_code'),\
           \ inq['fields'].get('bond_name'))\n                    anc_k = _find_anchor_key(state, inq['fields'].get('bond_code'),\
           \ inq['fields'].get('bond_name'))\n                    anc = state['bond_anchors'].get(anc_k) if anc_k else None\n\
-          \                    linked_by_bkey[bkey] = (inq, anc, lid)\n            for q in reversed(state['quotes']):\n \
-          \               if q['quote_id'] == lid and q.get('status') != 'cancelled':\n                    bkey = _bond_key(q['fields'].get('bond_code'),\
+          \                    eff_inq = inq if (not _is_focus_closed(state, inq) or is_pure_supplement_or_cancel) else None\n\
+          \                    linked_by_bkey[bkey] = (eff_inq, anc, lid)\n            for q in reversed(state['quotes']):\n\
+          \                if q['quote_id'] == lid and q.get('status') != 'cancelled':\n                    bkey = _bond_key(q['fields'].get('bond_code'),\
           \ q['fields'].get('bond_name'))\n                    anc_k = _find_anchor_key(state, q['fields'].get('bond_code'),\
           \ q['fields'].get('bond_name'))\n                    anc = state['bond_anchors'].get(anc_k) if anc_k else None\n\
           \                    inq_for_q = find_inq_for_anchor(anc) if anc else None\n                    if bkey not in linked_by_bkey\
           \ or (linked_by_bkey[bkey][0] is None and inq_for_q is not None):\n                        linked_by_bkey[bkey]\
-          \ = (inq_for_q, anc, lid)\n\n    # L2 兜底：被引消息不在 message_quote_links（如会话压缩、历史窗口外、采集端只给快照）时，用被引原文里的已知债券定位\n    if\
-          \ not linked_by_bkey and not explicit_qid and reference is not None and reference.get('text'):\n        ref_text\
+          \ = (inq_for_q, anc, lid)\n            for d in reversed(state.get('deals', [])):\n                if d.get('deal_id')\
+          \ == lid or (d.get('inquiry_id') and d.get('inquiry_id') == lid):\n                    df = d.get('fields') or {}\n\
+          \                    d_code, d_name = df.get('bond_code'), df.get('bond_name')\n                    if not (d_code\
+          \ or d_name):\n                        continue\n                    bkey = _bond_key(d_code, d_name)\n        \
+          \            anc_k = _find_anchor_key(state, d_code, d_name)\n                    anc = state['bond_anchors'].get(anc_k)\
+          \ if anc_k else None\n                    if anc is None:\n                        anc = {\n                   \
+          \         'bond_key': bkey,\n                            'bond_code': d_code,\n                            'market':\
+          \ df.get('market') or infer_market(d_code or ''),\n                            'bond_name': d_name,\n          \
+          \                  'last_yield_pct': df.get('yield_pct'),\n                            'net_price': df.get('net_price'),\n\
+          \                            'full_price': df.get('full_price'),\n                            'aliases': _build_bond_aliases(d_name,\
+          \ d_code),\n                        }\n                    inq_for_d = find_inq_for_anchor(anc)\n              \
+          \      if inq_for_d is None and is_pure_supplement_or_cancel and d.get('inquiry_id'):\n                        closed_inq\
+          \ = next(\n                            (\n                                i for i in reversed(state['inquiries'])\n\
+          \                                if i.get('inquiry_id') == d.get('inquiry_id') and i.get('status') not in ('cancelled',\
+          \ 'expired')\n                            ),\n                            None,\n                        )\n   \
+          \                     inq_for_d = closed_inq\n                    if bkey not in linked_by_bkey or (linked_by_bkey[bkey][0]\
+          \ is None and inq_for_d is not None):\n                        linked_by_bkey[bkey] = (inq_for_d, anc, lid)\n  \
+          \          rctx_obj = reference.get('context') if (isinstance(reference, dict) and isinstance(reference.get('context'),\
+          \ dict)) else None\n            if rctx_obj:\n                for rc_d in (rctx_obj.get('deals') or []):\n     \
+          \               if not isinstance(rc_d, dict):\n                        continue\n                    if lid in\
+          \ (rc_d.get('deal_id'), rc_d.get('inquiry_id')):\n                        rc_f = rc_d.get('fields') if isinstance(rc_d.get('fields'),\
+          \ dict) else rc_d\n                        d_code, d_name = rc_f.get('bond_code'), rc_f.get('bond_name')\n     \
+          \                   if not (d_code or d_name):\n                            continue\n                        bkey\
+          \ = _bond_key(d_code, d_name)\n                        if bkey in linked_by_bkey:\n                            continue\n\
+          \                        anc_k = _find_anchor_key(state, d_code, d_name)\n                        anc = state['bond_anchors'].get(anc_k)\
+          \ if anc_k else {\n                            'bond_key': bkey,\n                            'bond_code': d_code,\n\
+          \                            'market': rc_f.get('market') or infer_market(d_code or ''),\n                     \
+          \       'bond_name': d_name,\n                            'last_yield_pct': rc_f.get('yield_pct'),\n           \
+          \                 'aliases': _build_bond_aliases(d_name, d_code),\n                        }\n                 \
+          \       linked_by_bkey[bkey] = (find_inq_for_anchor(anc), anc, lid)\n\n    # L2 兜底：被引消息不在 message_quote_links（如会话压缩、历史窗口外、采集端只给快照）时，用被引原文里的已知债券定位\n\
+          \    if not linked_by_bkey and not explicit_qid and reference is not None and reference.get('text'):\n        ref_text\
           \ = norm_spot_text(reference['text'])\n        ref_ancs, _ = _match_explicit_bonds_in_text(state, ref_text)\n  \
           \      seen_ref_keys = {a['bond_key'] for a in ref_ancs}\n        for ln in ref_text.splitlines():\n           \
           \ r_code, _, r_name, _ = _extract_new_bond_from_line(ln)\n            if r_code or r_name:\n                rk =\
@@ -16396,7 +16643,9 @@ workflow:
           \ = _disambiguate_anchors_by_price(cands, raw_decimal_yields, raw_digit_tokens)\n            if disamb_anc is not\
           \ None:\n                inq = find_inq_for_anchor(disamb_anc)\n                return inq, disamb_anc, 'L1_EXPLICIT_BOND',\
           \ f\"显式提及债券并价格消歧：{disamb_rsn}\"\n            active_cands = [a for a in cands if find_inq_for_anchor(a) is not None]\n\
-          \            anc = active_cands[0] if len(active_cands) == 1 else cands[0]\n        else:\n            anc = cands[0]\n\
+          \            if len(active_cands) == 1:\n                anc = active_cands[0]\n            else:\n            \
+          \    for ca in (active_cands or cands):\n                    _add_cand(find_inq_for_anchor(ca))\n              \
+          \  return None, None, 'UNRESOLVED', f\"显式提及 {len(cands)} 只候选债券且无法唯一消歧\"\n        else:\n            anc = cands[0]\n\
           \        inq = find_inq_for_anchor(anc)\n        return inq, anc, 'L1_EXPLICIT_BOND', f\"显式提及债券 {anc.get('bond_code')\
           \ or ''} {anc.get('bond_name') or ''}\".strip()\n\n    # L2: 引用回复消息 ID 或显式指定 target_quote_id\n    if linked_by_bkey:\n\
           \        if len(linked_by_bkey) == 1:\n            inq, anc, lid = next(iter(linked_by_bkey.values()))\n       \
@@ -16732,20 +16981,25 @@ workflow:
           \ += 1\n                        q['updated_message_id'] = mid\n                        if state.get('focus_quote_id')\
           \ == q['quote_id']:\n                            state['focus_quote_id'] = None\n                        quote_results.append(copy.deepcopy(q))\n\
           \                        target_quote_ids.append(q['quote_id'])\n                        _link_message_entity(state,\
-          \ mid, q['quote_id'])\n                        cancelled_any = True\n            if not cancelled_any and (bcode\
-          \ or bname):\n                # 独立撤单语料（如 A006 之前无前序状态）：生成一条完整标准字段的 status='cancelled' 报价记录体现撤单结果\n             \
-          \   qid = _alloc_id(state, 'quote', 'sq')\n                ym = re.search(r'(\\d+\\.\\d+)%?', ln)\n            \
-          \    y_val = float(ym.group(1)) if ym else None\n                c_side = 'bid' if re.search(r'(?<![A-Za-z])bid(?![A-Za-z])',\
-          \ ln, re.I) else 'ofr'\n                c_fields = _default_quote_fields(\n                    bond_code=bcode,\n\
-          \                    market=bmkt or infer_market(bcode or ''),\n                    bond_name=bname,\n         \
-          \           quote_side=c_side,\n                    bid_yield_pct=y_val if c_side == 'bid' else None,\n        \
-          \            ofr_yield_pct=y_val if c_side != 'bid' else None,\n                    bid_volume_wan=0.0 if c_side\
-          \ == 'bid' else None,\n                    ofr_volume_wan=0.0 if c_side != 'bid' else None,\n                  \
-          \  yield_pct=y_val,\n                    volume_wan=0.0,\n                    price_notation='ABSOLUTE',\n     \
-          \               raw_price_token=ym.group(1) if ym else None,\n                    anchor_yield_pct=y_val,\n    \
-          \            )\n                enrich_delivery_date_fields(c_fields, message.get('message_time'))\n           \
-          \     q_cancel = {\n                    'quote_id': qid,\n                    'version': 1,\n                  \
-          \  'status': 'cancelled',\n                    'source_message_id': mid,\n                    'updated_message_id':\
+          \ mid, q['quote_id'])\n                        cancelled_any = True\n                ref_lids = set((reference or\
+          \ {}).get('linked_ids') or []) if isinstance(reference, dict) else set()\n                if ref_lids:\n       \
+          \             for d_item in reversed(state.get('deals', [])):\n                        if d_item.get('deal_id')\
+          \ in ref_lids and d_item.get('status') in ('confirmed', 'matched'):\n                            d_item['status']\
+          \ = 'withdrawn'\n                            if deal_results is not None:\n                                deal_results.append(copy.deepcopy(d_item))\n\
+          \                            _link_message_entity(state, mid, d_item['deal_id'])\n                            cancelled_any\
+          \ = True\n            if not cancelled_any and (bcode or bname):\n                # 独立撤单语料（如 A006 之前无前序状态）：生成一条完整标准字段的\
+          \ status='cancelled' 报价记录体现撤单结果\n                qid = _alloc_id(state, 'quote', 'sq')\n                ym = re.search(r'(\\\
+          d+\\.\\d+)%?', ln)\n                y_val = float(ym.group(1)) if ym else None\n                c_side = 'bid' if\
+          \ re.search(r'(?<![A-Za-z])bid(?![A-Za-z])', ln, re.I) else 'ofr'\n                c_fields = _default_quote_fields(\n\
+          \                    bond_code=bcode,\n                    market=bmkt or infer_market(bcode or ''),\n         \
+          \           bond_name=bname,\n                    quote_side=c_side,\n                    bid_yield_pct=y_val if\
+          \ c_side == 'bid' else None,\n                    ofr_yield_pct=y_val if c_side != 'bid' else None,\n          \
+          \          bid_volume_wan=0.0 if c_side == 'bid' else None,\n                    ofr_volume_wan=0.0 if c_side !=\
+          \ 'bid' else None,\n                    yield_pct=y_val,\n                    volume_wan=0.0,\n                \
+          \    price_notation='ABSOLUTE',\n                    raw_price_token=ym.group(1) if ym else None,\n            \
+          \        anchor_yield_pct=y_val,\n                )\n                enrich_delivery_date_fields(c_fields, message.get('message_time'))\n\
+          \                q_cancel = {\n                    'quote_id': qid,\n                    'version': 1,\n       \
+          \             'status': 'cancelled',\n                    'source_message_id': mid,\n                    'updated_message_id':\
           \ mid,\n                    'source_message_ids': [mid],\n                    'sender_id': message.get('sender_id'),\n\
           \                    'message_direction': direction,\n                    'fields': c_fields,\n                \
           \    'evidence_text': str(raw_ln)[:200],\n                }\n                state['quotes'].append(q_cancel)\n\
@@ -17296,9 +17550,10 @@ workflow:
           \ ln, re.I)))\n            )\n        )\n\n        is_standalone_trade_tuple = bool(\n            not state.get('bond_anchors')\n\
           \            and not state.get('inquiries')\n            and '继续' not in ln\n            and (yield_pct is not None\
           \ or net_price is not None or full_price is not None)\n            and (volume_wan is not None or settlement_raw\
-          \ is not None or explicit_int_exercise is not None)\n        )\n        if attr_level == 'UNRESOLVED' and not (new_code\
-          \ or new_name) and (yield_pct is not None or decimal_yields) and not is_standalone_trade_tuple:\n            if\
-          \ rep is not None:\n                if len(cand_refs_line) >= 2:\n                    rep.mark_ambiguous(cand_refs_line)\n\
+          \ is not None or explicit_int_exercise is not None)\n        )\n        if (\n            attr_level == 'UNRESOLVED'\n\
+          \            and not (new_code or new_name)\n            and (yield_pct is not None or decimal_yields or digit_tokens\
+          \ or len(explicit_ancs) > 1)\n            and not is_standalone_trade_tuple\n        ):\n            if rep is not\
+          \ None:\n                if len(cand_refs_line) >= 2:\n                    rep.mark_ambiguous(cand_refs_line)\n\
           \                else:\n                    rep.gate('NO_TARGET')\n            attribution_records.append((attr_level,\
           \ attr_reason))\n            if 'CHAT' not in intents and not intents:\n                intents.append('CHAT')\n\
           \            continue\n\n        has_any_slot = any(\n            x is not None\n            for x in (\n      \

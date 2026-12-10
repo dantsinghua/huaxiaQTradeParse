@@ -3160,12 +3160,22 @@ class UnifiedRelationalStore:
             row = cur.fetchone()
             return self._format_mq_outbox_row(row) if row else None
 
+    def find_repo_raw_message_outbox(self, session_id: str, message_id: str) -> dict | None:
+        with self._driver.transaction(write=False) as cur:
+            cur.execute(
+                "SELECT * FROM hx_mq_outbox WHERE route='repo_raw_message' AND session_id=? AND message_id=? "
+                "ORDER BY created_at DESC LIMIT 1",
+                (str(session_id), str(message_id)),
+            )
+            row = cur.fetchone()
+            return self._format_mq_outbox_row(row) if row else None
+
     def claim_due_mq_outbox_records(self, *, limit: int = 100) -> list[dict]:
         now_ms = epoch_ms_now()
         lim = max(1, min(int(limit), 500))
         with self._driver.transaction(write=False) as cur:
             cur.execute(
-                "SELECT * FROM hx_mq_outbox WHERE route <> 'staging' AND status IN ('staged', 'retry_pending') AND next_retry_at_ms <= ? "
+                "SELECT * FROM hx_mq_outbox WHERE route <> 'staging' AND status IN ('pending', 'staged', 'retry_pending') AND next_retry_at_ms <= ? "
                 "ORDER BY send_time_ms ASC, turn_no ASC, created_at ASC LIMIT ?",
                 (now_ms, lim),
             )
