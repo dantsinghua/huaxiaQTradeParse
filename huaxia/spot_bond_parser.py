@@ -63,6 +63,29 @@ EXPLICIT_INTEGER_YIELD_RE = re.compile(
     r'(?<![0-9A-Za-z.+\-])([1-9]|1[0-2])(?![0-9.])\s*(?:%\s*(行权|到期)?|(行权|到期))'
 )
 BROKER_NAMES = ('国利', '平安', '上田八木', '上田', '信唐', '利顺', '国际', '中诚', 'tullett')
+# 中介/经纪商名称及其编号前缀（「【国利】」「信唐 1)」「… 平安」）对解析判断没有意义：所有判断前一律当装饰剥离。
+# 只剥独立出现的名称（前后不紧邻汉字/字母）和【】标签，避免误伤「中诚汇鑫15」这类以中介同名词开头的账户名。
+_BROKER_NAME_ALT = '上田八木|上田|国利|国际|中诚|平安|利顺|信唐|tullett'
+BROKER_DECOR_RE = re.compile(
+    r'【\s*(?:' + _BROKER_NAME_ALT + r')\s*】'
+    r'|(?<![0-9A-Za-z\u4e00-\u9fff])(?:' + _BROKER_NAME_ALT + r')(?![A-Za-z\u4e00-\u9fff])',
+    re.I,
+)
+_LEADING_LEG_NO_RE = re.compile(r'^(\s*)\d{1,2}\s*[)）]')
+
+
+def strip_broker_decor(text: str, *, drop_leg_no: bool = True) -> str:
+    """把中介名与中介编号前缀替换成等长空格（保持下标对齐）。drop_leg_no=True 时同时去掉行首的「1)」单条编号。"""
+    if not text:
+        return text
+    out_lines = []
+    for line in str(text).split('\n'):
+        had_broker = bool(BROKER_DECOR_RE.search(line))
+        line2 = BROKER_DECOR_RE.sub(lambda m: ' ' * len(m.group(0)), line)
+        if drop_leg_no and had_broker:
+            line2 = _LEADING_LEG_NO_RE.sub(lambda m: m.group(1) + ' ' * (len(m.group(0)) - len(m.group(1))), line2)
+        out_lines.append(line2)
+    return '\n'.join(out_lines)
 
 SPOT_VOL_UNITS = {
     'k': Decimal('1000'),
@@ -175,7 +198,7 @@ def _parse_discount_quote_list(s: str) -> list[dict] | None:
             'bond_name': bname.strip(),
             'tenor_raw': tenor_raw,
             'exercise_flag': None,
-            'quote_side': 'pledge_quote',
+            'quote_side': 'pledge_quote', 'side_source': 'structure',  # 质押折扣类：方向由报价结构决定
             'bid_yield_pct': None,
             'ofr_yield_pct': None,
             'bid_volume_wan': None,
@@ -254,7 +277,7 @@ def _parse_repo_pledge_quotes(s: str) -> list[dict] | None:
                 'bond_name': bname.strip(),
                 'tenor_raw': tenor_raw,
                 'exercise_flag': None,
-                'quote_side': 'pledge_quote',
+                'quote_side': 'pledge_quote', 'side_source': 'structure',  # 质押折扣类：方向由报价结构决定
                 'bid_yield_pct': None,
                 'ofr_yield_pct': repo_rate,
                 'bid_volume_wan': None,
@@ -294,7 +317,7 @@ def _parse_repo_pledge_quotes(s: str) -> list[dict] | None:
                 'bond_name': bname.strip(),
                 'tenor_raw': tenor_raw,
                 'exercise_flag': None,
-                'quote_side': 'pledge_quote',
+                'quote_side': 'pledge_quote', 'side_source': 'structure',  # 质押折扣类：方向由报价结构决定
                 'bid_yield_pct': None,
                 'ofr_yield_pct': repo_rate,
                 'bid_volume_wan': None,
@@ -814,6 +837,19 @@ def parse_deal_tickets(text: str) -> tuple[list[dict], str]:
             'first_confirm' if stage_raw == '首次成交确认' or '如要素无误请回复' in m.group(0) else 'robot_confirm'
         )
         side_low = side.lower()
+        # 确认单尾部可能带交易对手、清算（「交易对手:兴银理财 清算速度:12.19+0」），有就带上，供确认链比对与补充
+        tail = m.group(0)
+        cp_m = re.search(r'(?:交易对手|对手方|对手)\s*[:：]\s*([^\s,，;；]+)', tail)
+        st_m = re.search(r'(?:清算速度|清算日期|清算|交割日期|交割)\s*[:：]\s*([^\s,，;；]+)', tail)
+        robot_cp = cp_m.group(1) if cp_m else None
+        robot_settle = st_m.group(1) if st_m else None
+        if robot_settle is None:
+            bare_st = re.search(r'(?<![\d.])(\d{1,2}\.\d{1,2}\s*\+\s*\d)(?!\d)', tail)
+            robot_settle = re.sub(r'\s+', '', bare_st.group(1)) if bare_st else None
+        if robot_cp is None:
+            party_m = re.search(r'([^\s,，;；:：]+)\s*出给\s*([^\s,，;；]+)', tail)
+            if party_m:
+                robot_cp = _resolve_deal_counterparty(party_m.group(1), party_m.group(2), side.lower())
         deals.append({
             'confirmation_stage': stage,
             'broker_raw': None,
@@ -827,11 +863,11 @@ def parse_deal_tickets(text: str) -> tuple[list[dict], str]:
             'is_exercise': None,
             'net_price': None,
             'volume_wan': float(vol_raw),
-            'settlement_raw': None,
-            'clearing_time': None,
+            'settlement_raw': robot_settle,
+            'clearing_time': robot_settle,
             'seller_raw': None,
             'buyer_raw': None,
-            'counterparty_name': None,
+            'counterparty_name': robot_cp,
             'our_direction': side_low,
             'our_direction_cn': '买入(收券)' if side_low == 'bid' else '卖出(出券)',
             'evidence_text': m.group(0).strip(),
@@ -888,8 +924,11 @@ def parse_deal_tickets(text: str) -> tuple[list[dict], str]:
         eff_end = line_start + len(effective_line)
 
         has_chugei = '出给' in effective_line
-        broker_head = re.match(r'^\s*(?:【(国利|平安|上田|信唐|利顺|国际)】|(信唐|国利|平安|上田|利顺)\s+\d+\))', effective_line)
-        numbered_deal = re.match(r'^\s*\d+\)\s*(?:买入|卖出)', effective_line)
+        # 中介名不参与判断：先剥掉中介名再看是否有「编号)」单腿前缀（「信唐 1)」与「1)」结论相同，「【国利】」本身不再使一行成为成交单候选）
+        decision_line = strip_broker_decor(effective_line, drop_leg_no=False)
+        broker_head = re.match(r'^\s*\d{1,2}\s*[)）]', decision_line)
+        broker_disp_m = re.match(r'^\s*(?:【(国利|平安|上田|信唐|利顺|国际)】|(信唐|国利|平安|上田|利顺)\s+\d+\))', effective_line)
+        numbered_deal = re.match(r'^\s*\d+\)\s*(?:买入|卖出)', decision_line)
         if not (has_chugei or broker_head or numbered_deal):
             continue
         # 任何贴格式化行情报价的行（无『出给』且带中债/中证/估值/票面/久期/双边斜杠盘口）绝不可能是正式成交单
@@ -902,8 +941,8 @@ def parse_deal_tickets(text: str) -> tuple[list[dict], str]:
 
         code, mkt = split_code_market(code_m.group(0))
         broker = None
-        if broker_head:
-            broker = broker_head.group(1) or broker_head.group(2)
+        if broker_disp_m:
+            broker = broker_disp_m.group(1) or broker_disp_m.group(2)
         else:
             broker = _extract_broker(effective_line)
 
@@ -1010,7 +1049,7 @@ def parse_deal_tickets(text: str) -> tuple[list[dict], str]:
         if (yield_pct is not None or net_price is not None or full_price is not None) and vol_wan is not None and (
             has_chugei or numbered_deal or (broker_head and settlement_raw is not None)
         ):
-            cp_name = _resolve_deal_counterparty(seller_raw, buyer_raw, our_dir, broker_raw=broker)
+            cp_name = _resolve_deal_counterparty(seller_raw, buyer_raw, our_dir, broker_raw=None)
             p_form, _p_val, p_disp = format_deal_price_display(yield_pct, net_price=net_price, full_price=full_price)
             deals.append({
                 'confirmation_stage': 'broker_ticket',
@@ -1094,6 +1133,7 @@ def _parse_tabular_quotes(s: str) -> list[dict] | None:
                 'tenor_raw': tenor_raw,
                 'exercise_flag': None,
                 'quote_side': 'ofr',
+                'side_source': 'structure',  # 表头列名给出 ofr
                 'bid_yield_pct': None,
                 'ofr_yield_pct': ofr_y,
                 'bid_volume_wan': None,
@@ -1133,6 +1173,7 @@ def _parse_tabular_quotes(s: str) -> list[dict] | None:
                     'tenor_raw': tenor_raw,
                     'exercise_flag': None,
                     'quote_side': 'bilateral',
+                    'side_source': 'structure',  # 表头列名给出 bid/ofr
                     'bid_yield_pct': bid_y,
                     'ofr_yield_pct': ofr_y,
                     'bid_volume_wan': vol_w,
@@ -1247,9 +1288,12 @@ def _mask_quote_metadata(segment: str) -> tuple[str, dict]:
     return work, meta
 
 
-def _parse_single_quote_segment(segment: str, inherited_side: str | None = None) -> tuple[dict | None, str]:
+def _parse_single_quote_segment(segment: str, inherited_side: str | None = None, *, assume_market: bool = False) -> tuple[dict | None, str]:
     """解析单个债券行情片段，返回 (quote_dict, 尾部附加口语文本)。"""
-    seg = segment.strip()
+    broker_disp = _extract_broker(segment or '')
+    # 中介名与编号前缀是装饰：先剥掉再做任何判断（方向词、尾句、是否有行情结构），展示字段 broker_raw 仍从原文取
+    seg = strip_broker_decor(segment or '').strip()
+    seg = '\n'.join(ln.strip() for ln in seg.splitlines())
     if not seg:
         return None, ''
 
@@ -1320,6 +1364,9 @@ def _parse_single_quote_segment(segment: str, inherited_side: str | None = None)
     bid_vol, ofr_vol = None, None
     bid_parts, ofr_parts = [], []
     quote_side = inherited_side
+    # 方向来源：explicit=片段里有方向词（出/卖/要/收/买/ofr/bid）；structure=斜杠双边盘口；
+    # inherited=批量表头继承；default=单边且无任何方向词，沿用历史口径按 ofr 记（下游可据此区分）
+    side_source = 'inherited' if inherited_side else None
 
     # 先剥离紧贴价格的 (*,行权) / (* 行权) / (*,今天+0) 等括号修饰以简化双边斜杠识别
     clean_work = re.sub(r'\(\s*\*?[^()]{0,16}\)', '*', work)
@@ -1391,8 +1438,9 @@ def _parse_single_quote_segment(segment: str, inherited_side: str | None = None)
 
     # 模式C：单边行情（如 "1.72*出2200"、"--1.80请示"、"1.82 offer 1k"、"AAA 2000 1.44*"、"2.01行权 可以出2k"）
     if bid_y is None and ofr_y is None:
+        # 「还能要 1000」「要 2000」：对手要买，记 bid 侧（FR-06.1）；「要吗/要不要/需要」不算方向词
         side_m = re.search(
-            r'(?:(?<![A-Za-z])(ofr|offer|bid)(?![A-Za-z])|(双边))|(?<![发退])(出|卖|收|买)(?=\s*\d|请示|$)',
+            r'(?:(?<![A-Za-z])(ofr|offer|bid)(?![A-Za-z])|(双边))|(?<![发退需不想])(出|卖|收|买|要)(?=\s*\d|请示|$)',
             clean_work,
             re.I,
         )
@@ -1401,10 +1449,13 @@ def _parse_single_quote_segment(segment: str, inherited_side: str | None = None)
             tok = (side_m.group(1) or side_m.group(2) or side_m.group(3)).lower()
             if tok in ('ofr', 'offer', '出', '卖'):
                 detected_side = 'ofr'
-            elif tok in ('bid', '收', '买'):
+                side_source = 'explicit'
+            elif tok in ('bid', '收', '买', '要'):
                 detected_side = 'bid'
+                side_source = 'explicit'
             elif tok == '双边':
                 detected_side = 'bilateral'
+                side_source = 'explicit'
 
         # 提取收益率与数量
         # 先找明确形式 "--1.80请示" 或 "1.72*出2200"
@@ -1416,6 +1467,8 @@ def _parse_single_quote_segment(segment: str, inherited_side: str | None = None)
         if out_combo:
             y_val = float(out_combo.group(1))
             v_val, v_parts = parse_volume_expr(out_combo.group(2))
+            if detected_side is None:
+                side_source = 'explicit'
             detected_side = detected_side or 'ofr'
             ofr_y = y_val if detected_side != 'bid' else None
             bid_y = y_val if detected_side == 'bid' else None
@@ -1460,6 +1513,8 @@ def _parse_single_quote_segment(segment: str, inherited_side: str | None = None)
 
             y_main = yields_found[-1] if len(yields_found) > 1 and '行权 ofr' in core_seg else (yields_found[0] if yields_found else None)
             v_main, vp_main = explicit_vols[0] if explicit_vols else (None, [])
+            if detected_side is None:
+                side_source = 'default'
             detected_side = detected_side or 'ofr'
             if detected_side == 'bid':
                 bid_y, bid_vol, bid_parts = y_main, v_main, vp_main
@@ -1467,6 +1522,8 @@ def _parse_single_quote_segment(segment: str, inherited_side: str | None = None)
                 ofr_y, ofr_vol, ofr_parts = y_main, v_main, vp_main
             quote_side = detected_side
 
+    if side_source is None:
+        side_source = 'structure' if (bid_y is not None or ofr_y is not None or '/' in clean_work) else 'default'
     if bid_y is not None and ofr_y is not None:
         quote_side = 'bilateral'
     elif ofr_y is not None and bid_y is None:
@@ -1485,6 +1542,7 @@ def _parse_single_quote_segment(segment: str, inherited_side: str | None = None)
         or meta['rating_raw'] is not None
         or '/' in clean_work
         or inherited_side is not None
+        or assume_market
         or '请示' in core_seg
         or 'offer' in core_seg.lower()
     )
@@ -1519,14 +1577,45 @@ def _parse_single_quote_segment(segment: str, inherited_side: str | None = None)
         'coupon_pct': meta['coupon_pct'],
         'rating_raw': meta['rating_raw'],
         'settlement_raw': meta['settlement_raw'],
-        'broker_raw': meta['broker_raw'],
+        'broker_raw': meta['broker_raw'] or broker_disp,
         'price_notation': 'ABSOLUTE',
         'raw_price_token': raw_p_tok,
         'anchor_yield_pct': meta['valuation_cnbd'] or primary_yield,
         'tags': meta['tags'],
+        'side_source': side_source,
         'evidence_text': core_seg,
     }
     return quote, '\n'.join(trailing_utterances)
+
+
+def _split_same_line_multi_code_segments(row_segments: list[str]) -> tuple[list[str], set[int]]:
+    """同一段里出现多个带市场后缀的完整券码（如「信唐 4) 3.74Y 102483880.IB 24上饶… 2.56 2000 出 102580580.IB 25滹沱… 2.71 2000 出」），
+    且前一券之后已有自己的小数价格时，按券码拆成多段。返回 (新段列表, 拆出的后续段下标集合)。"""
+    out: list[str] = []
+    siblings: set[int] = set()
+    code_re = re.compile(r'(?<![0-9A-Za-z])\d{6,9}\.(?:IB|SH|SZ|BJ)(?![A-Za-z])', re.I)
+    for seg in row_segments:
+        codes = list(code_re.finditer(seg))
+        if len(codes) < 2 or len({c.group(0).upper() for c in codes}) < 2 or '\n' in seg.strip():
+            out.append(seg)
+            continue
+        cuts = []
+        for prev, cur in zip(codes, codes[1:]):
+            between = seg[prev.end():cur.start()]
+            if re.search(r'(?<![0-9.])\d+\.\d+(?![0-9])', between) and re.search(r'[\u4e00-\u9fffA-Za-z]{2,}', seg[cur.end():cur.end() + 24]):
+                cuts.append(cur.start())
+        if not cuts:
+            out.append(seg)
+            continue
+        bounds = [0, *cuts, len(seg)]
+        for k, (a, b) in enumerate(zip(bounds, bounds[1:])):
+            piece = seg[a:b].strip(' \t,，;；、')
+            if not piece:
+                continue
+            if k > 0:
+                siblings.add(len(out))
+            out.append(piece)
+    return out, siblings
 
 
 def parse_market_quotes(text: str, *, segment_log: list[dict] | None = None) -> tuple[list[dict], str]:
@@ -1587,10 +1676,14 @@ def parse_market_quotes(text: str, *, segment_log: list[dict] | None = None) -> 
     # 2) 期限 token 开头（如 "1.65Y + 2Y 032400991.IB...", "348D 112611015...", "行权2.29Y 25华建02..."）
     # 3) "2.17%行权 ofr 258388..." 价格前置多券列表
     # 4) 按行独立无期限简短 offer 行（如批量语料 #27 "26国安实业MTN001，2.36 offer\n4k 281972.SH..."）
+    # 中介名/编号前缀不参与切分判断：在等长剥离后的文本上找锚点，再按同一下标切原文
+    s_dec = strip_broker_decor(s_clean)
+    if len(s_dec) != len(s_clean):
+        s_dec = s_clean
     if inherited_side and '\n' in s_clean and not TENOR_TOKEN_RE.search(s_clean):
         row_segments = [ln.strip() for ln in s_clean.splitlines() if ln.strip()]
-    elif re.search(r'\d+\.\d+%?(?:行权)?\s+ofr\s+\d{6,9}\s+', s_clean, re.I):
-        starts = [m.start() for m in re.finditer(r'\d+\.\d+%?(?:行权)?\s+ofr\s+\d{6,9}\s+', s_clean, re.I)]
+    elif re.search(r'\d+\.\d+%?(?:行权)?\s+ofr\s+\d{6,9}\s+', s_dec, re.I):
+        starts = [m.start() for m in re.finditer(r'\d+\.\d+%?(?:行权)?\s+ofr\s+\d{6,9}\s+', s_dec, re.I)]
         row_segments = [s_clean[a:b].strip() for a, b in zip(starts, starts[1:] + [len(s_clean)])]
         inherited_side = 'ofr'
     elif re.match(r'^\s*请示ofr\*~', s_clean, re.I):
@@ -1610,7 +1703,7 @@ def parse_market_quotes(text: str, *, segment_log: list[dict] | None = None) -> 
             r'|(?:双边|暗盘|Ofr|OFR|Bid)\s+(?=[0-9]{2}[\u4e00-\u9fff]{2,16}(?:MTN|PPN|SCP|CP|CD|GN|[0-9])\S*\s+\d{6,9})'
             r')'
         )
-        matches = list(anchor_re.finditer(s_clean))
+        matches = list(anchor_re.finditer(s_dec))
         if len(matches) >= 2:
             starts = [m.start() for m in matches]
             row_segments = [s_clean[a:b].strip() for a, b in zip(starts, starts[1:] + [len(s_clean)])]
@@ -1629,6 +1722,7 @@ def parse_market_quotes(text: str, *, segment_log: list[dict] | None = None) -> 
 
     quotes = []
     search_cursor = 0
+    row_segments, split_siblings = _split_same_line_multi_code_segments(row_segments)
     for seg_idx, seg in enumerate(row_segments, 1):
         seg_side = inherited_side
         local_head = re.match(r'^(双边|Ofr|OFR|Bid)\s+', seg)
@@ -1639,7 +1733,7 @@ def parse_market_quotes(text: str, *, segment_log: list[dict] | None = None) -> 
         seg_span = (pos, pos + len(seg)) if pos >= 0 else None
         if pos >= 0:
             search_cursor = pos + len(seg)
-        q, tail = _parse_single_quote_segment(seg, seg_side)
+        q, tail = _parse_single_quote_segment(seg, seg_side, assume_market=(seg_idx - 1) in split_siblings)
         if q is not None:
             q_idx = len(quotes)
             quotes.append(q)
@@ -1655,4 +1749,6 @@ def parse_market_quotes(text: str, *, segment_log: list[dict] | None = None) -> 
                 st = 'RESIDUAL' if (len(row_segments) >= 2 and has_bond and has_num) else 'IGNORED'
                 segment_log.append({'line_no': seg_idx, 'text': seg, 'span': seg_span, 'status': st, 'quote_index': None})
 
-    return quotes, '\n'.join(u for u in extra_utterances if u.strip()).strip()
+    return quotes, '\n'.join(
+        u.strip() for u in (strip_broker_decor(x) for x in extra_utterances) if u.strip()
+    ).strip()

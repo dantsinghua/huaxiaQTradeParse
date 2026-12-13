@@ -2,11 +2,45 @@
 import hashlib
 import http.client
 import json
+import os
 from pathlib import Path
+import re
 import time
 import urllib.request
 import urllib.error
 import uuid
+
+# M5: Dify sandbox start-up failures ("operation not permitted") and runs that end with
+# data.status=failed are retried with bounded exponential backoff.
+DIFY_MAX_ATTEMPTS = max(1, min(8, int(os.environ.get('HUAXIA_DIFY_MAX_ATTEMPTS') or 3)))
+DIFY_RETRY_BASE_SECONDS = max(0.0, min(10.0, float(os.environ.get('HUAXIA_DIFY_RETRY_BASE_SECONDS') or 0.2)))
+DIFY_RETRY_MAX_SECONDS = 8.0
+_TRANSIENT_RUN_MARKERS = ('upstream connection failed', '502 bad gateway', '503 service unavailable', '504 gateway',
+                          'response ended prematurely', 'incompleteread', 'incomplete read', 'connection reset',
+                          'remote end closed', 'operation not permitted', 'workflow_not_succeeded')
+
+
+def _retry_delay(attempt):
+    return min(DIFY_RETRY_MAX_SECONDS, DIFY_RETRY_BASE_SECONDS * (2 ** attempt))
+
+
+def _business_error_code(text):
+    """A bare upper-case business code (e.g. INVALID_BUSINESS_INPUT) is deterministic and not retried."""
+    return bool(re.fullmatch(r'\s*[A-Z][A-Z0-9_]{2,}\s*', str(text or '')))
+
+
+# A succeeded run whose LLM output was not valid JSON is re-run once (the workflow input is stateless).
+DIFY_MODEL_OUTPUT_RETRIES = max(0, min(3, int(os.environ.get('HUAXIA_DIFY_MODEL_OUTPUT_RETRIES') or 1)))
+_MODEL_OUTPUT_INVALID_CODES = ('JSONDecodeError', 'INVALID_JSON', 'MODEL_EVENT_OBJECT_REQUIRED', 'EVENTS_INVALID')
+
+
+def _model_output_invalid(outputs):
+    try:
+        result = json.loads(outputs.get('result_json') or '{}')
+    except (TypeError, ValueError):
+        return False
+    issues = result.get('issues') if isinstance(result, dict) else None
+    return any(isinstance(i, dict) and i.get('code') in _MODEL_OUTPUT_INVALID_CODES for i in (issues or []))
 
 class DifyContextClient:
     def __init__(self,base_url,key_file,timeout=120):
@@ -46,28 +80,37 @@ class DifyContextClient:
         if master_data is not None:inputs['master_data_json']=json.dumps(master_data,ensure_ascii=False)
         payload=json.dumps({'inputs':inputs,'response_mode':'blocking','user':'huaxia-native-context'},ensure_ascii=False).encode()
         attempts=[]
-        for attempt in range(3):
+        model_retries=DIFY_MODEL_OUTPUT_RETRIES
+        attempt=0
+        while True:
             try:
                 body=self._request('/workflows/run',payload);data=body.get('data',{})
                 if data.get('status')!='succeeded':
-                    raise DifyRunError(data.get('error') or 'WORKFLOW_NOT_SUCCEEDED',body.get('workflow_run_id'))
-                attempts.append({'attempt':attempt+1,'status':'succeeded','workflow_run_id':body.get('workflow_run_id') or data.get('id')})
+                    raise DifyRunError(data.get('error') or 'WORKFLOW_NOT_SUCCEEDED',body.get('workflow_run_id'),status=data.get('status'))
+                attempts.append({'attempt':len(attempts)+1,'status':'succeeded','workflow_run_id':body.get('workflow_run_id') or data.get('id')})
+                # A run that succeeded but whose model output could not be parsed is re-run once (stateless input).
+                if model_retries>0 and _model_output_invalid(data.get('outputs') or {}):
+                    model_retries-=1
+                    attempts[-1]['status']='model_output_invalid';attempts[-1]['retried']=True
+                    continue
                 break
             except (urllib.error.HTTPError,DifyRunError,TimeoutError,urllib.error.URLError,http.client.HTTPException,ConnectionError) as exc:
                 transient=(
                     (isinstance(exc,urllib.error.HTTPError) and exc.code in (502,503,504))
                     or (isinstance(exc,urllib.error.URLError) and not isinstance(exc,urllib.error.HTTPError))
                     or isinstance(exc,(http.client.IncompleteRead,http.client.RemoteDisconnected,ConnectionError))
-                    or (isinstance(exc,DifyRunError) and any(x in str(exc).lower() for x in ('upstream connection failed','502 bad gateway','503 service unavailable','504 gateway','response ended prematurely','incompleteread','incomplete read','connection reset','remote end closed')))
+                    or (isinstance(exc,DifyRunError) and (any(x in str(exc).lower() for x in _TRANSIENT_RUN_MARKERS)
+                        or (exc.status=='failed' and not _business_error_code(str(exc)))))
                 )
-                attempts.append({'attempt':attempt+1,'status':'failed','error_type':type(exc).__name__,'http_status':getattr(exc,'code',None),
+                attempts.append({'attempt':len(attempts)+1,'status':'failed','error_type':type(exc).__name__,'http_status':getattr(exc,'code',None),
                                  'workflow_run_id':getattr(exc,'run_id',None),'transient':transient,
                                  'server_outcome':'unknown' if isinstance(exc,(TimeoutError,urllib.error.URLError,http.client.HTTPException,ConnectionError)) and not isinstance(exc,urllib.error.HTTPError) else 'responded'})
-                if not transient or attempt==2:
+                if not transient or attempt>=DIFY_MAX_ATTEMPTS-1:
                     exc.attempts=list(attempts)
                     exc.elapsed_seconds=time.monotonic()-started
                     raise
-                time.sleep(.2*(attempt+1))
+                time.sleep(_retry_delay(attempt))
+                attempt+=1
         out=data['outputs'];result=json.loads(out['result_json']);result['state']=json.loads(out['state_json'])
         evidence={'workflow_run_id':body.get('workflow_run_id') or data.get('id'),'workflow_id':data.get('workflow_id'),
                   'workflow_status':data['status'],'dify_elapsed_seconds':data.get('elapsed_time'),'elapsed_seconds':time.monotonic()-started,
@@ -75,4 +118,4 @@ class DifyContextClient:
         return result,evidence
 
 class DifyRunError(RuntimeError):
-    def __init__(self,message,run_id=None):super().__init__(message);self.run_id=run_id
+    def __init__(self,message,run_id=None,status=None):super().__init__(message);self.run_id=run_id;self.status=status

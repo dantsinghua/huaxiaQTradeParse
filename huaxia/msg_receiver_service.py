@@ -69,6 +69,8 @@ from huaxia.im_protocol import ImEventError, build_dispatch_payload, normalize_e
 from huaxia.media_store import FileUploadError, MediaStore, parse_upload
 
 _PUBLIC_PATHS = frozenset({'/v1/messages', '/v1/files'})
+# 上游（DMZ nginx）传入的 X-Request-ID 只接受安全字符，否则由本服务生成，避免日志注入
+_REQUEST_ID_RE = re.compile(r'[A-Za-z0-9._:-]{1,128}')
 
 
 def public_routes_only() -> bool:
@@ -3313,6 +3315,9 @@ class SessionEngineHub:
         self._restore_persisted_runtime_configs()
         if self.db_store is not None and start_background_workers:
             self._bg_coordinator.start()
+        # MQ outbox 后台自动补投（MQ_OUTBOX_RETRY_INTERVAL_S，默认 5 秒，0 关闭）
+        if start_background_workers and hasattr(self.mq_publisher, 'start_background_drain_from_env'):
+            self.mq_publisher.start_background_drain_from_env(logger=self.logger)
 
     @staticmethod
     def _init_domain_pipeline(cls, fuzzy_service: EsFuzzyService):
@@ -3363,6 +3368,8 @@ class SessionEngineHub:
             return {'llm_enabled': self.llm_enabled, 'flows': dict(self._llm_policy)}
 
     def close(self) -> None:
+        if hasattr(getattr(self, 'mq_publisher', None), 'stop_background_drain'):
+            self.mq_publisher.stop_background_drain()
         self._bg_coordinator.stop()
         self._dispatcher.close()
         for attr_name in ('spot_parser_driver', 'repo_parser_driver', 'bond_pipeline', 'repo_pipeline'):
@@ -6230,6 +6237,80 @@ def make_receiver_handler(hub: SessionEngineHub, api_token: str | None = None):
         def log_message(self, fmt, *args):
             return
 
+        def send_error(self, code, message=None, explain=None):
+            """标准库兜底错误（未实现的方法 PUT/PATCH/HEAD 等返回的 501、请求行错误）也统一回 JSON 并带 X-Request-ID。
+            未实现的方法对外按 405 METHOD_NOT_ALLOWED 返回，与 DMZ nginx 口径一致。"""
+            if getattr(self, 'headers', None) is None:
+                return super().send_error(code, message, explain)
+            self.close_connection = True
+            try:
+                if int(code) == 501:
+                    code, obj = 405, {'error': 'METHOD_NOT_ALLOWED', 'retryable': False, 'request_id': self._request_id()}
+                    # RFC 9110 §15.5.6：405 必须带 Allow
+                    extra = {'Allow': 'POST, OPTIONS' if public_routes_only() else 'GET, POST, DELETE, OPTIONS'}
+                else:
+                    try:
+                        err = http.HTTPStatus(int(code)).name
+                    except ValueError:
+                        err = 'HTTP_ERROR'
+                    code, obj, extra = int(code), {'error': err, 'retryable': False, 'request_id': self._request_id()}, None
+                if getattr(self, 'command', None) == 'HEAD':
+                    # RFC 9110 §9.3.2：HEAD 响应不带消息体
+                    raw = json.dumps(obj, ensure_ascii=False).encode('utf-8')
+                    self._hx_bytes = 0
+                    self.send_response(code)
+                    self.send_header('Content-Type', 'application/json; charset=utf-8')
+                    self.send_header('Content-Length', str(len(raw)))
+                    self.send_header('X-Request-ID', self._request_id())
+                    for hk, hv in (extra or {}).items():
+                        self.send_header(hk, hv)
+                    self.end_headers()
+                    return None
+                return self._send_json(code, obj, extra_headers=extra)
+            except Exception:
+                return super().send_error(code, message, explain)
+
+        def parse_request(self):
+            self._hx_t0 = time.monotonic()
+            self._hx_bytes = 0
+            self._hx_rid = None
+            return super().parse_request()
+
+        def _request_id(self) -> str:
+            """本次请求号：优先沿用 DMZ nginx 传入的 X-Request-ID（与 nginx 审计日志一致），否则生成。"""
+            rid = getattr(self, '_hx_rid', None)
+            if rid:
+                return rid
+            hdrs = getattr(self, 'headers', None)
+            raw = ((hdrs.get('X-Request-ID') if hdrs is not None else '') or '').strip()
+            rid = raw if _REQUEST_ID_RE.fullmatch(raw) else uuid.uuid4().hex
+            self._hx_rid = rid
+            return rid
+
+        def log_request(self, code='-', size='-'):
+            """访问日志（对外两个接口记 INFO，其余 DEBUG）。不记 Authorization、签名、请求体和查询串。
+            各机器时钟不同步，跨 互联网 PC / DMZ / 应用 排障一律按 request_id 对齐，不按时间。"""
+            try:
+                hdrs = getattr(self, 'headers', None)
+                path = urllib.parse.urlsplit(getattr(self, 'path', '') or '').path
+                t0 = getattr(self, '_hx_t0', None)
+                rec = {
+                    'request_id': self._request_id(),
+                    'method': getattr(self, 'command', None),
+                    'path': path,
+                    'status': int(code) if str(code).isdigit() else str(code),
+                    'bytes_out': getattr(self, '_hx_bytes', 0),
+                    'ms': round((time.monotonic() - t0) * 1000, 1) if t0 is not None else None,
+                    'peer': (self.client_address or ('',))[0] if getattr(self, 'client_address', None) else None,
+                    'x_real_ip': (hdrs.get('X-Real-IP') if hdrs is not None else None),
+                    'x_forwarded_for': (hdrs.get('X-Forwarded-For') if hdrs is not None else None),
+                    'collector_id': (hdrs.get('X-Huaxia-Collector-Id') if hdrs is not None else None),
+                }
+                level = logging.INFO if path in _PUBLIC_PATHS else logging.DEBUG
+                hub.logger.log(level, '[ACCESS] %s', json.dumps(rec, ensure_ascii=False))
+            except Exception:
+                pass
+
         def _authenticate(self, *, allow_source_token: bool = False) -> tuple[bool, str | None]:
             auth_hdr = self.headers.get('Authorization', '')
             x_key = (self.headers.get('X-API-Key') or '').strip()
@@ -6300,9 +6381,11 @@ def make_receiver_handler(hub: SessionEngineHub, api_token: str | None = None):
             raw: bytes,
             extra_headers: dict[str, str] | None = None,
         ) -> None:
+            self._hx_bytes = len(raw)
             self.send_response(code)
             self.send_header('Content-Type', content_type)
             self.send_header('Content-Length', str(len(raw)))
+            self.send_header('X-Request-ID', self._request_id())
             self._write_cors_headers()
             if extra_headers:
                 for hk, hv in extra_headers.items():
@@ -6347,6 +6430,7 @@ def make_receiver_handler(hub: SessionEngineHub, api_token: str | None = None):
 
         def do_OPTIONS(self):
             self.send_response(204)
+            self.send_header('X-Request-ID', self._request_id())
             self._write_cors_headers()
             self.end_headers()
 
@@ -6727,9 +6811,11 @@ def make_receiver_handler(hub: SessionEngineHub, api_token: str | None = None):
                     return self._send_json(409, {'error': 'MESSAGE_ID_CONTENT_CONFLICT'})
                 except ValueError as ve:
                     return self._send_json(422, {'error': str(ve)})
-                except Exception as exc:
-                    hub.logger.exception('[ERROR] unhandled exception on %s', path)
-                    return self._send_json(500, {'error': f'{type(exc).__name__}:{exc}'})
+                except Exception:
+                    # 对外接口经互联网暴露：不回显异常原文（可能含库地址/路径），详情只写日志，凭 request_id 关联
+                    rid = self._request_id()
+                    hub.logger.exception('[ERROR] unhandled exception on %s request_id=%s', path, rid)
+                    return self._send_json(500, {'error': 'INTERNAL_ERROR', 'retryable': True, 'request_id': rid})
 
             # 2b. 统一多采集端并发上报网关 POST /v1/collectors/messages（同时支持各采集端专属 API Key/签名或管理员 Token）
             if path == '/v1/collectors/messages':

@@ -391,14 +391,38 @@ def build_parse_report(message: dict[str, Any], outcome: Any) -> ParseReport:
                 llm_patch_allowed=False,
             ))
 
-    # 计算 quote_residual_lines：已切出的行情行永不送 F-C；仅当同条消息切出过行情且残留未解析的疑似漏切行情行时才填充
+    # 计算 quote_residual_lines：已切出的行情行永不送 F-C；仅当同条消息切出过行情且残留未解析的疑似漏切行情行时才填充。
+    # 只送规则层未消费的行：片段没有关联任何实体（未切出行情、未被询价/成交/补充消费）、未写入任何字段，
+    # 且「未被规则消费的残余文本」里仍有券标识与数字；与成交单行、已切出行情行重合的行一律不送。
     quote_residual_lines: list[dict[str, Any]] = []
+    parsed_quote_texts = [
+        str(q.get('text') or '').strip()
+        for q in quote_lines
+        if isinstance(q, dict) and str(q.get('status') or '').upper() == 'PARSED' and str(q.get('text') or '').strip()
+    ]
+    deal_texts = [str(d.get('evidence_text') or '').strip() for d in deal_lines if isinstance(d, dict) and str(d.get('evidence_text') or '').strip()]
+
+    def _seg_consumed(seg: SegmentReport) -> bool:
+        if seg.target_refs or seg.written_fields:
+            return True
+        st = seg.text.strip()
+        if not st:
+            return True
+        for t in (*parsed_quote_texts, *deal_texts):
+            if st in t or t in st:
+                return True
+        return False
+
     if (quote_lines or res.get('quote_results')) and any(s.status in (SegmentStatus.UNRESOLVED, SegmentStatus.AMBIGUOUS) for s in segments):
         raw_lines = str(message.get('raw_text') or '').splitlines()
         for seg in segments:
             if seg.status not in (SegmentStatus.UNRESOLVED, SegmentStatus.AMBIGUOUS):
                 continue
-            if re.search(r'(?:\d{6,9}|2[0-6][\u4e00-\u9fff]{2,})', seg.text) and re.search(r'[一二三四五六七八九十百千万亿]|\d+\.\d+', seg.text):
+            if _seg_consumed(seg):
+                continue
+            probe = seg.residual_masked if seg.consumed else seg.text
+            probe = re.sub(r'\{[A-Z_]+\d*\}', ' ', probe or '')
+            if re.search(r'(?:\d{6,9}|2[0-6][\u4e00-\u9fff]{2,})', probe) and re.search(r'[一二三四五六七八九十百千万亿]|\d+\.\d+', probe):
                 ln_no = 1
                 for r_idx, r_ln in enumerate(raw_lines, 1):
                     if seg.text.strip() and seg.text.strip() in r_ln:

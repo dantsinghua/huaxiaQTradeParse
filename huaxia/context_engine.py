@@ -20,6 +20,13 @@ class ContextError(ValueError):
     pass
 
 
+# Malformed model output (no business content can be inferred): recorded as an issue only; it never
+# blocks or downgrades established inquiries (state stays at the last valid result).
+MODEL_FORMAT_ERRORS = frozenset(('EVENTS_INVALID', 'EVENT_OBJECT_REQUIRED', 'EVENT_TYPE_INVALID', 'MODEL_EVENT_OBJECT_REQUIRED',
+                                 'QUESTION_FIELD_INVALID', 'QUOTE_INDEX_INVALID', 'SOURCE_ID_INVALID', 'UNKNOWN_INQUIRY_FIELDS',
+                                 'FIELD_NOT_SUPPORTED', 'CLEAR_FIELDS_INVALID', 'DIRECTION_SUBJECT_INVALID', 'INVALID_JSON'))
+
+
 def _json(value):
     return json.loads(value) if isinstance(value,str) else copy.deepcopy(value)
 
@@ -361,6 +368,66 @@ def _quote_inheritance(state,inquiry,message):
         inquiry['counterparty_sender_id']=q['sender_id']
 
 
+INHERITABLE_FIELDS = ('tenor', 'funding_direction', 'our_account_raw', 'counterparty_account_raw', 'counterparty_institution_raw',
+                      'our_trader_raw', 'counterparty_trader_raw')
+
+
+def _stated_values(key, source, event):
+    """Values a message states for a carried-over field (None: the message says nothing about it)."""
+    raw = source.get('raw_text') or ''
+    if key == 'tenor':
+        try:
+            return _source_tenors(raw) or None
+        except ContextError:
+            return None
+    if key == 'funding_direction':
+        try:
+            value = _direction_from_source(source, event.get('direction_subject', 'sender') if isinstance(event, dict) else 'sender')
+        except ContextError:
+            return None
+        return {value} if value else None
+    return None
+
+
+def _inherited_source(state, message, key, value, event, foreign, event_tenor=None):
+    """Most recent same-conversation prior message (last 16) that states a carried-over term.
+
+    Only the most recent message that says anything about the field counts, and it must state exactly
+    this value: a later different tenor/direction makes the carry-over ambiguous (no inheritance)."""
+    for mid in reversed(list(state.get('seen_message_ids', []))[-16:]):
+        if mid == message['message_id'] or mid in foreign:
+            continue
+        source = state.get('sources', {}).get(mid)
+        if not source or _privacy_filtered(source) or source.get('source_text_complete') is False:
+            continue
+        if source.get('conversation_id') != message['conversation_id'] or source.get('source_account_id') != message['source_account_id']:
+            continue
+        if _instant(source) > _instant(message) or _date(source) not in (state['business_date'], _date(message)):
+            continue
+        if message.get('conversation_type') == 'group' and message['message_direction'] == 'received' and source['message_direction'] == 'received' and source['sender_id'] != message['sender_id']:
+            continue
+        stated = _stated_values(key, source, event)
+        if stated is not None:
+            normalized = value
+            if key == 'tenor':
+                try:normalized = _tenor(value)
+                except ContextError:return None
+            if key == 'funding_direction':
+                # A direction is carried over only within the same tenor ("14D涨1.62" cannot borrow a 7D direction).
+                try:source_tenors = _source_tenors(source.get('raw_text') or '')
+                except ContextError:source_tenors = set()
+                if not event_tenor or (source_tenors and event_tenor not in source_tenors):
+                    return None
+            return mid if stated == {normalized} else None
+        if key.endswith('_raw'):
+            try:
+                _check_field(key, value, [source], state, {}, event)
+                return mid
+            except ContextError:
+                continue
+    return None
+
+
 def _patch(state,inquiry,fields,sources,event,message):
     if not isinstance(fields,dict) or set(fields)-set(CONTEXT_FIELDS):raise ContextError('UNKNOWN_INQUIRY_FIELDS')
     sources=sources or {}
@@ -495,6 +562,15 @@ def _patch(state,inquiry,fields,sources,event,message):
         other_bound={mid for other in state.get('inquiries',[]) if other.get('inquiry_id')!=inquiry.get('inquiry_id')
                      for proof in other.get('field_sources',{}).values() for mid in proof.get('message_ids',[])}
         own_bound={mid for proof in inquiry.get('field_sources',{}).values() for mid in proof.get('message_ids',[])}
+        if key in INHERITABLE_FIELDS and not direction_from_quote:
+            # Carried-over terms (tenor, direction, accounts) may cite the recent same-conversation context
+            # that actually states them; the source message id is recorded. New prices/amounts never do.
+            try:_check_field(key,value,evidence,state,inquiry,event)
+            except ContextError:
+                extra=_inherited_source(state,message,key,value,event,other_bound-own_bound-quote_sources,
+                                        _tenor(fields.get('tenor') or inquiry['fields'].get('tenor')) if (fields.get('tenor') or inquiry['fields'].get('tenor')) else None)
+                if extra:
+                    ids=list(dict.fromkeys(ids+[extra]));evidence=_source_texts(state,message,ids)
         split=state.get('explicit_split') or state.get('explicit_follow_on') or {}
         if split.get('message_id')==message['message_id'] and key in ('tenor','funding_direction','rate_pct') and value==split['fields'].get(key):
             own_bound.update(split['field_sources'].get(key,{}).get('message_ids',[]))
@@ -535,6 +611,26 @@ def _patch(state,inquiry,fields,sources,event,message):
     direction=inquiry['fields'].get('funding_direction')
     inquiry['fields']['huaxia_repo_direction']='正回购' if direction=='借' else '逆回购' if direction=='出' else None
     return changed
+
+
+def _p5_fill_tenor_siblings(state,message):
+    """M2/P5 (fast rules): "7天14天 1.6 出5亿" gives one quote per tenor; the single price/amount apply to every tenor."""
+    raw=message['raw_text']
+    try:tenors=_source_tenors(raw)
+    except ContextError:return
+    if len(tenors)<2 or len(set(_rates(raw)))!=1 or len(_amounts(raw))>1:return
+    mine=[q for q in state['quotes'] if q.get('source_message_id')==message['message_id'] and not q.get('superseded_by_quote_id')]
+    priced=[q for q in mine if q['fields'].get('rate_pct') is not None and q['fields'].get('funding_direction')]
+    if len(priced)!=1:return
+    base=priced[0]
+    for q in mine:
+        f=q['fields']
+        if q is base or f.get('rate_pct') is not None or f.get('tenor') not in tenors or f.get('funding_direction') not in (None,base['fields']['funding_direction']):continue
+        for key in ('funding_direction','huaxia_repo_direction','rate_pct','amount_wan'):
+            if f.get(key) is None and base['fields'].get(key) is not None:
+                f[key]=copy.deepcopy(base['fields'][key])
+                if key in base.get('field_sources',{}):q.setdefault('field_sources',{})[key]=copy.deepcopy(base['field_sources'][key])
+        q['split_from_quote_id']=base['quote_id']
 
 
 def _state_output(state,changes,message,status='ok'):
@@ -690,6 +786,7 @@ def apply_events(message,state,events):
                         state['quotes'][-1]['replaces_quote_id']=base['quote_id']
                     state['quotes']=state['quotes'][-40:]
                     changes.append({'event_type':'quote','quote_id':state['quotes'][-1]['quote_id']})
+                    _p5_fill_tenor_siblings(state,message)
                     continue
                 holder={'inquiry_id':'quote','fields':{k:None for k in CONTEXT_FIELDS},'field_sources':{}}
                 limits=_quote_limits(message['raw_text'])
@@ -729,8 +826,31 @@ def apply_events(message,state,events):
                 if condition_parent:
                     condition_parent['superseded_by_quote_id']=state['quotes'][-1]['quote_id']
                     state['quotes'][-1]['replaces_quote_id']=condition_parent['quote_id']
+                # M2/P5: one broadcast offering several tenors at one price ("1.6% 出隔夜、出4D") is one quote per tenor.
+                base_quote=state['quotes'][-1];raw_text=message['raw_text']
+                try:text_tenors=_source_tenors(raw_text)
+                except ContextError:text_tenors=set()
+                if (not condition_parent and len(text_tenors)>=2 and base_quote['fields'].get('tenor') in text_tenors and
+                        base_quote['fields'].get('rate_pct') is not None and base_quote['fields'].get('funding_direction') and
+                        len(set(_rates(raw_text)))==1 and len(_amounts(raw_text))<=1):
+                    for extra_tenor in sorted(text_tenors-{base_quote['fields']['tenor']}):
+                        sibling=next((q for q in state['quotes'] if q['source_message_id']==message['message_id'] and q['fields'].get('tenor')==extra_tenor),None)
+                        if sibling is not None:
+                            # Fast rules already opened a bare-tenor quote (\"7天14天 1.6 出5亿\"): the shared price/amount apply to it too.
+                            sf=sibling['fields']
+                            if sf.get('rate_pct') is None and sf.get('funding_direction') in (None,base_quote['fields']['funding_direction']):
+                                for key in ('funding_direction','rate_pct','amount_wan','huaxia_repo_direction'):
+                                    if sf.get(key) is None and base_quote['fields'].get(key) is not None:
+                                        sf[key]=copy.deepcopy(base_quote['fields'][key])
+                                        if key in base_quote['field_sources']:sibling['field_sources'][key]=copy.deepcopy(base_quote['field_sources'][key])
+                                sibling['split_from_quote_id']=base_quote['quote_id']
+                            continue
+                        clone=copy.deepcopy(base_quote);clone['quote_id']=base_quote['quote_id']+'-'+extra_tenor
+                        clone['fields']['tenor']=extra_tenor;clone['split_from_quote_id']=base_quote['quote_id']
+                        clone['field_sources']['tenor']={'message_ids':[message['message_id']],'kind':'explicit','evidence_complete':message.get('source_text_complete') is not False}
+                        state['quotes'].append(clone);changes.append({'event_type':'quote','quote_id':clone['quote_id']})
                 state['quotes']=state['quotes'][-40:]
-                changes.append({'event_type':'quote','quote_id':state['quotes'][-1]['quote_id']})
+                changes.append({'event_type':'quote','quote_id':base_quote['quote_id']})
                 continue
             if kind=='open':
                 target=_id('i-',message,idx)
@@ -835,6 +955,9 @@ def apply_events(message,state,events):
     except ContextError as error:
         original.setdefault('issues',[]).append({'message_id':message['message_id'],'code':str(error)})
         original['issues']=original['issues'][-20:]
+        if str(error) in MODEL_FORMAT_ERRORS:
+            out=_state_output(original,[],message,'needs_clarification')
+            return out
         targets={e.get('target_id') for e in events if isinstance(e,dict) and e.get('target_id')}
         targets.intersection_update(i['inquiry_id'] for i in original['inquiries'])
         original.setdefault('blocked_inquiries',{}).update({i['inquiry_id']:message['message_id'] for i in original['inquiries']
@@ -894,8 +1017,14 @@ def finish_context(model_output,message_json,state_json):
         output=apply_events(message,state,parsed.get('events'))
     except (ValueError,TypeError,KeyError,AttributeError,OverflowError) as exc:
         message=validate_message(message);state=load_state(state,message)
-        state.setdefault('blocked_inquiries',{}).update({i['inquiry_id']:message['message_id'] for i in state['inquiries'] if i['status']!='cancelled'})
-        output=_state_output(state,[],message,'needs_clarification')
-        output['final_results']=[];output['issues']=[{'message_id':message['message_id'],'code':type(exc).__name__}]
+        code=type(exc).__name__ if not isinstance(exc,ContextError) else str(exc)
+        if isinstance(exc,json.JSONDecodeError) or code in MODEL_FORMAT_ERRORS:
+            # Unparseable / malformed model output: issue only, established inquiries are untouched.
+            output=_state_output(state,[],message,'needs_clarification')
+            output['issues']=[{'message_id':message['message_id'],'code':code}]
+        else:
+            state.setdefault('blocked_inquiries',{}).update({i['inquiry_id']:message['message_id'] for i in state['inquiries'] if i['status']!='cancelled'})
+            output=_state_output(state,[],message,'needs_clarification')
+            output['final_results']=[];output['issues']=[{'message_id':message['message_id'],'code':type(exc).__name__}]
     return {'result_json':json.dumps({k:v for k,v in output.items() if k!='state'},ensure_ascii=False,allow_nan=False),
             'state_json':json.dumps(output['state'],ensure_ascii=False,allow_nan=False),'processing_status':output['processing_status']}

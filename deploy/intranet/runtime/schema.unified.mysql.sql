@@ -295,6 +295,8 @@ CREATE TABLE IF NOT EXISTS hx_mq_outbox (
     created_at VARCHAR(40) CHARACTER SET ascii COLLATE ascii_bin NOT NULL,
     published_at VARCHAR(40) CHARACTER SET ascii COLLATE ascii_bin NULL,
     updated_at VARCHAR(40) CHARACTER SET ascii COLLATE ascii_bin NOT NULL,
+    lease_until_ms BIGINT NOT NULL DEFAULT 0,
+    claim_token VARCHAR(64) CHARACTER SET ascii COLLATE ascii_bin NULL,
     PRIMARY KEY (mq_message_id),
     KEY ix_hx_mq_outbox_due (status, next_retry_at_ms, send_time_ms),
     KEY ix_hx_mq_outbox_topic (topic, status, send_time_ms),

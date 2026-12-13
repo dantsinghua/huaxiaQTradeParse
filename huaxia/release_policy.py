@@ -31,7 +31,8 @@ def assess_release(result,matches,master_status,*,runtime_verified=True):
     if rows and all(r.get('status')=='cancelled' for r in rows):reasons.append('NO_ACTIVE_INQUIRY')
     if any(m.get('match_status')!='matched' for m in matches):reasons.append('ENTITY_MATCH_REQUIRES_REVIEW')
     if not matches:reasons.append('NO_STANDARD_ENTITY_EVIDENCE')
-    if result.get('amendment_results'):reasons.append('AMENDMENT_REVIEW_REQUIRED')
+    # M4: an amendment applied directly (processing_status=applied, review_required=False) is audit only.
+    if any(not (a.get('processing_status')=='applied' and a.get('review_required') is False) for a in result.get('amendment_results') or []):reasons.append('AMENDMENT_REVIEW_REQUIRED')
     if any(c.get('extraction_status')=='needs_review' for c in result.get('collateral_results',[])):reasons.append('COLLATERAL_EXTRACTION_UNRESOLVED')
     business_ok=not reasons
     if not runtime_verified:reasons.append('RUNTIME_ATTESTATION_REQUIRED')

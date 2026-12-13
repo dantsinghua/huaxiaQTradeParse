@@ -8,6 +8,7 @@ import threading
 import time
 from typing import Any
 
+from ..ocr_normalize import ocr_normalization_trace
 from . import RULE_VERSION
 from .config import ParserConfig
 from .contracts import ParseRequest, ParseResponse, ParserTrace, parse_request
@@ -132,6 +133,10 @@ class SpotPipeline:
             if fe_res.status == 'ok' and isinstance(fe_res.output, dict):
                 tr = str(fe_res.output.get('transcription') or '').strip()
                 if tr:
+                    # OCR 转录同义词归一化（0fr→ofr、6id→bid …）：只作用于转录文本，聊天原文不动；前后文本与替换明细留痕
+                    ocr_trace = ocr_normalization_trace(tr)
+                    tr = ocr_trace['ocr_text_normalized']
+                    msg.update(ocr_trace)
                     msg['source_raw_text'] = msg.get('raw_text', '')
                     msg['raw_text'] = (str(msg.get('raw_text') or '') + '\n' + tr).strip()
                     msg['transcription'] = tr

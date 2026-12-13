@@ -1,0 +1,19 @@
+{
+  "version": 1,
+  "description": "OCR 转录同义词库（只作用于 OCR 转录文本，聊天原文不动）。words: 规范词 -> 误识变体（大小写不敏感，变体中的空格表示可有可无的一个空白）；digit_rules: 数字上下文等长替换开关。说明见 docs/OCR转录同义词归一化说明.md",
+  "words": {
+    "ofr": ["0fr", "0f r", "o fr", "。fr", "．fr", "olr", "0lr", "ofi", "0fi", "oft", "0ft", "qfr", "ofг"],
+    "bid": ["6id", "b1d", "bld", "b!d", "6ld", "b|d", "6!d", "bjd", "b i d"],
+    "offer": ["0ffer", "offcr", "0ffcr", "oflfer", "ofler", "0fler"],
+    "done": ["d0ne", "d0n e", "don3", "d0n3"],
+    "tkn": ["tkm", "lkn", "1kn", "tk n"],
+    "gvn": ["gvm", "9vn", "qvn", "gv n", "9vm"]
+  },
+  "digit_rules": {
+    "fullwidth_digits": true,
+    "comma_between_digits": true,
+    "cn_period_decimal": true,
+    "letter_o_in_digits": true,
+    "letter_l_in_digits": true
+  }
+}

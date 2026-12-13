@@ -15,6 +15,7 @@ from typing import Any, Callable
 
 from huaxia.spot_bond_context import (
     _bond_key,
+    _is_partial_element_ack,
     _enrich_inquiry_bid_ofr_highlight,
     _ingest_market_quote,
 )
@@ -43,6 +44,8 @@ REJECT_CODES: frozenset[str] = frozenset({
     'G1_RULE_FIELD_READONLY',
     'G1_SEGMENT_NOT_OPEN',
     'G1_QUOTE_LINE_SEGMENT',
+    'G1_DUPLICATE_QUOTE',
+    'G1_PARTIAL_ELEMENT_ACK',
     'G2_WRONG_SIDE',
     'G3_NO_EVIDENCE',
     'G3_PLACEHOLDER',
@@ -304,6 +307,45 @@ def _seg_status_str(seg: SegmentReport | None) -> str:
     return str(getattr(seg.status, 'value', seg.status))
 
 
+def _quote_bond_id(code: Any, name: Any) -> tuple[str | None, str | None]:
+    c = split_code_market(str(code))[0] if code else None
+    n = re.sub(r'\s+|\([^()]*\)|（[^（）]*）|BC$', '', str(name or '')).upper() or None
+    return c, n
+
+
+def find_duplicate_quote(qd: dict[str, Any], quotes: list[dict[str, Any]]) -> dict[str, Any] | None:
+    """F-C 补抽行与已有行情去重：同一只券（券码优先，否则规范化券名）+ 同方向 + 同价 + 同量（双方都给出量时）。
+    候选行给出的每一侧都与某条已有行情一致即视为重复。"""
+    c1, n1 = _quote_bond_id(qd.get('bond_code'), qd.get('bond_name'))
+    sides = [s for s in ('bid', 'ofr') if qd.get(f'{s}_yield_pct') is not None or qd.get(f'{s}_volume_wan') is not None]
+    if not sides or not (c1 or n1):
+        return None
+    for q in quotes or []:
+        if not isinstance(q, dict):
+            continue
+        qf = q.get('fields') if isinstance(q.get('fields'), dict) else q
+        c2, n2 = _quote_bond_id(qf.get('bond_code'), qf.get('bond_name'))
+        same_bond = (c1 and c2 and c1 == c2) or ((not (c1 and c2)) and n1 and n2 and n1 == n2)
+        if not same_bond:
+            continue
+        ok = True
+        for s in sides:
+            y1, y2 = qd.get(f'{s}_yield_pct'), qf.get(f'{s}_yield_pct')
+            v1, v2 = qd.get(f'{s}_volume_wan'), qf.get(f'{s}_volume_wan')
+            if y1 is not None and (y2 is None or not _num_eq(float(y1), float(y2))):
+                ok = False
+                break
+            if v1 is not None and v2 is not None and not _num_eq(float(v1), float(v2)):
+                ok = False
+                break
+            if y1 is None and v1 is not None and v2 is None:
+                ok = False
+                break
+        if ok:
+            return q
+    return None
+
+
 def gate_g1(patch: CandidatePatch, ctx: MergeContext) -> GateVerdict:
     """G1：片段必须处于开放状态，且规则已写入字段永远只读。"""
     if patch.action not in _ALLOWED_ACTIONS:
@@ -316,12 +358,22 @@ def gate_g1(patch: CandidatePatch, ctx: MergeContext) -> GateVerdict:
             return GateVerdict(False, 'G1_SEGMENT_NOT_OPEN', 'missing quote residual line_no')
         if lno not in ctx.quote_lines_by_no:
             return GateVerdict(False, 'G1_SEGMENT_NOT_OPEN', f'line_no={lno} not in quote_residual_lines')
+        existing = list(((ctx.outcome.result if ctx.outcome is not None else {}) or {}).get('quote_results') or [])
+        dup = find_duplicate_quote(patch.value if isinstance(patch.value, dict) else {}, existing)
+        if dup is not None:
+            return GateVerdict(False, 'G1_DUPLICATE_QUOTE', f"quote line duplicates rule quote {dup.get('quote_id')}")
         return GateVerdict(True)
 
     seg = ctx.segments_by_id.get(patch.segment_id)
     st = _seg_status_str(seg)
     if seg is None:
         return GateVerdict(False, 'G1_SEGMENT_NOT_OPEN', f'segment {patch.segment_id} not found')
+    # 单要素应答（价格OK/价可以/量没问题…）不算确认成交：模型给的确认标签与任何写槽一律否决（docs/应答语语义口径.md 第 2 节第 1 条）
+    if _is_partial_element_ack(seg.text or '') and (
+        patch.action in ('FILL_SLOT', 'NEW_INQUIRY')
+        or (patch.action == 'SET_SPEECH_ACT' and str(patch.value or '') in ('PURE_CONFIRM', 'PARTIAL_CONFIRM', 'QUOTE_PROPOSE'))
+    ):
+        return GateVerdict(False, 'G1_PARTIAL_ELEMENT_ACK', f'partial element ack {seg.text!r} cannot confirm or write slots')
     if st == 'HARD_GATED':
         return GateVerdict(False, 'G1_SEGMENT_NOT_OPEN', f'segment {patch.segment_id} is HARD_GATED ({seg.gate_reason})')
     if st not in ('UNRESOLVED', 'AMBIGUOUS'):
@@ -873,19 +925,25 @@ class MergeArbiter:
                     'source_patch_id': p.patch_id,
                 })
         if fb_hints:
-            msg_stub = {
-                'message_id': base_result.get('message_id') or report.message_id,
-                'conversation_id': base_result.get('conversation_id') or base_state.get('conversation_id') or 'mp',
-                'message_direction': report.direction,
-                'raw_text': '\n'.join(s.text for s in report.segments),
-                'message_time': (base_state.get('sources') or {}).get(str(report.message_id), {}).get('message_time'),
-                'sender_id': (base_state.get('sources') or {}).get(str(report.message_id), {}).get('sender_id'),
-            }
+            if isinstance(getattr(outcome, 'message', None), dict):
+                # 用本次解析的完整原消息重跑（片段之外的成交单、行情等内容不能丢），提示按同样的片段编号生效
+                msg_stub = copy.deepcopy(outcome.message)
+                rerun_history = list(getattr(outcome, 'history', None) or [])
+            else:
+                msg_stub = {
+                    'message_id': base_result.get('message_id') or report.message_id,
+                    'conversation_id': base_result.get('conversation_id') or base_state.get('conversation_id') or 'mp',
+                    'message_direction': report.direction,
+                    'raw_text': '\n'.join(s.text for s in report.segments),
+                    'message_time': (base_state.get('sources') or {}).get(str(report.message_id), {}).get('message_time'),
+                    'sender_id': (base_state.get('sources') or {}).get(str(report.message_id), {}).get('sender_id'),
+                }
+                rerun_history = []
             rerun = self.rule_engine.run(
                 msg_stub,
                 outcome.state_before,
-                [],
-                hints=RuleHints(message_id=str(msg_stub['message_id']), speech_acts=fb_hints),
+                rerun_history,
+                hints=RuleHints(message_id=str(msg_stub.get('message_id') or report.message_id), speech_acts=fb_hints),
             )
             applied_ids = {str(hr.get('source_patch_id')) for hr in (rerun.hint_results or []) if hr.get('applied')}
             if applied_ids:
@@ -965,6 +1023,9 @@ class MergeArbiter:
                 # K1/K2: F-C 补抽的行情行只进行情簿与锚点，绝不新建询价单
                 saved_inqs = copy.deepcopy(base_state.get('inquiries') or [])
                 q_res_list = base_result.setdefault('quote_results', [])
+                # 与本消息已有（含本轮先写入的）行情再去重一次，命中即丢弃
+                if find_duplicate_quote(qd, q_res_list) is not None:
+                    continue
                 am_res_list = base_result.setdefault('amendment_results', [])
                 cur_res_list = base_result.setdefault('current_results', [])
                 intents_list = base_result.setdefault('message_intents', [])

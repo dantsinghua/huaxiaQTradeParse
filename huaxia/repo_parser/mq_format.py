@@ -24,6 +24,7 @@ import re
 from typing import Any
 
 from huaxia.bond_parser.extractors import format_epoch_ms, format_trade_date_yyyymmdd
+from huaxia.mq_publisher import resolve_repo_deal_topic
 from huaxia.spot_bond_parser import split_code_market
 
 REPO_TOPIC_DEAL_DEFAULT = 'huaxia.repo.deal'
@@ -53,9 +54,9 @@ _NON_MESSAGE_POST_TYPES: frozenset[str] = frozenset({
 
 def get_configured_repo_topics(env: dict[str, str] | None = None) -> dict[str, str]:
     src = os.environ if env is None else env
-    legacy_single = (src.get('MQ_TOPIC_REPO') or '').strip()
     return {
-        'deal': (src.get('MQ_TOPIC_REPO_DEAL') or legacy_single or REPO_TOPIC_DEAL_DEFAULT).strip(),
+        # 与 mq_publisher / ws_hub 共用同一解析：MQ_TOPIC_REPO_DEAL > MQ_TOPIC_REPO > 默认，排除 huaxia.parse.* 暂存名
+        'deal': resolve_repo_deal_topic(src),
         'quote': (src.get('MQ_TOPIC_REPO_QUOTE') or REPO_TOPIC_QUOTE_DEFAULT).strip(),
         'collateral_match': (src.get('MQ_TOPIC_REPO_COLLATERAL_MATCH') or REPO_TOPIC_COLLATERAL_MATCH_DEFAULT).strip(),
         'collateral_verify': (src.get('MQ_TOPIC_REPO_COLLATERAL_VERIFY') or REPO_TOPIC_COLLATERAL_VERIFY_DEFAULT).strip(),
@@ -105,6 +106,47 @@ def extract_reply_to_message_id(message: dict[str, Any]) -> str:
     return ''
 
 
+_CROCKFORD32 = '0123456789ABCDEFGHJKMNPQRSTVWXYZ'
+
+
+def repo_session_short_hash(session_id: str, session_epoch: str = '', *, domain: str = 'money_market', ledger_date: str = '') -> str:
+    """会话短哈希（6 位 Crockford Base32，大写，30 bit），用于让资金业务编号与 eventId 跨会话唯一。
+
+    种子 = `domain|session_id`，会话被重置过（session_epoch 非空）时追加 `|epoch`，资金业务账本再追加 `|账本建立日`。
+    纯函数：同样的输入永远得到同样的结果，可离线复现。
+    """
+    seed = f'{domain}|{session_id}'
+    if session_epoch:
+        seed += f'|{session_epoch}'
+    if ledger_date:
+        seed += f'|{ledger_date}'
+    n = int.from_bytes(hashlib.sha256(seed.encode('utf-8')).digest()[:4], 'big') >> 2
+    out = []
+    for _ in range(6):
+        out.append(_CROCKFORD32[n & 31])
+        n >>= 5
+    return ''.join(reversed(out))
+
+
+def _strip_session_prefix(mid: str, session_id: str) -> str:
+    s = str(mid or '').strip()
+    pref = f'{session_id}:'
+    if session_id and s.startswith(pref):
+        return s[len(pref):]
+    return s
+
+
+def repo_wire_message_ids(message: dict[str, Any], session_id: str) -> tuple[str, str]:
+    """资金业务 Topic 外层的 `(messageId, replyToMessageId)`：采集端原始 message_id（与 huaxia.repo.message 一致）。
+
+    优先 `message['im']['message_id']`；否则去掉内部编号的 `{session_id}:` 前缀。引用编号同样去前缀。
+    """
+    im = message.get('im') if isinstance(message.get('im'), dict) else {}
+    wire_mid = str(im.get('message_id') or '').strip() or _strip_session_prefix(str(message.get('message_id') or ''), session_id)
+    wire_reply = _strip_session_prefix(extract_reply_to_message_id(message), session_id)
+    return wire_mid, wire_reply
+
+
 def _make_repo_mq_envelope_item(
     *,
     topic: str,
@@ -120,10 +162,13 @@ def _make_repo_mq_envelope_item(
     sub_key: str,
     data: dict[str, Any],
     event_seq_hint: int = 1,
+    id_scope: str | None = None,
 ) -> dict[str, Any]:
     seed = f'repo-mq|{topic}|{event_type}|{session_id}|{session_epoch}|{message_id}|{sub_key}'
     digest = hashlib.sha256(seed.encode('utf-8')).hexdigest()
-    event_id = f'mq-{date_tag}-{event_seq_hint:04d}-{digest[:6]}'
+    scope = id_scope or repo_session_short_hash(session_id, session_epoch)
+    # eventId 全局唯一：会话（账本）短哈希 + 会话内序号 + 内容摘要；同时是 hx_mq_outbox 主键，碰撞会被当成重复而丢消息
+    event_id = f'mq-{date_tag}-{scope}-{event_seq_hint:04d}-{digest[:6]}'
     payload = {
         'eventId': event_id,
         'eventType': event_type,
@@ -223,10 +268,27 @@ def evaluate_repo_deal_condition(
 
 
 def _alloc_prefixed_id(ledger: dict[str, Any], counter_key: str, prefix: str, date_tag: str) -> str:
+    """分配资金业务编号 `{prefix}-{yyyyMMdd}-{会话短哈希6位}-{seq:04d}`（全局唯一）。
+
+    seq 为账本内计数；短哈希取自账本的 `id_scope`（见 build_repo_mq_messages），不同会话、同一会话不同账本互不重号。
+    """
     counters = ledger.setdefault('counters', {})
     seq = int(counters.get(counter_key) or 0) + 1
     counters[counter_key] = seq
+    scope = str(ledger.get('id_scope') or '').strip()
+    if scope:
+        return f'{prefix}-{date_tag}-{scope}-{seq:04d}'
     return f'{prefix}-{date_tag}-{seq:04d}'
+
+
+def _bond_code_consistent(raw_code: str, entity: dict[str, Any] | None) -> bool:
+    """原文有完整券码（6–12 位数字，可带市场后缀）时，实体券码的数字部分必须与之完全一致。"""
+    raw_digits = re.match(r'\s*(\d{6,12})(?:\.[A-Za-z]{2,4})?\s*$', str(raw_code or ''))
+    if not raw_digits or not isinstance(entity, dict):
+        return True
+    ent_code = str(entity.get('code') or entity.get('bond_code') or entity.get('matched_value') or '').strip()
+    ent_digits = re.match(r'\s*(\d{6,12})', ent_code)
+    return bool(ent_digits) and ent_digits.group(1) == raw_digits.group(1)
 
 
 def _parse_collateral_eligibility(raw_elig: Any) -> bool | None:
@@ -288,11 +350,19 @@ def build_repo_mq_messages(
 
     msg_id = str(message.get('message_id') or '').strip()
     reply_to_id = extract_reply_to_message_id(message)
+    # 账本匹配用内部编号（与引擎 source_message_id 一致）；Kafka 外层 messageId/replyToMessageId 用采集端原始编号
+    wire_msg_id, wire_reply_id = repo_wire_message_ids(message, session_id)
     raw_st = message.get('send_time_ms') if message.get('send_time_ms') is not None else message.get('sendTime')
     eff_time_src = raw_st if (raw_st is not None and str(raw_st).strip() != '') else message.get('message_time')
     send_time_ms = format_epoch_ms(eff_time_src)
     send_time_iso = format_iso8601_cn(message.get('message_time') or eff_time_src, fallback_ms=send_time_ms)
     date_tag = format_trade_date_yyyymmdd(eff_time_src) or datetime.now(_CN_TZ).strftime('%Y%m%d')
+    # 编号作用域：账本首次使用时固定（会话 + epoch + 账本建立日），之后不变；保证跨会话、跨日桶账本不重号
+    ledger_date = str(ledger.setdefault('id_date', date_tag) or date_tag)
+    id_scope = str(ledger.get('id_scope') or '').strip()
+    if not id_scope:
+        id_scope = repo_session_short_hash(session_id, session_epoch, ledger_date=ledger_date)
+        ledger['id_scope'] = id_scope
 
     our_trader_default = str(message.get('our_trader_name') or message.get('source_account_id') or '').strip()
     cp_inst_default = str(message.get('counterparty_name') or '').strip()
@@ -312,6 +382,7 @@ def build_repo_mq_messages(
     # =========================================================================
     quotes_ledger: dict[str, dict[str, Any]] = ledger.setdefault('quotes', {})
     raw_quotes = [q for q in (enriched_result.get('quote_results') or []) if isinstance(q, dict)]
+    slots_used_in_message: set[str] = set()
     for q_idx, q in enumerate(raw_quotes):
         qf = q.get('fields') if isinstance(q.get('fields'), dict) else q
         q_dir = str(qf.get('funding_direction') or q.get('funding_direction') or '').strip()
@@ -343,6 +414,10 @@ def build_repo_mq_messages(
                     break
         if not slot_key:
             slot_key = f'{inst_std or raw_inst}|{q_dir}|{q_tenor}' if (q_dir or q_tenor) else str(q.get('quote_id') or f'q-{q_idx}')
+        # 同一条消息内的多行行情（如「出隔夜 2e AAA / 出隔夜 0.7e 押存单」）各自建 QT，后一行不得覆盖前一行
+        if slot_key in slots_used_in_message:
+            slot_key = f'{slot_key}|{msg_id or "msg"}#{q_idx}'
+        slots_used_in_message.add(slot_key)
 
         existing_q = quotes_ledger.get(slot_key)
         is_new_q = existing_q is None
@@ -395,6 +470,9 @@ def build_repo_mq_messages(
         existing_q['last_snapshot'] = compare_snap
         existing_q['direction'] = q_dir
         existing_q['tenor'] = q_tenor
+        q_version = int(existing_q.get('version') or 0) + 1
+        existing_q['version'] = q_version
+        q_data = {'quoteId': qid, 'version': q_version, **{k: v for k, v in q_data.items() if k != 'quoteId'}}
 
         q_ev_type = 'quote.cancelled' if q_status == 'cancelled' else ('quote.created' if is_new_q else 'quote.updated')
         ev_seq = int(ledger.setdefault('counters', {}).get('event', 0)) + 1
@@ -405,14 +483,15 @@ def build_repo_mq_messages(
             event_type=q_ev_type,
             session_id=session_id,
             session_epoch=session_epoch,
-            message_id=msg_id,
-            reply_to_message_id=reply_to_id,
+            message_id=wire_msg_id,
+            reply_to_message_id=wire_reply_id,
             send_time_iso=send_time_iso,
             send_time_ms=send_time_ms,
             date_tag=date_tag,
             sub_key=f'quote-{q_idx}-{qid}',
             data=q_data,
             event_seq_hint=ev_seq,
+            id_scope=id_scope,
         ))
 
     # =========================================================================
@@ -572,6 +651,14 @@ def build_repo_mq_messages(
         if not is_new_inq and rec_entry.get('last_snapshot') == d_payload:
             continue
         rec_entry['last_snapshot'] = copy.deepcopy(d_payload)
+        d_version = int(rec_entry.get('version') or 0) + 1
+        rec_entry['version'] = d_version
+        d_id_keys = ('inquiryId', 'dealId')
+        d_payload = {
+            **{k: d_payload[k] for k in d_id_keys if k in d_payload},
+            'version': d_version,
+            **{k: v for k, v in d_payload.items() if k not in d_id_keys},
+        }
 
         if has_deal:
             if is_cancelled:
@@ -596,14 +683,15 @@ def build_repo_mq_messages(
             event_type=d_ev_type,
             session_id=session_id,
             session_epoch=session_epoch,
-            message_id=msg_id,
-            reply_to_message_id=reply_to_id,
+            message_id=wire_msg_id,
+            reply_to_message_id=wire_reply_id,
             send_time_iso=send_time_iso,
             send_time_ms=send_time_ms,
             date_tag=date_tag,
             sub_key=f'deal-{i_idx}-{ext_inq_id}',
             data=d_payload,
             event_seq_hint=ev_seq,
+            id_scope=id_scope,
         ))
 
     # 获取当前会话最新活跃的外部 inquiryId 供对券/验券自动关联
@@ -671,12 +759,16 @@ def build_repo_mq_messages(
             b_ent = b.get('es_entity') or bond_lookup.get(comb_code) or bond_lookup.get(raw_bcode) or bond_lookup.get(raw_bname)
             if isinstance(b_ent, dict) and b_ent.get('match_status') == 'ambiguous':
                 b_ent = None
+            # 原文已给出完整券码时以券码精确匹配为准：候选券码不同则不采用模糊结果
+            if isinstance(b_ent, dict) and not _bond_code_consistent(raw_bcode, b_ent):
+                b_ent = None
             if b_ent is None and fuzzy_service is not None and hasattr(fuzzy_service, 'lookup_best_entity'):
                 q_tok = comb_code or raw_bcode or raw_bname
                 if q_tok:
                     try:
                         cand_b = fuzzy_service.lookup_best_entity(q_tok, ('bond',))
-                        if isinstance(cand_b, dict) and cand_b.get('match_status') != 'ambiguous' and float(cand_b.get('score') or 0.0) >= 0.75:
+                        if (isinstance(cand_b, dict) and cand_b.get('match_status') != 'ambiguous' and float(cand_b.get('score') or 0.0) >= 0.75
+                                and _bond_code_consistent(raw_bcode, cand_b)):
                             b_ent = cand_b
                     except Exception:  # noqa: BLE001
                         b_ent = None
@@ -720,9 +812,12 @@ def build_repo_mq_messages(
                 c_entry['match_id'] = _alloc_prefixed_id(ledger, 'collateral_match', 'CM', date_tag)
             if is_new_match or (not is_pure_verify_reply and c_entry.get('last_match_snap') != match_bonds):
                 c_entry['last_match_snap'] = copy.deepcopy(match_bonds)
+                m_version = int(c_entry.get('match_version') or 0) + 1
+                c_entry['match_version'] = m_version
                 cm_data = {
                     'matchId': str(c_entry['match_id']),
                     'inquiryId': str(c_entry.get('inquiry_id') or ''),
+                    'version': m_version,
                     'bonds': match_bonds,
                 }
                 ev_seq = int(ledger.setdefault('counters', {}).get('event', 0)) + 1
@@ -733,14 +828,15 @@ def build_repo_mq_messages(
                     event_type='collateral.match.created' if is_new_match else 'collateral.match.updated',
                     session_id=session_id,
                     session_epoch=session_epoch,
-                    message_id=msg_id,
-                    reply_to_message_id=reply_to_id,
+                    message_id=wire_msg_id,
+                    reply_to_message_id=wire_reply_id,
                     send_time_iso=send_time_iso,
                     send_time_ms=send_time_ms,
                     date_tag=date_tag,
                     sub_key=f"cm-{c_idx}-{c_entry['match_id']}",
                     data=cm_data,
                     event_seq_hint=ev_seq,
+                    id_scope=id_scope,
                 ))
 
         # 3b. 若包含可押结论或折扣 -> 写验券 Topic `huaxia.repo.collateral.verify`
@@ -751,10 +847,13 @@ def build_repo_mq_messages(
             if is_new_verify:
                 c_entry['verify_id'] = _alloc_prefixed_id(ledger, 'collateral_verify', 'CV', date_tag)
             c_entry['last_verify_snap'] = copy.deepcopy(verify_bonds)
+            v_version = int(c_entry.get('verify_version') or 0) + 1
+            c_entry['verify_version'] = v_version
             cv_data = {
                 'verifyId': str(c_entry['verify_id']),
                 'matchId': str(c_entry['match_id']),
                 'inquiryId': str(c_entry.get('inquiry_id') or ''),
+                'version': v_version,
                 'bonds': verify_bonds,
             }
             ev_seq = int(ledger.setdefault('counters', {}).get('event', 0)) + 1
@@ -765,14 +864,15 @@ def build_repo_mq_messages(
                 event_type='collateral.verify.created' if is_new_verify else 'collateral.verify.updated',
                 session_id=session_id,
                 session_epoch=session_epoch,
-                message_id=msg_id,
-                reply_to_message_id=reply_to_id,
+                message_id=wire_msg_id,
+                reply_to_message_id=wire_reply_id,
                 send_time_iso=send_time_iso,
                 send_time_ms=send_time_ms,
                 date_tag=date_tag,
                 sub_key=f"cv-{c_idx}-{c_entry['verify_id']}",
                 data=cv_data,
                 event_seq_hint=ev_seq,
+                id_scope=id_scope,
             ))
 
     return mq_items

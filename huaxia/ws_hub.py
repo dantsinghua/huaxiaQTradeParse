@@ -164,13 +164,10 @@ def _infer_route_from_topic(topic: str, payload: dict[str, Any]) -> tuple[str, s
 
 
 def _resolve_repo_deal_topic() -> str:
-    explicit = (os.environ.get('MQ_TOPIC_REPO_DEAL') or '').strip()
-    if explicit:
-        return explicit
-    legacy = (os.environ.get('MQ_TOPIC_REPO') or '').strip()
-    if legacy and legacy not in ('huaxia.parse.repo', 'huaxia.parse.bond'):
-        return legacy
-    return 'huaxia.repo.deal'
+    # 与 mq_format.get_configured_repo_topics / mq_publisher.stats_snapshot 共用同一解析（排除 huaxia.parse.* 暂存名）
+    from huaxia.mq_publisher import resolve_repo_deal_topic
+
+    return resolve_repo_deal_topic()
 
 
 class MqWebSocketStreamHub:

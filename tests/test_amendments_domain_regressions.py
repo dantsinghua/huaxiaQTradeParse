@@ -63,20 +63,41 @@ class AmendmentIntegration(unittest.TestCase):
         x = prepare_context(json.dumps(self._m('q', '出7D 1.11亿 1.54%')))
         return json.loads(x['state_json'])
 
-    def test_inquiry_delta_updates_public_fields_but_never_final(self):
+    def test_inquiry_delta_unique_target_applies_directly(self):
+        """M4（2026-12-11）：明确、带数值、目标唯一的修改直接生效并保留审计；目标不唯一时仍需复核。
+
+        增量修改（“我加300w”）直接生效——业务已确认 2026-12-11。
+        原名 test_inquiry_delta_updates_public_fields_but_never_final。
+        """
+        # 2026-12-11 口径 M4：明确、带数值、目标唯一的修改直接生效（保留审计）。
+        # 旧断言“修改后一律 needs_clarification、永不进 final”按 M4 作废；目标不唯一时仍需复核（见下半段）。
         first = self._m('loan', '甲产品出7D 1.11亿 1.54%')
         s = apply_events(first, None, [{'event_type': 'open', 'fields': {'our_account_raw': '甲产品', 'funding_direction': '出', 'tenor': '7D', 'amount_wan': 11100, 'rate_pct': 1.54}}])['state']
         out = prepare_context(json.dumps(self._m('delta', '我加300w')), json.dumps(s))
         r = json.loads(out['result_json'])
+        # 增量修改直接生效：业务已确认 2026-12-11
         self.assertEqual(r['current_results'][0]['fields']['amount_wan'], 11400)
-        self.assertEqual(r['current_results'][0]['status'], 'needs_clarification')
-        self.assertEqual(r['final_results'], [])
+        self.assertEqual(r['current_results'][0]['status'], 'confirmed')
+        self.assertEqual(r['processing_status'], 'ok')
+        self.assertEqual([x['fields']['amount_wan'] for x in r['final_results']], [11400])
         qid = r['current_results'][0]['quote_id']
         self.assertEqual(qid, r['amendment_results'][0]['quote_id'])
+        # 审计保留：amendment_results 记录本次修改，标明已直接生效、无需复核
+        self.assertEqual(r['amendment_results'][0]['processing_status'], 'applied')
+        self.assertIs(r['amendment_results'][0].get('review_required'), False)
+        self.assertEqual(r['amendment_results'][0]['operations'][0]['field'], 'amount_wan')
         ack = prepare_context(json.dumps(self._m('ack', '好')), out['state_json'])
         a = json.loads(ack['result_json'])
         self.assertEqual(a['current_results'][0]['fields']['amount_wan'], 11400)
-        self.assertEqual(a['final_results'], [])
+        self.assertEqual([x['fields']['amount_wan'] for x in a['final_results']], [11400])
+        # 目标不唯一（两张在谈询价、未点名/未引用）：不生效、不进 final，仍需复核
+        s2 = apply_events(self._m('loan2', '乙产品出14D 5000万 1.6%'), s, [{'event_type': 'open', 'fields': {'our_account_raw': '乙产品', 'funding_direction': '出', 'tenor': '14D', 'amount_wan': 5000, 'rate_pct': 1.6}}])['state']
+        amb = json.loads(prepare_context(json.dumps(self._m('delta2', '我加300w')), json.dumps(s2))['result_json'])
+        self.assertEqual(amb['processing_status'], 'needs_clarification')
+        self.assertEqual(amb['final_results'], [])
+        self.assertEqual(sorted(x['fields']['amount_wan'] for x in amb['current_results']), [5000, 11100])
+        self.assertFalse(amb['amendment_results'][0]['applied_to_candidate'])
+        self.assertIn('TARGET_AMBIGUOUS', amb['amendment_results'][0]['issues'])
 
     def test_collateral_discount_change_does_not_change_principal_or_repo_rate(self):
         out = prepare_context(json.dumps(self._m('discount', '032380941折扣改成90', reply_to_message_id='q')), json.dumps(self.quote()))
@@ -103,7 +124,10 @@ class AmendmentIntegration(unittest.TestCase):
         self.assertEqual(r['message_analysis']['target_resolution'], 'MESSAGE_ID_CONTENT_CONFLICT')
         self.assertEqual(r['processing_status'], 'needs_clarification')
 
-    def test_normal_model_update_also_requires_review(self):
+    def test_model_update_with_grounded_value_applies_directly(self):
+        """M4（2026-12-11）：模型给出的修改与词法修改同一口径——数值在原文里、目标唯一时直接生效；
+        数值不在原文时仍需复核。原名 test_normal_model_update_also_requires_review。
+        """
         first = self._m('loan', '甲产品出7D 1亿 1.5%')
         s = apply_events(first, None, [{'event_type': 'open', 'fields': {'our_account_raw': '甲产品', 'funding_direction': '出', 'tenor': '7D', 'amount_wan': 10000, 'rate_pct': 1.5}}])['state']
         seeded = prepare_context(json.dumps(self._m('ack', '好')), json.dumps(s))
@@ -112,10 +136,20 @@ class AmendmentIntegration(unittest.TestCase):
         msg = self._m('newterms', '金额1.2亿')
         result = contextual_result({'events': [{'event_type': 'update', 'target_id': iid, 'fields': {'amount_wan': 12000}}]}, json.dumps(msg), json.dumps(s))
         r = json.loads(result['result_json'])
-        self.assertEqual(r['processing_status'], 'needs_clarification')
-        self.assertEqual(r['amendment_results'][0]['candidate_fields']['amount_wan'], 12000)
+        # 2026-12-11 口径 M4：模型给出的修改与词法修改同一口径——数值在原文里明示、目标唯一时直接生效。
+        # 旧断言“模型修改也一律复核”按 M4 作废；“与词法修改同一策略”的语义保留（数值不在原文时仍需复核，见下）。
+        self.assertEqual(r['processing_status'], 'ok')
         self.assertEqual(r['current_results'][0]['fields']['amount_wan'], 12000)
-        self.assertEqual(r['final_results'], [])
+        self.assertEqual(r['current_results'][0]['status'], 'confirmed')
+        self.assertEqual([x['fields']['amount_wan'] for x in r['final_results']], [12000])
+        upd = [c for c in r['changes'] if c.get('event_type') == 'update']
+        self.assertEqual(upd[0]['revision']['changed_fields']['amount_wan'], {'old': 10000, 'new': 12000})
+        # 模型给出原文没有的数值：不得直接生效
+        vague = json.loads(contextual_result({'events': [{'event_type': 'update', 'target_id': iid, 'fields': {'amount_wan': 12000}}]},
+                                             json.dumps(self._m('newterms2', '那就按新的来')), json.dumps(s))['result_json'])
+        self.assertEqual(vague['processing_status'], 'needs_clarification')
+        self.assertEqual(vague['current_results'][0]['fields']['amount_wan'], 10000)
+        self.assertEqual(vague['final_results'], [])
 
     def test_embedded_dsl_pre_node_has_identical_result_and_declared_outputs(self):
         import yaml

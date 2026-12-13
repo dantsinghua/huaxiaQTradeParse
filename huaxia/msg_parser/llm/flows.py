@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import json
+import math
 import re
 from enum import Enum
 from pathlib import Path
@@ -255,8 +256,71 @@ def parse_output(flow: str | FlowId, raw_text: Any) -> tuple[dict[str, Any] | No
 
     errs = validate_schema(flow, obj, section='output')
     if errs:
+        coerced = _coerce_numeric_strings(flow, obj)
+        if coerced:
+            errs = validate_schema(flow, obj, section='output')
+    if errs:
         return None, '; '.join(errs[:3])
     return obj, None
+
+
+_STRICT_NUM_STR_RE = re.compile(r'^\s*[+-]?(?:\d+(?:\.\d+)?|\.\d+)\s*$')
+
+
+def _strict_num(v: Any) -> tuple[bool, Any]:
+    """仅把合法的纯数字字符串（如 "2.38"、"9000"）转成 number；带单位/百分号/千分位/空串等一律不转。"""
+    if isinstance(v, str) and _STRICT_NUM_STR_RE.fullmatch(v):
+        s = v.strip()
+        try:
+            num = float(s)
+        except ValueError:
+            return False, v
+        if not math.isfinite(num):
+            return False, v
+        return True, (int(num) if re.fullmatch(r'[+-]?\d+', s) else num)
+    return False, v
+
+
+def _coerce_numeric_strings(flow: str | FlowId, obj: Any) -> int:
+    """对 Schema 中的数值字段（值与置信度）做严格的纯数字字符串转换，返回转换个数。
+    evidence 原样保留，转换后仍走 G3 证据逐字校验。"""
+    fid = getattr(flow, 'value', str(flow))
+    n = 0
+    if not isinstance(obj, dict):
+        return 0
+
+    def _fix(container: dict, key: str) -> None:
+        nonlocal n
+        if key in container:
+            ok, val = _strict_num(container[key])
+            if ok:
+                container[key] = val
+                n += 1
+
+    if fid in ('F-A', 'fa_residual'):
+        for ev in obj.get('events') or []:
+            if not isinstance(ev, dict):
+                continue
+            _fix(ev, 'confidence')
+            for fk, fv in (ev.get('fields') or {}).items() if isinstance(ev.get('fields'), dict) else []:
+                if isinstance(fv, dict):
+                    _fix(fv, 'confidence')
+                    if fk in _FA_NUM_FIELDS:
+                        _fix(fv, 'value')
+    elif fid in ('F-B', 'fb_speech_act'):
+        _fix(obj, 'confidence')
+    elif fid in ('F-C', 'fc_quote_residual'):
+        for q in obj.get('quotes') or []:
+            if not isinstance(q, dict):
+                continue
+            _fix(q, 'confidence')
+            if isinstance(q.get('line_no'), str) and re.fullmatch(r'\s*\d+\s*', q['line_no']):
+                q['line_no'] = int(q['line_no'])
+                n += 1
+            for nk in ('bid_yield_pct', 'bid_volume_wan', 'ofr_yield_pct', 'ofr_volume_wan'):
+                if isinstance(q.get(nk), dict):
+                    _fix(q[nk], 'value')
+    return n
 
 
 def _recent_turns(history: list[dict[str, Any]] | None) -> list[dict[str, str]]:

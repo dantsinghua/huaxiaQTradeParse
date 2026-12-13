@@ -383,7 +383,9 @@ CREATE TABLE IF NOT EXISTS hx_mq_outbox (
     last_error TEXT NULL,
     created_at TEXT NOT NULL,
     published_at TEXT NULL,
-    updated_at TEXT NOT NULL
+    updated_at TEXT NOT NULL,
+    lease_until_ms INTEGER NOT NULL DEFAULT 0,
+    claim_token TEXT NULL
 );
 CREATE INDEX IF NOT EXISTS ix_hx_mq_outbox_due ON hx_mq_outbox(status, next_retry_at_ms, send_time_ms);
 CREATE INDEX IF NOT EXISTS ix_hx_mq_outbox_topic ON hx_mq_outbox(topic, status, send_time_ms);
@@ -513,6 +515,19 @@ SCHEMA_COLUMN_MIGRATIONS: tuple[tuple[str, str, str, str], ...] = (
         'published_at',
         'ALTER TABLE hx_mq_outbox ADD COLUMN published_at TEXT NULL',
         'ALTER TABLE hx_mq_outbox ADD COLUMN published_at VARCHAR(40) CHARACTER SET ascii COLLATE ascii_bin NULL',
+    ),
+    # MQ outbox 原子领取（CAS + 租约）：status='sending'/'pending' 行在 lease_until_ms 之前只归 claim_token 持有者发送
+    (
+        'hx_mq_outbox',
+        'lease_until_ms',
+        'ALTER TABLE hx_mq_outbox ADD COLUMN lease_until_ms INTEGER NOT NULL DEFAULT 0',
+        'ALTER TABLE hx_mq_outbox ADD COLUMN lease_until_ms BIGINT NOT NULL DEFAULT 0',
+    ),
+    (
+        'hx_mq_outbox',
+        'claim_token',
+        'ALTER TABLE hx_mq_outbox ADD COLUMN claim_token TEXT NULL',
+        'ALTER TABLE hx_mq_outbox ADD COLUMN claim_token VARCHAR(64) CHARACTER SET ascii COLLATE ascii_bin NULL',
     ),
 )
 
@@ -660,6 +675,9 @@ class _SQLiteDriver:
         return f'INSERT INTO {table} ({col_list}) VALUES ({phs}) ON CONFLICT({pk_list}) DO UPDATE SET {updates}'
 
     def for_update_suffix(self) -> str:
+        return ''
+
+    def for_update_skip_locked_suffix(self) -> str:
         return ''
 
     def display_target(self) -> str:
@@ -998,6 +1016,18 @@ class _MySQLDriver:
         return f'INSERT INTO {table} ({col_list}) VALUES ({phs}) AS _new ON DUPLICATE KEY UPDATE {updates}'
 
     def for_update_suffix(self) -> str:
+        return ' FOR UPDATE'
+
+    def for_update_skip_locked_suffix(self) -> str:
+        """原生 MySQL >= 8.0.1 用 `FOR UPDATE SKIP LOCKED`（并发领取互不阻塞）；其它引擎/旧版本退回 `FOR UPDATE`，正确性由 CAS UPDATE 保证。"""
+        if not self._version_probed:
+            conn = self._checkout()
+            self._checkin(conn)
+        if self.compat_mode in ('legacy', 'conservative', '5.5', '5.6', '5.7', 'mariadb', 'oceanbase', 'tidb'):
+            return ' FOR UPDATE'
+        ver_tuple, vendor = parse_mysql_server_version(self.server_version)
+        if vendor == 'mysql' and ver_tuple >= (8, 0, 1):
+            return ' FOR UPDATE SKIP LOCKED'
         return ' FOR UPDATE'
 
     def display_target(self) -> str:
@@ -3067,10 +3097,11 @@ class UnifiedRelationalStore:
             'created_at': row['created_at'],
             'published_at': row.get('published_at'),
             'updated_at': row['updated_at'],
+            'lease_until_ms': int(row.get('lease_until_ms') or 0),
         }
 
-    def save_mq_outbox_record(self, rec: dict) -> None:
-        """首次持久化 MQ 消息：同时支持 mq_message_id 与 event_id，若主键已存在仅更新投递状态元数据，严禁覆写 payload_json 与 payload_sha256。"""
+    @staticmethod
+    def _mq_outbox_param_tuple(rec: dict) -> tuple[list[str], tuple]:
         now_s = utc_now_iso()
         mq_id = str(rec.get('mq_message_id') or rec.get('event_id') or '').strip()[:96]
         if not mq_id:
@@ -3081,78 +3112,115 @@ class UnifiedRelationalStore:
         else:
             raw_payload_json = _json_dumps(rec.get('payload') or {})
         payload_sha = str(rec.get('payload_sha256') or '').strip() or hashlib.sha256(raw_payload_json.encode('utf-8')).hexdigest()
+        cols = [
+            'mq_message_id', 'event_id', 'topic', 'route', 'parser_service', 'domain',
+            'session_id', 'session_epoch', 'turn_no', 'message_id', 'partition_key',
+            'send_time_ms', 'kafka_partition', 'kafka_offset',
+            'fast_path', 'has_deal', 'has_risk_conflict',
+            'payload_json', 'payload_sha256', 'status', 'attempts', 'max_attempts',
+            'next_retry_at_ms', 'last_error', 'created_at', 'published_at', 'updated_at',
+            'lease_until_ms', 'claim_token',
+        ]
+        claim_tok = str(rec.get('claim_token') or '').strip()[:64] or None
+        params = (
+            mq_id,
+            ev_id,
+            str(rec.get('topic') or '')[:128],
+            str(rec.get('route') or '')[:32],
+            str(rec.get('parser_service') or '')[:32],
+            str(rec.get('domain') or '')[:32],
+            str(rec.get('session_id') or '')[:180],
+            str(rec.get('session_epoch') or '')[:32],
+            int(rec.get('turn_no') or 0),
+            str(rec.get('message_id') or '')[:191],
+            str(rec.get('partition_key') or '')[:191],
+            int(rec.get('send_time_ms') or 0),
+            rec.get('kafka_partition'),
+            rec.get('kafka_offset'),
+            1 if rec.get('fast_path', True) else 0,
+            1 if rec.get('has_deal') else 0,
+            1 if rec.get('has_risk_conflict') else 0,
+            raw_payload_json,
+            payload_sha[:64],
+            str(rec.get('status') or 'staged')[:32],
+            int(rec.get('attempts') or 0),
+            int(rec.get('max_attempts') or 8),
+            int(rec.get('next_retry_at_ms') or 0),
+            (str(rec['last_error'])[:250] if rec.get('last_error') else None),
+            str(rec.get('created_at') or now_s),
+            rec.get('published_at'),
+            str(rec.get('updated_at') or now_s),
+            int(rec.get('lease_until_ms') or 0) if claim_tok else 0,
+            claim_tok,
+        )
+        return cols, params
 
+    def save_mq_outbox_record(self, rec: dict) -> None:
+        """首次持久化 MQ 消息：同时支持 mq_message_id 与 event_id，若主键已存在仅更新投递状态元数据，严禁覆写 payload_json 与 payload_sha256。"""
+        cols, params = self._mq_outbox_param_tuple(rec)
         sql = self._driver.upsert_sql(
             'hx_mq_outbox',
-            [
-                'mq_message_id', 'event_id', 'topic', 'route', 'parser_service', 'domain',
-                'session_id', 'session_epoch', 'turn_no', 'message_id', 'partition_key',
-                'send_time_ms', 'kafka_partition', 'kafka_offset',
-                'fast_path', 'has_deal', 'has_risk_conflict',
-                'payload_json', 'payload_sha256', 'status', 'attempts', 'max_attempts',
-                'next_retry_at_ms', 'last_error', 'created_at', 'published_at', 'updated_at',
-            ],
+            cols,
             ['mq_message_id'],
             [
                 'kafka_partition', 'kafka_offset', 'status', 'attempts', 'max_attempts',
                 'next_retry_at_ms', 'last_error', 'published_at', 'updated_at',
+                'lease_until_ms', 'claim_token',
             ],
         )
         with self._driver.transaction(write=True) as cur:
-            cur.execute(
-                sql,
-                (
-                    mq_id,
-                    ev_id,
-                    str(rec.get('topic') or '')[:128],
-                    str(rec.get('route') or '')[:32],
-                    str(rec.get('parser_service') or '')[:32],
-                    str(rec.get('domain') or '')[:32],
-                    str(rec.get('session_id') or '')[:180],
-                    str(rec.get('session_epoch') or '')[:32],
-                    int(rec.get('turn_no') or 0),
-                    str(rec.get('message_id') or '')[:191],
-                    str(rec.get('partition_key') or '')[:191],
-                    int(rec.get('send_time_ms') or 0),
-                    rec.get('kafka_partition'),
-                    rec.get('kafka_offset'),
-                    1 if rec.get('fast_path', True) else 0,
-                    1 if rec.get('has_deal') else 0,
-                    1 if rec.get('has_risk_conflict') else 0,
-                    raw_payload_json,
-                    payload_sha[:64],
-                    str(rec.get('status') or 'staged')[:32],
-                    int(rec.get('attempts') or 0),
-                    int(rec.get('max_attempts') or 8),
-                    int(rec.get('next_retry_at_ms') or 0),
-                    (str(rec['last_error'])[:250] if rec.get('last_error') else None),
-                    str(rec.get('created_at') or now_s),
-                    rec.get('published_at'),
-                    str(rec.get('updated_at') or now_s),
-                ),
-            )
+            cur.execute(sql, params)
+
+    def insert_mq_outbox_record_if_absent(self, rec: dict) -> bool:
+        """仅当 mq_message_id 尚不存在时插入（主线程先落库 pending + 租约）；已存在返回 False 且不改动任何列。
+
+        用普通 INSERT + 捕获主键冲突实现，不依赖驱动 rowcount 语义（PyMySQL CLIENT.FOUND_ROWS 等）。
+        """
+        cols, params = self._mq_outbox_param_tuple(rec)
+        sql = f"INSERT INTO hx_mq_outbox ({', '.join(cols)}) VALUES ({', '.join(['?'] * len(cols))})"
+        try:
+            with self._driver.transaction(write=True) as cur:
+                cur.execute(sql, params)
+            return True
+        except Exception as exc:  # noqa: BLE001
+            if type(exc).__name__ == 'IntegrityError':
+                code = exc.args[0] if exc.args else None
+                msg = str(exc)
+                if code == 1062 or 'UNIQUE constraint failed' in msg or 'Duplicate entry' in msg:
+                    return False
+            raise
 
     def update_mq_outbox_delivery_state(self, rec: dict) -> None:
         """更新 MQ 投递状态（SQL 语句物理层面不包含 payload_json / payload_sha256 列，100% 保证零篡改）。"""
+        self.finish_mq_outbox_delivery(rec, claim_token=None)
+
+    def finish_mq_outbox_delivery(self, rec: dict, *, claim_token: str | None) -> bool:
+        """发送结束后回写状态并释放租约。给出 claim_token 时为 CAS：仅当前持有该令牌的行才更新，返回是否更新成功。"""
         now_s = rec.get('updated_at') or utc_now_iso()
         mq_id = str(rec.get('mq_message_id') or rec.get('event_id') or '')
+        sql = (
+            'UPDATE hx_mq_outbox SET kafka_partition=?, kafka_offset=?, status=?, attempts=?, max_attempts=?, '
+            'next_retry_at_ms=?, last_error=?, published_at=?, updated_at=?, lease_until_ms=0, claim_token=NULL '
+            'WHERE mq_message_id=?'
+        )
+        params: list = [
+            rec.get('kafka_partition'),
+            rec.get('kafka_offset'),
+            rec['status'],
+            int(rec.get('attempts') or 0),
+            int(rec.get('max_attempts') or 8),
+            int(rec.get('next_retry_at_ms') or 0),
+            (str(rec['last_error'])[:250] if rec.get('last_error') else None),
+            rec.get('published_at'),
+            now_s,
+            mq_id,
+        ]
+        if claim_token:
+            sql += ' AND claim_token=?'
+            params.append(str(claim_token))
         with self._driver.transaction(write=True) as cur:
-            cur.execute(
-                'UPDATE hx_mq_outbox SET kafka_partition=?, kafka_offset=?, status=?, attempts=?, max_attempts=?, '
-                'next_retry_at_ms=?, last_error=?, published_at=?, updated_at=? WHERE mq_message_id=?',
-                (
-                    rec.get('kafka_partition'),
-                    rec.get('kafka_offset'),
-                    rec['status'],
-                    int(rec.get('attempts') or 0),
-                    int(rec.get('max_attempts') or 8),
-                    int(rec.get('next_retry_at_ms') or 0),
-                    (str(rec['last_error'])[:250] if rec.get('last_error') else None),
-                    rec.get('published_at'),
-                    now_s,
-                    mq_id,
-                ),
-            )
+            cur.execute(sql, tuple(params))
+            return int(cur.rowcount or 0) >= 1
 
     def get_mq_outbox_record(self, mq_message_id: str) -> dict | None:
         with self._driver.transaction(write=False) as cur:
@@ -3170,17 +3238,132 @@ class UnifiedRelationalStore:
             row = cur.fetchone()
             return self._format_mq_outbox_row(row) if row else None
 
-    def claim_due_mq_outbox_records(self, *, limit: int = 100) -> list[dict]:
+    # ---- MQ outbox 原子领取（CAS + 租约） -------------------------------------------------
+    # 状态机：pending(主线程发送中，持租约) / sending(drain 或补投领取，持租约)
+    #        --发送成功--> published ；--失败--> retry_pending / dead_letter（同时清空 claim_token、lease_until_ms=0）。
+    # 只有 CAS `UPDATE ... WHERE <可领取条件>` rowcount==1 的一方才允许发 Kafka；
+    # pending/sending 只有在租约过期后（进程崩溃、发送卡死）才能被别人接手。
+    MQ_OUTBOX_DEFAULT_LEASE_MS = 60_000
+
+    @staticmethod
+    def _mq_claim_condition(*, force: bool) -> str:
+        # 存量 pending 行（迁移前写入，lease_until_ms=0）按 updated_at 早于 now-lease 视为租约过期
+        lease_expired = (
+            "(status IN ('pending', 'sending') AND ("
+            "(lease_until_ms > 0 AND lease_until_ms <= ?) OR (lease_until_ms = 0 AND updated_at < ?)))"
+        )
+        if force:
+            ready = "status IN ('retry_pending', 'staged', 'dead_letter')"
+            return f"route <> 'staging' AND ({ready} OR {lease_expired})"
+        ready = "(status IN ('retry_pending', 'staged') AND next_retry_at_ms <= ?)"
+        return f"route <> 'staging' AND ({ready} OR {lease_expired})"
+
+    @staticmethod
+    def _mq_claim_params(now_ms: int, lease_ms: int, *, force: bool) -> tuple:
+        cutoff_iso = datetime.fromtimestamp(max(0, now_ms - lease_ms) / 1000.0, tz=timezone.utc).strftime(
+            '%Y-%m-%dT%H:%M:%S.%f'
+        )[:-3] + 'Z'
+        if force:
+            return (now_ms, cutoff_iso)
+        return (now_ms, now_ms, cutoff_iso)
+
+    def _mq_lease_ms(self, lease_ms: int | None) -> int:
+        try:
+            val = int(lease_ms) if lease_ms is not None else self.MQ_OUTBOX_DEFAULT_LEASE_MS
+        except (TypeError, ValueError):
+            val = self.MQ_OUTBOX_DEFAULT_LEASE_MS
+        return max(1000, val)
+
+    def claim_due_mq_outbox_records(
+        self,
+        *,
+        limit: int = 100,
+        lease_ms: int | None = None,
+        claim_token: str | None = None,
+    ) -> list[dict]:
+        """原子领取到期待投递的 MQ outbox 行：逐行 CAS 改为 `sending` 并写租约，只返回本次 rowcount==1 领到的行。
+
+        返回的每行带 `claim_token`，发送完成后必须用 `finish_mq_outbox_delivery(rec, claim_token=...)` 回写。
+        MySQL 8.0.1+ 候选查询使用 `FOR UPDATE SKIP LOCKED`，多实例并发 drain 互不阻塞。
+        """
         now_ms = epoch_ms_now()
+        lease = self._mq_lease_ms(lease_ms)
         lim = max(1, min(int(limit), 500))
-        with self._driver.transaction(write=False) as cur:
+        token = str(claim_token or uuid.uuid4().hex)[:64]
+        now_s = utc_now_iso()
+        cond = self._mq_claim_condition(force=False)
+        cond_params = self._mq_claim_params(now_ms, lease, force=False)
+        lock_sfx = self._driver.for_update_skip_locked_suffix() if hasattr(self._driver, 'for_update_skip_locked_suffix') else ''
+        claimed_ids: list[str] = []
+        rows_out: list[dict] = []
+        with self._driver.transaction(write=True) as cur:
             cur.execute(
-                "SELECT * FROM hx_mq_outbox WHERE route <> 'staging' AND status IN ('pending', 'staged', 'retry_pending') AND next_retry_at_ms <= ? "
-                "ORDER BY send_time_ms ASC, turn_no ASC, created_at ASC LIMIT ?",
-                (now_ms, lim),
+                f'SELECT mq_message_id FROM hx_mq_outbox WHERE {cond} '
+                f'ORDER BY send_time_ms ASC, turn_no ASC, created_at ASC LIMIT ?{lock_sfx}',
+                (*cond_params, lim),
             )
-            rows = cur.fetchall()
-        return [self._format_mq_outbox_row(r) for r in rows]
+            cand_ids = [str(r['mq_message_id']) for r in cur.fetchall()]
+            for mid in cand_ids:
+                cur.execute(
+                    f"UPDATE hx_mq_outbox SET status='sending', claim_token=?, lease_until_ms=?, updated_at=? "
+                    f'WHERE mq_message_id=? AND {cond}',
+                    (token, now_ms + lease, now_s, mid, *cond_params),
+                )
+                if int(cur.rowcount or 0) == 1:
+                    claimed_ids.append(mid)
+            for mid in claimed_ids:
+                cur.execute('SELECT * FROM hx_mq_outbox WHERE mq_message_id=? AND claim_token=?', (mid, token))
+                row = cur.fetchone()
+                if row is not None:
+                    rows_out.append(row)
+        out: list[dict] = []
+        for r in rows_out:
+            fr = self._format_mq_outbox_row(r)
+            fr['claim_token'] = token
+            out.append(fr)
+        return out
+
+    def claim_mq_outbox_record(
+        self,
+        mq_message_id: str,
+        *,
+        lease_ms: int | None = None,
+        claim_token: str | None = None,
+        force: bool = True,
+    ) -> dict | None:
+        """按编号原子领取一行（手工补投 / 同一 mq_message_id 再次入队）。
+
+        `force=True` 时 retry_pending / staged / dead_letter 不看退避时间立即可领；pending/sending 仍须租约过期。
+        已 published 或正被他人持有租约时返回 None（调用方不得发送）。
+        """
+        now_ms = epoch_ms_now()
+        lease = self._mq_lease_ms(lease_ms)
+        token = str(claim_token or uuid.uuid4().hex)[:64]
+        cond = self._mq_claim_condition(force=force)
+        cond_params = self._mq_claim_params(now_ms, lease, force=force)
+        with self._driver.transaction(write=True) as cur:
+            cur.execute(
+                'SELECT mq_message_id FROM hx_mq_outbox WHERE mq_message_id=? OR event_id=? LIMIT 1',
+                (mq_message_id, mq_message_id),
+            )
+            hit = cur.fetchone()
+            if hit is None:
+                return None
+            mid = str(hit['mq_message_id'])
+            cur.execute(
+                f"UPDATE hx_mq_outbox SET status='sending', claim_token=?, lease_until_ms=?, updated_at=? "
+                f'WHERE mq_message_id=? AND {cond}',
+                (token, now_ms + lease, utc_now_iso(), mid, *cond_params),
+            )
+            if int(cur.rowcount or 0) != 1:
+                return None
+            cur.execute('SELECT * FROM hx_mq_outbox WHERE mq_message_id=? AND claim_token=?', (mid, token))
+            row = cur.fetchone()
+        if row is None:
+            return None
+        fr = self._format_mq_outbox_row(row)
+        fr['claim_token'] = token
+        return fr
 
     def list_mq_outbox_records(
         self,

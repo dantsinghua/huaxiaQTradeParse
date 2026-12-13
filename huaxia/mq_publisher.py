@@ -21,6 +21,7 @@ import copy
 from datetime import datetime, timezone
 import hashlib
 import json
+import logging
 import os
 from pathlib import Path
 import threading
@@ -28,8 +29,11 @@ import time
 from typing import Any, Callable, Mapping
 import urllib.error
 import urllib.request
+import uuid
 
 from huaxia.kafka_wire import PureKafkaProducer
+
+_LOG = logging.getLogger('huaxia.mq_publisher')
 
 QUEBEE_SPOT_TOPICS: frozenset[str] = frozenset({
     'quebee.inquiry',
@@ -51,15 +55,28 @@ def _epoch_ms_now() -> int:
     return int(time.time() * 1000)
 
 
-def _resolve_repo_deal_topic(env: Mapping[str, str] | None = None) -> str:
+def _is_staging_topic_name(name: str) -> bool:
+    n = str(name or '').strip()
+    return bool(n) and (n in STAGING_PARSE_TOPICS or n.startswith('huaxia.parse.'))
+
+
+def resolve_repo_deal_topic(env: Mapping[str, str] | None = None) -> str:
+    """资金询价/成交 Topic 的唯一解析入口（mq_format / mq_publisher / ws_hub 共用）。
+
+    优先 `MQ_TOPIC_REPO_DEAL`，其次旧变量 `MQ_TOPIC_REPO`，都没有时 `huaxia.repo.deal`。
+    暂存名 `huaxia.parse.*` 只用于 `route=staging` 的审计信封，配在这两个变量里一律忽略。
+    """
     src = os.environ if env is None else env
     explicit = str(src.get('MQ_TOPIC_REPO_DEAL') or '').strip()
-    if explicit:
+    if explicit and not _is_staging_topic_name(explicit):
         return explicit
     legacy = str(src.get('MQ_TOPIC_REPO') or '').strip()
-    if legacy and legacy not in STAGING_PARSE_TOPICS:
+    if legacy and not _is_staging_topic_name(legacy):
         return legacy
     return 'huaxia.repo.deal'
+
+
+_resolve_repo_deal_topic = resolve_repo_deal_topic
 
 
 def make_mq_event_id(domain: str, session_id: str, session_epoch: str, message_id: str) -> str:
@@ -226,6 +243,7 @@ class MqQueuePublisher:
         max_attempts: int = 8,
         retry_base_ms: int = 1500,
         max_memory_items: int = 2000,
+        claim_lease_ms: int | None = None,
     ) -> None:
         self.db_store = db_store
         self.spool_path = Path(spool_path) if spool_path else None
@@ -238,7 +256,23 @@ class MqQueuePublisher:
         self.wire_formatter = wire_formatter
         self.max_attempts = max(1, int(max_attempts))
         self.retry_base_ms = max(100, int(retry_base_ms))
+        # 发送租约：pending/sending 行在租约内只归持有者发送，过期后 drain 才可接手（须明显长于单次 Kafka 发送超时）
+        if claim_lease_ms is None:
+            try:
+                claim_lease_ms = int(float(os.environ.get('MQ_OUTBOX_LEASE_S') or '60') * 1000)
+            except ValueError:
+                claim_lease_ms = 60_000
+        self.claim_lease_ms = max(1000, int(claim_lease_ms))
         self._lock = threading.Lock()
+        # 进程内 drain 串行锁（后台重试线程、内部 /v1/mq/drain 并发调用时排队）；跨进程/跨实例由 DB CAS 保证
+        self._drain_lock = threading.Lock()
+        self.drain_lock_timeout_s = 30.0
+        # 后台自动补投线程（start_background_drain 启动）
+        self._bg_drain_thread: threading.Thread | None = None
+        self._bg_drain_stop = threading.Event()
+        self._bg_drain_interval_s = 0.0
+        self._bg_drain_batch = 100
+        self._bg_drain_logger: logging.Logger = _LOG
         self._recent: deque[dict[str, Any]] = deque(maxlen=max(64, int(max_memory_items)))
         self._recent_staged: deque[dict[str, Any]] = deque(maxlen=max(64, int(max_memory_items)))
         self._by_id: dict[str, dict[str, Any]] = {}
@@ -266,13 +300,100 @@ class MqQueuePublisher:
             transport=transport,
             max_attempts=int(src.get('MQ_OUTBOX_MAX_ATTEMPTS') or src.get('OUTBOX_MAX_ATTEMPTS') or '8'),
             retry_base_ms=int(src.get('MQ_OUTBOX_RETRY_BASE_MS') or src.get('OUTBOX_RETRY_BASE_MS') or '1500'),
+            claim_lease_ms=int(float(src.get('MQ_OUTBOX_LEASE_S') or '60') * 1000),
         )
 
     def close(self) -> None:
+        self.stop_background_drain()
         if self.kafka_producer is not None:
             self.kafka_producer.close()
         if self.ws_hub is not None and hasattr(self.ws_hub, 'stop'):
             self.ws_hub.stop()
+
+    # ------------------------------------------------------------------
+    # 后台自动补投：周期性 drain retry_pending / 租约过期的 pending/sending（依赖 CAS 领取，多实例同时开启也恰好一次）
+    # ------------------------------------------------------------------
+    def start_background_drain(
+        self,
+        *,
+        interval_s: float = 5.0,
+        batch: int = 100,
+        logger: logging.Logger | None = None,
+    ) -> bool:
+        """启动后台补投线程；interval_s<=0 不启动。重复调用幂等。返回线程是否在运行。"""
+        try:
+            interval = float(interval_s)
+        except (TypeError, ValueError):
+            interval = 0.0
+        if interval <= 0:
+            return False
+        with self._lock:
+            if self._bg_drain_thread is not None and self._bg_drain_thread.is_alive():
+                return True
+            self._bg_drain_interval_s = max(0.05, interval)
+            self._bg_drain_batch = max(1, min(int(batch), 500))
+            if logger is not None:
+                self._bg_drain_logger = logger
+            self._bg_drain_stop = threading.Event()
+            t = threading.Thread(target=self._bg_drain_loop, name='mq-outbox-retry', daemon=True)
+            self._bg_drain_thread = t
+        t.start()
+        self._bg_drain_logger.info(
+            '[MQ-OUTBOX] background retry started interval_s=%.2f batch=%d lease_ms=%d',
+            self._bg_drain_interval_s,
+            self._bg_drain_batch,
+            self.claim_lease_ms,
+        )
+        return True
+
+    def start_background_drain_from_env(
+        self,
+        env: Mapping[str, str] | None = None,
+        *,
+        logger: logging.Logger | None = None,
+    ) -> bool:
+        """`MQ_OUTBOX_RETRY_INTERVAL_S`（默认 5，0 关闭）、`MQ_OUTBOX_RETRY_BATCH`（默认 100，上限 500）。"""
+        src = os.environ if env is None else env
+        try:
+            interval = float(str(src.get('MQ_OUTBOX_RETRY_INTERVAL_S') or '5').strip())
+        except ValueError:
+            interval = 5.0
+        try:
+            batch = int(str(src.get('MQ_OUTBOX_RETRY_BATCH') or '100').strip())
+        except ValueError:
+            batch = 100
+        return self.start_background_drain(interval_s=interval, batch=batch, logger=logger)
+
+    def stop_background_drain(self, timeout_s: float = 15.0) -> None:
+        with self._lock:
+            t = self._bg_drain_thread
+            self._bg_drain_stop.set()
+        if t is not None and t.is_alive() and t is not threading.current_thread():
+            t.join(timeout=max(0.0, float(timeout_s)))
+        with self._lock:
+            if self._bg_drain_thread is t:
+                self._bg_drain_thread = None
+
+    def background_drain_running(self) -> bool:
+        t = self._bg_drain_thread
+        return bool(t is not None and t.is_alive())
+
+    def _bg_drain_loop(self) -> None:
+        stop_ev = self._bg_drain_stop
+        while not stop_ev.wait(self._bg_drain_interval_s):
+            if self.kafka_producer is None and not callable(self.transport):
+                continue
+            try:
+                # 积压时连续批量补投，直到不满一批或收到停止信号
+                while not stop_ev.is_set():
+                    res = self.drain(max_items=self._bg_drain_batch, include_stats=False)
+                    n = int(res.get('drained') or 0)
+                    if n:
+                        self._bg_drain_logger.info('[MQ-OUTBOX] background retry drained=%d', n)
+                    if n < self._bg_drain_batch or res.get('busy'):
+                        break
+            except Exception:  # noqa: BLE001
+                self._bg_drain_logger.exception('[MQ-OUTBOX] background retry failed')
 
     @staticmethod
     def _verify_immutable_item(
@@ -515,20 +636,12 @@ class MqQueuePublisher:
                     cached = self._by_id.get(mq_id)
                     existing_rec = copy.deepcopy(cached) if cached is not None else None
             if existing_rec is not None:
-                ex_status = str(existing_rec.get('status') or '')
-                if ex_status == 'published':
-                    with self._lock:
-                        self._by_id[mq_id] = existing_rec
-                    records.append(copy.deepcopy(existing_rec))
-                    continue
-                if ex_status in ('pending', 'staged', 'retry_pending') and has_active_transport:
-                    records.append(self.publish_existing_record(existing_rec))
-                    continue
-                records.append(copy.deepcopy(existing_rec))
+                records.append(self._handle_existing_on_enqueue(mq_id, existing_rec, has_active_transport))
                 continue
 
-            # 1. 标准 Outbox 先落库后投递：先写入 hx_mq_outbox (pending / staged)，落库若失败则不发 Kafka、不写内存缓存
+            # 1. 标准 Outbox 先落库后投递：先写入 hx_mq_outbox (pending + 租约 / staged)，落库若失败则不发 Kafka、不写内存缓存
             initial_status = 'pending' if has_active_transport else 'staged'
+            claim_token = uuid.uuid4().hex if has_active_transport else None
             rec = {
                 'mq_message_id': mq_id,
                 'event_id': mq_id,
@@ -555,9 +668,20 @@ class MqQueuePublisher:
                 'created_at': now_iso,
                 'published_at': None,
                 'updated_at': now_iso,
+                'lease_until_ms': (_epoch_ms_now() + self.claim_lease_ms) if claim_token else 0,
+                'claim_token': claim_token,
             }
 
-            if self.db_store is not None and hasattr(self.db_store, 'save_mq_outbox_record'):
+            if self.db_store is not None and hasattr(self.db_store, 'insert_mq_outbox_record_if_absent'):
+                # 并发入队同一 mq_message_id：只有插入成功的一方持有租约并发送，另一方按已存在记录处理
+                if not self.db_store.insert_mq_outbox_record_if_absent(rec):
+                    ex_now = self.db_store.get_mq_outbox_record(mq_id) if hasattr(self.db_store, 'get_mq_outbox_record') else None
+                    records.append(
+                        self._handle_existing_on_enqueue(mq_id, ex_now, has_active_transport)
+                        if ex_now is not None else copy.deepcopy(rec)
+                    )
+                    continue
+            elif self.db_store is not None and hasattr(self.db_store, 'save_mq_outbox_record'):
                 self.db_store.save_mq_outbox_record(rec)
 
             # 2. 落库成功后再执行网络投递（Kafka / 自定义 Transport），并回写最终投递状态
@@ -583,9 +707,10 @@ class MqQueuePublisher:
                     'last_error': last_error,
                     'published_at': published_at,
                     'updated_at': _utc_now_iso(),
+                    'lease_until_ms': 0,
+                    'claim_token': None,
                 })
-                if self.db_store is not None and hasattr(self.db_store, 'update_mq_outbox_delivery_state'):
-                    self.db_store.update_mq_outbox_delivery_state(rec)
+                self._finish_delivery_state(rec, claim_token)
             else:
                 status = initial_status
 
@@ -610,51 +735,162 @@ class MqQueuePublisher:
             records.append(copy.deepcopy(rec))
         return records
 
-    def publish_existing_record(self, rec: dict[str, Any]) -> dict[str, Any]:
+    # ------------------------------------------------------------------
+    # 原子领取（CAS + 租约）：只有领到的一方才发送 Kafka，杜绝并发 drain / 主线程与 drain 之间的重复投递
+    # ------------------------------------------------------------------
+    @staticmethod
+    def _mem_claimable(r: Mapping[str, Any], now_ms: int, *, force: bool) -> bool:
+        if r.get('route') == 'staging':
+            return False
+        st = str(r.get('status') or '')
+        if st in ('pending', 'sending'):
+            return int(r.get('lease_until_ms') or 0) <= now_ms
+        if force:
+            return st in ('retry_pending', 'staged', 'dead_letter')
+        return st in ('retry_pending', 'staged') and int(r.get('next_retry_at_ms') or 0) <= now_ms
+
+    def _claim_for_send(
+        self,
+        mq_id: str,
+        rec: dict[str, Any],
+        *,
+        force: bool,
+    ) -> tuple[dict[str, Any] | None, str | None]:
+        """返回 `(待发送记录, claim_token)`；未领到返回 `(None, None)`。"""
+        db = self.db_store
+        if db is not None:
+            if hasattr(db, 'claim_mq_outbox_record'):
+                got = db.claim_mq_outbox_record(mq_id, lease_ms=self.claim_lease_ms, force=force)
+                if got is None:
+                    return None, None
+                return got, (str(got.get('claim_token') or '') or None)
+            # 旧式外部 store（无 CAS 能力）：保持原行为
+            return copy.deepcopy(rec), None
+        now_ms = _epoch_ms_now()
+        token = uuid.uuid4().hex
+        with self._lock:
+            target = self._by_id.get(mq_id)
+            probe = target if target is not None else rec
+            if not self._mem_claimable(probe, now_ms, force=force):
+                return None, None
+            claim_patch = {'status': 'sending', 'claim_token': token, 'lease_until_ms': now_ms + self.claim_lease_ms}
+            if target is not None:
+                target.update(claim_patch)
+                for r_old in self._recent:
+                    if r_old is not target and str(r_old.get('mq_message_id') or '') == mq_id:
+                        r_old.update(claim_patch)
+                        break
+                work = copy.deepcopy(target)
+            else:
+                work = {**copy.deepcopy(rec), **claim_patch}
+        return work, token
+
+    def _finish_delivery_state(self, rec: dict[str, Any], claim_token: str | None) -> None:
+        db = self.db_store
+        if db is None:
+            return
+        if hasattr(db, 'finish_mq_outbox_delivery'):
+            ok = db.finish_mq_outbox_delivery(rec, claim_token=claim_token)
+            if not ok and claim_token:
+                _LOG.warning(
+                    '[MQ-OUTBOX] lease lost before state write-back mq_message_id=%s status=%s',
+                    rec.get('mq_message_id'),
+                    rec.get('status'),
+                )
+        elif hasattr(db, 'update_mq_outbox_delivery_state'):
+            db.update_mq_outbox_delivery_state(rec)
+
+    def _current_view(self, mq_id: str, fallback: dict[str, Any]) -> dict[str, Any]:
+        if self.db_store is not None and hasattr(self.db_store, 'get_mq_outbox_record'):
+            cur = self.db_store.get_mq_outbox_record(mq_id)
+            if cur is not None:
+                return cur
+        with self._lock:
+            cached = self._by_id.get(mq_id)
+            if cached is not None:
+                return copy.deepcopy(cached)
+        return copy.deepcopy(fallback)
+
+    def _handle_existing_on_enqueue(
+        self,
+        mq_id: str,
+        existing_rec: dict[str, Any],
+        has_active_transport: bool,
+    ) -> dict[str, Any]:
+        ex_status = str(existing_rec.get('status') or '')
+        if ex_status == 'published':
+            with self._lock:
+                if self.db_store is not None or mq_id not in self._by_id:
+                    self._by_id[mq_id] = existing_rec
+            return copy.deepcopy(existing_rec)
+        if ex_status in ('pending', 'staged', 'retry_pending', 'sending') and has_active_transport:
+            # 同一 mq_message_id 再次入队 = 立即补投（不等退避）；但正被他人持租约发送中的行不会重复发
+            return self.publish_existing_record(existing_rec)
+        return copy.deepcopy(existing_rec)
+
+    def publish_existing_record(self, rec: dict[str, Any], *, force: bool = True) -> dict[str, Any]:
+        """补投一条已落库记录：先 CAS 领取（status→sending + 租约），领到才发送；未领到则原样返回当前状态，不发送。"""
+        return self._publish_record(rec, force=force, claimed=False)[0]
+
+    def _publish_record(
+        self,
+        rec: dict[str, Any],
+        *,
+        force: bool,
+        claimed: bool,
+    ) -> tuple[dict[str, Any], bool]:
         if rec.get('route') == 'staging':
-            return copy.deepcopy(rec)
+            return copy.deepcopy(rec), False
         mq_id = str(rec.get('mq_message_id') or rec.get('event_id') or '')
+        if claimed:
+            work: dict[str, Any] | None = rec
+            claim_token = str(rec.get('claim_token') or '') or None
+        else:
+            work, claim_token = self._claim_for_send(mq_id, rec, force=force)
+            if work is None:
+                return self._current_view(mq_id, rec), False
         raw_bytes = self._verify_immutable_item(
-            str(rec['domain']),
-            str(rec['topic']),
-            str(rec['parser_service']),
-            str(rec['payload_json']),
-            str(rec['payload_sha256']),
+            str(work['domain']),
+            str(work['topic']),
+            str(work['parser_service']),
+            str(work['payload_json']),
+            str(work['payload_sha256']),
         )
-        send_time_ms = _extract_send_time_ms(str(rec['payload_json']), rec.get('send_time_ms'))
-        prior = int(rec.get('attempts') or 0)
+        send_time_ms = _extract_send_time_ms(str(work['payload_json']), work.get('send_time_ms'))
+        prior = int(work.get('attempts') or 0)
         if prior >= self.max_attempts:
             prior = 0
         status, attempts, last_error, published_at, next_retry_ms, k_part, k_off = self._deliver_raw_bytes(
             mq_message_id=mq_id,
-            domain=str(rec['domain']),
-            route=str(rec.get('route') or ''),
-            session_id=str(rec['session_id']),
-            topic=str(rec['topic']),
-            partition_key=str(rec['partition_key']),
+            domain=str(work['domain']),
+            route=str(work.get('route') or ''),
+            session_id=str(work['session_id']),
+            topic=str(work['topic']),
+            partition_key=str(work['partition_key']),
             raw_bytes=raw_bytes,
-            payload_sha256=str(rec['payload_sha256']),
+            payload_sha256=str(work['payload_sha256']),
             send_time_ms=send_time_ms,
             prior_attempts=prior,
         )
         updated = {
-            **rec,
+            **work,
             'mq_message_id': mq_id,
-            'event_id': str(rec.get('event_id') or mq_id),
+            'event_id': str(work.get('event_id') or mq_id),
             'send_time_ms': send_time_ms,
-            'kafka_partition': k_part if k_part is not None else rec.get('kafka_partition'),
-            'kafka_offset': k_off if k_off is not None else rec.get('kafka_offset'),
-            'payload': json.loads(rec['payload_json']),
+            'kafka_partition': k_part if k_part is not None else work.get('kafka_partition'),
+            'kafka_offset': k_off if k_off is not None else work.get('kafka_offset'),
+            'payload': json.loads(work['payload_json']),
             'status': status,
             'attempts': attempts,
             'max_attempts': self.max_attempts,
             'next_retry_at_ms': next_retry_ms,
             'last_error': last_error,
-            'published_at': published_at or rec.get('published_at'),
+            'published_at': published_at or work.get('published_at'),
             'updated_at': _utc_now_iso(),
+            'lease_until_ms': 0,
+            'claim_token': None,
         }
-        if self.db_store is not None and hasattr(self.db_store, 'update_mq_outbox_delivery_state'):
-            self.db_store.update_mq_outbox_delivery_state(updated)
+        self._finish_delivery_state(updated, claim_token)
         with self._lock:
             self._by_id[mq_id] = updated
             for idx_r, r_old in enumerate(self._recent):
@@ -664,7 +900,7 @@ class MqQueuePublisher:
             self._counts[f"{updated['topic']}:{status}"] = self._counts.get(f"{updated['topic']}:{status}", 0) + 1
         if self.ws_hub is not None and hasattr(self.ws_hub, 'ingest_local_record'):
             self.ws_hub.ingest_local_record(updated)
-        return copy.deepcopy(updated)
+        return copy.deepcopy(updated), True
 
     def retry_by_id(self, mq_message_id: str) -> dict[str, Any] | None:
         rec = None
@@ -675,37 +911,47 @@ class MqQueuePublisher:
                 rec = copy.deepcopy(self._by_id.get(mq_message_id))
         if rec is None:
             return None
-        return self.publish_existing_record(rec)
+        return self.publish_existing_record(rec, force=True)
 
-    def drain(self, *, max_items: int = 100) -> dict[str, Any]:
+    def drain(self, *, max_items: int = 100, include_stats: bool = True) -> dict[str, Any]:
+        """补投到期的 outbox 行。进程内串行（`_drain_lock`），每行先 CAS 领取再发送，跨实例并发也恰好一次。"""
+        def _stats() -> dict[str, Any] | None:
+            return self.stats_snapshot() if include_stats else None
+
         if self.kafka_producer is None and not callable(self.transport):
-            return {'drained': 0, 'stats': self.stats_snapshot()}
-        drained = 0
-        limit = max(1, min(int(max_items), 500))
-        if self.db_store is not None and hasattr(self.db_store, 'claim_due_mq_outbox_records'):
-            due_items = [
-                x for x in self.db_store.claim_due_mq_outbox_records(limit=limit)
-                if x.get('route') != 'staging'
-            ]
-            due_items.sort(key=lambda r: _extract_send_time_ms(str(r.get('payload_json') or '{}'), r.get('send_time_ms')))
-            for item in due_items:
-                self.publish_existing_record(item)
-                drained += 1
-        else:
-            now_ms = _epoch_ms_now()
-            with self._lock:
-                candidates = [
-                    copy.deepcopy(x)
-                    for x in reversed(self._recent)
-                    if x.get('route') != 'staging'
-                    and x.get('status') in ('pending', 'staged', 'retry_pending')
-                    and int(x.get('next_retry_at_ms') or 0) <= now_ms
-                ][:limit]
-            candidates.sort(key=lambda r: _extract_send_time_ms(str(r.get('payload_json') or '{}'), r.get('send_time_ms')))
-            for item in candidates:
-                self.publish_existing_record(item)
-                drained += 1
-        return {'drained': drained, 'stats': self.stats_snapshot()}
+            return {'drained': 0, 'stats': _stats()}
+        if not self._drain_lock.acquire(timeout=max(0.0, float(self.drain_lock_timeout_s))):
+            return {'drained': 0, 'busy': True, 'stats': _stats()}
+        try:
+            drained = 0
+            limit = max(1, min(int(max_items), 500))
+            if self.db_store is not None and hasattr(self.db_store, 'claim_due_mq_outbox_records'):
+                try:
+                    claimed_rows = self.db_store.claim_due_mq_outbox_records(limit=limit, lease_ms=self.claim_lease_ms)
+                except TypeError:
+                    claimed_rows = self.db_store.claim_due_mq_outbox_records(limit=limit)
+                due_items = [x for x in claimed_rows if x.get('route') != 'staging']
+                due_items.sort(key=lambda r: _extract_send_time_ms(str(r.get('payload_json') or '{}'), r.get('send_time_ms')))
+                for item in due_items:
+                    _res, sent = self._publish_record(item, force=False, claimed=True)
+                    if sent:
+                        drained += 1
+            else:
+                now_ms = _epoch_ms_now()
+                with self._lock:
+                    candidates = [
+                        copy.deepcopy(x)
+                        for x in reversed(self._recent)
+                        if self._mem_claimable(x, now_ms, force=False)
+                    ][:limit]
+                candidates.sort(key=lambda r: _extract_send_time_ms(str(r.get('payload_json') or '{}'), r.get('send_time_ms')))
+                for item in candidates:
+                    _res, sent = self._publish_record(item, force=False, claimed=False)
+                    if sent:
+                        drained += 1
+            return {'drained': drained, 'stats': _stats()}
+        finally:
+            self._drain_lock.release()
 
     def list_messages(
         self,

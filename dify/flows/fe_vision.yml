@@ -101,9 +101,8 @@ workflow:
         model:
           completion_params:
             temperature: 0
-            max_tokens: 2048
           mode: chat
-          name: qwen3-vl-plus
+          name: gpt-4o
           provider: openai_api_compatible
         prompt_template:
         - id: fe_vision-sys

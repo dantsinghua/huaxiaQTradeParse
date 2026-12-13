@@ -341,22 +341,23 @@ class MainDefectAuditRegressionsTest(unittest.TestCase):
 
             events_order: list[str] = []
             fail_db_once = {'active': True}
-            orig_save = store.save_mq_outbox_record
-            orig_update = store.update_mq_outbox_delivery_state
+            # 主线程首次落库走 insert_mq_outbox_record_if_absent（pending + 租约），回写走 finish_mq_outbox_delivery（CAS 释放租约）
+            orig_insert = store.insert_mq_outbox_record_if_absent
+            orig_finish = store.finish_mq_outbox_delivery
 
-            def _tracked_save(rec: dict) -> None:
+            def _tracked_insert(rec: dict) -> bool:
                 if fail_db_once['active']:
                     fail_db_once['active'] = False
                     raise RuntimeError('SIMULATED_DB_WRITE_FAILURE')
                 events_order.append(f"db_save:{rec['status']}")
-                orig_save(rec)
+                return orig_insert(rec)
 
-            def _tracked_update(rec: dict) -> None:
+            def _tracked_finish(rec: dict, *, claim_token=None) -> bool:
                 events_order.append(f"db_update:{rec['status']}")
-                orig_update(rec)
+                return orig_finish(rec, claim_token=claim_token)
 
-            store.save_mq_outbox_record = _tracked_save  # type: ignore[method-assign]
-            store.update_mq_outbox_delivery_state = _tracked_update  # type: ignore[method-assign]
+            store.insert_mq_outbox_record_if_absent = _tracked_insert  # type: ignore[method-assign]
+            store.finish_mq_outbox_delivery = _tracked_finish  # type: ignore[method-assign]
 
             delivered_wire: list[tuple[str, str, bytes]] = []
 

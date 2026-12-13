@@ -1,0 +1,82 @@
+"""单要素应答不算成交（docs/应答语语义口径.md，2026-12-12 用户裁决）。
+
+“利率OK/利率可以/金额OK/金额没问题/期限可以/价格OK”等“要素名+应答词”：
+不算确认成交、不解除复核、不让待应答提议生效，不论前面是否已有其他要素谈妥；也不覆盖最近上文（透明）。
+"""
+from __future__ import annotations
+
+import json
+import unittest
+
+from huaxia.context_engine import apply_events, initial_state
+from huaxia.context_guards import cg_guard_events, cg_is_ack, cg_is_ack_deal, cg_is_single_term_ack
+from huaxia.context_workflow import contextual_result, prepare_context
+
+A = '青禾2号'
+
+
+def m(mid, text, direction='sent', minute=0):
+    return dict(message_id=mid, raw_text=text, source_account_id='ours', conversation_id='money-single-term',
+                sender_id='ours' if direction == 'sent' else 'peer', message_direction=direction,
+                message_time=f'2026-11-25T10:{minute:02d}:00+08:00')
+
+
+def step(msg, state, events=None):
+    out = prepare_context(json.dumps(msg, ensure_ascii=False), json.dumps(state, ensure_ascii=False))
+    if out.get('fast') == 'yes':
+        return json.loads(out['result_json']), json.loads(out['state_json'])
+    res = contextual_result({'events': events or []}, json.dumps(msg, ensure_ascii=False), json.dumps(state, ensure_ascii=False))
+    return json.loads(res['result_json']), json.loads(res['state_json'])
+
+
+def opened():
+    msg = m('open', '青禾2号出7天3000万1.5%')
+    return apply_events(msg, initial_state(msg), [{'event_type': 'open', 'fields': {'our_account_raw': A, 'funding_direction': '出', 'tenor': '7D', 'amount_wan': 3000, 'rate_pct': 1.5}}])['state']
+
+
+def row(res):
+    return next(c for c in res['current_results'] if c['fields'].get('our_account_raw') == A)
+
+
+class SingleTermAckTests(unittest.TestCase):
+    TEXTS = ('利率OK', '利率可以', '金额OK', '金额没问题', '期限可以', '价格OK', '价格可以~', '量没问题', '【国利】利率ok的')
+
+    def test_predicates(self):
+        for t in self.TEXTS:
+            with self.subTest(t=t):
+                self.assertTrue(cg_is_single_term_ack(t))
+                self.assertFalse(cg_is_ack(t))
+                self.assertFalse(cg_is_ack_deal(t))
+        for t in ('好的', 'OK', '利率1.6可以', '可以，成交', '利率改为1.6'):
+            with self.subTest(t=t):
+                self.assertFalse(cg_is_single_term_ack(t))
+
+    def test_does_not_accept_pending_proposal(self):
+        st = opened()
+        _, st = step(m('p', '1.52行吗', 'received', 1), st)
+        for i, t in enumerate(self.TEXTS):
+            with self.subTest(t=t):
+                res, _ = step(m(f'a{i}', t, 'sent', 2), st, [{'event_type': 'update', 'target_id': st['inquiries'][0]['inquiry_id'], 'fields': {'rate_pct': 1.52}}])
+                self.assertEqual(row(res)['fields']['rate_pct'], 1.5)
+                self.assertFalse((res.get('message_analysis') or {}).get('ack_resolution'))
+        # still pending: a real acknowledgement afterwards accepts it (single-term acks are transparent)
+        _, st2 = step(m('a', '利率OK', 'sent', 3), st)
+        res, _ = step(m('ok', '好的', 'sent', 4), st2)
+        self.assertEqual(row(res)['fields']['rate_pct'], 1.52)
+
+    def test_does_not_release_review(self):
+        st = opened()
+        res, st = step(m('mod', '这笔押品改为利率债', 'received', 1), st)
+        self.assertEqual(res['processing_status'], 'needs_clarification')
+        res, _ = step(m('a', '押品没问题', 'sent', 2), st, [{'event_type': 'update', 'target_id': st['inquiries'][0]['inquiry_id'], 'fields': {}, 'resolve_issues': True}])
+        self.assertEqual(row(res)['status'], 'needs_clarification')
+
+    def test_guard_drops_model_events(self):
+        events = [{'event_type': 'update', 'target_id': 'i1', 'fields': {'rate_pct': 1.52}, 'resolve_issues': True}]
+        out, actions = cg_guard_events(events, m('x', '利率可以'), {'inquiries': [{'inquiry_id': 'i1', 'status': 'draft', 'fields': {}}]})
+        self.assertEqual(out, [])
+        self.assertIn('G11_SINGLE_TERM_ACK:update', actions)
+
+
+if __name__ == '__main__':
+    unittest.main()

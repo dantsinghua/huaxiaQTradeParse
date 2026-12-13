@@ -14,6 +14,8 @@
 
 输出产物（默认目录 `outputs/资金语料跑批结果/`）：
 - `资金语料_逐消息解析结果.xlsx`：5 张格式化工作表（跑批统计汇总、多轮回购逐消息解析明细、终态逐笔逐字段核对、验券对券专项验证明细、完整JSON分片），并执行全单元格 ZIP/XML 回读校验；
+- `资金语料_Kafka主题解析结果.xlsx`：按 Kafka Topic 表结构导出（huaxia.repo.quote / deal（询价、成交两张）/ collateral.match / collateral.verify / message），
+  每行一条真实报文，另有跑批统计汇总、券明细、字段对账、报文校验；可用 scripts/export_money_kafka_excel.py 从 runs.jsonl 离线重导；
 - `runs.jsonl`：全部消息的完整输入、输出、`workflow_run_id` 与耗时证据流水；
 - `summary.json`：规模、并发与同会话串行 0 违例审计、分层耗时分布与客观准确率汇总；
 - `money-batch.log`：按线程与会话打印的详尽跑批日志。
@@ -52,6 +54,13 @@ from huaxia.repo_parser import (
 )
 from huaxia.repo_parser.rules import sync_repo_deals
 from scripts.export_excel_results import NS, Workbook, sanitize_xml_text, scalar
+from scripts.export_money_kafka_excel import (
+    DEFAULT_FILE_NAME as KAFKA_XLSX_NAME,
+    DEFAULT_FILE_NAME_EN as KAFKA_XLSX_NAME_EN,
+    attach_runtime_repo_mq,
+    build_local_fuzzy_service,
+    export_money_kafka_workbook,
+)
 
 CELL_CHAR_LIMIT = 30000
 
@@ -722,12 +731,29 @@ def run_batch(
             else:
                 active_per_session[sk] = cur
 
+    def _state_for_engine(prev_state: dict) -> dict:
+        # 资金 Kafka 编号账本只在跑批侧传递，不送进 Dify / 本地 DSL
+        if isinstance(prev_state, dict) and '_repo_mq_ledger' in prev_state:
+            return {k: v for k, v in prev_state.items() if k != '_repo_mq_ledger'}
+        return prev_state
+
+    mq_fuzzy_service = build_local_fuzzy_service() if effective_mode in ('dify', 'local') else None
+    mq_lock = threading.Lock()
+
+    def _attach_mq(result: dict, message: dict, prev_state: dict, ev: dict) -> None:
+        try:
+            with mq_lock:
+                ev['repo_mq_count'] = attach_runtime_repo_mq(result, message, prev_state, mq_fuzzy_service)
+        except Exception as exc:  # noqa: BLE001
+            ev['repo_mq_error'] = f'{type(exc).__name__}: {str(exc)[:240]}'
+            logger.warning('repo_mq_build_failed | msg=%s err=%s', message.get('message_id'), ev['repo_mq_error'])
+
     def _invoke_single(message: dict, prev_state: dict, history: list[dict]) -> tuple[dict, dict]:
         t0 = time.perf_counter()
         prev_deals = deepcopy((prev_state or {}).get('deals') or []) if isinstance(prev_state, dict) else []
         prev_deal_seq = int((prev_state or {}).get('deal_seq') or 0) if isinstance(prev_state, dict) else 0
         if effective_mode == 'dify' and dify_client is not None:
-            result, proof = dify_client.parse(message, state=prev_state, history=history[-16:])
+            result, proof = dify_client.parse(message, state=_state_for_engine(prev_state), history=history[-16:])
             if isinstance(result.get('state'), dict):
                 sync_repo_deals(result['state'], result, message, prev_deals=prev_deals, prev_deal_seq=prev_deal_seq)
             elapsed_ms = round((time.perf_counter() - t0) * 1000.0, 3)
@@ -741,6 +767,7 @@ def run_batch(
                 'review_flags': [],
                 'business_rows': build_repo_business_rows(result, message=message, parser_trace={'fast_path': False}),
             }
+            _attach_mq(result, message, prev_state, ev)
             return result, ev
         if effective_mode == 'repo_parser' and repo_driver is not None:
             rp_resp = repo_driver.parse(message, prev_state, history[-16:])
@@ -761,7 +788,7 @@ def run_batch(
             }
             return res, ev
         assert local_executor is not None
-        res, engine_tag = local_executor.execute_money_market(message, prev_state, history[-16:])
+        res, engine_tag = local_executor.execute_money_market(message, _state_for_engine(prev_state), history[-16:])
         if isinstance(res.get('state'), dict):
             sync_repo_deals(res['state'], res, message, prev_deals=prev_deals, prev_deal_seq=prev_deal_seq)
         elapsed_ms = round((time.perf_counter() - t0) * 1000.0, 3)
@@ -775,6 +802,7 @@ def run_batch(
             'review_flags': [],
             'business_rows': build_repo_business_rows(res, message=message, parser_trace={'fast_path': True}),
         }
+        _attach_mq(res, message, prev_state, ev)
         return res, ev
 
     runs_path = output_dir / 'runs.jsonl'
@@ -1569,6 +1597,25 @@ def run_batch(
             'business_report_xlsx': biz_xlsx_verify,
         },
     }
+    # 按 Kafka Topic 表结构导出（每个 Topic 一张 sheet，每行一条报文）；失败不影响跑批主产物
+    try:
+        kafka_report = export_money_kafka_workbook(
+            all_turns,
+            output_dir / (KAFKA_XLSX_NAME_EN if use_english_output else KAFKA_XLSX_NAME),
+            mq_source='auto',
+            batch_summary=summary,
+            source_label=_rel_or_name(runs_path),
+        )
+        summary['outputs']['kafka_topic_report_xlsx'] = _rel_or_name(Path(kafka_report['file_abs']))
+        summary['verification']['kafka_topic_report_xlsx'] = kafka_report['xlsx_verification']
+        summary['kafka_topic_summary'] = {
+            k: kafka_report[k]
+            for k in ('mq_source', 'mq_source_note', 'topic_counts', 'bond_rows', 'row_reconciliation',
+                      'missing_doc_fields', 'extra_fields', 'validation_issues', 'validation_issue_rules', 'rebuild_errors')
+        }
+    except Exception as exc:  # noqa: BLE001
+        logger.exception('kafka_topic_export_failed')
+        summary['kafka_topic_summary'] = {'error': f'{type(exc).__name__}: {str(exc)[:300]}'}
     (output_dir / 'summary.json').write_text(json.dumps(summary, ensure_ascii=False, indent=2), encoding='utf-8')
     logger.info(
         'money_batch_finished | mode=%s cases=%d msgs=%d repo_cp=%d/%d repo_final=%d/%d col=%d/%d wall_s=%.3f',

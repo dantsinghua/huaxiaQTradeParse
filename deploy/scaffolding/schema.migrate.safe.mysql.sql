@@ -290,6 +290,8 @@ CREATE TABLE IF NOT EXISTS hx_mq_outbox (
     created_at VARCHAR(40) CHARACTER SET ascii COLLATE ascii_bin NOT NULL,
     published_at VARCHAR(40) CHARACTER SET ascii COLLATE ascii_bin NULL,
     updated_at VARCHAR(40) CHARACTER SET ascii COLLATE ascii_bin NOT NULL,
+    lease_until_ms BIGINT NOT NULL DEFAULT 0,
+    claim_token VARCHAR(64) CHARACTER SET ascii COLLATE ascii_bin NULL,
     PRIMARY KEY (mq_message_id),
     KEY ix_hx_mq_outbox_due (status, next_retry_at_ms, send_time_ms),
     KEY ix_hx_mq_outbox_topic (topic, status, send_time_ms),
@@ -383,6 +385,11 @@ CALL hx_safe_add_column('hx_mq_outbox', 'next_retry_at_ms',
     'ALTER TABLE hx_mq_outbox ADD COLUMN next_retry_at_ms BIGINT NOT NULL DEFAULT 0');
 CALL hx_safe_add_column('hx_mq_outbox', 'published_at',
     'ALTER TABLE hx_mq_outbox ADD COLUMN published_at VARCHAR(40) CHARACTER SET ascii COLLATE ascii_bin NULL');
+-- MQ outbox 原子领取（CAS + 租约，防止并发 drain 重复投递）
+CALL hx_safe_add_column('hx_mq_outbox', 'lease_until_ms',
+    'ALTER TABLE hx_mq_outbox ADD COLUMN lease_until_ms BIGINT NOT NULL DEFAULT 0');
+CALL hx_safe_add_column('hx_mq_outbox', 'claim_token',
+    'ALTER TABLE hx_mq_outbox ADD COLUMN claim_token VARCHAR(64) CHARACTER SET ascii COLLATE ascii_bin NULL');
 
 CALL hx_safe_add_index('hx_messages', 'ix_hx_messages_msgid',
     'ALTER TABLE hx_messages ADD KEY ix_hx_messages_msgid (message_id(180))');

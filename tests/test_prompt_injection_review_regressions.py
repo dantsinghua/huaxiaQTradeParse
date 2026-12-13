@@ -114,6 +114,15 @@ class PromptInjectionReviewRegressions(unittest.TestCase):
             for var in node["outputs"]
         }
 
+    def _try_select(self, values, selector):
+        # 聚合节点取第一个已执行分支的变量；支持分组聚合的三段选择器 [节点, 组名, "output"]（M5 的 prejoin）。
+        try:
+            picked = self.selected(values, selector)
+        except (KeyError, TypeError):
+            return None
+        self.assertNotIsInstance(picked, dict, ("选择器指向了分组对象而不是字符串", selector))
+        return picked
+
     def aggregate(self, graph, ident, values):
         node = self.node(graph, ident)
         self.assertEqual(node["type"], "variable-aggregator")
@@ -123,8 +132,8 @@ class PromptInjectionReviewRegressions(unittest.TestCase):
             for grp in adv["groups"]:
                 picked = None
                 for sel in grp["variables"]:
-                    if sel[0] in values and sel[1] in values[sel[0]]:
-                        picked = values[sel[0]][sel[1]]
+                    picked = self._try_select(values, sel)
+                    if picked is not None:
                         break
                 self.assertIsNotNone(picked, (ident, grp["group_name"]))
                 grouped[grp["group_name"]] = {"output": picked}
@@ -132,8 +141,8 @@ class PromptInjectionReviewRegressions(unittest.TestCase):
         else:
             picked = None
             for sel in node["variables"]:
-                if sel[0] in values and sel[1] in values[sel[0]]:
-                    picked = values[sel[0]][sel[1]]
+                picked = self._try_select(values, sel)
+                if picked is not None:
                     break
             self.assertIsNotNone(picked, ident)
             values[ident] = {"output": picked}
@@ -145,6 +154,27 @@ class PromptInjectionReviewRegressions(unittest.TestCase):
         return targets[0]
 
     def prepare_with_files(self, graph, values):
+        node_ids = {n["id"] for n in graph["nodes"]}
+        if "prejoin" in node_ids:
+            # 2026-12-11 口径 M5：资金工作流去掉 imgyes/imgno/imgflag 三个标记节点（减少沙箱调用），
+            # 新图为 files →(有图) preimg /(无图) pre → prejoin（分组聚合）→ fast。preimg 与 pre 是同一份
+            # 预处理代码，只把 images_present 固定为 True/False；安全隔离与注入检测仍全部在这一步完成，
+            # 下游只能经 prejoin 取值（不得直接引用 pre/preimg）。
+            self.assertFalse(node_ids & {"imgyes", "imgno", "imgflag"}, "M5 后不应再有图片标记节点")
+            expect_branch = "preimg" if self.selected(values, ["start", "images"]) else "pre"
+            branch_id = self.route(graph, "files", values)
+            self.assertEqual(branch_id, expect_branch)
+            output = self.code(graph, branch_id, values)
+            agg_target = self.aggregate(graph, "prejoin", values)
+            self.assertEqual(agg_target, "fast")
+            for group, picked in values["prejoin"].items():
+                self.assertEqual(picked["output"], output[group], ("prejoin", group))
+            for n in graph["nodes"]:
+                if n["id"] in ("pre", "preimg", "prejoin"):
+                    continue
+                self.assertNotIn('["pre",', json.dumps(n["data"]).replace(" ", ""), f'{n["id"]} 直接引用了 pre')
+                self.assertNotIn('["preimg",', json.dumps(n["data"]).replace(" ", ""), f'{n["id"]} 直接引用了 preimg')
+            return output
         branch_id = self.route(graph, "files", values)
         self.assertIn(branch_id, ("imgyes", "imgno"))
         self.code(graph, branch_id, values)

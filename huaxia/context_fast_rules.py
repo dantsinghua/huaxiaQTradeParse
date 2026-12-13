@@ -201,6 +201,25 @@ def fast_terms(raw, message, state, engine):
     return [fast_event('update', {k: v for k, v in fields.items() if target['fields'].get(k) != v}, message, target)]
 
 
+def fast_market_move(raw, message, state, engine):
+    """M2/P3: "7d涨1.52" re-prices the sender's own latest quote of that tenor; it is a quote, not an amendment."""
+    move = fast_match(r'(' + FAST_TENOR + r')?\s*(?:涨|降|跌)(?:到|至)?\s*(' + FAST_RATE + r')', raw)
+    if not move:
+        return None
+    tenor = engine['_tenor'](move[1]) if move[1] else None
+    candidates = [q for q in state.get('quotes', []) if isinstance(q, dict)
+                  and q.get('sender_id') == message.get('sender_id')
+                  and q.get('message_direction') == message.get('message_direction')
+                  and q.get('fields', {}).get('funding_direction') in ('借', '出')
+                  and (tenor is None or q.get('fields', {}).get('tenor') == tenor)]
+    rate = fast_number(move[2], engine, True)
+    if not candidates or rate is None:
+        return None
+    base = candidates[-1]['fields']
+    return [fast_event('quote', {'funding_direction': base['funding_direction'], 'tenor': tenor or base.get('tenor'),
+                                 'rate_pct': rate}, message)]
+
+
 def context_fast_events(message, state, engine) -> list[dict] | None:
     """Return grounded event candidates or None to defer the whole message.
 
@@ -236,4 +255,4 @@ def context_fast_events(message, state, engine) -> list[dict] | None:
             return None
         return [fast_event('quote', {'funding_direction': direction, 'tenor': engine['_tenor'](quote[2]),
                                     'amount_wan': amount, 'rate_pct': rate}, message)]
-    return fast_reply(raw, message, state, engine) or fast_update(raw, message, state, engine)
+    return fast_market_move(raw, message, state, engine) or fast_reply(raw, message, state, engine) or fast_update(raw, message, state, engine)

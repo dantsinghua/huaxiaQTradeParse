@@ -50,12 +50,12 @@ EXPECTED_DSL_VERSION = '0.1.5'
 ALLOWED_NODE_TYPES = {'start', 'llm', 'end', 'if-else'}
 PROVIDER = 'openai_api_compatible'
 TEXT_MODEL = 'qwen-plus-prem'
-VISION_MODEL = 'qwen-vl-max'
-#: 2026-12-10 实测（dify-flows #15）：上游供应商已拒绝 `qwen-vl-max`（400 model参数错误），
-#: 供应商当前支持下列视觉模型；F-E 最终用哪个，取决于 dify-test 的 openai_api_compatible 下实际注册了哪个。
-VISION_MODELS = {'qwen-vl-max', 'qwen-vl-max-0809', 'qwen3-vl-plus', 'qwen3-vl-plus-2025-12-19',
+VISION_MODEL = 'gpt-4o'
+#: 2026-12-10 实测（dify-flows #15）：上游供应商已拒绝 `qwen-vl-max`（400 model参数错误）、qwen3-vl-plus（404 Model not exist）。
+#: 2026-12-11 用户确认 dify-test 的视觉模型为 gpt-4o（openai_api_compatible 下注册），F-E 与资金原图转录统一用它。
+VISION_MODELS = {'gpt-4o', 'qwen-vl-max', 'qwen-vl-max-0809', 'qwen3-vl-plus', 'qwen3-vl-plus-2025-12-19',
                  'qwen-vl-plus', 'qwen3-vl-235b-a22b-instruct'}
-VISION_MODELS_REJECTED_UPSTREAM = {'qwen-vl-max'}
+VISION_MODELS_REJECTED_UPSTREAM = {'qwen-vl-max', 'qwen3-vl-plus'}
 START_VAR_TYPES = {'text-input', 'paragraph', 'select', 'number', 'file', 'file-list'}
 NODE_OUTPUTS = {'llm': {'text', 'usage'}, 'if-else': set(), 'end': set()}
 SYS_VARS = {'files', 'user_id', 'app_id', 'workflow_id', 'workflow_run_id'}

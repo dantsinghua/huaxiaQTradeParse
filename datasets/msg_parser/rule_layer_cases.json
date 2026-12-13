@@ -41,11 +41,25 @@
    "decision": "对手“问”不报价：与上一轮相同（K6）"
   },
   {
+   "bench_id": "R66",
+   "field": "counter_yield_pct/volume_wan/counter_volume_wan",
+   "bench": "批注“1、111…代表对手方收到，在位，不代表任何信息”",
+   "ruling": "应答语口径冲突裁决单 组1 方案A",
+   "decision": "上文为成交意向（我方“这个985也可以要”）时对手“1”= 确认成交：对手价 1.985、询价 matched（K9 已收窄）"
+  },
+  {
+   "bench_id": "R140",
+   "field": "volume_wan/yield_pct",
+   "bench": "yield 1.79；我方量留白",
+   "ruling": "应答语口径冲突裁决单 组4 方案A",
+   "decision": "R136 我方单发“拿”= 成交意向（tkn），拍板承接对手 1.79/7000；R140“79也行”为重申不改值"
+  },
+  {
    "bench_id": "R31",
-   "field": "counter_yield_pct/counter_volume_wan",
-   "bench": "set 2.19/2000",
-   "ruling": "K1",
-   "decision": "K1：对手从未报价，对手价、量为空；我方量按批注“不更新”（K6）与上一轮相同（为空）"
+   "field": "counter_yield_pct/counter_volume_wan/volume_wan",
+   "bench": "set 2.19/2000；我方量批注“不要更新本方量”",
+   "ruling": "K1 + 裁决单事项3/S3",
+   "decision": "K1：对手从未报价，对手价、量为空；S3（2026-12-11 业务裁决，已按建议 A 执行）：我方“可以2000”= 我方量 2000"
   },
   {
    "bench_id": "R64",
@@ -122,7 +136,7 @@
   {"id": "RL-R3-05", "fix": "R3", "fr": ["FR-01", "K1"], "bench_id": "R64", "purpose": "我方贴第二只行情：对手侧不写", "expect": {"quote_count": 1, "no_new_inquiry": true, "inquiry_or_absent": {"bond": "23建行永续债01", "fields": {"yield_pct": null, "counter_yield_pct": null, "volume_wan": null, "counter_volume_wan": null}}}},
   {"id": "RL-R3-06", "fix": "R3", "fr": ["FR-01", "FR-05", "K1"], "bench_id": "R65", "purpose": "“这个985也可以要”：3 位尾数 985 -> 1.985", "expect": {"inquiry": {"bond": "23建行永续债01", "fields": {"our_direction": "bid", "yield_pct": 1.985, "counter_yield_pct": null, "counter_volume_wan": null}}}},
   {"id": "RL-R3-07", "fix": "R3", "fr": ["FR-01", "K1", "K6"], "bench_id": "R30", "purpose": "对手“问”（过场）：K1 下对手从未报价，所有槽位与上一轮相同", "expect": {"unchanged_from_previous": true}},
-  {"id": "RL-R3-08", "fix": "R3", "fr": ["FR-01", "K1", "K6"], "bench_id": "R31", "purpose": "我方“可以2000”：人工批注“不要更新本方量”（K6：与上一轮相同，即为空）；对手从未报价，对手价量为空（K1）。口径与 eval-harness 一致，已提请业务复核", "expect": {"inquiry": {"bond": "25中行二级资本债01BC", "fields": {"our_direction": "bid", "yield_pct": 2.19, "volume_wan": null, "counter_yield_pct": null, "counter_volume_wan": null}}, "unchanged_from_previous": ["volume_wan"], "unchanged_bond": "25中行二级资本债01BC"}},
+  {"id": "RL-R3-08", "fix": "R3", "fr": ["FR-01", "K1", "S3"], "bench_id": "R31", "purpose": "我方“可以2000”：按裁决单事项3/S3（2026-12-11 业务裁决，已按建议 A 执行）我方量写 2000（原批注“对方如果回复…不要更新本方量”套错说话人）；对手从未报价，对手价量为空（K1）", "expect": {"inquiry": {"bond": "25中行二级资本债01BC", "fields": {"our_direction": "bid", "yield_pct": 2.19, "volume_wan": 2000, "counter_yield_pct": null, "counter_volume_wan": null}}, "unchanged_bond": "25中行二级资本债01BC"}},
   {"id": "RL-R4-01", "fix": "R4", "fr": ["FR-01", "K3"], "bench_id": "R8", "purpose": "纯简称询价（24蚌高01/25庐投01）与带代码对手行情双键关联：补券码，我方 bid 只取右端 Ofr 侧；其他在谈券（24镇城03）不受影响", "expect": {"inquiries": [{"bond": "24蚌高01", "fields": {"bond_code": "253638", "our_direction": "bid", "yield_pct": 1.99, "counter_yield_pct": 1.97, "counter_volume_wan": 2000, "volume_wan": null}}, {"bond": "25庐投01", "fields": {"bond_code": "258903", "our_direction": "bid", "yield_pct": 2.26, "counter_yield_pct": 2.24, "counter_volume_wan": 2000, "volume_wan": null}}, {"bond": "24镇城03", "fields": {"our_direction": "bid", "yield_pct": 2.0, "counter_yield_pct": 2.0, "volume_wan": 3000, "counter_volume_wan": 3000}}]}},
   {"id": "RL-R4-02", "fix": "R4", "fr": ["FR-01", "K3"], "bench_id": "R16", "purpose": "我方 ofr 只取左端 Bid 2.28；量为 -- 保持空", "expect": {"inquiry": {"bond": "25富春湾PPN001", "fields": {"bond_code": "032580727", "our_direction": "ofr", "yield_pct": null, "counter_yield_pct": 2.28, "counter_volume_wan": null, "volume_wan": null}}}},
   {"id": "RL-R4-03", "fix": "R4", "fr": ["FR-01", "K3"], "bench_id": "R172", "purpose": "“2.32* -- / Ofr* 3000”：Ofr* 占位符对手价保持空，不拿左端 2.32 顶替；我方量保持空", "expect": {"inquiry": {"bond": "25南控02", "fields": {"our_direction": "bid", "yield_pct": 2.32, "counter_yield_pct": null, "volume_wan": null, "counter_volume_wan": 3000}}}},
@@ -154,7 +168,7 @@
   {"id": "RL-R7-07", "fix": "R7", "fr": ["FR-04"], "bench_id": "R196", "purpose": "B4 我方“可以”：我方价承接对手 1.85", "expect": {"inquiry": {"bond": "中国信达债01", "fields": {"yield_pct": 1.85, "counter_yield_pct": 1.85, "volume_wan": 5000}}}},
   {"id": "RL-R7-08", "fix": "R7", "fr": ["FR-04"], "bench_id": "R9", "purpose": "条件预授权“不行就点哈”不触发承接（零副作用）", "expect": {"unchanged_from_previous": true}},
   {"id": "RL-R7-09", "fix": "R7", "fr": ["FR-04"], "bench_id": "R142", "purpose": "否定“这个不在库 拿不了”不触发承接", "expect": {"unchanged_from_previous": true}},
-  {"id": "RL-R7-10", "fix": "R7", "fr": ["FR-04"], "bench_id": "R140", "purpose": "“79也行 你看着不对就拿了吧”：只改我方价 1.79，不吞入对手盘口量", "expect": {"inquiry": {"bond": "25石交02", "fields": {"yield_pct": 1.79, "volume_wan": null}}}},
+  {"id": "RL-R7-10", "fix": "R7", "fr": ["FR-04", "应答语口径"], "bench_id": "R140", "purpose": "我方单发‘拿’拍板承接对手 1.79/7000，R140 重申不改值（应答语口径冲突裁决单 组4 方案A 2026-12-11）", "expect": {"inquiry": {"bond": "25石交02", "fields": {"yield_pct": 1.79, "volume_wan": 7000, "counter_yield_pct": 1.79, "counter_volume_wan": 7000}}, "inquiry_status_in": {"bond": "25石交02", "status": ["matched"]}}},
   {"id": "RL-R7-11", "fix": "R7", "fr": ["FR-04"], "turns": [["sent", "23国开1 ofr 2.01 2000"], ["sent", "可以"]], "purpose": "B4 门控：last_proposer == 当前发言方时“可以”只算 ACK", "expect": {"unchanged_from_previous": true}},
   {"id": "RL-R7-12", "fix": "R7", "fr": ["FR-04", "K8"], "turns": [["sent", "24科城Y3 bid"], ["received", "24科城Y3 2.1%行权 2k"], ["sent", "点吧"]], "purpose": "B1“点吧”无参拍板：我方价量对齐对手 2.1/2000", "expect": {"inquiry": {"bond": "24科城Y3", "fields": {"our_direction": "bid", "yield_pct": 2.1, "volume_wan": 2000, "counter_yield_pct": 2.1, "counter_volume_wan": 2000}}, "inquiry_status_in": {"bond": "24科城Y3", "status": ["matched"]}}},
   {"id": "RL-R7-13", "fix": "R7", "fr": ["FR-04"], "turns": [["sent", "24科城Y3 bid"], ["received", "24科城Y3 2.1%行权 2k"], ["sent", "点吗"]], "purpose": "疑问排除：“点吗”不拍板", "expect": {"unchanged_from_previous": true}},
@@ -167,7 +181,7 @@
   {"id": "RL-R8-04", "fix": "R8", "fr": ["FR-08"], "bench_id": "R136", "purpose": "25青山湖成交后焦点退栈：“拿”归属 25石交02", "expect": {"target_bond": "25石交02"}},
   {"id": "RL-R8-05", "fix": "R8", "fr": ["FR-08"], "bench_id": "R166", "purpose": "青岛农商永续 done 后“这个有出吗”回切 25华源C2；已成交单不被改动", "expect": {"focus_bond": "25华源C2", "unchanged_from_previous": ["yield_pct", "counter_yield_pct", "volume_wan", "counter_volume_wan"], "unchanged_bond": "25青岛农商行永续债01"}},
   {"id": "RL-R8-06", "fix": "R8", "fr": ["FR-08"], "bench_id": "R167", "purpose": "“给你1k吧”归属 25华源C2，对手量 1000", "expect": {"inquiry": {"bond": "25华源C2", "fields": {"counter_volume_wan": 1000}}}},
-  {"id": "RL-R8-07", "fix": "R8", "fr": ["FR-07", "K9"], "bench_id": "R66", "purpose": "在位数字“1”不挂载询价、不改任何值", "expect": {"target_inquiry_ids_empty": true, "unchanged_from_previous": true}},
+  {"id": "RL-R8-07", "fix": "R8", "fr": ["FR-07", "K9", "应答语口径"], "bench_id": "R66", "purpose": "上文为成交意向时，对手‘1’确认成交（R65 我方“这个985也可以要”→ R66 对手“1”；应答语口径冲突裁决单 组1 方案A 2026-12-11，K9 已收窄）", "expect": {"target_bond": "23建行永续债01", "inquiry": {"bond": "23建行永续债01", "fields": {"our_direction": "bid", "yield_pct": 1.985, "counter_yield_pct": 1.985, "volume_wan": null, "counter_volume_wan": null}}, "inquiry_status_in": {"bond": "23建行永续债01", "status": ["matched"]}}},
   {"id": "RL-R8-08", "fix": "R8", "fr": ["FR-09"], "bench_id": "R223", "purpose": "小写“满了 ref”撤销当前报价", "expect": {"inquiry_status_in": {"bond": "24徽商银行永续债01", "status": ["cancelled", "withdrawn"]}}},
   {"id": "RL-R8-09", "fix": "R8", "fr": ["FR-05"], "bench_id": "R36", "purpose": "“估值+3”：2.2306+3bp=2.2606 四舍五入 2.26，写对手价，我方价保持空", "expect": {"inquiry": {"bond": "25工行永续债01BC", "fields": {"yield_pct": null, "counter_yield_pct": 2.26}}}},
   {"id": "RL-R8-10", "fix": "R8", "fr": ["FR-04", "FR-05"], "bench_id": "R39", "purpose": "“给我吧”承接对手 2.26", "expect": {"inquiry": {"bond": "25工行永续债01BC", "fields": {"our_direction": "bid", "yield_pct": 2.26, "counter_yield_pct": 2.26}}}},

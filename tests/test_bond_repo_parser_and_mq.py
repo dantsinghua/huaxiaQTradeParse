@@ -935,10 +935,15 @@ class BondAndRepoParserSplitAndMqTests(unittest.TestCase):
         }
         r_xt = emb.parse(m_xt, {}, [])
         rows_xt = build_bond_business_rows(r_xt.engine_out, message=m_xt, parser_trace=r_xt.parser_trace)
-        self.assertEqual(rows_xt[0]['intent_category'], '行情')
-        self.assertEqual(rows_xt[0]['our_direction'], '')
-        self.assertIsNone(rows_xt[0]['counter_price'])
-        self.assertIsNone(rows_xt[0]['counter_volume_wan'])
+        # 2026-12-11 裁决单事项 2（S2，按建议 A）：对手单券单行「价 量 出」是冲着我方的定向报价（FR-06.1），
+        # 直接建询价：对手出 -> 我方 bid；对手价量照写 2.56/2000；我方价量留空（R98 标注方向同步改为 bid）。
+        # 旧断言（只记行情、不建单、对手价量为空）按裁决作废。
+        self.assertEqual(rows_xt[0]['intent_category'], '询价')
+        self.assertEqual(rows_xt[0]['our_direction'], 'bid')
+        self.assertIsNone(rows_xt[0]['our_price'])
+        self.assertIsNone(rows_xt[0]['our_volume_wan'])
+        self.assertEqual(rows_xt[0]['counter_price'], 2.56)
+        self.assertEqual(rows_xt[0]['counter_volume_wan'], 2000.0)
         m_xt2 = {
             'message_id': 'xt-2',
             'conversation_id': 'conv-xt',

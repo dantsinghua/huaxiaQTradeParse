@@ -847,6 +847,10 @@ def build_quebee_mq_messages(
             continue
 
         deal_id = str(d.get('deal_id') or f'sd-{msg_id}-{deal_split_idx}')
+        # 《森浦Quebee三接口适配》：secondaryTradeID / execID 用 sd- 编号。引擎内部成交编号是 bd-，
+        # 这里确定性映射（同一成交编号改量/改对手后仍映射到同一个 sd-），不改引擎内部编号。
+        if deal_id.startswith('bd-'):
+            deal_id = 'sd-' + deal_id[3:]
         linked_qid = str(d.get('inquiry_id') or d.get('quote_id') or '')
         sub_msg_id = f'{msg_id}{10 + deal_split_idx}'
         p_type = str(df.get('price_type') or '3')

@@ -151,13 +151,18 @@ def parse_strict(text):
 class Conn:
     def __init__(self, base: str, key: str):
         u = urllib.parse.urlparse(base)
-        self.host, self.port, self.prefix, self.key = u.hostname, u.port or 443, u.path.rstrip('/'), key
+        self.https = u.scheme != 'http'  # 本地 Dify（http://127.0.0.1:18094/v1）走明文 HTTP
+        self.host, self.port, self.prefix, self.key = (u.hostname, u.port or (443 if self.https else 80),
+                                                       u.path.rstrip('/'), key)
         self.c = None
 
     def _conn(self):
         if self.c is None:
-            self.c = http.client.HTTPSConnection(self.host, self.port, timeout=55,
-                                                 context=ssl.create_default_context())
+            if self.https:
+                self.c = http.client.HTTPSConnection(self.host, self.port, timeout=55,
+                                                     context=ssl.create_default_context())
+            else:
+                self.c = http.client.HTTPConnection(self.host, self.port, timeout=120)
         return self.c
 
     def req(self, method, path, body: bytes | None = None, ctype='application/json'):

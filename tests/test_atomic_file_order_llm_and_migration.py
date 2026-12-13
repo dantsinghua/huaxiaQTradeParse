@@ -414,11 +414,14 @@ class AtomicFileOrderLlmAndMigrationTests(unittest.TestCase):
         for dim, reg_items in cmp_res['regressions'].items():
             self.assertEqual(reg_items, [], f'Unexpected regression in {dim}: {reg_items}')
 
-        # 开启大模型准确率必须严格好于不开启（逐轮 strict 94 > 93，doc/strict >= 基线，加上口语残余补槽能力）
+        # 开启大模型不劣于不开启（doc / strict / 逐轮 strict 都 >= 基线），且上面已断言各维度零恶化。
+        # 2026-12-11 裁决单事项 4.4（S4）：R177「你Bid2.64」现由规则引擎直接写我方价，关闭大模型也能通过，
+        # 因此 LLM-on 与 off 的 turns_strict 可以相等；R177 不再作为“开启大模型带来的改善”断言。
+        # 大模型的补槽能力改由下方口语残余用例单独验证。
         self.assertGreaterEqual(cmp_res['new']['doc'], cmp_res['base']['doc'])
         self.assertGreaterEqual(cmp_res['new']['strict'], cmp_res['base']['strict'])
-        self.assertGreater(cmp_res['new']['turns_strict'], cmp_res['base']['turns_strict'])
-        self.assertIn('R177', cmp_res['improvements']['turns_strict'])
+        self.assertGreaterEqual(cmp_res['new']['turns_strict'], cmp_res['base']['turns_strict'])
+        self.assertNotIn('R177', cmp_res['regressions'].get('turns_strict') or [])
 
         # 同时验证非标残余口语（规则未消化的净价+对应收益+单量）：关闭大模型为空，开启大模型精准补齐
         colloquial_msg = {

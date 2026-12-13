@@ -113,6 +113,55 @@ class SpotEngineRuleTests(unittest.TestCase):
         self.assertIn('DEAL_LOCKED', out['message_analysis']['gate_reasons'])
         self.assertEqual(out['state']['deals'][0]['fields']['yield_pct'], 2.01)
 
+    def test_reply_to_done_message_still_locks_because_deal_keeps_inquiry(self) -> None:
+        st = process_spot_message(_m('p1', '23国开1 ofr 2.01 2000', 'sent'))['state']
+        done = process_spot_message(_m('p2', 'done', 'received', minute=1), st)
+        st = done['state']
+        deal_id = st['deals'][0]['deal_id']
+        # 成交确认消息对外只剩 deal_id 时，不能因为询价已结案就把目标弄丢。
+        st['message_quote_links']['p2'] = [deal_id]
+        before = copy.deepcopy(st['deals'][0]['fields'])
+        out = process_spot_message(_m('p3', '95', 'received', minute=2, reply_to_message_id='p2'), st)
+        self.assertIn('DEAL_LOCKED', out['message_analysis']['gate_reasons'])
+        self.assertEqual(out['state']['deals'][0]['fields'], before)
+        self.assertEqual(len(out['state']['inquiries']), 1)
+        # 应答语冲突组 7（2026-12-11 方案 A，docs/应答语语义口径.md）：对手 done 是接受我方提议，
+        # 对手槽位对齐我方提议 2.01；随后被门闩挡下的“95”不得改写它（旧断言为 None）。
+        self.assertEqual(_inq(out, '23国开1')['counter_yield_pct'], 2.01)
+        self.assertEqual(_inq(out, '23国开1')['counter_yield_pct'], done['state']['inquiries'][0]['fields']['counter_yield_pct'])
+
+    def test_same_bond_same_price_amends_deal_not_a_later_inquiry(self) -> None:
+        st = process_spot_message(_m('q1', '23国开1 ofr 2.01 2000', 'sent'))['state']
+        st = process_spot_message(_m('q2', 'done', 'received', minute=1), st)['state']
+        born = copy.deepcopy(st['deals'][0]['fields'])
+        out = process_spot_message(_m('q3', '量改为3000 明天+0 行权 出给上饶银行', 'sent', minute=2, reply_to_message_id='q2'), st)
+        deal = out['state']['deals'][0]['fields']
+        self.assertEqual(deal['yield_pct'], 2.01)
+        self.assertEqual(deal['bond_name'], born['bond_name'])
+        self.assertEqual(deal['volume_wan'], 3000.0)
+        self.assertTrue(deal.get('settlement_raw'))
+        self.assertEqual(deal.get('exercise_flag'), '行权')
+        self.assertEqual(deal.get('counterparty_name'), '上饶银行')
+        self.assertEqual(len(out['state']['inquiries']), 1)
+        self.assertEqual(_inq(out, '23国开1')['yield_pct'], 2.01)
+        self.assertEqual(_inq(out, '23国开1')['volume_wan'], 2000.0)
+        self.assertNotIn('DEAL_LOCKED', out['message_analysis']['gate_reasons'])
+
+    def test_different_price_new_order_does_not_rewrite_previous_deal(self) -> None:
+        st = process_spot_message(_m('r1', '23国开1 ofr 2.01 2000', 'sent'))['state']
+        st = process_spot_message(_m('r2', 'done', 'received', minute=1), st)['state']
+        before = copy.deepcopy(st['deals'][0])
+        out = process_spot_message(_m('r3', '96来1000', 'sent', minute=2, reply_to_message_id='r2'), st)
+        self.assertEqual(out['state']['deals'][0]['fields'], before['fields'])
+        self.assertEqual(out['state']['deals'][0]['status'], before['status'])
+        self.assertGreaterEqual(len(out['state']['inquiries']), 2)
+        fresh = out['state']['inquiries'][-1]['fields']
+        self.assertEqual(fresh['bond_name'], '23国开1')
+        self.assertEqual(fresh['yield_pct'], 1.96)
+        self.assertEqual(fresh['volume_wan'], 1000.0)
+        other = process_spot_message(_m('r4', '25光创Y1 2.20 bid 1000', 'sent', minute=3), out['state'])
+        self.assertEqual(other['state']['deals'][0]['fields'], before['fields'])
+
     def test_question_rules_and_availability_ask_exception(self) -> None:
         self.assertEqual(_strip_question_clauses('3k 可以点   问问价格能不能好点儿', True)[0], '3k 可以点')
         self.assertEqual(_strip_question_clauses('我们能一起吗？不行就明天+0', True)[0], '不行就明天+0')

@@ -1,0 +1,424 @@
+#!/usr/bin/env python3
+"""现券业务可感知结果 Excel（三表版）导出 / 离线重导工具。
+
+输出一个 Excel，按意图大类拆 sheet：
+- 跑批统计汇总：原跑批统计 + 「三表计数」（批量报价 / 询价 / 成交分别计数，撤回单列）；
+- 批量报价：每条行情 / 批量报价逐券一行，返回 bid/ofr 双边字段；
+- 询价：沿用旧表询价列（我方/对手方报价不变），另加对手行情 bid/ofr 对峙列（只展示，不改我方列）；
+- 成交：按成交要素平铺，撤回单列且不计成交笔数；
+- 批量语料解析原文：datasets/spot_bond/批量语料解析原文.xlsx 逐条跑批量报价解析的逐券结果；
+- 消息覆盖核对：逐消息列出三表行数与旧表行数，无业务行的消息写明原因。
+
+离线重导（不重跑引擎，只读已有跑批目录的 runs.jsonl）::
+
+    python scripts/export_spot_business_excel.py \
+        --runs-dir outputs/corpus_regression_20261211_fix/spot_dify \
+        --output outputs/现券语料跑批结果_20261211/现券语料_业务可感知解析结果_三表样例.xlsx
+
+批量语料默认用本地 Dify DSL 内嵌节点（dify/huaxia-spot-bond-context.yml）解析；
+``--batch-engine source`` 改用仓库源码引擎，``--batch-engine dify`` 走已发布的 Dify 应用（读 DIFY_SPOT_BOND_* 环境变量），
+``--skip-batch-corpus`` 跳过。
+"""
+from __future__ import annotations
+
+import argparse
+from collections import defaultdict
+from datetime import datetime, timedelta, timezone
+import json
+import os
+from pathlib import Path
+import sys
+import tempfile
+from typing import Any, Callable
+
+ROOT = Path(__file__).resolve().parents[1]
+if str(ROOT) not in sys.path:
+    sys.path.insert(0, str(ROOT))
+
+from huaxia.bond_parser.business_sheets import (  # noqa: E402
+    BATCH_CORPUS_SHEET_COLUMNS,
+    COVERAGE_SHEET_COLUMNS,
+    DEAL_SHEET_COLUMNS,
+    INQUIRY_SHEET_COLUMNS,
+    QUOTE_SHEET_COLUMNS,
+    SpotBusinessSheetBuilder,
+    build_three_sheet_summary_rows,
+)
+from scripts.export_excel_results import Workbook  # noqa: E402
+
+DEFAULT_BATCH_CORPUS = ROOT / 'datasets/spot_bond/批量语料解析原文.xlsx'
+SUMMARY_COLUMNS = [('category', '统计维度'), ('metric', '指标项'), ('count', '数量'), ('detail', '明细说明')]
+CN_TZ = timezone(timedelta(hours=8))
+
+SHEET_NOTES = {
+    '批量报价': (
+        '每条行情/批量报价逐券一行：bid价/量、ofr价/量固定左Bid右Ofr，价格形式区分收益率/净价/全价/质押折扣；'
+        '“业务归类”说明该券在旧表中的去向（行情 / 已并入询价或成交 / 对方补方向转询价）。'
+    ),
+    '询价': (
+        '询价单逐轮一行：我方/对手方报价列沿用旧表口径；“对手行情”列取对手最近一次行情的 bid/ofr 双边盘口，'
+        '只作展示和留痕，任何时候都不写我方报价列（S9）。'
+    ),
+    '成交': (
+        '成交单逐轮一行：成交ID、询价ID、方向、成交价(含形式)、量、对手方、行权、清算日(含换算)、交易日、状态与版本；'
+        '[withdraw msg] 撤回行单列“撤回”，不计入成交笔数（S8）；成交后的账户分配补充写入本方户名/分配明细（S7）。'
+    ),
+    '批量语料解析原文': '对 datasets/spot_bond/批量语料解析原文.xlsx（Sheet1）逐条单独跑批量报价解析，逐券列出双边字段；未解析出报价的原文单列说明。',
+    '消息覆盖核对': '逐消息核对：旧表行数 vs 三表行数；没有业务行的消息写明原因（闲聊、确认应答、撤回等）。',
+}
+
+
+# ---------------------------------------------------------------------------
+# 读取跑批产物
+# ---------------------------------------------------------------------------
+def load_runs(runs_dir: Path) -> tuple[list[dict[str, Any]], dict[str, Any]]:
+    runs_path = runs_dir / 'runs.jsonl'
+    if not runs_path.is_file():
+        raise FileNotFoundError(f'runs.jsonl not found under {runs_dir}')
+    records = [json.loads(ln) for ln in runs_path.read_text(encoding='utf-8').splitlines() if ln.strip()]
+    summary: dict[str, Any] = {}
+    if (runs_dir / 'summary.json').is_file():
+        try:
+            summary = json.loads((runs_dir / 'summary.json').read_text(encoding='utf-8'))
+        except Exception:  # noqa: BLE001
+            summary = {}
+    return records, summary
+
+
+def load_messages(messages_file: Path | None) -> dict[str, dict[str, Any]]:
+    if not messages_file or not messages_file.is_file():
+        return {}
+    out: dict[str, dict[str, Any]] = {}
+    for ln in messages_file.read_text(encoding='utf-8').splitlines():
+        if ln.strip():
+            m = json.loads(ln)
+            if m.get('message_id'):
+                out[str(m['message_id'])] = m
+    return out
+
+
+def make_fuzzy_service(cache_dir: Path | None = None):
+    """与 run_spot_bond_batch 相同口径的 ES 模糊补全（离线样本 datasets/es_sync_samples）。"""
+    try:
+        from huaxia.es_sync_fuzzy import EsFuzzyService
+    except Exception:  # noqa: BLE001
+        return None
+    cache_root = cache_dir or Path(tempfile.mkdtemp(prefix='spot_biz_es_'))
+    svc = EsFuzzyService(
+        sync_dir=ROOT / 'datasets/es_sync_samples',
+        storage_path=cache_root / '.batch_es_master_cache.json',
+        preserve_existing=True,
+    )
+    try:
+        if (svc.status_snapshot().get('total_entities') or 0) == 0 and (ROOT / 'datasets/es_sync_samples').is_dir():
+            svc.sync_from_directory(replace_type=False, push_remote=False)
+    except Exception:  # noqa: BLE001
+        pass
+    return svc
+
+
+def rebuild_from_runs(
+    records: list[dict[str, Any]],
+    *,
+    messages_by_id: dict[str, dict[str, Any]] | None = None,
+    execution_mode: str | None = None,
+    fuzzy_service: Any | None = None,
+) -> dict[str, Any]:
+    """从 runs.jsonl 记录离线重建三表。
+
+    runs.jsonl 不落盘会话 state，这里用每轮结果里的 current_results/final_results 作为询价快照、
+    同会话已出现的 quote_results 作为行情快照，近似还原 build_bond_business_rows 需要的 state。
+    """
+    messages_by_id = messages_by_id or {}
+    builder = SpotBusinessSheetBuilder(fuzzy_service=fuzzy_service)
+    session_quotes: dict[str, list[dict[str, Any]]] = defaultdict(list)
+    session_inqs: dict[str, dict[str, dict[str, Any]]] = defaultdict(dict)
+    seq_counter: dict[str, int] = defaultdict(int)
+    for rec in records:
+        mid = str(rec.get('message_id') or '')
+        base_msg = dict(messages_by_id.get(mid) or {})
+        msg = {
+            **base_msg,
+            'message_id': mid,
+            'raw_text': rec.get('raw_text') if rec.get('raw_text') is not None else base_msg.get('raw_text', ''),
+            'message_direction': rec.get('message_direction') or base_msg.get('message_direction'),
+            'source_sheet': rec.get('source_sheet') or base_msg.get('source_sheet'),
+            'session_pair': rec.get('session_pair') or base_msg.get('session_pair'),
+        }
+        skey = str(rec.get('session_id') or rec.get('session_key') or base_msg.get('session_id') or rec.get('conversation_id') or 'default')
+        seq_counter[skey] += 1
+        raw_result = rec.get('result') if isinstance(rec.get('result'), dict) else {}
+        parser_meta = raw_result.get('_parser_meta') or {}
+        result = {k: v for k, v in raw_result.items() if k not in ('_dify_proof', '_parser_meta')}
+        p_trace = parser_meta.get('parser_trace') or {'fast_path': (execution_mode or 'local') != 'dify'}
+        r_flags = parser_meta.get('review_flags') or []
+        inq_map: dict[str, dict[str, Any]] = {}
+        for it in [*(result.get('final_results') or []), *(result.get('current_results') or [])]:
+            if isinstance(it, dict) and it.get('inquiry_id'):
+                inq_map[str(it['inquiry_id'])] = it
+        # 结果里不再出现的旧询价：引擎已从活跃结果移除（撤销），state 里仍保留，按撤销快照继续保留
+        carried = session_inqs[skey]
+        if result.get('message_analysis') is not None:
+            for iid, old in list(carried.items()):
+                if iid not in inq_map:
+                    carried[iid] = {**old, 'status': 'cancelled'} if old.get('status') != 'cancelled' else old
+            carried.update(inq_map)
+        session_quotes[skey].extend(q for q in (result.get('quote_results') or []) if isinstance(q, dict))
+        pseudo_state = {'inquiries': list(carried.values()), 'market_quotes': list(session_quotes[skey])}
+        builder.add_message(
+            msg,
+            result,
+            state=pseudo_state,
+            parser_trace=p_trace,
+            review_flags=r_flags,
+            session_key=skey,
+            session_seq=rec.get('session_seq') or seq_counter[skey],
+            session_pair=msg.get('session_pair'),
+        )
+    return builder.finalize()
+
+
+def summary_rows_from_summary_json(summary: dict[str, Any]) -> list[dict[str, Any]]:
+    rows: list[dict[str, Any]] = []
+    if not summary:
+        return rows
+    sd = summary.get('processing_status_distribution') or {}
+    rows.append({
+        'category': '全局概览',
+        'metric': '总消息条数',
+        'count': summary.get('total_messages'),
+        'detail': (
+            f"执行模式={summary.get('execution_mode')}，成功={summary.get('succeeded_messages')}，失败={summary.get('failed_messages')}，"
+            f"解析状态：" + '，'.join(f'{k}={v}' for k, v in sd.items())
+        ),
+    })
+    rows.append({
+        'category': '全局概览',
+        'metric': '工作流 DSL SHA256',
+        'count': 1,
+        'detail': f"{summary.get('workflow_dsl')} ({summary.get('workflow_sha256')})；跑批生成时间 {summary.get('generated_at')}",
+    })
+    for s_name, st in (summary.get('sheet_stats') or {}).items():
+        rows.append({
+            'category': '分工作表统计',
+            'metric': s_name,
+            'count': st.get('messages'),
+            'detail': f"格式化报价:{st.get('quotes', 0)}笔 | 要素修改:{st.get('amendments', 0)}次 | 非标数字还原:{st.get('shorthands', 0)}处 | 成交明细/确认:{st.get('deals', 0)}笔",
+        })
+    for k, v in sorted((summary.get('intent_distribution') or {}).items(), key=lambda kv: -kv[1]):
+        rows.append({'category': '消息意图分布', 'metric': k, 'count': v, 'detail': '单条消息可复合包含行情+询价或成交+尾句'})
+    return rows
+
+
+# ---------------------------------------------------------------------------
+# 批量语料解析原文（29 条）
+# ---------------------------------------------------------------------------
+def read_batch_corpus(xlsx_path: Path) -> list[tuple[int, str]]:
+    from openpyxl import load_workbook
+
+    wb = load_workbook(xlsx_path, read_only=True, data_only=True)
+    ws = wb['Sheet1'] if 'Sheet1' in wb.sheetnames else wb.worksheets[0]
+    out: list[tuple[int, str]] = []
+    for i, row in enumerate(ws.iter_rows(values_only=True), 1):
+        val = row[0] if row else None
+        if i == 1 and str(val or '').strip() == '原始语料':
+            continue
+        if val is None or not str(val).strip():
+            continue
+        out.append((i, str(val)))
+    wb.close()
+    return out
+
+
+def make_batch_step(engine: str, *, dsl_path: Path | None = None) -> tuple[Callable[[dict, str], tuple[dict, str]], str]:
+    from huaxia.session_dispatcher import make_spot_bond_step_handler
+
+    if engine == 'source':
+        from huaxia.spot_bond_workflow import prepare_spot_context
+
+        return make_spot_bond_step_handler(dsl_pre_fn=prepare_spot_context), 'source:huaxia.spot_bond_workflow'
+    if engine == 'dify':
+        from scripts.run_spot_bond_batch import SpotBondDifyClient, _load_simple_env
+
+        if (ROOT / 'spot-bond.env').is_file() and not os.environ.get('DIFY_SPOT_BOND_API_KEY'):
+            _load_simple_env(ROOT / 'spot-bond.env')
+        url = (os.environ.get('DIFY_SPOT_BOND_BASE_URL') or '').strip()
+        key = (os.environ.get('DIFY_SPOT_BOND_API_KEY') or '').strip()
+        if not (url and key):
+            raise ValueError('batch-engine=dify 需要 DIFY_SPOT_BOND_BASE_URL / DIFY_SPOT_BOND_API_KEY')
+        client = SpotBondDifyClient(url, key, timeout=int(os.environ.get('DIFY_SPOT_BOND_TIMEOUT_SECONDS') or '120'))
+        client.verify_app()
+        return make_spot_bond_step_handler(dify_client=client), f'dify:{url}'
+    from scripts.run_spot_bond_batch import _compile_dify_pre_node
+
+    dsl = dsl_path or (ROOT / 'dify/huaxia-spot-bond-context.yml')
+    dsl = dsl if dsl.is_absolute() else ROOT / dsl
+    pre_fn, sha = _compile_dify_pre_node(dsl)
+    return make_spot_bond_step_handler(dsl_pre_fn=pre_fn), f'dsl:{dsl.name}@{sha[:12]}'
+
+
+def run_batch_corpus(
+    corpus: list[tuple[int, str]],
+    step: Callable[[dict, str], tuple[dict, str]],
+    *,
+    engine_label: str,
+    fuzzy_service: Any | None = None,
+    message_time: str | None = None,
+    runs_out: Path | None = None,
+) -> tuple[list[dict[str, Any]], dict[str, Any]]:
+    """每条原文作为一条对手发来的独立消息（独立会话、空状态）解析，逐券出行；没解析出报价的原文出一行说明。"""
+    m_time = message_time or datetime.now(CN_TZ).replace(hour=9, minute=30, second=0, microsecond=0).isoformat()
+    builder = SpotBusinessSheetBuilder(fuzzy_service=fuzzy_service)
+    rows: list[dict[str, Any]] = []
+    parsed = unparsed = 0
+    run_lines: list[str] = []
+    for row_no, text in corpus:
+        mid = f'batch_corpus::r{row_no}'
+        msg = {
+            'message_id': mid,
+            'conversation_id': mid,
+            'session_id': mid,
+            'source_sheet': '批量语料解析原文',
+            'session_pair': f'批量语料-r{row_no}',
+            'message_direction': 'received',
+            'sender_name': '对手',
+            'counterparty_name': '对手',
+            'our_trader_name': '交易员',
+            'message_time': m_time,
+            'raw_text': text,
+            'content_type': 'text',
+        }
+        err = None
+        try:
+            result, state_json = step(msg, '{}')
+            state = json.loads(state_json or '{}')
+        except Exception as exc:  # noqa: BLE001
+            result, state, err = {}, {}, repr(exc)
+        clean = {k: v for k, v in (result or {}).items() if k not in ('_dify_proof', '_parser_meta')}
+        start = len(builder.quote_rows)
+        builder.add_message(msg, clean, state=state, session_key=mid, session_seq=1, source_kind='批量语料解析原文')
+        q_rows = builder.quote_rows[start:]
+        if q_rows:
+            parsed += 1
+            for r in q_rows:
+                rows.append({**r, 'corpus_row': row_no})
+        else:
+            unparsed += 1
+            why = err or (
+                f"未解析出报价：意图={','.join(clean.get('message_intents') or []) or '无'}，"
+                f"状态={clean.get('processing_status') or '无结果'}"
+            )
+            rows.append({
+                'corpus_row': row_no,
+                'message_id': mid,
+                'raw_text': text[:30000],
+                'source_kind': '批量语料解析原文',
+                'intent_category': '未解析出报价',
+                'parse_note': why,
+            })
+        run_lines.append(json.dumps({'corpus_row': row_no, 'message': msg, 'result': clean, 'error': err}, ensure_ascii=False))
+    if runs_out is not None:
+        runs_out.parent.mkdir(parents=True, exist_ok=True)
+        runs_out.write_text('\n'.join(run_lines) + '\n', encoding='utf-8')
+    stats = {
+        'corpus_rows': len(corpus),
+        'parsed_rows': parsed,
+        'unparsed_rows': unparsed,
+        'quote_rows': sum(1 for r in rows if r.get('intent_category') != '未解析出报价'),
+        'engine': engine_label,
+        'per_row': [
+            {'corpus_row': rn, 'quotes': sum(1 for r in rows if r.get('corpus_row') == rn and r.get('intent_category') != '未解析出报价')}
+            for rn, _ in corpus
+        ],
+    }
+    return rows, stats
+
+
+# ---------------------------------------------------------------------------
+# 写 Excel
+# ---------------------------------------------------------------------------
+def write_spot_business_workbook(
+    path: Path,
+    *,
+    sheets: dict[str, Any],
+    summary_rows: list[dict[str, Any]],
+    batch_rows: list[dict[str, Any]] | None = None,
+    batch_stats: dict[str, Any] | None = None,
+    source_info: str = '',
+    title: str = '华夏理财现券业务可感知解析结果',
+    summary_note: str | None = None,
+) -> Path:
+    path = Path(path)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    if path.exists():
+        path.unlink()
+    all_summary = [*summary_rows, *build_three_sheet_summary_rows(sheets['stats'], batch_stats)]
+    wb = Workbook(title)
+    wb.sheet('跑批统计汇总', SUMMARY_COLUMNS, all_summary,
+             note=summary_note or '现券业务可感知结果按意图大类拆表：批量报价 / 询价 / 成交；统计按三类分别计数，撤回单列。',
+             source=source_info, freeze=2)
+    wb.sheet('批量报价', list(QUOTE_SHEET_COLUMNS), sheets['quote_rows'], note=SHEET_NOTES['批量报价'], source=source_info, freeze=5)
+    wb.sheet('询价', list(INQUIRY_SHEET_COLUMNS), sheets['inquiry_rows'], note=SHEET_NOTES['询价'], source=source_info, freeze=5)
+    wb.sheet('成交', list(DEAL_SHEET_COLUMNS), sheets['deal_rows'], note=SHEET_NOTES['成交'], source=source_info, freeze=5)
+    if batch_rows is not None:
+        wb.sheet('批量语料解析原文', list(BATCH_CORPUS_SHEET_COLUMNS), batch_rows,
+                 note=SHEET_NOTES['批量语料解析原文'] + (f"（引擎：{batch_stats.get('engine')}）" if batch_stats else ''),
+                 source=source_info, freeze=3)
+    wb.sheet('消息覆盖核对', list(COVERAGE_SHEET_COLUMNS), sheets['coverage_rows'], note=SHEET_NOTES['消息覆盖核对'], source=source_info, freeze=5)
+    wb.save(path)
+    return path
+
+
+def main(argv: list[str] | None = None) -> int:
+    ap = argparse.ArgumentParser(description='现券业务可感知结果 Excel（批量报价/询价/成交三表）导出与离线重导')
+    ap.add_argument('--runs-dir', type=Path, required=True, help='已有跑批输出目录（含 runs.jsonl，可选 summary.json）')
+    ap.add_argument('--messages', type=Path, default=ROOT / 'datasets/spot_bond/messages.jsonl', help='结构化消息 JSONL（补消息时间等）')
+    ap.add_argument('--output', type=Path, help='输出 xlsx 路径（默认 <runs-dir>/现券语料_业务可感知解析结果_三表.xlsx）')
+    ap.add_argument('--batch-corpus', type=Path, default=DEFAULT_BATCH_CORPUS, help='批量语料原文 xlsx（Sheet1，第1行表头“原始语料”）')
+    ap.add_argument('--skip-batch-corpus', action='store_true', help='不跑批量语料解析原文')
+    ap.add_argument('--batch-engine', choices=('dsl', 'source', 'dify'), default='dsl', help='批量语料解析引擎（默认本地 DSL 内嵌节点）')
+    ap.add_argument('--dsl-path', type=Path, help='batch-engine=dsl 时的工作流 YAML（默认 dify/huaxia-spot-bond-context.yml）')
+    ap.add_argument('--batch-message-time', help='批量语料消息时间（ISO8601，默认当天 09:30+08:00；影响清算日换算）')
+    args = ap.parse_args(argv)
+
+    runs_dir = args.runs_dir if args.runs_dir.is_absolute() else ROOT / args.runs_dir
+    records, summary = load_runs(runs_dir)
+    msgs = load_messages(args.messages if args.messages.is_absolute() else ROOT / args.messages)
+    exec_mode = summary.get('execution_mode') or ('dify' if any(r.get('workflow_run_id') for r in records[:20]) else 'local')
+    with tempfile.TemporaryDirectory(prefix='spot_biz_es_') as tmp:
+        svc = make_fuzzy_service(Path(tmp))
+        sheets = rebuild_from_runs(records, messages_by_id=msgs, execution_mode=exec_mode, fuzzy_service=svc)
+        batch_rows = batch_stats = None
+        out = args.output or (runs_dir / '现券语料_业务可感知解析结果_三表.xlsx')
+        out = out if out.is_absolute() else ROOT / out
+        if not args.skip_batch_corpus and args.batch_corpus and (args.batch_corpus if args.batch_corpus.is_absolute() else ROOT / args.batch_corpus).is_file():
+            corpus_path = args.batch_corpus if args.batch_corpus.is_absolute() else ROOT / args.batch_corpus
+            step, label = make_batch_step(args.batch_engine, dsl_path=args.dsl_path)
+            batch_rows, batch_stats = run_batch_corpus(
+                read_batch_corpus(corpus_path), step, engine_label=label, fuzzy_service=svc,
+                message_time=args.batch_message_time, runs_out=out.with_name(out.stem + '_批量语料runs.jsonl'),
+            )
+    try:
+        rel_runs = runs_dir.resolve().relative_to(ROOT).as_posix()
+    except ValueError:
+        rel_runs = runs_dir.name
+    src_info = (
+        f"离线重导：{rel_runs}/runs.jsonl（执行模式 {exec_mode}，{len(records)} 条消息）｜"
+        f"生成时间：{datetime.now(timezone.utc).strftime('%Y-%m-%dT%H:%M:%SZ')}"
+    )
+    write_spot_business_workbook(
+        out, sheets=sheets, summary_rows=summary_rows_from_summary_json(summary),
+        batch_rows=batch_rows, batch_stats=batch_stats, source_info=src_info,
+    )
+    report = {
+        'output': str(out),
+        'stats': sheets['stats'],
+        'mismatch_samples': sheets['mismatches'][:20],
+        'batch_corpus': {k: (v if k != 'per_row' else {str(x['corpus_row']): x['quotes'] for x in v}) for k, v in (batch_stats or {}).items()},
+    }
+    print(json.dumps(report, ensure_ascii=False))
+    return 0
+
+
+if __name__ == '__main__':
+    raise SystemExit(main())

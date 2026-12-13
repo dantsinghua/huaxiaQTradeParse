@@ -18,7 +18,7 @@
       "outputs": [
         "text"
       ],
-      "sha256": "b71d31942073df13d445d722708637f035eaeedc4068d9ee99db31b487648c93"
+      "sha256": "5d04a4143bf7ffedb80b9f82db6a9fb1bc1b840344cdc23200bf2c9644686e9e"
     },
     {
       "file": "huaxia-spot-speech-act.yml",
@@ -35,7 +35,7 @@
       "outputs": [
         "text"
       ],
-      "sha256": "28de3f136057c4728b9ec3c5a9aa564777c1c7665209024a18064ab1335ebe96"
+      "sha256": "8bc91637b85e6a48b107ef0ab2dccf701fe8737bd837131e85db677dbb619c62"
     },
     {
       "file": "huaxia-spot-quote-residual.yml",
@@ -52,7 +52,7 @@
       "outputs": [
         "text"
       ],
-      "sha256": "116ef44a5f0052b1da7722e791f0cff93bb8a95678dcbea169f42636e9158461"
+      "sha256": "d2acd8305c6e15a6a58729f63c3f9ff5c697e6334277c060a21f2e045fd9f787"
     },
     {
       "file": "huaxia-spot-review.yml",
@@ -69,7 +69,7 @@
       "outputs": [
         "text"
       ],
-      "sha256": "bca2512c4b1f3fda14485ed1207e225329c9761f4c5f63f82f046d5e27757444"
+      "sha256": "ec292ef52e88828af427cac91b04294b8dad148084a3d41aa6e11cbbe42a4407"
     },
     {
       "file": "huaxia-spot-vision.yml",
@@ -78,7 +78,7 @@
       "app_name": "huaxia-spot-vision",
       "env": "DIFY_FLOW_VISION_KEY",
       "model": [
-        "qwen3-vl-plus"
+        "gpt-4o"
       ],
       "inputs": [
         "image",
@@ -87,7 +87,7 @@
       "outputs": [
         "text"
       ],
-      "sha256": "7b2c4a1a4c5f5bb63288fa74a49b0556953ca1aa779f056b62244c185463a76c"
+      "sha256": "b225646a1db0779272a92d6a1a7ab573c044a0924c0afb15a6c8850f3c4f395c"
     }
   ]
 }

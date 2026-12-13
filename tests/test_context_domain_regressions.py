@@ -189,12 +189,17 @@ class WaitingStatus(unittest.TestCase):
         out = prepare_context(json.dumps(self._msg('status', '金额改4000万 等示例理财')), json.dumps(state))
         self.assertEqual(out['fast'], 'yes')
         result = json.loads(out['result_json'])
-        self.assertEqual(result['processing_status'], 'needs_clarification')
+        # 2026-12-11 口径 M4：明确、带数值、目标唯一的修改直接生效，不再置 needs_clarification。
+        # 本用例原意（明确修改不被当成“等待/状态句”丢弃）保留。
+        self.assertEqual(result['processing_status'], 'ok')
         self.assertEqual(result['message_analysis']['intent'], 'MODIFY')
         self.assertEqual(len(result['business_records']), 1)
         record = result['business_records'][0]
         self.assertEqual(result['message_analysis']['target_quote_id'], record['quote_id'])
-        self.assertEqual(record['review_status'], 'needs_clarification')
+        self.assertEqual(record['review_status'], 'not_required')
+        self.assertEqual(result['amendment_results'][0]['processing_status'], 'applied')
+        self.assertEqual(result['current_results'][0]['fields']['amount_wan'], 4000)
+        self.assertEqual(result['current_results'][0]['status'], 'confirmed')
         self.assertEqual(record['fields']['amount_wan'], 4000)
         self.assertEqual(record['fields']['our_account_raw'], '青禾2号')
         self.assertIsNone(record['fields']['counterparty_account_raw'])
@@ -204,7 +209,7 @@ class WaitingStatus(unittest.TestCase):
         self.assertEqual(len(result['amendment_results']), 1)
         amendment = result['amendment_results'][0]
         self.assertEqual(amendment['quote_id'], record['quote_id'])
-        self.assertEqual(amendment['processing_status'], 'needs_clarification')
+        self.assertEqual(amendment['processing_status'], 'applied')  # M4：直接生效（旧值 needs_clarification）
         self.assertIs(amendment['applied_to_candidate'], True)
         self.assertEqual(amendment['candidate_fields'], record['fields'])
         self.assertEqual(len(amendment['operations']), 1)
@@ -215,8 +220,8 @@ class WaitingStatus(unittest.TestCase):
         self.assertEqual(len(result['current_results']), 1)
         row = result['current_results'][0]
         self.assertEqual(row['fields'], record['fields'])
-        self.assertEqual(row['status'], 'needs_clarification')
-        self.assertEqual(result['final_results'], [])
+        self.assertEqual(row['status'], 'confirmed')  # M4（旧值 needs_clarification）
+        self.assertEqual([x['fields']['amount_wan'] for x in result['final_results']], [4000])  # M4（旧值 []）
 
 
 class WaitingStatusAcceptance(unittest.TestCase):

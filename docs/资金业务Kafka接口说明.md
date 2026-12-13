@@ -39,7 +39,7 @@
 
 ```json
 {
-  "inquiryId": "INQ-20261210-0001",
+  "inquiryId": "INQ-20261210-JXGV32-0001",
   "version": 2,
   "status": "open",
   "direction": "借",
@@ -53,8 +53,8 @@
 
 ```json
 {
-  "inquiryId": "INQ-20261210-0001",
-  "dealId": "DL-20261210-0001",
+  "inquiryId": "INQ-20261210-JXGV32-0001",
+  "dealId": "DL-20261210-JXGV32-0001",
   "version": 3,
   "status": "confirmed",
   "direction": "借",
@@ -81,7 +81,7 @@
 
 ```json
 {
-  "eventId": "mq-20261210-0001",
+  "eventId": "mq-20261210-JXGV32-0008-3fa2c1",
   "eventType": "inquiry.updated",
   "eventTime": "2026-12-10T09:31:02+08:00",
   "sendTime": "2026-12-10T09:30:11+08:00",
@@ -94,16 +94,16 @@
 
 | 字段 | 说明 |
 | --- | --- |
-| eventId | 本条 Kafka 消息的唯一编号。同一笔业务后续更新时换新的 `eventId`，业务编号不变 |
+| eventId | 本条 Kafka 消息的唯一编号，格式 `mq-{yyyyMMdd}-{会话短哈希6位}-{会话内序号4位}-{内容摘要6位}`，跨会话不重复。同一笔业务后续更新时换新的 `eventId`，业务编号不变。下游可按 `eventId` 去重 |
 | eventType | 见各 Topic。用来区分新建、更新、撤销 |
 | eventTime | 写入 Kafka 的时间 |
 | sendTime | 对话里这条消息的发送时间。页面展示按它排列 |
 | sessionId | 会话编号。页面用它把同一对话归在一起，不作为发送顺序 |
-| messageId | 产生本条业务数据的对话消息编号 |
-| replyToMessageId | 被引用的对话消息编号。没有引用时为空字符串 |
+| messageId | 产生本条业务数据的对话消息编号，取采集端上报的原始 `message_id`（不带会话前缀），与 `huaxia.repo.message` 里的 `data.message_id` 相同，可直接关联 |
+| replyToMessageId | 被引用的对话消息编号，同样是采集端原始 `message_id`。没有引用时为空字符串 |
 | data | 业务字段 |
 
-同一笔业务多次更新时，业务编号不变，`version` 从 1 起每次加 1。更新消息里没有出现的字段，保持上一版的值。尚不知道的金额、利率写 `null`，不用 0。尚不知道的名称写空字符串。
+同一笔业务多次更新时，业务编号不变，`version` 从 1 起每次加 1。只有业务字段确有变化、真正写出一条消息时才加 1；内容没变时不写出，版本也不变。四个业务 Topic 的 `data` 都带 `version`，各自按自己的业务编号计数（对券 `matchId`、验券 `verifyId` 分开计）。更新消息里没有出现的字段，保持上一版的值。尚不知道的金额、利率写 `null`，不用 0。尚不知道的名称写空字符串。
 
 #### 资金询价与成交
 
@@ -111,9 +111,11 @@ Topic：`huaxia.repo.deal`。询价和成交是同一条 `data`，字段随对�
 
 成交条件满足前，`eventType` 为 `inquiry.created`、`inquiry.updated`、`inquiry.cancelled`，`data` 里只有 `inquiryId`。
 
+修改口径（2026-12-11 确认）：明确、带数值、目标唯一的改量/改价/改期限（包括“我加300w”这类增量），以及目标唯一的明确账户更正（“账户更正为XX”），直接生效，作为同一 `inquiryId` 的 `inquiry.updated`（version+1）写出，不等复核。目标不唯一时不写出修改，相关询价保持待澄清。详见 `docs/引用报价与修改候选值-20261117.md` 开头。
+
 ```json
 {
-  "inquiryId": "INQ-20261210-0001",
+  "inquiryId": "INQ-20261210-JXGV32-0001",
   "version": 1,
   "status": "open",
   "direction": "借",
@@ -133,8 +135,8 @@ Topic：`huaxia.repo.deal`。询价和成交是同一条 `data`，字段随对�
 
 ```json
 {
-  "inquiryId": "INQ-20261210-0001",
-  "dealId": "DL-20261210-0001",
+  "inquiryId": "INQ-20261210-JXGV32-0001",
+  "dealId": "DL-20261210-JXGV32-0001",
   "version": 3,
   "status": "confirmed",
   "direction": "借",
@@ -168,6 +170,9 @@ Topic：`huaxia.repo.deal`。询价和成交是同一条 `data`，字段随对�
 | counterpartyTrader | 对方交易员 |
 | sourceQuoteId | 若这笔询价来自一条资金行情，填写对应 `quoteId`；否则为空字符串 |
 | tradeDate | 成交日，`yyyyMMdd`。出现 `dealId` 时填写 |
+| ourProductId | 可选扩展字段（文档外，业务库主键）。我方产品名经主数据匹配命中时填写，否则为空字符串；下游可忽略 |
+| counterpartyProductId | 可选扩展字段（文档外，业务库主键）。对方产品名匹配命中时填写，否则为空字符串 |
+| counterpartyInstitutionId | 可选扩展字段（文档外，业务库主键）。对方机构匹配命中时填写，否则为空字符串 |
 
 #### 资金行情
 
@@ -177,7 +182,7 @@ Topic：`huaxia.repo.quote`。行情单独成条，不直接写成我方询价�
 
 ```json
 {
-  "quoteId": "QT-20261210-0001",
+  "quoteId": "QT-20261210-JXGV32-0001",
   "version": 1,
   "status": "active",
   "direction": "出",
@@ -200,6 +205,9 @@ Topic：`huaxia.repo.quote`。行情单独成条，不直接写成我方询价�
 | ratePct | 利率，百分数 |
 | institution | 报出该行情的机构 |
 | quotedAt | 行情时间 |
+| institutionId | 可选扩展字段（文档外，业务库主键）。报价机构匹配命中时填写，否则为空字符串；下游可忽略 |
+
+同一条消息里的多行行情（例如「出隔夜 2e AAA / 出隔夜 0.7e 押存单」，方向、期限相同但押品不同）各自分配 `quoteId`，后一行不覆盖前一行。
 
 我方据此发起询价时，再向 `huaxia.repo.deal` 写一条新询价，分配新的 `inquiryId`，`sourceQuoteId` 指向这条 `quoteId`。
 
@@ -211,8 +219,8 @@ Topic：`huaxia.repo.collateral.match`。一次核对一张券单。
 
 ```json
 {
-  "matchId": "CM-20261210-0001",
-  "inquiryId": "INQ-20261210-0001",
+  "matchId": "CM-20261210-JXGV32-0001",
+  "inquiryId": "INQ-20261210-JXGV32-0001",
   "version": 1,
   "bonds": [
     {
@@ -230,7 +238,8 @@ Topic：`huaxia.repo.collateral.match`。一次核对一张券单。
 | inquiryId | 对应的询价编号。能对应上时填写，否则为空字符串 |
 | version | 从 1 起，券单变化时加 1 |
 | bonds | 本轮质押券。一只消息里的多只券放在同一个数组 |
-| bondCode | 债券代码。能确定标准代码时填写，否则为空字符串 |
+| bondCode | 债券代码。能确定标准代码时填写，否则为空字符串。原文已给出完整券码时以券码精确匹配为准，不会被名称相近的其他券改写 |
+| bondId | 可选扩展字段（文档外，业务库主键）。券码精确匹配命中主数据时填写，否则为空字符串；验券消息同样携带 |
 | bondName | 债券名称 |
 | faceAmountWan | 面额，万元。消息里没有时为 `null` |
 
@@ -242,9 +251,9 @@ Topic：`huaxia.repo.collateral.verify`。对一张券单给出是否可押和�
 
 ```json
 {
-  "verifyId": "CV-20261210-0001",
-  "matchId": "CM-20261210-0001",
-  "inquiryId": "INQ-20261210-0001",
+  "verifyId": "CV-20261210-JXGV32-0001",
+  "matchId": "CM-20261210-JXGV32-0001",
+  "inquiryId": "INQ-20261210-JXGV32-0001",
   "version": 1,
   "bonds": [
     {
@@ -278,6 +287,22 @@ Topic：`huaxia.repo.collateral.verify`。对一张券单给出是否可押和�
 
 两种方式都适配 MySQL 和 Oracle。同步或直查使用的库表、业务主键、名称字段、代码字段，以及是否包含停用数据，按行方提供的清单配置。
 
+### 2.4 投递、补投与去重
+
+每条 Kafka 消息先落库（状态 `pending`）再发送。发送成功记为 `published`；Kafka 不可达时记为 `retry_pending`，按退避时间自动补投，补投的消息内容和 `sendTime` 与首次完全一致。
+
+- 补投前先原子领取：把状态改为 `sending` 并写发送租约，只有领到的一方发送。多实例共用数据库、后台补投与手工补投同时进行，同一条消息也只发一次。
+- 发送中（`pending`/`sending`）的消息在租约内不会被别人补投；进程崩溃或发送卡住超过租约后，才由补投接手。
+- 极端情况（发送时间超过租约）仍可能重发。下游按 `eventId`（Kafka header `mq_message_id` 与之相同）去重即可兜底。
+
+| 配置 | 默认 | 说明 |
+| --- | --- | --- |
+| `MQ_OUTBOX_RETRY_INTERVAL_S` | `5` | 后台自动补投周期（秒）。填 `0` 关闭，只能由内部路由 `POST /v1/mq/drain` 手工补投 |
+| `MQ_OUTBOX_RETRY_BATCH` | `100` | 每轮最多补投条数，上限 500。积压时连续多轮，直到不满一批 |
+| `MQ_OUTBOX_LEASE_S` | `60` | 发送租约（秒）。须明显大于单次 Kafka 发送超时 |
+| `MQ_OUTBOX_MAX_ATTEMPTS` / `MQ_OUTBOX_RETRY_BASE_MS` | `8` / `1500` | 最多尝试次数 / 退避基数（毫秒，按 2 的幂增长，封顶 5 分钟）。超过次数记为 `dead_letter`，由运维手工补投 |
+| `MQ_TOPIC_REPO_DEAL` | `huaxia.repo.deal` | 询价与成交 Topic。旧变量 `MQ_TOPIC_REPO` 仅在未配本变量时生效；两者配成 `huaxia.parse.*`（内部暂存名）时一律忽略 |
+
 ## 3. 编号
 
 | 业务 | 编号 | 新建时机 | 之后 |
@@ -289,6 +314,15 @@ Topic：`huaxia.repo.collateral.verify`。对一张券单给出是否可押和�
 | 验券 | verifyId | 新的一轮验券 | 补折扣、改可押结论沿用 |
 
 成交条件满足前，Kafka 消息里只有 `inquiryId`。满足后同一条增加 `dealId`。
+
+编号格式统一为 `{前缀}-{yyyyMMdd}-{会话短哈希}-{序号}`，例如 `INQ-20261210-JXGV32-0001`。
+
+- 前缀：`INQ` 询价、`DL` 成交、`QT` 行情、`CM` 对券、`CV` 验券。
+- 日期：产生该编号的那条对话消息的日期（东八区）。
+- 会话短哈希：6 位大写 Crockford Base32（`0-9A-Z`，不含 `I L O U`），由业务域、`sessionId`、会话重置标记和业务日账本的建立日期确定，同样的输入总得到同样的结果。不同会话的编号因此不会重复，下游可以直接按编号聚合，不必再拼 `sessionId`。
+- 序号：同一业务日账本内按前缀分别从 `0001` 起递增。
+
+编号只用于标识和关联，下游不要解析其中的字段。`eventId` 采用同样的会话短哈希，见 2.2。
 
 ## 4. 需行方配合
 

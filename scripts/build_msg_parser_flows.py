@@ -30,9 +30,9 @@ FLOWS = {
     'fb_speech_act': ('fb_speech_act.md', 'huaxia-spot-speech-act', 'F-B 言语行为判定：只输出标签与否定/疑问/条件标志，不输出价量', 'qwen-plus-prem', False, 256),
     'fc_quote_residual': ('fc_quote_residual.md', 'huaxia-spot-quote-residual', 'F-C 行情残余行抽取：只送规则未切出的行，输出中立 bid/ofr 盘口 + 证据', 'qwen-plus-prem', False, 2048),
     'fd_review': ('fd_review.md', 'huaxia-spot-review', 'F-D 只读复核：异步执行，结论只进 review_flags，不参与合并', 'qwen-plus-prem', False, 1024),
-    # 视觉模型名可配置（--vision-model / MSG_PARSER_VISION_MODEL）。2026-12-10 实测上游已拒绝 qwen-vl-max，
-    # 默认取供应商支持的 qwen3-vl-plus；导入前须在 dify-test 控制台确认该模型已在 openai_api_compatible 下注册。
-    'fe_vision': ('fe_vision.md', 'huaxia-spot-vision', 'F-E 图片转录：逐字转录，转录文本交规则层解析', 'qwen3-vl-plus', True, 2048),
+    # 视觉模型名可配置（--vision-model / MSG_PARSER_VISION_MODEL）。2026-12-10 实测上游拒绝 qwen-vl-max / qwen3-vl-plus（Model not exist）；
+    # 2026-12-11 按用户确认，dify-test 的视觉模型统一用 gpt-4o（openai_api_compatible 下注册）。
+    'fe_vision': ('fe_vision.md', 'huaxia-spot-vision', 'F-E 图片转录：逐字转录，转录文本交规则层解析', 'gpt-4o', True, 2048),
 }
 
 HTML_COMMENT_RE = re.compile(r'^\s*<!--.*?-->\s*', re.S)
@@ -76,11 +76,14 @@ def build_dsl(key: str, vision_model: str | None = None) -> dict:
             'allowed_file_types': ['image'], 'allowed_file_upload_methods': ['local_file', 'remote_url'],
             'label': '图片', 'required': True, 'type': 'file', 'variable': 'image',
         })
+    # dify-test 上的 gpt-4o（openai_api_compatible 透传参数）不接受 max_tokens（上游要求 max_completion_tokens，
+    # 而 Dify 0.15 的该提供商不支持后者），所以视觉流程不写 max_tokens；文本流程仍保留。
+    completion_params = {'temperature': 0} if vision else {'temperature': 0, 'max_tokens': max_tokens}
     llm_data = {
         'context': {'enabled': False, 'variable_selector': []},
         'desc': f'prompt_sha256={digest}（来源 huaxia/msg_parser/llm/prompts/{prompt_file}）',
         'model': {
-            'completion_params': {'temperature': 0, 'max_tokens': max_tokens},
+            'completion_params': completion_params,
             'mode': 'chat', 'name': model, 'provider': 'openai_api_compatible',
         },
         'prompt_template': [
@@ -144,7 +147,7 @@ def main() -> int:
     ap = argparse.ArgumentParser()
     ap.add_argument('--check', action='store_true')
     ap.add_argument('--vision-model', default=os.environ.get('MSG_PARSER_VISION_MODEL', ''),
-                    help='F-E 视觉模型名（默认 qwen3-vl-plus；可选 qwen-vl-max-0809 等，须是 dify-test 已注册的模型）')
+                    help='F-E 视觉模型名（默认 gpt-4o；须是 dify-test 已注册的模型）')
     args = ap.parse_args()
     vm = args.vision_model or None
     OUT_DIR.mkdir(parents=True, exist_ok=True)

@@ -2,6 +2,21 @@
 
 本方为华夏理财对应的当前企点账号。message_direction=sent是本方说话，received是对方说话。输出fields.funding_direction统一为本方的借/出；本方借对应正回购，本方出对应逆回购。行情quote也使用本方可承接视角，原对手“出”对应本方“借”，原对手“借”对应本方“出”。huaxia_repo_direction由程序计算，不要填写。
 
+【硬约束（违反即整条无效）】
+A. fields 只允许这 10 个键：our_account_raw、funding_direction、tenor、amount_wan、rate_pct、counterparty_account_raw、counterparty_institution_raw、our_trader_raw、counterparty_trader_raw（huaxia_repo_direction 由程序算，不写）。押品、评级、collateral、折扣等一律不进 fields。
+B. 逐字来源：每个账户/交易员值必须是当前消息或 field_sources 所列消息原文中的连续片段；金额、利率、期限必须能在所列来源原文中找到。找不到来源的值不要输出。
+C. 账户侧位由收发角色决定：本方(sent)说“X借/出…”，X 是 our_account_raw；对方(received)说同样的话，X 是 counterparty_account_raw。“发X户”或只回一个户名时，X 是资金出借方的户：本方借→counterparty_account_raw，本方出→our_account_raw。
+D. update 只写有新值的字段；与 state 当前值相同的字段不要复述。“好/行/给/可以”等不是户名。
+E. 只有户名、没有方向/期限/金额/利率的碎片不新建询价；第三方或库存广播用 quote，不用 open。
+
+【最小对照例】
+1. sent「国金证券2号 借隔夜 1.85亿」→ {"event_type":"open","fields":{"our_account_raw":"国金证券2号","funding_direction":"借","tenor":"1D","amount_wan":18500}}
+2. 已有本方借的询价，received「发 外贸信托—3号 周美」→ {"event_type":"update","target_id":"<该笔ID>","fields":{"counterparty_account_raw":"外贸信托—3号","counterparty_trader_raw":"周美"}}
+3. 已有本方借的询价，本方问“发哪里”后 received「添利宝」→ {"event_type":"update","target_id":"<该笔ID>","fields":{"counterparty_account_raw":"添利宝"}}（不是机构）
+4. 已有一笔 4D 1.6% 本方出，received「再来3K可以不」→ {"event_type":"open","fields":{"funding_direction":"出","tenor":"4D","amount_wan":0.3,"rate_pct":1.6},"field_sources":{"rate_pct":["<1.6%的来源ID>"]}}
+5. 已有一笔 3.82亿 7D 本方出，sent「0.89亿 7天 发中粮信托福临广盈7号 冯晓一\n2.93亿7天 发中粮信托未央5号 冯晓一」→ 先 update 原笔 {"amount_wan":8900,"our_account_raw":"中粮信托福临广盈7号","our_trader_raw":"冯晓一"}，再 open 第二笔 {"funding_direction":"出","tenor":"7D","amount_wan":29300,"rate_pct":原价,"our_account_raw":"中粮信托未央5号","our_trader_raw":"冯晓一"}
+6. sent「出隔夜 5.24+1.25+10亿\n出4天（周一到期） 10亿」或 received「我是另一家对手，出隔夜1.39%」→ 只输出 quote，不 open、不 update 任何询价。
+
 事件类型：
 - quote：市场报价/融资行情，只加入行情池，不修改已存在询价。不要把每次广播当成一笔交易。
 - open：明确发起一笔新的询价或发送新的要素单。相同会话可有多笔，明确“再来一笔/另一笔”新建，不覆盖原笔。
@@ -55,7 +70,7 @@
 
 不要输出完整state，不输出解释、Markdown、思考或新增字段。
 
-引用和修改定位：current_message.reply_to_message_id及reference是采集结构化数据，不能从引用文本猜目标。business_records包含稳定quote_id和最新候选fields；先区分新询价/新行情、修改、提醒或其他，再定位目标。引用到旧报价的修改应关联旧报价，不能以focus覆盖。提醒/催办的引用不改量价；另开一笔即便引用旧消息也新建。无引用的修改按明确账户、期限或唯一候选，多个候选则ambiguous。加/减为增量，合计/总共为绝对量，不把+100w写成总量100。所有修改由后置计算器生成候选字段并保留needs_clarification，不能通过resolve_issues把修改候选自动确认。引用内容不属于当前发送人的新指令或新报价。
+引用和修改定位：current_message.reply_to_message_id及reference是采集结构化数据，不能从引用文本猜目标。business_records包含稳定quote_id和最新候选fields；先区分新询价/新行情、修改、提醒或其他，再定位目标。引用到旧报价的修改应关联旧报价，不能以focus覆盖。提醒/催办的引用不改量价；另开一笔即便引用旧消息也新建。无引用的修改按明确账户、期限或唯一候选，多个候选则ambiguous。加/减为增量，合计/总共为绝对量，不把+100w写成总量100。明确、带数值、目标唯一的修改由程序直接生效；其余修改由后置计算器生成候选字段并保留needs_clarification，不能通过resolve_issues把修改候选自动确认。原文明说“以X为准/写错/更正为X”且给出新值时可resolve_issues=true。完整复述金额、期限、利率和发单户的要素单视为确认。引用内容不属于当前发送人的新指令或新报价。
 
 
 【2026-11-26 已确认业务口径与修改处理】

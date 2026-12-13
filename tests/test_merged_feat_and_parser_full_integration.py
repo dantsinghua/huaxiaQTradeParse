@@ -19,6 +19,7 @@ import sqlite3
 import sys
 import tempfile
 import threading
+import time
 import unittest
 from unittest.mock import patch
 import urllib.error
@@ -260,14 +261,20 @@ class MergedFeatAndParserFullIntegrationTests(unittest.TestCase):
                 self.assertTrue(all(i['inquiry_id'].startswith(('si-', 'i-')) for i in db_inqs))
 
                 # 校验 WebSocket 实时收到 mq_event 且绝未混入 staging 包
+                # 累计等待：Kafka 冷启动/高负载时首包可能晚到。单次 recv 仍短超时；未收够 6 条前空等不退出，
+                # 总超时 8s；收够后再把已到达的包读空（一次短超时无包即停），保证 staging 检查覆盖全部已到包。
                 ws_events = []
-                while True:
+                ws_deadline = time.monotonic() + 8.0
+                while time.monotonic() < ws_deadline:
                     try:
                         ev_ws = ws_client.recv_json(timeout_s=0.35)
                     except Exception:
-                        break
+                        ev_ws = None
                     if not ev_ws:
-                        break
+                        if len(ws_events) >= 6:
+                            break
+                        time.sleep(0.05)
+                        continue
                     if ev_ws.get('type') == 'mq_event':
                         ws_events.append(ev_ws)
                 self.assertGreaterEqual(len(ws_events), 6)

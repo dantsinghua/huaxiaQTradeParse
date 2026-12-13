@@ -10,6 +10,9 @@
    - `现券语料_逐消息解析结果.xlsx`：与资金测试结果表同风格的格式化多 Sheet 报告（含跑批统计汇总、逐消息解析明细、
      case1.0/2.0/3.0多轮上下文演进对照、逐笔格式化报价明细、报价修改与非标数字明细、成交与二次确认明细、完整JSON分片）；
    - `现券语料验证场景_原表附逐消息解析结果.xlsx`：在原始 Excel 7 个工作表每条语料行右侧无损追加本轮逐消息解析列。
+   - `现券语料_业务可感知解析结果.xlsx`：按意图大类拆表（跑批统计汇总 / 批量报价 / 询价 / 成交 / 批量语料解析原文 / 消息覆盖核对），
+     字段说明见 docs/现券业务可感知结果Excel说明.md；不重跑时可用 scripts/export_spot_business_excel.py 从 runs.jsonl 离线重导。
+   - `batch_corpus_runs.jsonl`：datasets/spot_bond/批量语料解析原文.xlsx 逐条批量报价解析的原始结果（--skip-batch-corpus 跳过）。
 """
 from __future__ import annotations
 
@@ -44,11 +47,18 @@ from huaxia.bond_parser import (
     build_bond_business_rows,
     build_bond_parser_driver,
 )
+from huaxia.bond_parser.business_sheets import SpotBusinessSheetBuilder
 from huaxia.context_client import DifyContextClient, DifyRunError
 from huaxia.es_sync_fuzzy import EsFuzzyService
-from huaxia.session_dispatcher import derive_session_key, run_spot_bond_sessions
+from huaxia.session_dispatcher import derive_session_key, make_spot_bond_step_handler, run_spot_bond_sessions
 from scripts.build_and_test_multi_quote_single_reply import build_cases as build_mq_cases, evaluate_cases as evaluate_mq_cases
 from scripts.export_excel_results import NS, RNS, Workbook, colname
+from scripts.export_spot_business_excel import (
+    DEFAULT_BATCH_CORPUS,
+    read_batch_corpus,
+    run_batch_corpus,
+    write_spot_business_workbook,
+)
 
 CELL_CHAR_LIMIT = 30000
 
@@ -561,6 +571,7 @@ def run_batch(
     limit: int | None = None,
     run_multi_quote_eval: bool = True,
     resume: bool = False,
+    batch_corpus_file: Path | None = None,
 ) -> dict:
     env_dsl = (os.environ.get('DIFY_SPOT_BOND_DSL_PATH') or '').strip()
     raw_dsl = dsl_file or (Path(env_dsl) if env_dsl else (ROOT / 'dify/huaxia-spot-bond-context.yml'))
@@ -707,6 +718,7 @@ def run_batch(
             es_fuzzy_svc.sync_from_directory(replace_type=False, push_remote=False)
     except Exception:
         pass
+    sheet_builder = SpotBusinessSheetBuilder(fuzzy_service=es_fuzzy_svc)
     core_walkthrough_rows: list[dict] = []
     full30_session_rows: list[dict] = []
     quote_detail_rows: list[dict] = []
@@ -856,6 +868,17 @@ def run_batch(
             fuzzy_service=es_fuzzy_svc,
         )
         speaker_lbl = '我方' if msg.get('message_direction') == 'sent' else '对方'
+        sheet_builder.add_message(
+            msg,
+            result,
+            state=state_for_biz,
+            parser_trace=p_trace,
+            review_flags=r_flags,
+            session_key=sess_id,
+            session_seq=sess_seq,
+            session_pair=sess_pair,
+            legacy_rows=biz_items,
+        )
         for b_it in biz_items:
             business_table_rows.append({
                 'source_sheet': msg.get('source_sheet') or 'custom',
@@ -1574,27 +1597,35 @@ def run_batch(
     )
     wb.save(report_xlsx)
 
-    # 独立导出精简纯净版『现券语料_业务可感知解析结果.xlsx』（仅含汇总与业务可感知字段，剔除内部调试冗余列）
+    # 独立导出『现券语料_业务可感知解析结果.xlsx』三表版：批量报价 / 询价 / 成交（另附批量语料解析原文与消息覆盖核对）
     biz_report_name = 'spot_bond_business_results.xlsx' if use_english_output else '现券语料_业务可感知解析结果.xlsx'
     biz_report_xlsx = _writable_xlsx_path(output_dir / biz_report_name)
-    wb_biz = Workbook('华夏理财现券业务可感知解析结果')
-    wb_biz.sheet(
-        '跑批统计汇总',
-        [('category', '统计维度'), ('metric', '指标项'), ('count', '数量'), ('detail', '明细说明')],
-        summary_rows,
-        note=biz_sheet_note,
-        source=src_info,
-        freeze=2,
+    three_sheets = sheet_builder.finalize()
+    batch_rows = None
+    batch_stats = None
+    if batch_corpus_file is not None and Path(batch_corpus_file).is_file():
+        if bond_step_handler is not None:
+            b_step, b_label = bond_step_handler, 'bond_parser'
+        elif dify_client is not None:
+            b_step, b_label = make_spot_bond_step_handler(dify_client=dify_client), f'dify:{resolved_url}'
+        else:
+            b_step, b_label = make_spot_bond_step_handler(dsl_pre_fn=dify_pre_main), f'dsl:{dsl_path.name}@{dsl_sha256[:12]}'
+        batch_rows, batch_stats = run_batch_corpus(
+            read_batch_corpus(Path(batch_corpus_file)),
+            b_step,
+            engine_label=b_label,
+            fuzzy_service=es_fuzzy_svc,
+            runs_out=output_dir / 'batch_corpus_runs.jsonl',
+        )
+    write_spot_business_workbook(
+        biz_report_xlsx,
+        sheets=three_sheets,
+        summary_rows=summary_rows,
+        batch_rows=batch_rows,
+        batch_stats=batch_stats,
+        source_info=src_info,
+        title='华夏理财现券业务可感知解析结果',
     )
-    wb_biz.sheet(
-        '业务可感知解析结果',
-        biz_sheet_columns,
-        business_table_rows,
-        note=biz_sheet_note,
-        source=src_info,
-        freeze=4,
-    )
-    wb_biz.save(biz_report_xlsx)
     verify_biz_report = verify_xlsx(biz_report_xlsx)
     if bond_driver is not None:
         bond_driver.close()
@@ -1639,6 +1670,13 @@ def run_batch(
         'total_shorthands': sum(st['shorthands'] for st in sheet_stats.values()),
         'total_deals': len(deal_detail_rows),
         'total_business_rows': len(business_table_rows),
+        'business_three_sheet_stats': three_sheets['stats'],
+        'business_three_sheet_mismatch_samples': three_sheets['mismatches'][:20],
+        'batch_corpus': (
+            {k: v for k, v in batch_stats.items() if k != 'per_row'}
+            | {'per_row': {str(x['corpus_row']): x['quotes'] for x in batch_stats.get('per_row') or []}}
+            if batch_stats else None
+        ),
         'fast_path_messages': fast_path_msg_count,
         'risk_flagged_messages': risk_flagged_msg_count,
         'processing_status_distribution': dict(status_counts),
@@ -1704,6 +1742,13 @@ def main(argv=None) -> int:
     parser.add_argument('--skip-multi-quote-eval', action='store_true', help='跳过附加的 20 组多报价单券回复专项验证')
     parser.add_argument('--resume', action='store_true', help='断点续跑：复用输出目录中已完整成功的会话结果，仅重跑未完成或失败的会话')
     parser.add_argument(
+        '--batch-corpus',
+        type=Path,
+        default=DEFAULT_BATCH_CORPUS,
+        help='批量语料原文 xlsx（Sheet1，第1行表头“原始语料”），逐条单独跑批量报价解析并写入业务可感知表“批量语料解析原文”页',
+    )
+    parser.add_argument('--skip-batch-corpus', action='store_true', help='不跑批量语料解析原文')
+    parser.add_argument(
         '--output-dir',
         default=str(ROOT / 'outputs/现券语料跑批结果'),
         help='输出目录路径（默认 outputs/现券语料跑批结果）',
@@ -1730,6 +1775,7 @@ def main(argv=None) -> int:
         limit=args.limit,
         run_multi_quote_eval=not args.skip_multi_quote_eval,
         resume=args.resume,
+        batch_corpus_file=None if args.skip_batch_corpus else args.batch_corpus,
     )
     print(json.dumps(summary, ensure_ascii=False, indent=2))
     return 0

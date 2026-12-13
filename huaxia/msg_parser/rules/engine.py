@@ -53,6 +53,9 @@ class RuleOutcome:
     fast_path: bool = True
     segment_records: list[dict[str, Any]] = dataclasses.field(default_factory=list)
     hint_results: list[dict[str, Any]] = dataclasses.field(default_factory=list)
+    # 本次解析的完整消息与历史（merge 带提示重跑时原样使用，避免只用片段文本重跑丢掉成交单等非片段内容）
+    message: dict[str, Any] | None = None
+    history: list[dict[str, Any]] | None = None
 
 
 class RuleEngine:
@@ -152,6 +155,8 @@ class RuleEngine:
             fast_path=True,
             segment_records=sink_records,
             hint_results=hint_results,
+            message=copy.deepcopy(message),
+            history=copy.deepcopy(list(history or [])),
         )
         rep = build_parse_report(msg, temp_outcome)
         temp_outcome.fast_path = rep.fast_path

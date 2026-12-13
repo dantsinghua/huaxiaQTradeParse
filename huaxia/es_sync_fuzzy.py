@@ -4170,6 +4170,12 @@ class EsFuzzyService:
                         hit = self.lookup_best_entity(b_code, ('bond',))
                     if hit is None and b_name:
                         hit = self.lookup_best_entity(b_name, ('bond',))
+                    # 资金验券：原文已有完整券码时以券码精确匹配为准，模糊命中的其他券码不得改写原券
+                    code_digits = re.match(r'\s*(\d{6,12})(?:\.[A-Za-z]{2,4})?\s*$', b_code)
+                    if hit and code_digits:
+                        hit_digits = re.match(r'\s*(\d{6,12})', str(hit.get('code') or hit.get('matched_value') or ''))
+                        if not hit_digits or hit_digits.group(1) != code_digits.group(1):
+                            hit = None
                     if hit:
                         raw_disp = combined or b_code or b_name
                         rec_b = _register('collateral_bond', '质押/验券债券', hit, raw_disp)

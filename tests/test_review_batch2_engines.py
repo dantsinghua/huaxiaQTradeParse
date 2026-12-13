@@ -310,28 +310,50 @@ class ReviewBatch2EnginesTests(unittest.TestCase):
             }],
         )['state']
 
-        # 发起修改候选：进入 needs_clarification 阻断态
+        # 2026-12-11 口径 M4：明确、带数值、目标唯一的修改直接生效。会话里只有一张询价时「我加2000w」不再进入复核阻断态，
+        # 直接 confirmed 并进入 final_results（旧断言“needs_clarification / final 为空”按 M4 作废）。
+        # 增量修改直接生效：业务已确认 2026-12-11。
         out_mod = prepare_context(
             json.dumps(_mm_msg('p15-m2', '我加2000w', time_s='09:05:00'), ensure_ascii=False),
             json.dumps(st0, ensure_ascii=False),
         )
         res_mod = json.loads(out_mod['result_json'])
-        self.assertEqual(res_mod['current_results'][0]['status'], 'needs_clarification')
-        self.assertEqual(res_mod['final_results'], [])
-        self.assertEqual(res_mod['business_records'][0]['review_status'], 'needs_clarification')
+        self.assertEqual(res_mod['current_results'][0]['status'], 'confirmed')
+        self.assertEqual(res_mod['current_results'][0]['fields']['amount_wan'], 12000)
+        self.assertEqual([x['fields']['amount_wan'] for x in res_mod['final_results']], [12000])
+        self.assertEqual(res_mod['business_records'][0]['review_status'], 'not_required')
+        self.assertEqual(res_mod['amendment_results'][0]['processing_status'], 'applied')
+
+        # 复核死锁与解除的原语义保留：目标不唯一（两张在谈询价、未点名）时修改进入阻断态
+        st1 = apply_events(
+            _mm_msg('p15-m1b', '乙产品出14D 5000万 1.60%', time_s='09:01:00'),
+            st0,
+            [{
+                'event_type': 'open',
+                'fields': {'our_account_raw': '乙产品', 'funding_direction': '出', 'tenor': '14D', 'amount_wan': 5000, 'rate_pct': 1.60},
+            }],
+        )['state']
+        out_amb = prepare_context(
+            json.dumps(_mm_msg('p15-m2b', '我加2000w', time_s='09:05:00'), ensure_ascii=False),
+            json.dumps(st1, ensure_ascii=False),
+        )
+        res_amb = json.loads(out_amb['result_json'])
+        self.assertEqual(res_amb['processing_status'], 'needs_clarification')
+        self.assertTrue(all(x['status'] == 'needs_clarification' for x in res_amb['current_results']))
+        self.assertEqual(res_amb['final_results'], [])
 
         # 普通 ACK 不得自动解除复核
         out_ack = prepare_context(
             json.dumps(_mm_msg('p15-m3', '收到', time_s='09:06:00'), ensure_ascii=False),
-            out_mod['state_json'],
+            out_amb['state_json'],
         )
         res_ack = json.loads(out_ack['result_json'])
         self.assertEqual(res_ack['final_results'], [])
-        self.assertEqual(res_ack['business_records'][0]['review_status'], 'needs_clarification')
+        self.assertTrue(all(x['status'] == 'needs_clarification' for x in res_ack['current_results']))
 
         # 显式澄清确认（resolve_issues=True）：正常解除死锁变为 confirmed 并进入 final_results
         st_ack = json.loads(out_ack['state_json'])
-        iid = st_ack['inquiries'][0]['inquiry_id']
+        iid = next(i['inquiry_id'] for i in st_ack['inquiries'] if i['fields']['our_account_raw'] == '甲产品')
         m_confirm = _mm_msg('p15-m4', '甲产品确认按1.2亿执行', time_s='09:10:00')
         out_res = contextual_result(
             {'events': [{'event_type': 'update', 'target_id': iid, 'fields': {'amount_wan': 12000}, 'resolve_issues': True}]},
@@ -340,14 +362,16 @@ class ReviewBatch2EnginesTests(unittest.TestCase):
         )
         res_final = json.loads(out_res['result_json'])
         self.assertEqual(res_final['processing_status'], 'ok')
-        self.assertEqual(res_final['current_results'][0]['status'], 'confirmed')
+        jia = next(x for x in res_final['current_results'] if x['inquiry_id'] == iid)
+        self.assertEqual(jia['status'], 'confirmed')
         self.assertEqual(len(res_final['final_results']), 1)
         self.assertEqual(res_final['final_results'][0]['fields']['amount_wan'], 12000)
-        self.assertEqual(res_final['business_records'][0]['review_status'], 'not_required')
+        jia_rec = next(b for b in res_final['business_records'] if b['fields'].get('our_account_raw') == '甲产品')
+        self.assertEqual(jia_rec['review_status'], 'not_required')
         st_final = json.loads(out_res['state_json'])
-        rec_saved = next(iter(st_final['business_quotes'].values()))
+        rec_saved = next(r for r in st_final['business_quotes'].values() if r.get('entity_id') == iid)
         self.assertNotIn('baseline_fields', rec_saved)
-        self.assertNotIn('review_status', st_final['inquiries'][0])
+        self.assertNotIn('review_status', next(i for i in st_final['inquiries'] if i['inquiry_id'] == iid))
 
     def test_p1_6_spot_l1_l2_disambiguation_and_deal_ticket_exact_code_matching(self):
         # 1) L1 同别名同区间多锚点 + 价格尾数消歧（"农行二级 21来2k" -> 命中 2.21* 的 03A）

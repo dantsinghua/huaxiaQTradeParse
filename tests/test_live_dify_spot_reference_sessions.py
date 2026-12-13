@@ -129,7 +129,10 @@ class LiveDifyImMessagesTests(unittest.TestCase):
         ev['self_id'] = 'live' + self.run_tag
         self.assertEqual(self.h.post_event(ev)[0], 200)
         pdf = self.h.upload((MOCK_FILES / 'files' / 'term_sheet.pdf').read_bytes(), name='term_sheet.pdf')
-        att = mock_events('attachments_not_parsed', {'term_sheet.pdf': pdf['file_id'], 'voice.amr': 'c' * 64})
+        # 接收端默认 IM_ATOMIC_FILE_CHECK=1（文件+消息原子退回屏障）：消息引用的附件必须先经 POST /v1/files 转存，
+        # 否则整条消息 424 退回。与离线版 tests/test_im_public_api.py 一致，amr 也先上传拿真实 file_id（不再用假 id）。
+        amr = self.h.upload((MOCK_FILES / 'files' / 'voice.amr').read_bytes(), name='voice.amr')
+        att = mock_events('attachments_not_parsed', {'term_sheet.pdf': pdf['file_id'], 'voice.amr': amr['file_id']})
         for i, e in enumerate(att, 2):
             e['self_id'] = ev['self_id']
             e['message_seq'] = i

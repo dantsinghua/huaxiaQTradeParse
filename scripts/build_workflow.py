@@ -407,10 +407,10 @@ def main():
     header = '# Dify 1.18.x App DSL 0.7.0（导入时选择 YAML 文件）\n'
     target.write_text(header + yaml.safe_dump(dsl, allow_unicode=True, sort_keys=False, width=120), encoding='utf-8')
     (ROOT/'schemas/model-output.schema.json').write_text(json.dumps(model_schema, ensure_ascii=False, indent=2), encoding='utf-8')
-    manifest = {str(path.relative_to(ROOT)): hashlib.sha256(path.read_bytes()).hexdigest() for path in [target, ROOT/'schemas/contract.json', ROOT/'schemas/model-output.schema.json', ROOT/'prompts/extract.txt', ROOT/'huaxia/guard.py', ROOT/'huaxia/pipeline.py', ROOT/'huaxia/collateral_rules.py', ROOT/'huaxia/repo_rules.py',ROOT/'huaxia/entity_resolution.py',ROOT/'huaxia/source_evidence.py']}
+    manifest = {path.relative_to(ROOT).as_posix(): hashlib.sha256(path.read_bytes()).hexdigest() for path in [target, ROOT/'schemas/contract.json', ROOT/'schemas/model-output.schema.json', ROOT/'prompts/extract.txt', ROOT/'huaxia/guard.py', ROOT/'huaxia/pipeline.py', ROOT/'huaxia/collateral_rules.py', ROOT/'huaxia/repo_rules.py',ROOT/'huaxia/entity_resolution.py',ROOT/'huaxia/source_evidence.py']}
     manifest['huaxia/prompt_injection.py']=hashlib.sha256((ROOT/'huaxia/prompt_injection.py').read_bytes()).hexdigest()
     (ROOT/'dify/manifest.json').write_text(json.dumps(manifest, ensure_ascii=False, indent=2), encoding='utf-8')
-    print(json.dumps({'dsl': str(target), 'sha256': manifest[str(target.relative_to(ROOT))]}, ensure_ascii=False))
+    print(json.dumps({'dsl': str(target), 'sha256': manifest[target.relative_to(ROOT).as_posix()]}, ensure_ascii=False))
 
 
 if __name__ == '__main__':

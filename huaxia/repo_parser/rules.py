@@ -321,6 +321,11 @@ def sync_repo_deals(
 
     is_explicit_withdraw = bool(_REPO_WITHDRAW_DEAL_RE.search(raw_text))
     is_oral_deal = bool(_ORAL_REPO_DEAL_RE.search(raw_text) and not _REPO_DEAL_NEG_GUARD_RE.search(raw_text))
+    # 应答语通用口径：纯应答语确认最近上文的成交意向时，等同口头成交确认（只作用于该询价）。
+    ack_res = (result.get('message_analysis') or {}).get('ack_resolution') or {}
+    ack_deal_iid = str(ack_res.get('inquiry_id') or '') if ack_res.get('effect') == 'deal_confirmed' else ''
+    if ack_deal_iid:
+        is_oral_deal = True
     explicit_speed = _extract_explicit_settlement_speed(raw_text)
     default_speed = explicit_speed or 'T+0'
 
@@ -477,7 +482,7 @@ def sync_repo_deals(
                 'collateral_summary': col_sum,
             }
             changed = any(not _num_same(old_f.get(k), new_fields.get(k)) for k in _DEAL_COMPARE_KEYS)
-            promoted_oral = bool(is_oral_deal and existing_deal.get('confirmation_stage') != 'oral_done')
+            promoted_oral = bool(is_oral_deal and existing_deal.get('confirmation_stage') != 'oral_done' and (not ack_deal_iid or iid == ack_deal_iid))
             if changed or promoted_oral:
                 if changed:
                     existing_deal['fields'] = new_fields
@@ -534,6 +539,8 @@ def sync_repo_deals(
 
     # 3. 唯一活跃询价（或被引用唯一锁定的一笔）四要素齐备且明确口头成交确认（如“好，成交 / done”）
     selected_oral_inq: dict[str, Any] | None = None
+    if ack_deal_iid:
+        live_oral_candidates = [c for c in live_oral_candidates if str(c.get('inquiry_id') or '') == ack_deal_iid]
     if is_oral_deal and live_oral_candidates:
         if len(live_oral_candidates) == 1:
             selected_oral_inq = live_oral_candidates[0]

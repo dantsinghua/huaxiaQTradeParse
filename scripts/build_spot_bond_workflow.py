@@ -45,6 +45,7 @@ def build_015() -> dict:
     parser_path = ROOT / 'huaxia/spot_bond_parser.py'
     context_path = ROOT / 'huaxia/spot_bond_context.py'
     adapter_path = ROOT / 'huaxia/spot_bond_workflow.py'
+    ocr_norm_path = ROOT / 'huaxia/ocr_normalize.py'
 
     pre_code = _assemble_code(
         security_path,
@@ -59,6 +60,7 @@ def build_015() -> dict:
     )
     prompt_code = _assemble_code(
         security_path,
+        ocr_norm_path,
         parser_path,
         context_path,
         adapter_path,
@@ -541,19 +543,21 @@ def main() -> None:
         ROOT / 'huaxia/spot_bond_parser.py',
         ROOT / 'huaxia/spot_bond_context.py',
         ROOT / 'huaxia/spot_bond_workflow.py',
+        ROOT / 'huaxia/ocr_normalize.py',
         ROOT / 'prompts/spot-bond-context.txt',
         ROOT / 'schemas/spot-bond-contract.json',
     ]
-    manifest = {str(p.relative_to(ROOT)): hashlib.sha256(p.read_bytes()).hexdigest() for p in tracked}
+    # 清单键一律用 POSIX 路径：Windows 上生成、Linux/WSL 上校验时路径分隔符必须一致
+    manifest = {p.relative_to(ROOT).as_posix(): hashlib.sha256(p.read_bytes()).hexdigest() for p in tracked}
     manifest_path = ROOT / 'dify/spot-bond-context-manifest.json'
     manifest_path.write_text(json.dumps(manifest, ensure_ascii=False, indent=2), encoding='utf-8')
     print(
         json.dumps(
             {
-                'dsl_015': str(dsl_015_path.relative_to(ROOT)),
-                'sha256_015': manifest[str(dsl_015_path.relative_to(ROOT))],
-                'dsl_118': str(dsl_118_path.relative_to(ROOT)),
-                'sha256_118': manifest[str(dsl_118_path.relative_to(ROOT))],
+                'dsl_015': dsl_015_path.relative_to(ROOT).as_posix(),
+                'sha256_015': manifest[dsl_015_path.relative_to(ROOT).as_posix()],
+                'dsl_118': dsl_118_path.relative_to(ROOT).as_posix(),
+                'sha256_118': manifest[dsl_118_path.relative_to(ROOT).as_posix()],
             },
             ensure_ascii=False,
         )

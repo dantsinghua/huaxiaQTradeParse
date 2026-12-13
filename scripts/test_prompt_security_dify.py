@@ -50,7 +50,10 @@ def main():
     for kind,doc in docs.items():
         doc['app']['name']='华夏程序防注入验证 '+a.version+' '+kind
         for n in doc['workflow']['graph']['nodes']:
-            if n['data']['type']=='llm':n['data']['model']['name']='huaxia-qwen-tokenplan'
+            if n['data']['type']=='llm':
+                n['data']['model']['name']='huaxia-qwen-tokenplan'
+                # 本地 Dify 0.15.3 无插件体系：DSL 里的 langgenius/openai_api_compatible/openai_api_compatible 改成内置提供商名
+                if str(n['data']['model'].get('provider','')).startswith('langgenius/'):n['data']['model']['provider']='openai_api_compatible'
         dsl=yaml.safe_dump(doc,allow_unicode=True,sort_keys=False,width=120);(out/(kind+'.yml')).write_text(dsl)
         imported=request('/console/api/apps/imports',{'mode':'yaml-content','yaml_content':dsl},token)
         if imported.get('status')=='pending':imported=request('/console/api/apps/imports/'+imported['id']+'/confirm',{},token)

@@ -45,6 +45,14 @@ def _spot_engine():
     return vars(spot_bond_context)
 
 
+def _spot_ocr_normalization_trace(text):
+    """OCR 转录归一化留痕（Dify 代码节点内联了 huaxia/ocr_normalize.py 时直接用全局函数）。"""
+    handler = globals().get('ocr_normalization_trace')
+    if handler is None:
+        from huaxia.ocr_normalize import ocr_normalization_trace as handler
+    return handler(text)
+
+
 def _compact_spot_json(obj) -> str:
     return json.dumps(obj, ensure_ascii=False, allow_nan=False, separators=(',', ':'))
 
@@ -730,6 +738,10 @@ def prepare_spot_prompt(
             # security_blocked=yes 仅作为「短路直出」的路由标记，业务状态为 needs_clarification
             return dict(packed, payload_json='', message_json=_compact_spot_json(message), security_blocked='yes')
     elif transcription:
+        # OCR 转录同义词归一化（0fr→ofr、6id→bid …）：只作用于转录文本，聊天原文不动；前后文本与替换明细留痕
+        ocr_trace = _spot_ocr_normalization_trace(transcription)
+        transcription = ocr_trace['ocr_text_normalized']
+        message.update(ocr_trace)
         message['source_raw_text'] = message.get('raw_text', '')
         message['raw_text'] = (str(message.get('raw_text') or '') + '\n' + transcription).strip()
         message['transcription'] = transcription
@@ -809,9 +821,11 @@ def prepare_spot_prompt(
     msg_out_str = _compact_spot_json(msg_out_obj)
     if len(msg_out_str) >= 76000:
         msg_out_obj = copy.deepcopy(message)
-        for k_txt in ('raw_text', 'transcription', 'source_raw_text'):
+        for k_txt in ('raw_text', 'transcription', 'source_raw_text', 'ocr_text_raw', 'ocr_text_normalized'):
             if isinstance(msg_out_obj.get(k_txt), str) and len(msg_out_obj[k_txt]) > 20000:
                 msg_out_obj[k_txt] = msg_out_obj[k_txt][:20000]
+        if isinstance(msg_out_obj.get('ocr_replacements'), list) and len(msg_out_obj['ocr_replacements']) > 200:
+            msg_out_obj['ocr_replacements'] = msg_out_obj['ocr_replacements'][:200]
         msg_out_str = _compact_spot_json(msg_out_obj)
     return {
         'payload_json': payload_json_str,

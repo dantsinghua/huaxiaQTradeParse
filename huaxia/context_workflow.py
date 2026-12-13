@@ -104,6 +104,31 @@ def _context_collateral_only(candidate):
     return all(i['kind'] in ('COLLATERAL_REQUEST','COLLATERAL_RESULT','BOND_LIST') for i in candidate['items'])
 
 
+def _guard_handler(name):
+    if name in globals():return globals()[name]
+    from huaxia import context_guards
+    return getattr(context_guards,name)
+
+
+def _ocr_trace(text):
+    handler = globals().get('ocr_normalization_trace')
+    if handler is None:
+        from huaxia.ocr_normalize import ocr_normalization_trace as handler
+    try:
+        return handler(text)
+    except Exception:  # noqa: BLE001 - normalisation must never block a transcription
+        return {'ocr_text_raw': text, 'ocr_text_normalized': text, 'ocr_replacements': []}
+
+
+def _guard_model_events(parsed,message,state):
+    """M1: deterministic post-model guards run before any model event is validated or applied."""
+    if not isinstance(parsed,dict) or not isinstance(parsed.get('events'),list):
+        return parsed,[]
+    events,actions=_guard_handler('cg_guard_events')(parsed['events'],message,state)
+    guarded=dict(parsed);guarded['events']=events
+    return guarded,actions
+
+
 def prepare_context(message_json, state_json='{}', history_json='[]', images_present=False, master_data_json='[]'):
     e = _engine()
     message = json.loads(message_json)
@@ -144,9 +169,27 @@ def prepare_context(message_json, state_json='{}', history_json='[]', images_pre
     direction_question = re.fullmatch('(?:(隔夜|O/N|ON|\\d+\\s*(?:[dDmM天日]|个月))\\s*(\\d+(?:\\.\\d+)?\\s*(?:kw|k|w|e|亿元|万元|亿|万))\\s*[,，]?\\s*)?(?:你)?(出|借)(?:吗|不)[?？]?', raw, re.I)
     special = None
     is_private = e['_privacy_filtered'](message)
-    if text_fast and (not is_private) and (not re.match('^\\s*\\[withdraw msg\\]', raw, re.I)):
+    proposal = None
+    if text_fast and (not is_private) and not (message['message_id'] in state.get('seen_message_ids', []) or message['message_id'] in state.get('message_quote_links', {})):
+        # 待应答提议: a question with explicit terms on an existing inquiry changes nothing until the other side acknowledges it.
+        proposal = _guard_handler('cg_detect_proposal')(message, state, e)
+        if proposal is None:
+            # A question offering terms not yet established is the proposer's offer: same rules as the declarative form.
+            offer_text = _guard_handler('cg_question_offer_text')(message, state, e)
+            if offer_text:
+                message = dict(message, source_raw_text=message.get('source_raw_text') if message.get('source_raw_text') is not None else message['raw_text'], raw_text=offer_text)
+                raw = offer_text.strip()
+                standalone_terms = re.fullmatch('\\s*(\\d+(?:\\.\\d+)?\\s*(?:kw|k|w|e|亿|万))\\s*[,，]?\\s*(隔夜|O/N|ON|\\d+\\s*(?:[dDmM天日]|个月))\\s*', raw, re.I)
+                direction_question = None
+    if proposal is not None:
+        fast = e['apply_events'](message, state, [{'event_type': 'noop'}])
+        fast['message_analysis'] = {'intent': 'OTHER', 'target_quote_id': None, 'candidate_quote_ids': [], 'target_resolution': 'pending_proposal', 'reply_to_message_id': message.get('reply_to_message_id'), 'pending_proposal': proposal}
+        fast['amendment_results'] = []
+    elif text_fast and (not is_private) and (not re.match('^\\s*\\[withdraw msg\\]', raw, re.I)):
         special = _amendment_handler('am_special')(message, state, e)
-    if special is not None:
+    if proposal is not None:
+        pass
+    elif special is not None:
         fast = special
     elif message['message_id'] in state.get('seen_message_ids', []) or message['message_id'] in state.get('message_quote_links', {}) or any((q.get('source_message_id') == message['message_id'] for q in state['quotes'])):
         fast = e['apply_events'](message, state, [])
@@ -162,6 +205,9 @@ def prepare_context(message_json, state_json='{}', history_json='[]', images_pre
         fast['privacy_filtered'] = True
         fast['state'].setdefault('sources', {}).get(message['message_id'], {})['privacy_filtered'] = True
     elif re.match('^\\s*\\[withdraw msg\\]', raw, re.I):
+        fast = e['apply_events'](message, state, [{'event_type': 'noop'}])
+    elif text_fast and _guard_handler('cg_third_party_ask')(raw):
+        # "上家是哪家" / "你家2.93e等哪家~": a question about a third party carries no action -> no model call, no change (cf. G8).
         fast = e['apply_events'](message, state, [{'event_type': 'noop'}])
     elif text_fast and active and re.fullmatch('[\\w（）()\\- \\t]*?(?:等待|等(?!于|级|额|份))[ \\t]*[\\w（）()\\-]+[。！!~～]?', raw) and (not re.search('改|换|加|减|发|借|出|利率|金额|利息|期限|^\\s*\\d', raw)) and (not e['_source_tenors'](raw)) and (not e['_amounts'](raw)):
         fast = e['apply_events'](message, state, [{'event_type': 'noop'}])
@@ -192,7 +238,8 @@ def prepare_context(message_json, state_json='{}', history_json='[]', images_pre
         fast = e['apply_events'](message, state, [{'event_type': 'question', 'question_field': 'unknown'}])
     elif text_fast and re.fullmatch('\\d+[?？]?', raw) and (not ((state.get('pending_question') or {}).get('question_field') == 'amount_wan' and (state.get('pending_question') or {}).get('target_id'))):
         fast = e['apply_events'](message, state, [{'event_type': 'ack'}])
-    elif text_fast and re.fullmatch('(?:好[的滴嘞吧]?|收到|OK+|OKK|嗯+|早早?|谢谢|稍等|行|没问题)(?:[，,\\s~～!！。]*)', raw, re.I):
+    elif text_fast and (_guard_handler('cg_is_ack')(raw) or re.fullmatch('(?:早早?|谢谢|稍等)(?:[，,\\s~～!！。]*)', raw, re.I)):
+        # 应答语通用口径: an acknowledgement never reaches the model; its meaning comes from the most recent content (am_finalize).
         fast = e['apply_events'](message, state, [{'event_type': 'ack'}])
     elif text_fast and (not state['inquiries']) and (not state['quotes']) and (not re.search('借|出|回购|隔夜|券|\\d|账户|户|利率|金额|价格|资金|整量|散量|早还|宽松', raw)):
         fast = e['apply_events'](message, state, [{'event_type': 'noop'}])
@@ -245,6 +292,12 @@ def prepare_prompt(message_json, state_json, history_json='[]', ocr_output='', s
         if not isinstance(transcription, str) or not transcription.strip():
             raise ValueError('TRANSCRIPTION_REQUIRED')
         message['source_raw_text'] = message['raw_text']
+        # OCR 转录同义词归一化（只作用于 OCR 文本，聊天原文保留在 source_raw_text）；留痕原文与替换明细。
+        trace = _ocr_trace(transcription)
+        transcription = trace['ocr_text_normalized'] or transcription
+        message['ocr_text_raw'] = trace['ocr_text_raw']
+        message['ocr_text_normalized'] = trace['ocr_text_normalized']
+        message['ocr_replacements'] = trace['ocr_replacements']
         message['raw_text'] = (message['raw_text'] + '\n' + transcription).strip()
         message['transcription'] = transcription
     payload = e['model_prompt_payload'](message, state, history)
@@ -270,11 +323,13 @@ def contextual_result(model_output, message_json, state_json, master_data_json='
     security = _context_security_scan({'message': message, 'state': state, 'raw_model_output': model_output, 'model_output': parsed_for_scan})
     if security['verdict'] == 'block':
         return _security_context_output(message, security_base_state, security)
+    parsed_for_scan, guard_actions = _guard_model_events(parsed_for_scan, message, state)
     proposed_events = parsed_for_scan.get('events', []) if isinstance(parsed_for_scan, dict) else []
     special = _amendment_handler('am_special')(message, state, e, model_events=proposed_events)
     if special is not None:
         special = _amendment_handler('am_finalize')(_attach_collateral(special, message), message)
         special = _match_standard_names(special, master_data_json, message)
+        if guard_actions:special.setdefault('message_analysis', {})['model_guard_actions'] = guard_actions
         saved = special.pop('state')
         return {'result_json': json.dumps(special, ensure_ascii=False), 'state_json': json.dumps(saved, ensure_ascii=False), 'processing_status': special['processing_status'], 'collateral_results_json': json.dumps(special.get('collateral_results', []), ensure_ascii=False), 'quote_results_json': json.dumps(special.get('quote_results', []), ensure_ascii=False), 'business_records_json': json.dumps(special.get('business_records', []), ensure_ascii=False), 'amendment_results_json': json.dumps(special.get('amendment_results', []), ensure_ascii=False), 'message_analysis_json': json.dumps(special.get('message_analysis', {}), ensure_ascii=False)}
     structured = _context_market_events(message, e, state)
@@ -286,6 +341,7 @@ def contextual_result(model_output, message_json, state_json, master_data_json='
     result = _attach_collateral(result, message, model_items=items)
     result = _amendment_handler('am_finalize')(result, message)
     result = _match_standard_names(result, master_data_json, message)
+    if guard_actions:result.setdefault('message_analysis', {})['model_guard_actions'] = guard_actions
     output['state_json'] = json.dumps(result.pop('state'), ensure_ascii=False, allow_nan=False)
     output['result_json'] = json.dumps(result, ensure_ascii=False, allow_nan=False)
     output['processing_status'] = result['processing_status']
