@@ -47,6 +47,9 @@ from huaxia.bond_parser.business_sheets import (  # noqa: E402
 from scripts.export_excel_results import Workbook  # noqa: E402
 
 DEFAULT_BATCH_CORPUS = ROOT / 'datasets/spot_bond/批量语料解析原文.xlsx'
+if not DEFAULT_BATCH_CORPUS.is_file() and (ROOT / 'datasets/spot_bond/batch_quote_corpus.xlsx').is_file():
+    # 离线包内文件名只允许 ASCII，打包时改名为 batch_quote_corpus.xlsx
+    DEFAULT_BATCH_CORPUS = ROOT / 'datasets/spot_bond/batch_quote_corpus.xlsx'
 SUMMARY_COLUMNS = [('category', '统计维度'), ('metric', '指标项'), ('count', '数量'), ('detail', '明细说明')]
 CN_TZ = timezone(timedelta(hours=8))
 
@@ -213,20 +216,62 @@ def summary_rows_from_summary_json(summary: dict[str, Any]) -> list[dict[str, An
 # ---------------------------------------------------------------------------
 # 批量语料解析原文（29 条）
 # ---------------------------------------------------------------------------
-def read_batch_corpus(xlsx_path: Path) -> list[tuple[int, str]]:
-    from openpyxl import load_workbook
+def _xlsx_first_column(xlsx_path: Path) -> list[tuple[int, str | None]]:
+    """纯标准库读取 xlsx（优先 Sheet1，否则第一个工作表）的 A 列：[(行号, 文本)]。
+    离线包要求零第三方依赖（python -I -S -B），所以不用 openpyxl。"""
+    import re as _re
+    import xml.etree.ElementTree as _ET
+    import zipfile as _zip
 
-    wb = load_workbook(xlsx_path, read_only=True, data_only=True)
-    ws = wb['Sheet1'] if 'Sheet1' in wb.sheetnames else wb.worksheets[0]
+    ns = {'m': 'http://schemas.openxmlformats.org/spreadsheetml/2006/main'}
+    rel_ns = '{http://schemas.openxmlformats.org/officeDocument/2006/relationships}id'
+    with _zip.ZipFile(xlsx_path) as zf:
+        names = set(zf.namelist())
+        wb = _ET.fromstring(zf.read('xl/workbook.xml'))
+        rels = {el.attrib['Id']: el.attrib['Target']
+                for el in _ET.fromstring(zf.read('xl/_rels/workbook.xml.rels'))
+                if 'Id' in el.attrib and 'Target' in el.attrib}
+        sheets = wb.findall('.//m:sheet', ns)
+        if not sheets:
+            raise ValueError('XLSX_NO_WORKSHEET')
+        sheet = next((s for s in sheets if s.attrib.get('name') == 'Sheet1'), sheets[0])
+        target = rels[sheet.attrib.get(rel_ns, '')].lstrip('/')
+        entry = target if target.startswith('xl/') else f'xl/{target}'
+        sst: list[str] = []
+        if 'xl/sharedStrings.xml' in names:
+            for si in _ET.fromstring(zf.read('xl/sharedStrings.xml')).findall('m:si', ns):
+                sst.append(''.join(t.text or '' for t in si.findall('.//m:t', ns)))
+        root = _ET.fromstring(zf.read(entry))
+    out: list[tuple[int, str | None]] = []
+    for r in root.findall('.//m:sheetData/m:row', ns):
+        row_no = int(r.attrib.get('r') or (out[-1][0] + 1 if out else 1))
+        val: str | None = None
+        for c in r.findall('m:c', ns):
+            ref = c.attrib.get('r', '')
+            col = _re.match(r'[A-Z]+', ref)
+            if col and col.group(0) != 'A':
+                continue
+            t = c.attrib.get('t')
+            if t == 's':
+                idx = (c.findtext('m:v', '', ns) or '').strip()
+                val = sst[int(idx)] if idx else ''
+            elif t == 'inlineStr':
+                val = ''.join(x.text or '' for x in c.findall('.//m:t', ns))
+            else:
+                val = c.findtext('m:v', None, ns)
+            break
+        out.append((row_no, val))
+    return out
+
+
+def read_batch_corpus(xlsx_path: Path) -> list[tuple[int, str]]:
     out: list[tuple[int, str]] = []
-    for i, row in enumerate(ws.iter_rows(values_only=True), 1):
-        val = row[0] if row else None
+    for i, val in _xlsx_first_column(xlsx_path):
         if i == 1 and str(val or '').strip() == '原始语料':
             continue
         if val is None or not str(val).strip():
             continue
         out.append((i, str(val)))
-    wb.close()
     return out
 
 

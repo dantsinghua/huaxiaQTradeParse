@@ -1,6 +1,6 @@
 {
   "schema": "huaxia.spot-badcase-and-formatted-quotes.v2",
-  "source_workbook": "/mnt/c/Users/anlin/Desktop/工作簿2.xlsx",
+  "source_workbook": "工作簿2.xlsx",
   "stats": {
     "total_workbook_turns": 231,
     "total_bad_cases": 136,

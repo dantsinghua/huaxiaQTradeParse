@@ -406,6 +406,14 @@ def build_module_01_backend(bundle_root: Path, portable_py: Path) -> dict:
 
     for dsl_rel in ('dify/huaxia-spot-bond-context.yml', 'dify/huaxia-context.yml'):
         copy_file(ROOT / dsl_rel, d / dsl_rel)
+    # msg_parser 原子小流程（F-A~F-E）与资金 dify-test 导入包：离线现场需要随包导入 Dify
+    if (ROOT / 'dify/flows/import').is_dir():
+        for flow_file in sorted((ROOT / 'dify/flows/import').iterdir()):
+            if flow_file.is_file() and flow_file.suffix in {'.yml', '.yaml', '.json'}:
+                copy_file(flow_file, d / 'dify/flows/import' / flow_file.name)
+    # OCR 同义词归一化库（HUAXIA_OCR_SYNONYMS_PATH 缺省读取此文件；缺失时退回代码内置词表）
+    if (ROOT / 'datasets/ocr/ocr_synonyms.json').is_file():
+        copy_file(ROOT / 'datasets/ocr/ocr_synonyms.json', d / 'datasets/ocr/ocr_synonyms.json')
     for sch_rel in ('schemas/spot-bond-contract.json', 'schemas/contract.json', 'schemas/context-contract.json', 'schemas/quote-conditions.json'):
         copy_file(ROOT / sch_rel, d / sch_rel)
 
@@ -921,6 +929,11 @@ def build_module_03_spot_batch(bundle_root: Path, portable_py: Path) -> dict:
             continue
         if p.name == '现券语料验证场景.xlsx':
             copy_file(p, d / 'datasets/spot_bond/spot_bond_validation_cases.xlsx')
+        elif p.name == '批量语料解析原文.xlsx':
+            # 离线包要求 ASCII 文件名；export_spot_business_excel 会自动回退到这个名字
+            copy_file(p, d / 'datasets/spot_bond/batch_quote_corpus.xlsx')
+        elif not p.name.isascii():
+            continue
         else:
             copy_file(p, d / 'datasets/spot_bond' / p.name)
 
