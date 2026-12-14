@@ -11,9 +11,13 @@ from decimal import Decimal, InvalidOperation
 from pathlib import Path
 
 from huaxia.bond_parser.business_sheets import SpotBusinessSheetBuilder
-from huaxia.es_sync_fuzzy import EsFuzzyService
+from huaxia.es_sync_fuzzy import (
+    EsFuzzyService,
+    discover_sync_txt_files,
+    validate_es_sync_dir,
+)
 
-from .dataset import KEYS, bare, code_market, filled, norm
+from .fields import KEYS, bare, code_market, filled, norm
 
 
 def load(path):
@@ -22,9 +26,15 @@ def load(path):
 
 
 def price(row):
-    chosen = {'净价': 'deal_net_price', '全价': 'deal_full_price'}.get(row.get('deal_price_form'), 'deal_yield_pct')
+    chosen = {'净价': 'deal_net_price', '全价': 'deal_full_price'}.get(
+        row.get('deal_price_form'), 'deal_yield_pct'
+    )
     return next(
-        (row[k] for k in (chosen, 'deal_yield_pct', 'deal_net_price', 'deal_full_price') if filled(row.get(k))),
+        (
+            row[k]
+            for k in (chosen, 'deal_yield_pct', 'deal_net_price', 'deal_full_price')
+            if filled(row.get(k))
+        ),
         None,
     )
 
@@ -53,7 +63,10 @@ def convert(row, kind):
             description=row.get('parse_note'),
         )
         return z
-    z.update(side=norm(row.get('our_direction')).lower(), counter=row.get('counterparty_name') or '')
+    z.update(
+        side=norm(row.get('our_direction')).lower(),
+        counter=row.get('counterparty_name') or '',
+    )
     if kind == '成交':
         z.update(
             own_qty=row.get('deal_volume_wan'),
@@ -82,12 +95,49 @@ def convert(row, kind):
     return z
 
 
+def inquiry_ids(result, state, session=None):
+    """只认本轮同会话的询价实体，成交单或行情上引用的编号不算。"""
+
+    def same_session(obj):
+        return session is None or all(
+            not obj.get(k) or obj[k] == session for k in ('session_id', 'conversation_id')
+        )
+
+    return {
+        item['inquiry_id']
+        for parent, key in (
+            (state, 'inquiries'),
+            (result, 'final_results'),
+            (result, 'current_results'),
+        )
+        if same_session(parent)
+        for item in parent.get(key) or []
+        if isinstance(item, dict)
+        and same_session(item)
+        and filled(item.get('inquiry_id'))
+        and not item.get('deal_id')
+        and not item.get('quote_id')
+    }
+
+
+def local_fuzzy_service(root=None):
+    """网页与离线批量只用同一份本地证券文件，不读账号、机构、产品或远端配置。"""
+    repo = Path(__file__).resolve().parents[2] if root is None else Path(root)
+    directory = validate_es_sync_dir(repo / 'datasets/es_sync_samples')
+    bond = discover_sync_txt_files(directory).get('bond')
+    if not bond or bond.is_symlink() or not bond.stat().st_size:
+        return None
+    service = EsFuzzyService(preserve_existing=True, use_env_credentials=False)
+    service.sync_files_payload(
+        [{'filename': bond.name, 'content': bond.read_bytes(), 'file_kind': 'bond'}],
+        push_remote=False,
+    )
+    return service if service.counts_by_type().get('bond') else None
+
+
 def project(items, run_db, root=None):
     """用实际工作流返回的结果和状态构建原业务三表，保留所有无业务输出消息。"""
-    repo = Path(__file__).resolve().parents[2] if root is None else Path(root)
-    es = EsFuzzyService(sync_dir=repo / 'datasets/es_sync_samples', preserve_existing=True)
-    if not es.status_snapshot().get('total_entities'):
-        es.sync_from_directory(push_remote=False)
+    es = local_fuzzy_service(root)
     with sqlite3.connect(f'file:{run_db}?mode=ro', uri=True) as con:
         if con.execute('select count(*)from ok').fetchone()[0] != len(items):
             raise ValueError('incomplete_run')
@@ -97,6 +147,7 @@ def project(items, run_db, root=None):
             sessions[m['session']].append(m)
         for sid, parts in sessions.items():
             builder = SpotBusinessSheetBuilder(fuzzy_service=es)
+            ids = {}
             for seq, m in enumerate(parts):
                 p = m['payload']
                 rec = con.execute(
@@ -114,6 +165,7 @@ def project(items, run_db, root=None):
                 r, s = json.loads(rec[7]), json.loads(rec[8])
                 if r.get('message_id') != p['message_id']:
                     raise ValueError('run_identity')
+                ids[m['mid']] = inquiry_ids(r, s, sid)
                 z = {
                     'status': r.get('processing_status'),
                     'records': [],
@@ -139,10 +191,16 @@ def project(items, run_db, root=None):
                     source_kind='批量语料解析原文' if m['tab'] == 3 else '现券语料跑批',
                 )
             out = builder.finalize()
-            for kind, key in [('行情', 'quote_rows'), ('询价', 'inquiry_rows'), ('成交', 'deal_rows')]:
+            for kind, key in [
+                ('行情', 'quote_rows'),
+                ('询价', 'inquiry_rows'),
+                ('成交', 'deal_rows'),
+            ]:
                 for rr in out[key]:
                     current = result[rr['message_id']]
                     record = convert(rr, kind)
+                    if kind == '询价':
+                        record['verified_inquiry'] = record['inq_id'] in ids[rr['message_id']]
                     if record.get('quote_id') in current['tails']:
                         record['tail'] = True
                     current['records'].append(record)
@@ -155,7 +213,11 @@ def bond_match(a, b):
     u, v = bare(a.get('name')), bare(b.get('name'))
     return bool(
         (u and v and u == v)
-        or (x and y and (x == y or (('.' not in x or '.' not in y) and x.partition('.')[0] == y.partition('.')[0])))
+        or (
+            x
+            and y
+            and (x == y or (('.' not in x or '.' not in y) and x.partition('.')[0] == y.partition('.')[0]))
+        )
     )
 
 
@@ -188,6 +250,60 @@ def equivalent(key, a, b):
     return bare(x) == bare(y)
 
 
+def _tail_prices(record):
+    """单独解析的末行明确报了哪一侧。询价里继承的市场盘口不算新报价。"""
+    if record['intent'] == '行情':
+        return {s: (record[s], record.get(s + '_qty')) for s in ('bid', 'ofr') if filled(record.get(s))}
+    side = record.get('side')
+    if side not in ('bid', 'ofr'):
+        return {}
+    if filled(record.get('counter_price')):
+        opposite = 'ofr' if side == 'bid' else 'bid'
+        return {opposite: (record['counter_price'], record.get('counter_qty'))}
+    if filled(record.get('own_price')) and not filled(record.get('counter_qty')):
+        return {side: (record['own_price'], record.get('own_qty'))}
+    return {}
+
+
+def _price_only(text, side, price):
+    """末行只有方向和价格时，拆段询价也可能从前一段继承旧量。"""
+    line = bare(text.rstrip().rsplit('\n', 1)[-1]).rstrip('。,;!！')
+    tag = side.upper()
+    if line.startswith(tag):
+        token = line[len(tag) :]
+    elif line.endswith(tag):
+        token = line[: -len(tag)]
+    else:
+        return False
+    return bool(re.fullmatch(r'-?\d+(?:\.\d+)?%?', token)) and num(token) == num(price)
+
+
+def _verified_inquiry(row):
+    return row.get('intent') == '询价' and row.get('verified_inquiry') is True and filled(row.get('inq_id'))
+
+
+def _own_tail(m, actual, quote, last):
+    """本方整句的第二档必须有独立末行依据。只记录核对证据，不改实测。"""
+    if len(actual) != 2 or (m.get('direction') or m.get('payload', {}).get('message_direction')) != 'sent':
+        return
+    head, inquiry = actual
+    side = inquiry.get('side')
+    if (
+        head['intent'] != '行情'
+        or not bond_match(head, quote)
+        or not _verified_inquiry(inquiry)
+        or not bond_match(inquiry, quote)
+        or side not in ('bid', 'ofr')
+        or any(filled(inquiry.get(k)) for k in ('counter_price', 'counter_qty'))
+    ):
+        return
+    evidence = _tail_prices(last).get(side)
+    if evidence and equivalent('own_price', inquiry, {'own_price': evidence[0]}):
+        # 本方询价可能继承旧量。只有独立末行与整句询价均给出同量才采用。
+        qty = evidence[1]
+        inquiry['_own_tail_qty'] = qty if equivalent('own_qty', inquiry, {'own_qty': qty}) else None
+
+
 def eval_rows(m, main, parts):
     """生成核对候选。拆段候选仅可比对空缺项，不能挤走整句实测或新增业务行。"""
     actual = [dict(x) for x in main['records']]
@@ -200,6 +316,27 @@ def eval_rows(m, main, parts):
     if len(first_quotes) != 1:
         return actual
     q = first_quotes[0]
+    opts = [x for x in tail['records'] if bond_match(x, q) and x['intent'] in ('询价', '行情')]
+    # 有的整句行情没有末行标记。只在同券、单一候选、同侧新价三者都能确认时识别该档。
+    no_size = []
+    if len(opts) == 1:
+        _own_tail(m, actual, q, opts[0])
+        for side, (price, qty) in _tail_prices(opts[0]).items():
+            if equivalent(side, q, {side: price}):
+                continue
+            if _price_only(m.get('text', ''), side, price):
+                no_size.append(side + '_qty')
+            matches = [
+                x
+                for x in actual
+                if x['intent'] == '行情' and bond_match(x, q) and equivalent(side, x, {side: price})
+            ]
+            if len(matches) == 1:
+                changed = matches[0]
+                changed['tail'] = True
+                key = side + '_qty'
+                if not filled(qty) and equivalent(key, changed, q):
+                    changed.setdefault('_inherited_qty', []).append(key)
     if (
         len(actual) < len(m['gold'])
         and any(x.get('tail') and bond_match(x, q) for x in actual)
@@ -217,23 +354,56 @@ def eval_rows(m, main, parts):
         if x['intent'] == '询价' and (filled(x.get('counter_price')) or filled(x.get('own_price'))):
             x['tail'] = True
             x['prior'] = q
-    if len(m['gold']) > 1 and len(actual) < len(m['gold']):
-        opts = [x for x in tail['records'] if bond_match(x, q) and x['intent'] in ('询价', '行情')]
-        if len(opts) == 1 and not any(x.get('tail') for x in actual):
-            actual.append(dict(opts[0], split='附带短句', tail=True, prior=q, exec=tail['run']))
+    if len(m['gold']) > max(1, len(actual)) and len(opts) == 1 and not any(x.get('tail') for x in actual):
+        actual.append(dict(opts[0], split='附带短句', tail=True, prior=q, exec=tail['run']))
+    if no_size:
+        for x in actual:
+            if x.get('tail') and bond_match(x, q):
+                x['_inherited_qty'] = no_size
     return actual
 
 
-def visible_values(row):
-    """报价后的口语议价另有同侧价格和量，仅核对时可视作该侧一组完整条件。"""
-    if not row.get('tail'):
-        return [row]
+def visible_values(row, *, as_quote=False):
+    """只生成核对副本。对手条件整组取自同一询价，缺价或缺量均不借用历史盘口。"""
+    market = {'bid': 'ofr', 'ofr': 'bid'}.get(row.get('side'))
+    verified = _verified_inquiry(row)
+    if market and verified and (filled(row.get('counter_price')) or filled(row.get('counter_qty'))):
+        row = {
+            **row,
+            market: row.get('counter_price'),
+            market + '_qty': row.get('counter_qty'),
+            '_source': '询价对手议价',
+        }
+    elif as_quote and '_own_tail_qty' in row:
+        side = row['side']
+        row = {**row, side: row['own_price'], side + '_qty': row['_own_tail_qty'], '_own_side': side}
+    elif as_quote and market and row.get('split') == '附带短句' and filled(row.get('own_price')):
+        # 本方发出的独立末行对应本方报价方向。只在辅助核对中投影，不改实测询价。
+        side = row['side']
+        row = {**row, side: row['own_price'], side + '_qty': row.get('own_qty')}
     variants = [row]
-    if row.get('side') in ('bid', 'ofr'):
-        market = 'ofr' if row['side'] == 'bid' else 'bid'
-        for p, q in (('counter_price', 'counter_qty'), ('own_price', 'own_qty')):
-            if filled(row.get(p)):
-                variants.append({**row, market: row[p], market + '_qty': row.get(q)})
+    if not row.get('tail'):
+        return variants
+    if market and not verified:
+        # 无可核验编号时，只有独立拆段的对手条件仍可按原拆段规则比较。
+        if (row.get('split') or row.get('prior')) and filled(row.get('counter_price')):
+            variants.append(
+                {
+                    **row,
+                    market: row['counter_price'],
+                    market + '_qty': row.get('counter_qty'),
+                    '_source': '尾句对手价量',
+                }
+            )
+        if filled(row.get('own_price')):
+            variants.append(
+                {
+                    **row,
+                    market: row['own_price'],
+                    market + '_qty': row.get('own_qty'),
+                    '_source': '尾句本方价量',
+                }
+            )
     if row.get('prior'):
         for variant in list(variants):
             # 只保留没有发生变更的另一侧。新报价即使缺量，也不能沿用该侧旧量。
@@ -247,7 +417,9 @@ def visible_values(row):
                 ):
                     supplement.update({k: row['prior'][k] for k in keys if filled(row['prior'].get(k))})
             if supplement:
-                variants.append({**variant, **supplement})
+                variants.append({**variant, **supplement, '_supplement': tuple(supplement)})
+    if row.get('_inherited_qty'):
+        return [{**v, **dict.fromkeys(row['_inherited_qty'])} for v in variants]
     return variants
 
 
@@ -258,14 +430,20 @@ def fields_to_check(row):
     return keys
 
 
-def checked(a, b):
+def evaluate(a, b):
+    """返回评分和实际采用的候选，导出与统计不再各自选择。"""
     keys = fields_to_check(a)
     best = None
-    for alt in visible_values(b):
+    selected = b
+    for alt in visible_values(b, as_quote=a.get('intent') == '行情'):
         values = {k: equivalent(k, a, alt) for k in keys}
         if best is None or sum(values.values()) > sum(best.values()):
-            best = values
-    return best or {}
+            best, selected = values, alt
+    return best or {}, selected
+
+
+def checked(a, b):
+    return evaluate(a, b)[0]
 
 
 def rank(std, act, x, y):
@@ -279,17 +457,26 @@ def rank(std, act, x, y):
     priority = 90 if src == dest else 0
     if src == dest and src in ('行情', '成交'):
         priority += 1200
-    if src == '行情' and dest == '询价' and act.get('tail') and comparable:
+    # 无法核验的询价即使继承了部分原盘口，也不能挤走该档真实行情。
+    if src == '行情' and _verified_inquiry(act) and act.get('tail') and comparable:
         priority += 1200
     return 10000 * int(key and same) + priority + 100 * comparable + max(1, 20 - abs(x - y))
 
 
-def assign(g, a):
+def assign(g, a, *, unscored=()):
     """最大权一对一。重复标的也只消耗一条实测记录。"""
+    if not g:
+        return [(None, rec) for rec in a]
+    if not a:
+        return [(rec, None) for rec in g]
     n = max(len(g), len(a))
-    if n == 0:
-        return []
     cost = [[-rank(g[i], a[j], i, j) if i < len(g) and j < len(a) else 0 for j in range(n)] for i in range(n)]
+    if unscored:
+        # 计分档优先。其总权重相差一分也高于所有不计分档能得到的总分。
+        scale = 1 + sum(-min(cost[i]) for i in unscored)
+        for i in range(len(g)):
+            if i not in unscored:
+                cost[i] = [value * scale for value in cost[i]]
     u, v, p, way = ([0] * (n + 1) for _ in range(4))
     for i in range(1, n + 1):
         p[0] = i

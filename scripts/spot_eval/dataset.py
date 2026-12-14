@@ -7,75 +7,32 @@ import hashlib
 import json
 import re
 import sys
-import unicodedata
 from collections import Counter
 from datetime import date, datetime, time, timedelta, timezone
 from decimal import Decimal
 from pathlib import Path
 
-import openpyxl
-from openpyxl.utils.datetime import from_excel
-
 from . import report_failure
-from .deals import read_deals
-from .terminal import read_terminal
+from .fields import (
+    FIELDS,
+    KEYS,
+    bare,
+    code_market,
+    filled,
+    marker_id,
+    message,
+    norm,
+    quote_parts,
+)
 
 CN = timezone(timedelta(hours=8))
-FIELDS = (
-    '发送方',
-    '序号',
-    '消息时间',
-    '消息内容',
-    '意图',
-    '证券代码',
-    '证券简称',
-    '本方方向',
-    '本方价格',
-    '本方数量',
-    '市场bid',
-    '市场bid量',
-    '市场ofr',
-    '市场ofr量',
-    '成交价',
-    '清算日期',
-    '对手方',
-)
-KEYS = (
-    'sender',
-    'seq',
-    'time',
-    'text',
-    'intent',
-    'code',
-    'name',
-    'side',
-    'own_price',
-    'own_qty',
-    'bid',
-    'bid_qty',
-    'ofr',
-    'ofr_qty',
-    'price',
-    'settle',
-    'counter',
-)
+if len(FIELDS) != len(KEYS):
+    raise ValueError('inconsistent_field_list')
 ANNOTATION = re.compile(
     r'(?m)(?:^|(?<=\s))--\s*(?=[(（]?(?:代码|改价|需要|需将|测试|标注|备注|该文字|我方发起|针对|调整|最新测试)).*$'
 )
 SECOND = re.compile(r'(?:测试语料|测试语句|测试方法)\s*[:：]')
 SPOT = re.compile(r'^[0-9]{5,10}[a-zA-Z]?(?:\.(?:IB|SZ|SH|BJ|I|S))?$', re.IGNORECASE)
-
-
-def filled(v):
-    return v is not None and str(v).strip() != ''
-
-
-def norm(v):
-    return unicodedata.normalize('NFKC', str(v)).strip() if filled(v) else ''
-
-
-def bare(v):
-    return re.sub(r'\s+', '', norm(v)).upper()
 
 
 def clean(text):
@@ -92,18 +49,6 @@ def clean(text):
     s = re.sub(r'(?m)[ \t]*——[^\n]*', '', s)
     s = re.sub(r'[ \t]*[（(](?:需要回复[^）)]*|针对行权的[^）)]*)[）)]\s*$', '', s)
     return s.strip()
-
-
-def code_market(code, market=None):
-    token = bare(code)
-    if not token:
-        return ''
-    if isinstance(code, float) and code.is_integer():
-        token = str(int(code))
-    number, _, suffix = token.partition('.')
-    m = bare(market).lstrip('.')
-    suffix = m if m in ('IB', 'SH', 'SZ', 'BJ') else suffix
-    return number + ('.' + suffix if suffix in ('IB', 'SH', 'SZ', 'BJ') else '')
 
 
 def as_number(v, volume=False):
@@ -128,6 +73,8 @@ def timestamp(v):
     if not filled(v):
         return ''
     if isinstance(v, (int, float)):
+        from openpyxl.utils.datetime import from_excel
+
         v = from_excel(v)
     if isinstance(v, datetime):
         return v.replace(tzinfo=CN).isoformat()
@@ -136,33 +83,6 @@ def timestamp(v):
     if isinstance(v, time):
         return v.isoformat()
     return str(v).strip()
-
-
-def marker_id(s):
-    return hashlib.sha256(s.encode()).hexdigest()[:20]
-
-
-def message(mid, session, sender, ours, peer, role, tm, text, seq, org='', peer_type='', peer_org=''):
-    obj = {
-        'message_id': mid,
-        'session_id': session,
-        'conversation_id': session,
-        'message_direction': role,
-        'sender_id': ('our-' if role == 'sent' else 'peer-') + marker_id(sender),
-        'sender_name': sender,
-        'our_trader_name': ours,
-        'counterparty_name': peer,
-        'source_account_id': 'trader-' + marker_id(ours),
-        'our_institution': org,
-        'counterparty_type': peer_type,
-        'content_type': 'text',
-        'raw_text': text,
-        'message_time': tm,
-        'step_no': str(seq),
-    }
-    if peer_org:
-        obj['counterparty_institution'] = peer_org
-    return obj
 
 
 def wrap(payload, tab, row, group, notes=None):
@@ -315,6 +235,8 @@ def chats(w):
 
 
 def attach_deals(w, items):
+    from .deals import read_deals
+
     index = {(z['tab'], z['row']): z for z in items}
     links = read_deals(w)
     missing = []
@@ -404,6 +326,8 @@ def batches(w):
 
 
 def standard(path):
+    import openpyxl
+
     w = openpyxl.load_workbook(path, data_only=True, keep_links=False)
     try:
         a, skip = chats(w)
@@ -419,6 +343,8 @@ def standard(path):
 
 
 def terminal(path):
+    from .terminal import read_terminal
+
     items = []
     for i, x in enumerate(read_terminal(path), 1):
         tm = x['time']
@@ -445,23 +371,15 @@ def terminal(path):
 
 def evaluation_parts(labels):
     """只给验证程序提供可以独立复跑的行情段与尾句，不改原会话，不把标准数值交给模型。"""
-    from huaxia.spot_bond_parser import parse_market_quotes
-
     out = []
     for item in labels:
         if item['tab'] >= 3 or not any(g.get('intent') == '行情' for g in item['gold']):
             continue
-        lines = item['text'].strip().splitlines()
-        if len(lines) < 2:
-            continue
-        quotes, tail = parse_market_quotes(item['text'])
-        if len(quotes) != 1 or not tail or bare(tail) != bare(lines[-1]) or not re.search(r'\d', tail):
-            continue
-        prefix = '\n'.join(lines[:-1]).strip()
-        if not prefix:
+        parts = quote_parts(item['text'])
+        if not parts:
             continue
         sid = 'PART-' + item['mid']
-        for k, part in enumerate((prefix, lines[-1].strip()), 1):
+        for k, part in enumerate(parts, 1):
             m = dict(
                 item['payload'],
                 session_id=sid,

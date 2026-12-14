@@ -2640,13 +2640,14 @@ class EsFuzzyService:
         source_mode: str | None = None,
         db_source: MasterDataDbSource | None = None,
         preserve_existing: bool | None = None,
+        use_env_credentials: bool = True,
     ) -> None:
         self._lock = threading.RLock()
         clean_es_url = validate_outbound_http_url(es_base_url, allow_empty=True).rstrip('/')
         self.es_base_url = clean_es_url
         self.es_index = (es_index or 'huaxia_entity_master').strip()
         raw_es_key = (es_api_key or '').strip()
-        if not raw_es_key:
+        if not raw_es_key and use_env_credentials:
             es_user = (os.environ.get('ES_USERNAME') or os.environ.get('ES_USER') or '').strip()
             es_pwd = os.environ.get('ES_PASSWORD') or ''
             if es_user:
@@ -2667,7 +2668,9 @@ class EsFuzzyService:
         self.ca_file = (ca_file or '').strip() or None
         self.index_schema_path = index_schema_path
         self.source_mode = normalize_source_mode(source_mode or 'file_schedule')
-        self.db_source = db_source if db_source is not None else MasterDataDbSource.from_env()
+        if db_source is None:
+            db_source = MasterDataDbSource.from_env() if use_env_credentials else MasterDataDbSource()
+        self.db_source = db_source
         self._last_db_direct_refresh_ts: float = 0.0
         self._local_tls = threading.local()
 

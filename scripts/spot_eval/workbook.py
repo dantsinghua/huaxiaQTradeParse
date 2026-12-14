@@ -21,12 +21,27 @@ from openpyxl.worksheet.page import PageMargins
 from openpyxl.worksheet.properties import PageSetupProperties
 
 from . import report_failure
-from .dataset import FIELDS, KEYS, filled
-from .project import assign, checked, eval_rows, load, project
+from .fields import FIELDS, KEYS, filled, make_context_note
+from .project import load, project
+from .scoring import load_review, score_message, validate_review
 
 TABS = ('case1.0-0401', 'case2.0-0410', '全流程3.0case', '批量行情')
 WIDTHS = (18, 9, 23, 78, 10, 18, 25, 12, 13, 13, 13, 13, 13, 13, 13, 18, 25)
 DUAL = (15, 8, 21, 51, 10, 17, 21, 11, 11, 11, 11, 11, 11, 11, 11, 16, 20)
+REVIEW_COLUMNS = (('行方标注复核', 56),)
+CHECK_COLUMNS = (('核对状态', 20), ('差异字段', 25), ('核对所取对手条件', 46), ('排除原因', 56))
+STATUS = {
+    'passed': '计分 · 一致',
+    'failed': '计分 · 差异',
+    'excluded': '不计分 · 标注复核',
+    'empty': '不计分 · 无核验字段',
+    'extra': '不计分 · 无标注',
+}
+CONDITION_NOTE = (
+    '左右两侧均保留原值。仅同会话真实询价可用对手议价，按本方反向核对。'
+    '价量必须同源，缺一项时“—”表示空缺，不用旧盘口补齐。两项都空时沿用原盘口。'
+    '拆段补测另行标明，详见右侧序号批注。数量单位为万元。'
+)
 HEADERS = {
     'sender': '发送取本方交易员，接收取对方名称。独立批量原文按对方行情源录入。',
     'seq': '保留案例原有序号，缺号时按组内原始顺序补齐。批量按组号。终端按同一对话的发送先后编号。',
@@ -152,7 +167,7 @@ def put(
     return cell
 
 
-def grid(sheet, mode):
+def grid(sheet, mode, extended=False):
     dual = mode == 'compare'
     widths = DUAL if dual else WIDTHS
     first = 2 if dual else 1
@@ -203,6 +218,20 @@ def grid(sheet, mode):
         # 默认展开。可用 Excel 的分级显示按钮折叠原文及右侧重复信息。
         for j in (4, 18, 19, 20, 21):
             sheet.column_dimensions[col(j)].outlineLevel = 1
+    if extended:
+        if dual:
+            sheet.merge_cells('AI1:AL1')
+            put(sheet, 1, 35, '核对依据    /    灰色标注等待复核，不计入分数。', '454D6E', 'FFFFFF', 12, True)
+        for j, (label, width) in enumerate(CHECK_COLUMNS if dual else REVIEW_COLUMNS, 35 if dual else 18):
+            sheet.column_dimensions[col(j)].width = width
+            cell = put(sheet, first, j, label, '454D6E', 'FFFFFF', 10.5, True, 'center')
+            if label == '核对所取对手条件':
+                comment(cell, CONDITION_NOTE)
+            elif label in ('行方标注复核', '排除原因'):
+                comment(
+                    cell,
+                    '仅有复核文字的档位不计分，其他档照常核验。单元格批注只记录匿名会话、发送角色和消息校验，便于再次导入。',
+                )
     sheet.row_dimensions[first].height = 32
     return first + 1
 
@@ -282,11 +311,11 @@ def cfill(key, actual, even, diff):
     return ('F3F7FB' if even else 'FFFFFF'), '23394F'
 
 
-def row_cells(sheet, r, offset, row, actual, even, top, bad):
+def row_cells(sheet, r, offset, row, actual, even, top, bad, excluded=False):
     row = row or {}
     for ix, key in enumerate(KEYS[4:], 4):
         val = row.get(key)
-        bg, fg = cfill(key, actual, even, key in bad)
+        bg, fg = ('E2E5EA', '515965') if excluded else cfill(key, actual, even, key in bad)
         cc = put(
             sheet,
             r,
@@ -313,26 +342,54 @@ def row_cells(sheet, r, offset, row, actual, even, top, bad):
             comment(cc, row['risk'])
 
 
-def pairs_for(mode, m, d, parts):
+def pairs_for(mode, m, d, parts, review=None):
     std = m.get('gold', [])
     if mode == 'gold':
         return [(v, None) for v in std] or [(None, None)]
     if mode == 'result':
         return [(None, v) for v in d['records']] or [(None, None)]
-    return assign(std, eval_rows(m, d, parts)) or [(None, None)]
+    return [(x['gold'], x['actual']) for x in score_message(m, d, parts, review)]
 
 
-def emit(sheet, r, m, d, pairs, mode, even, top, parts=None):
+def check_values(detail):
+    """只显示核对所用盘口，原始实测列始终按整句输出。"""
+    used = detail['used']
+    lines = []
+    if detail['counted'] and not detail['conditions']:
+        lines.append(detail['source'])
+    for side, source in detail['conditions'].items():
+        if source.endswith('询价对手议价'):
+            source += ' · ' + str(used['inq_id'])
+        label = '买' if side == 'bid' else '卖'
+        qty = side + '_qty'
+        p = used.get(side) if filled(used.get(side)) else '—'
+        v = used.get(qty) if filled(used.get(qty)) else '—'
+        lines.append(f'{source}\n{label}价 {p}    {label}量 {v}')
+    labels = ['证券代码或简称' if k == 'code' else FIELDS[KEYS.index(k)] for k in detail['bad']]
+    return STATUS[detail['status']], '、'.join(labels), '\n'.join(lines), detail['reason']
+
+
+def emit(sheet, r, m, d, pairs, mode, even, top, parts=None, review=None, details=None):
     count = len(pairs)
     widths = DUAL if mode == 'compare' else WIDTHS
     offsets = [0, 17] if mode == 'compare' else [0]
     name = 'Microsoft YaHei'
     hts = []
-    for g, a in pairs:
+    annotations = []
+    for i, (g, a) in enumerate(pairs):
         height = 27
         for rec in (g or {}, a or {}):
-            for i, k in enumerate(KEYS[4:], 4):
-                height = max(height, measure(rec.get(k), widths[i], 10) * 16 + 8)
+            for j, k in enumerate(KEYS[4:], 4):
+                height = max(height, measure(rec.get(k), widths[j], 10) * 16 + 8)
+        values = ()
+        if review is not None:
+            if mode == 'compare':
+                values = check_values(details[i])
+            elif mode == 'gold':
+                values = (review.get(f'{m["mid"]}/{i + 1}', ''),)
+            for v, (_, width) in zip(values, CHECK_COLUMNS if mode == 'compare' else REVIEW_COLUMNS):
+                height = max(height, measure(v, width, 10) * 17 + 10)
+        annotations.append(values)
         hts.append(min(405, height))
     font = 10.5
 
@@ -372,20 +429,23 @@ def emit(sheet, r, m, d, pairs, mode, even, top, parts=None):
             if j == 2:
                 comment(cc, note_source(m, d if is_result else None, parts if offset == 17 else None))
     for i, (g, a) in enumerate(pairs):
+        values = annotations[i]
+        excluded = bool(values and values[-1])
         bad = set()
         if mode == 'compare' and g:
-            flags = checked(g, a or {})
-            bad = {k for k, v in flags.items() if not v}
+            bad = set(details[i]['bad'])
             if 'code' in bad:
                 if g.get('name'):
                     bad.add('name')
                 if not g.get('code'):
                     bad.remove('code')
         if mode != 'result':
-            row_cells(sheet, r + i, 0, g, False, even, top and i == 0, bad)
+            row_cells(sheet, r + i, 0, g, False, even, top and i == 0, bad, excluded)
         if mode != 'gold':
             auxiliary = mode == 'compare' and a and a.get('split')
-            row_cells(sheet, r + i, offsets[-1], None if auxiliary else a, True, even, top and i == 0, bad)
+            row_cells(
+                sheet, r + i, offsets[-1], None if auxiliary else a, True, even, top and i == 0, bad, excluded
+            )
             if auxiliary:
                 comment(
                     sheet.cell(r + i, 22),
@@ -396,10 +456,26 @@ def emit(sheet, r, m, d, pairs, mode, even, top, parts=None):
                     + '\n独立运行号 '
                     + a['exec'],
                 )
+        for j, value in enumerate(values, 35 if mode == 'compare' else 18):
+            bg, fg = ('E2E5EA', '515965') if excluded else cfill('', False, even, bool(bad and j in (35, 36)))
+            cc = put(sheet, r + i, j, value, bg, fg, 10, j == 35, 'left', top and i == 0)
+            if mode == 'gold' and j == 18 and i == 0:
+                comment(
+                    cc,
+                    make_context_note(
+                        m['session'], m['payload']['message_direction'], m['sender'], m['seq'], m['text']
+                    ),
+                )
+            if j == 37 and value:
+                comment(cc, CONDITION_NOTE + '\n本行采用' + value)
     return r + count
 
 
-def write(path, items, mode, actual=None, parts=None):
+def write(path, items, mode, actual=None, parts=None, review=None):
+    if mode == 'result':
+        review = None
+    if review is not None:
+        validate_review(review, items)
     wb = xl.Workbook()
     wb.remove(wb.active)
     wb.properties.creator = '项目组'
@@ -412,17 +488,20 @@ def write(path, items, mode, actual=None, parts=None):
         if rows[0]['tab'] == 4:
             rows = sorted(rows, key=lambda x: (x['session'], x['seq']))
         ws = wb.create_sheet(title)
-        r = grid(ws, mode)
+        r = grid(ws, mode, extended=review is not None)
         prev = None
         for j, m in enumerate(rows, 1):
             res = (actual or {}).get(m['mid'])
             extra = (parts or {}).get(m['mid'])
-            pairs = pairs_for(mode, m, res, extra)
+            details = score_message(m, res, extra, review) if mode == 'compare' else None
+            pairs = [(x['gold'], x['actual']) for x in details] if details else pairs_for(mode, m, res, extra)
             group = group_key(m)
-            r = emit(ws, r, m, res, pairs, mode, j % 2 == 0, prev != group and m['tab'] != 3, extra)
+            r = emit(
+                ws, r, m, res, pairs, mode, j % 2 == 0, prev != group and m['tab'] != 3, extra, review, details
+            )
             prev = group
         counts.append((len(rows), r - 1 - (2 if mode == 'compare' else 1), len(ws.merged_cells.ranges)))
-        ws.print_area = f'A1:{col(34 if mode == "compare" else 17)}{r - 1}'
+        ws.print_area = f'A1:{col(ws.max_column)}{r - 1}'
     if path.exists():
         raise FileExistsError('destination_exists')
     wb.save(path)
@@ -450,7 +529,8 @@ def export(kind, base, out):
     folder = 'termdata' if terminal else 'std'
     items = load(base / folder / 'data.jsonl')
     if not terminal:
-        write(out / 'gold.xlsx', items, 'gold')
+        review = load_review(base / 'review.json', items)
+        write(out / 'gold.xlsx', items, 'gold', review=review)
     res = project(items, base / ('term' if terminal else 'standard') / 'runs.sqlite')
     print('projected', len(res), flush=True)
     write(out / ('terminal.xlsx' if terminal else 'actual.xlsx'), items, 'result', res)
@@ -462,7 +542,7 @@ def export(kind, base, out):
         detail = project(fragments, base / 'parts/runs.sqlite')
         for x in fragments:
             parts[x['parent']].append(detail[x['mid']])
-    write(out / 'compare.xlsx', items, 'compare', res, parts)
+    write(out / 'compare.xlsx', items, 'compare', res, parts, review)
 
 
 if __name__ == '__main__':

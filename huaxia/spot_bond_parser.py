@@ -36,10 +36,16 @@ TENOR_TOKEN_RE = re.compile(
 RATING_TOKEN_RE = re.compile(
     r'(?<![A-Za-z0-9])(?:AAA|AA\+|AA-|AA|A\+|A-1|A)(?:\s*/\s*(?:AAA|AA\+|AA-|AA|A\+|A-1|--|-))?(?![A-Za-z0-9])'
 )
+_BOOK_UNIT = r'(?:kw|k|ed|e|w|千万|亿元|万元|亿|万)'
+# 单位是数量的明确证据。不能把 3000/1.2亿 的前半截识别成日期，盖掉后面的真实清算。
+_SETTLEMENT_YMD = (
+    rf'(?!\d{{4}}/\d+\.\d+\s*(?i:{_BOOK_UNIT}))'
+    r'\d{4}[-/.](?:1[0-2]|0?[1-9])[-/.](?:3[01]|[12]\d|0?[1-9])(?:\s*\+\s*\d+)?'
+)
 SETTLEMENT_DATE_TOKEN_RE = re.compile(
     r'(?<![0-9.])'
     r'(?:'
-    r'\d{4}[-/.](?:1[0-2]|0?[1-9])[-/.](?:3[01]|[12]\d|0?[1-9])(?:\s*\+\s*\d+)?'
+    rf'{_SETTLEMENT_YMD}'
     r'|(?:1[0-2]|0?[1-9])\.(?:3[01]|[12]\d|0?[1-9])\s*(?:\+\s*\d+|交易所)'
     r'|(?:1[0-2]|0?[1-9])月(?:3[01]|[12]\d|0?[1-9])日(?:\s*(?:\+\s*\d+|交易所))?'
     r')'
@@ -48,7 +54,7 @@ SETTLEMENT_DATE_TOKEN_RE = re.compile(
 SETTLEMENT_TOKEN_RE = re.compile(
     r'(?<![0-9.])'
     r'(?:'
-    r'\d{4}[-/.](?:1[0-2]|0?[1-9])[-/.](?:3[01]|[12]\d|0?[1-9])(?:\s*\+\s*\d+)?'
+    rf'{_SETTLEMENT_YMD}'
     r'|(?:1[0-2]|0?[1-9])\.(?:3[01]|[12]\d|0?[1-9])\s*(?:\+\s*\d+|交易所)'
     r'|(?:1[0-2]|0?[1-9])月(?:3[01]|[12]\d|0?[1-9])日(?:\s*(?:\+\s*\d+|交易所))?'
     r'|(?:(?:交割|清算|结算)\s*[:：]?\s*)(?:1[0-2]|0?[1-9])\.(?:3[01]|[12]\d|0?[1-9])'
@@ -1305,6 +1311,12 @@ def _put_market_prices(q, legs):
     q['raw_price_token'] = None if any(leg.get('risk') for leg in legs.values()) else q.get('raw_price_token')
 
 
+# 盘口只在数量位接受空档和加号。先识别整段，再交给 parse_volume_expr 汇总实际分笔。
+_BOOK_NUMBER = r'(?:\d{1,3}(?:,\d{3})+|\d+)'
+_BOOK_SIZE_PART = rf'(?:--|{_BOOK_NUMBER}(?:\.\d+)?\s*{_BOOK_UNIT}|{_BOOK_NUMBER}(?:\.00)?)\*{{0,2}}'
+_BOOK_SIZE = rf'{_BOOK_SIZE_PART}(?:\+{_BOOK_SIZE_PART})*(?![A-Za-z0-9.%+*])'
+
+
 def _market_leg_plan(text, side_hint=None):
     # 不使用虚拟价格或整行的最后一个数字。先绑定金额及其注释，再解析独立报量。
     hits = _price_candidates(text)
@@ -1316,12 +1328,11 @@ def _market_leg_plan(text, side_hint=None):
     s = re.sub(r'\([^()]*\)', ' ', s)
 
     def amount(v):
-        z = re.search(
-            r'(?<![.\dA-Za-z])(\d+(?:,\d{3})*(?:\.\d+)?\s*(?:kw|k|ed|e|w|千万|亿元|万元|亿|万)|\d{2,6})(?:\*)?(?![A-Za-z0-9.%])',
-            v,
-            re.I,
-        )
-        return parse_volume_expr(z[0].strip()) if z else (None, [])
+        for token in re.finditer(rf'(?<![.+\dA-Za-z]){_BOOK_SIZE}', v, re.I):
+            total, parts = parse_volume_expr(token[0])
+            if total is not None:
+                return total, parts
+        return None, []
 
     def price(token):
         km = re.fullmatch(r'QP(\d+)Q', token.strip('* '))
@@ -1343,7 +1354,7 @@ def _market_leg_plan(text, side_hint=None):
         if '/' in right:
             # 分离的双边价格对、数量对。
             p = re.search(
-                r'(QP\d+Q|--|\d+(?:\.\d+)?%?)\s*\*?\s*/\s*(QP\d+Q|--|\d+(?:\.\d+)?%?)\s*\*?\s+([\d.,*+kw亿万-]+)\s*/\s*([\d.,*+kw亿万-]+)',
+                rf'(QP\d+Q|--|\d+(?:\.\d+)?%?)\s*\*?\s*/\s*(QP\d+Q|--|\d+(?:\.\d+)?%?)\s*\*?\s+({_BOOK_SIZE})\s*/\s*({_BOOK_SIZE})',
                 s,
                 re.I,
             )
@@ -1582,7 +1593,8 @@ def _mask_quote_metadata(segment: str) -> tuple[str, dict]:
         r'(?:发行量|发行规模|债券余额|当前余额|余额)\s*[:：]?\s*\d+(?:\.\d+)?\s*亿',
         r'发行期限\s*[:：]?\s*\d+[YDyd年天]',
         r'(?:到期日|行权日)\s*[:：]?\s*\d{4}[-/.]\d{1,2}[-/.]\d{1,2}',
-        r'(?<![0-9])\d{4}[-/.]\d{1,2}[-/.]\d{1,2}(?![0-9])',
+        # 日期的两处分隔符应一致，不能把四位买量 / 带小数的卖量当成年月日。
+        r'(?<![0-9])\d{4}([-/.])\d{1,2}\1\d{1,2}(?![0-9])',
         r'(?<![0-9])\d{1,2}:\d{2}:\d{2}(?![0-9])',
         r'[^\s()]{2,30}\(AA\+?\)\s*担保',
         r'[^\s()]{2,30}\(AAA\)\s*担保',
@@ -1756,13 +1768,11 @@ def _parse_single_quote_segment(segment: str, inherited_side: str | None = None,
 
     # 模式A/B：存在双边斜杠 '/'
     # 区分「价格对 2.26/2.2575* + 数量对 --/1000」与「交错式 1.87* -- / 1.85* 3000」或「2.26* 2k / 2.25* 50kw」
-    unit_pat = r'(?:kw|k|ed|e|w|千万|亿元|万元|亿|万)'
-    single_v_tok = rf'(?:\d+(?:\.\d+)?\s*{unit_pat}|\d+)'
+    unit_pat = _BOOK_UNIT
     price_tok = r'(?:--|-|Bid\*?|Ofr\*?|\d+\.\d+\*{0,2}%?|\d+\*(?!\d))'
-    vol_tok = rf'(?:--(?:\*\+--\*)*\*?|{single_v_tok}(?:\*\+{single_v_tok}|\+{single_v_tok}|\*\+--|\+--)*\*?)(?![A-Za-z0-9])'
 
     interleaved_m = re.search(
-        rf'(?<![0-9./*])({price_tok})\s+({vol_tok})\s*/\s*({price_tok})(?:\s+({vol_tok}))?(?!\s*/)',
+        rf'(?<![0-9./*])({price_tok})\s+({_BOOK_SIZE})\s*/\s*({price_tok})(?:\s+({_BOOK_SIZE}))?(?!\s*/)',
         clean_work,
         re.I,
     )
@@ -1786,12 +1796,10 @@ def _parse_single_quote_segment(segment: str, inherited_side: str | None = None,
         or interleaved_m.group(3).lower().startswith('ofr')
     ):
         p1, v1, p2, v2 = interleaved_m.groups()
-        # 确认 v1 不是无单位带小数点的收益率
-        if '.' not in (v1 or '') or bool(re.search(unit_pat, v1 or '', re.I)):
-            bid_y = parse_p(p1)
-            ofr_y = parse_p(p2)
-            bid_vol, bid_parts = parse_volume_expr(v1) if v1 else (None, [])
-            ofr_vol, ofr_parts = parse_volume_expr(v2) if v2 else (None, [])
+        bid_y = parse_p(p1)
+        ofr_y = parse_p(p2)
+        bid_vol, bid_parts = parse_volume_expr(v1)
+        ofr_vol, ofr_parts = parse_volume_expr(v2) if v2 else (None, [])
     if bid_y is None and ofr_y is None and pair_slashes:
         # 分离式：第一个 a/b 是价格对，第二个 c/d 是数量对
         used_price_idx = None

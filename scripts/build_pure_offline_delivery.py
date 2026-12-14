@@ -137,9 +137,14 @@ def trace_ast_closure(entry_files: list[Path]) -> tuple[list[str], list[str]]:
                     script_files.add('scripts/__init__.py')
                     parts = m.split('.')
                     if len(parts) > 1:
-                        cand = ROOT / 'scripts' / f'{parts[1]}.py'
+                        for depth in range(2, len(parts)):
+                            init = ROOT.joinpath(*parts[:depth], '__init__.py')
+                            if init.is_file():
+                                script_files.add(init.relative_to(ROOT).as_posix())
+                                queue.append(init)
+                        cand = ROOT.joinpath(*parts).with_suffix('.py')
                         if cand.is_file():
-                            script_files.add(f'scripts/{parts[1]}.py')
+                            script_files.add(cand.relative_to(ROOT).as_posix())
                             queue.append(cand)
                 elif top not in stdlib and top not in ('__future__', 'yaml', 'pymysql', 'oracledb', 'cx_Oracle'):
                     raise RuntimeError(f'NON_STDLIB_DEPENDENCY_DETECTED: {cur} imports {m}')
@@ -656,6 +661,7 @@ def build_module_02_tester_web(bundle_root: Path, portable_py: Path) -> dict:
         copy_file(ROOT / rel, d / rel)
     copy_file(ROOT / 'huaxia/msg_tester_web.py', d / 'huaxia/msg_tester_web.py')
     copy_file(ROOT / 'huaxia/tester_ui.html', d / 'huaxia/tester_ui.html')
+    copy_file(ROOT / 'huaxia/tester_batch_ui.html', d / 'huaxia/tester_batch_ui.html')
     for rel in script_mods:
         if (ROOT / rel).is_file():
             copy_file(ROOT / rel, d / rel)

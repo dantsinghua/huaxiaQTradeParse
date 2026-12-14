@@ -51,6 +51,10 @@ from huaxia.corpus_io import (
     rows_to_batch_messages as _rows_to_batch_messages,
 )
 from huaxia.msg_receiver_service import load_env_file
+from huaxia.tester_batch import BatchError, BatchService
+from huaxia.tester_batch_export import export_batch
+from huaxia.tester_batch_io import MAX_BYTES as BATCH_MAX_BYTES
+from huaxia.tester_batch_io import import_workbook, template_bytes
 from huaxia.ws_hub import (
     SimpleWebSocketClient,
     compute_ws_accept,
@@ -60,6 +64,7 @@ from huaxia.ws_hub import (
 )
 
 UI_HTML_PATH = Path(__file__).with_name('tester_ui.html')
+BATCH_UI_PATH = Path(__file__).with_name('tester_batch_ui.html')
 
 
 class MockDownstreamStore:
@@ -154,7 +159,9 @@ def make_tester_handler(
     *,
     preset_catalog: list[dict] | None = None,
     web_config: dict | None = None,
+    batch_service: BatchService | None = None,
 ):
+    batches = batch_service if batch_service is not None else BatchService()
     catalog = preset_catalog if preset_catalog is not None else build_preset_catalog()
     ui_cfg = dict(web_config or {})
     ui_cfg.setdefault('default_domain', 'spot_bond')
@@ -195,6 +202,89 @@ def make_tester_handler(
                 return b''
             return self.rfile.read(length)
 
+        def _batch(self, path, qs):
+            def param(name, default=''):
+                values = qs.get(name, [default])
+                if len(values) != 1:
+                    raise BatchError(400, '每次只允许上传一份工作簿。')
+                return values[0]
+
+            def workbook(data, name):
+                return self._send_bytes(
+                    200, 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet', data,
+                    {'Content-Disposition': f'attachment; filename="{name}.xlsx"', 'Cache-Control': 'no-store'},
+                )
+
+            def reply(code, data):
+                return self._send_bytes(code, 'application/json; charset=utf-8',
+                                        json.dumps(data, ensure_ascii=False, allow_nan=False).encode(),
+                                        {'Cache-Control': 'no-store'})
+
+            try:
+                is_get = self.command == 'GET'
+                if is_get and path == '/api/batch/template.xlsx':
+                    mode = param('mode', 'raw')
+                    if mode not in ('raw', 'gold'):
+                        raise BatchError(400, '请选择原始或带标注模板。')
+                    return workbook(template_bytes(mode), 'spot-' + mode)
+                if not is_get and (path == '/api/batch/import' or path.endswith('/labels')):
+                    if self.headers.get_content_type() != 'application/octet-stream':
+                        raise BatchError(400, '请一次上传一个 Excel 文件。')
+                    length = int(self.headers.get('Content-Length') or 0)
+                    if length > BATCH_MAX_BYTES:
+                        # 在现有请求上限内流式丢弃超限内容，避免上传端只收到管道断开，拿不到 413 提示。
+                        if length <= 160 * 1024 * 1024:
+                            remaining = length
+                            while remaining:
+                                chunk = self.rfile.read(min(65536, remaining))
+                                if not chunk:
+                                    break
+                                remaining -= len(chunk)
+                        self.close_connection = True
+                        raise BatchError(413, '单个 Excel 文件不能超过 16 MiB。')
+                    name = param('filename')
+                    raw = self._read_bytes()
+                    try:
+                        if path == '/api/batch/import':
+                            obj = batches.load(name, raw, param('mode', 'auto'), param('trader'))
+                        else:
+                            match = re.fullmatch(r'/api/batch/([0-9a-f]{32})/labels', path)
+                            if not match:
+                                raise BatchError(404, '找不到批次，请重新上传。')
+                            job = batches.get(match[1])
+                            _, labels = import_workbook(name, raw, 'gold')
+                            obj = job.attach(labels)
+                    except ValueError as exc:
+                        raise BatchError(400, str(exc)) from None
+                    return reply(200, obj)
+                match = re.fullmatch(r'/api/batch/([0-9a-f]{32})(?:/(start|export[.]xlsx|rows/([A-Za-z0-9_-]+)))?', path)
+                if not match:
+                    raise BatchError(404, '找不到批次，请重新上传。')
+                ident, action, key = match.groups()
+                job = batches.get(ident)
+                if is_get and not action:
+                    version = param('since')
+                    return reply(200, job.snapshot(int(version) if version else None))
+                if is_get and key:
+                    return reply(200, job.detail(key))
+                if is_get and action == 'export.xlsx':
+                    with job.lock:
+                        if job.phase != 'completed':
+                            raise BatchError(409, '本批尚未完成。')
+                        data = export_batch(job)
+                    return workbook(data, 'spot-batch-' + job.id[:8])
+                if not is_get and action == 'start':
+                    return reply(200, batches.start(ident))
+                raise BatchError(405, '此操作不适用于本批次。')
+            except BatchError as exc:
+                return reply(exc.status, {'error': str(exc)})
+            except (ValueError, TypeError):
+                return reply(400, {'error': '参数或工作簿内容无效。'})
+            except (BrokenPipeError, ConnectionResetError):
+                return
+            except Exception:
+                return reply(500, {'error': '跑批服务异常，请重新获取任务状态。'})
+
         def do_GET(self):
             parsed = urllib.parse.urlsplit(self.path)
             path = parsed.path
@@ -202,6 +292,10 @@ def make_tester_handler(
 
             if path in ('/', '/index.html'):
                 return self._send_bytes(200, 'text/html; charset=utf-8', UI_HTML_PATH.read_bytes())
+            if path in ('/batch', '/batch/'):
+                return self._send_bytes(200, 'text/html; charset=utf-8', BATCH_UI_PATH.read_bytes(), {'Cache-Control': 'no-store'})
+            if path.startswith('/api/batch/'):
+                return self._batch(path, qs)
             if path == '/api/template.xlsx':
                 return self._send_bytes(
                     200,
@@ -333,7 +427,10 @@ def make_tester_handler(
                 return self._send_json(code, res)
             if path.startswith('/api/sessions/'):
                 suffix = path[len('/api'):]
-                code, res = gateway.call('GET', '/v1' + suffix)
+                try:
+                    code, res = gateway.call('GET', '/v1' + suffix)
+                except (OSError, ValueError, http.client.HTTPException):
+                    code, res = 503, {'error': 'RECEIVER_UNAVAILABLE'}
                 return self._send_json(code, res)
             return self._send_json(404, {'error': 'NOT_FOUND'})
 
@@ -341,6 +438,8 @@ def make_tester_handler(
             parsed = urllib.parse.urlsplit(self.path)
             path = parsed.path
             qs = urllib.parse.parse_qs(parsed.query)
+            if path.startswith('/api/batch/'):
+                return self._batch(path, qs)
             raw = self._read_bytes()
 
             # 【现券专属】三路下游接口真实 HTTP 接收回调端点（供独立 msg_receiver 推送调用）
