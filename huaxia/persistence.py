@@ -1054,6 +1054,67 @@ class _MySQLDriver:
             self._all_conns.clear()
 
 
+def merge_inquiry_results(*groups) -> dict[str, dict]:
+    """按完整编号保留首见顺序。高版本整体替换，同版本用后一个快照补全并覆盖。"""
+    merged: dict[str, dict] = {}
+    versions: dict[str, int] = {}
+    for group in groups:
+        for item in group or ():
+            if not isinstance(item, dict) or item.get('deal_id'):
+                continue
+            iid = str(item.get('inquiry_id') or '').strip()
+            if not iid:
+                continue
+            raw_version = str(item.get('version', 1)).strip()
+            version = int(raw_version) if raw_version.isdecimal() and len(raw_version) <= 19 else 0
+            if version > 2**63 - 1:  # SQLite INTEGER 上限
+                version = 0
+            if version < versions.get(iid, 0):
+                continue
+            row = dict(item, inquiry_id=iid, version=version or 1)
+            if version == versions.get(iid):
+                old = merged[iid]
+                # 旧版报文将业务字段平铺，当前报文将其放在 fields 中。只在同版间合并，
+                # 避免把旧版已清空的值复原。0、False 和显式空列表均为有效值。
+                row = {**old, **{k: v for k, v in row.items() if v is not None and v != ''}}
+                old_fields = old['fields'] if isinstance(old.get('fields'), dict) else {}
+                new_fields = item['fields'] if isinstance(item.get('fields'), dict) else {}
+                if old_fields or new_fields:
+                    fields = dict(old_fields)
+                    for key in old_fields.keys() | new_fields.keys():
+                        value = new_fields.get(key, item.get(key))
+                        if value is not None and value != '':
+                            fields[key] = value
+                    row['fields'] = fields
+            merged[iid] = row
+            versions[iid] = version
+    return merged
+
+
+def inquiry_turn_status(item: dict, result: dict, mid: str) -> bool | None:
+    """区分本轮涉及、已知历史和缺少来源的旧快照，不按默认主卡推断。"""
+    iid = item.get('inquiry_id')
+    updated = str(item.get('updated_message_id') or '')
+    if mid and mid in (updated, str(item.get('created_message_id') or '')):
+        return True
+    for group in ('changes', 'amendment_results'):
+        for event in result.get(group) or ():
+            if not isinstance(event, dict) or str(event.get('event_type') or '').upper() in ('ACK', 'NOOP'):
+                continue
+            if iid in (event.get('inquiry_id'), event.get('target_id')):
+                return True
+    intents = result.get('message_intents') or []
+    if intents and set(intents) <= {'CHAT', 'ACK', 'IGNORE', 'DUPLICATE_IGNORED', 'NOOP', 'OTHER'}:
+        return False
+    analysis = result.get('message_analysis') if isinstance(result.get('message_analysis'), dict) else {}
+    target = analysis.get('target_quote_id')
+    if iid in (analysis.get('target_inquiry_ids') or ()) or (
+        target and target in (iid, item.get('quote_id'), item.get('business_quote_id'))
+    ):
+        return True
+    return False if updated and mid else None
+
+
 def _extract_structured_inquiries(
     domain: str,
     session_id: str,
@@ -1070,42 +1131,45 @@ def _extract_structured_inquiries(
     revisions_rows: list[dict] = []
 
     if domain == 'spot_bond':
-        cur_inqs = [x for x in (engine_result.get('final_results') or engine_result.get('current_results') or []) if isinstance(x, dict)]
+        cur_inqs = merge_inquiry_results(engine_result.get('current_results'), engine_result.get('final_results'))
         deals = [x for x in (engine_result.get('deal_results') or []) if isinstance(x, dict)]
-        deal_by_inq = {d.get('inquiry_id'): d for d in deals if d.get('inquiry_id')}
         seen_ids: set[str] = set()
 
-        for inq in cur_inqs:
-            iid = str(inq.get('inquiry_id') or '').strip()
-            if not iid or iid in seen_ids:
+        for iid, inq in cur_inqs.items():
+            if inquiry_turn_status(inq, engine_result, mid) is False:
                 continue
             seen_ids.add(iid)
+            fields = {**inq, **inq['fields']} if isinstance(inq.get('fields'), dict) else inq
+            focus = ui_view if ui_view.get('inquiry_id') == iid else {}
             # K5: 询价单不承载成交（matched 待成交也不算成交），成交仅由独立 deal_id 行记录（is_deal=1）
             is_d = 0
-            y_val = inq.get('highlighted_target_yield_pct')
-            if y_val is None:
-                y_val = inq.get('ofr_yield_pct') if inq.get('our_direction') == 'bid' else inq.get('bid_yield_pct')
-            if y_val is None:
-                y_val = inq.get('yield_pct') if inq.get('yield_pct') is not None else ui_view.get('ofr_yield_pct') or ui_view.get('bid_yield_pct')
-            v_val = inq.get('volume_wan')
-            if v_val is None:
-                v_val = inq.get('ofr_volume_wan') or inq.get('bid_volume_wan')
+            direction = fields.get('our_direction') or focus.get('our_direction') or ''
+            target = 'ofr' if direction == 'bid' else 'bid'
+            y_val = next((v for v in (
+                fields.get('highlighted_target_yield_pct'), fields.get(f'{target}_yield_pct'),
+                fields.get('counter_yield_pct'), fields.get('yield_pct'), fields.get('ofr_yield_pct'),
+                fields.get('bid_yield_pct'), focus.get('ofr_yield_pct'), focus.get('bid_yield_pct'),
+            ) if v is not None), None)
+            v_val = next((v for v in (
+                fields.get('volume_wan'), fields.get('ofr_volume_wan'), fields.get('bid_volume_wan'),
+                fields.get('counter_volume_wan'),
+            ) if v is not None), None)
             inquiries_rows.append({
                 'domain': domain,
                 'session_id': session_id[:110],
                 'inquiry_id': iid[:64],
                 'session_epoch': session_epoch,
-                'inquiry_status': str(inq.get('status') or ui_view.get('inquiry_status') or 'active')[:64],
-                'direction': str(inq.get('our_direction') or ui_view.get('our_direction') or '')[:64],
-                'bond_code': str(inq.get('bond_code') or ui_view.get('bond_code') or '')[:64],
-                'market': str(inq.get('market') or ui_view.get('market') or '')[:32],
-                'bond_name': str(inq.get('bond_name') or ui_view.get('bond_name') or '')[:250],
-                'tenor': str(inq.get('remaining_tenor') or '')[:64],
+                'inquiry_status': str(inq.get('status') or focus.get('inquiry_status') or 'active')[:64],
+                'direction': str(direction)[:64],
+                'bond_code': str(fields.get('bond_code') or focus.get('bond_code') or '')[:64],
+                'market': str(fields.get('market') or focus.get('market') or '')[:32],
+                'bond_name': str(fields.get('bond_name') or fields.get('symbol') or focus.get('bond_name') or '')[:250],
+                'tenor': str(fields.get('remaining_tenor') or fields.get('tenor_raw') or '')[:64],
                 'rate_or_yield': float(y_val) if isinstance(y_val, (int, float)) else None,
                 'volume_or_amount_wan': float(v_val) if isinstance(v_val, (int, float)) else None,
-                'our_account': str(inq.get('our_account_raw') or ui_view.get('our_account_raw') or '')[:250],
-                'counterparty_account': '',
-                'counterparty_institution': str(message.get('counterparty_name') or '')[:250],
+                'our_account': str(fields.get('our_account_raw') or focus.get('our_account_raw') or '')[:250],
+                'counterparty_account': str(fields.get('counterparty_account_raw') or '')[:250],
+                'counterparty_institution': str(fields.get('counterparty_institution_raw') or message.get('counterparty_name') or '')[:250],
                 'is_deal': is_d,
                 'version': int(inq.get('version') or 1),
                 'last_message_id': mid[:191],
@@ -1161,11 +1225,9 @@ def _extract_structured_inquiries(
                 'created_at': now_s,
             })
     else:
-        for m_inq in (ui_view.get('money_inquiries') or []):
-            if not isinstance(m_inq, dict):
-                continue
-            iid = str(m_inq.get('inquiry_id') or '').strip()
-            if not iid:
+        for iid, m_inq in merge_inquiry_results(ui_view.get('money_inquiries')).items():
+            touched = inquiry_turn_status(m_inq, engine_result, mid)
+            if touched is False or (touched is None and m_inq.get('state_only')):
                 continue
             r_val = m_inq.get('rate_pct')
             a_val = m_inq.get('amount_wan')
@@ -1744,6 +1806,47 @@ class UnifiedRelationalStore:
             )
             orows = cur.fetchall()
 
+        turns = self._restore_turns(domain, session_id, mrows, orows)
+        return self._restore_session(epoch, srow, turns)
+
+    def save_tester_reply(self, turn: dict, digest: str) -> None:
+        """把提交后才产生的回执写入测试台消息的扩展信息，不触发第二次入库或投递。"""
+        message = turn['message']
+        key = make_message_key(turn['domain'], turn['session_id'], turn['session_epoch'], message['message_id'])
+        extra = {k: turn[k] for k in (
+            'target_parser', 'route_decision', 'business_rows', 'parser', 'risk_flags',
+            'mq_deliveries', 'mq_event_id',
+        ) if k in turn}
+        saved = {k: v for k, v in message.items() if k not in ('original_images', 'verified_files')}
+        saved.update(_tester_request_sha256=digest, _tester_reply=extra)
+        with self._driver.transaction(write=True) as cur:
+            cur.execute('UPDATE hx_messages SET message_json=? WHERE message_key=?', (_json_dumps(saved), key))
+
+    def load_tester_turn(self, domain: str, session_id: str, message_id: str) -> tuple[str, dict] | None:
+        """只回读当前会话代次下的指定消息，不受历史列表截断或接收端重启影响。"""
+        with self._driver.transaction(write=False) as cur:
+            cur.execute(
+                'SELECT m.* FROM hx_messages m JOIN hx_sessions s ON s.domain=m.domain '
+                'AND s.session_id=m.session_id AND s.session_epoch=m.session_epoch '
+                'WHERE m.domain=? AND m.session_id=? AND m.message_id=? AND s.scope_key=?',
+                (domain, session_id, message_id, make_scope_key(domain, session_id)),
+            )
+            row = cur.fetchone()
+            if row is None or row['message_id'] != message_id:
+                return None
+            epoch = row['session_epoch'] or ''
+            cur.execute(
+                'SELECT * FROM hx_downstream_outbox WHERE domain=? AND session_id=? AND session_epoch=? '
+                'AND message_id=? ORDER BY created_at ASC',
+                (domain, session_id, epoch, message_id),
+            )
+            deliveries = cur.fetchall()
+        digest = _json_loads(row['message_json'], {}).get('_tester_request_sha256', '')
+        turn = self._restore_turns(domain, session_id, [row], deliveries)[0]
+        turn['session_epoch'] = epoch
+        return digest, turn
+
+    def _restore_turns(self, domain: str, session_id: str, mrows, orows) -> list[dict]:
         dlv_by_msg_turn: dict[tuple[int, str], list[dict]] = {}
         for orow in orows:
             key = (int(orow['turn_no'] or 0), str(orow['message_id']))
@@ -1755,6 +1858,8 @@ class UnifiedRelationalStore:
             mid = str(mr['message_id'])
             exec_eng = mr['execution_engine'] or ''
             msg_obj = _json_loads(mr['message_json'], {})
+            tester_digest = msg_obj.pop('_tester_request_sha256', None)
+            tester_reply = msg_obj.pop('_tester_reply', None)
             eng_obj = _json_loads(mr['engine_result_json'], {})
             p_trace = _json_loads(mr.get('parser_trace_json'), None) if mr.get('parser_trace_json') else None
             r_flags = _json_loads(mr.get('review_flags_json'), []) if mr.get('review_flags_json') else []
@@ -1817,12 +1922,19 @@ class UnifiedRelationalStore:
                 'business_rows': b_rows,
                 'risk_flags': combined_flags,
             }
+            if tester_reply:
+                turn_item.update(tester_reply)
+            elif tester_digest:
+                turn_item['delivery_unconfirmed'] = True
             if mr.get('review_flags_json'):
                 turn_item['review_flags'] = r_flags
             if rev_st:
                 turn_item['review_status'] = rev_st
             turns.append(turn_item)
+        return turns
 
+    @staticmethod
+    def _restore_session(epoch, srow, turns) -> dict:
         raw_sbd = _json_loads(srow['states_by_date_json'], {})
         raw_hbd = _json_loads(srow['histories_by_date_json'], {})
         sbd = OrderedDict(raw_sbd.items()) if isinstance(raw_sbd, dict) else OrderedDict()

@@ -13,6 +13,7 @@ from __future__ import annotations
 import argparse
 from collections import deque
 import csv
+import http.client
 import http.server
 import io
 import json
@@ -226,6 +227,16 @@ def make_tester_handler(
                 dom_filter = ((qs.get('domain') or [''])[0]).strip().lower()
                 items = [p for p in catalog if not dom_filter or p['domain'] == dom_filter]
                 return self._send_json(200, {'presets': items})
+            if path == '/api/messages/parse/status':
+                query = urllib.parse.urlencode({
+                    k: (qs.get(k) or [''])[0] for k in ('domain', 'session_id', 'message_id')
+                })
+                try:
+                    code, result = gateway.call('GET', '/v1/messages/parse/status?' + query)
+                except (OSError, ValueError, http.client.HTTPException):
+                    code, result = 503, {'status': 'unknown', 'error': 'PARSE_STATUS_UNAVAILABLE'}
+                return self._send_bytes(code, 'application/json; charset=utf-8',
+                                        json.dumps(result, ensure_ascii=False).encode(), {'Cache-Control': 'no-store'})
             if path == '/api/workflows/config':
                 try:
                     code, wf_cfg = gateway.call('GET', '/v1/workflows/config')
@@ -342,7 +353,11 @@ def make_tester_handler(
             try:
                 if path == '/api/messages/parse':
                     body = json.loads(raw.decode('utf-8'))
-                    code, res = gateway.call('POST', '/v1/messages/parse', body)
+                    route = '/v1/messages/parse' + ('?async=1' if qs.get('async') == ['1'] else '')
+                    try:
+                        code, res = gateway.call('POST', route, body)
+                    except (OSError, ValueError, http.client.HTTPException):
+                        code, res = 504, {'status': 'unknown', 'error': 'RECEIVER_OUTCOME_UNKNOWN'}
                     return self._send_json(code, res)
 
                 if path == '/api/sessions/reset':

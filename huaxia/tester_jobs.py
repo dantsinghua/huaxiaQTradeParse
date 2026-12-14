@@ -1,0 +1,240 @@
+"""手工测试台的单条解析任务，复用接收端的会话 FIFO，不接管 IM 消息。"""
+from __future__ import annotations
+
+import hashlib
+import json
+import threading
+import time
+import urllib.error
+from collections import Counter, OrderedDict
+from contextlib import contextmanager
+from dataclasses import dataclass, field
+
+
+class SessionBusy(RuntimeError):
+    """重置期间不能接收任务，活动任务完成前也不能重置。"""
+
+
+class ParseStoreUnavailable(RuntimeError):
+    """无法核实是否已保存时不允许重新执行。"""
+
+
+def _storage_call(method, *args):
+    try:
+        return method(*args)
+    except Exception as exc:
+        # 数据库驱动的异常可能包含连接信息或原始报文，不能透传给测试台。
+        raise ParseStoreUnavailable('PARSE_STATUS_UNAVAILABLE') from exc
+
+
+@dataclass
+class _Job:
+    key: tuple[str, str, str]
+    digest: str
+    state: str = 'queued'
+    stage: str = 'queue'
+    since: float = field(default_factory=time.monotonic)
+    timings: dict = field(default_factory=dict)
+    code: int = 202
+    turn: dict | None = None
+    error: str = ''
+    done: threading.Event = field(default_factory=threading.Event)
+
+    def advance(self, stage: str) -> None:
+        now = time.monotonic()
+        ms = self.timings.get(self.stage, 0) + (now - self.since) * 1000
+        self.timings[self.stage] = round(ms, 2)
+        self.stage, self.since = stage, now
+
+    def response(self, *, sync: bool = False) -> tuple[int, dict]:
+        if sync and self.code == 200 and self.turn is not None:
+            return 200, self.turn
+        domain, sid, mid = self.key
+        times = self.timings.copy()
+        if not self.done.is_set():
+            times[self.stage] = round(times.get(self.stage, 0) + (time.monotonic() - self.since) * 1000, 2)
+        times['total'] = round(sum(times.values()), 2)
+        out = {
+            'domain': domain, 'session_id': sid, 'message_id': mid, 'status': self.state,
+            'stage': self.stage, 'timings_ms': times,
+        }
+        if self.turn is not None:
+            out['turn'] = self.turn
+        if self.error:
+            out['error'] = self.error
+        return self.code, out
+
+
+class TesterJobs:
+    """按业务域、会话、消息编号区分。状态读取不等待解析中的会话锁。"""
+
+    def __init__(self, hub) -> None:
+        self.hub = hub
+        self._lock = threading.Lock()
+        self._local = threading.local()
+        self._active: dict[tuple, _Job] = {}
+        self._finished: OrderedDict[tuple, _Job] = OrderedDict()
+        self._failed: OrderedDict[tuple, _Job] = OrderedDict()
+        self._resetting: set[tuple] = set()
+        self._reading: Counter = Counter()
+
+    @staticmethod
+    def _key(domain, sid, mid) -> tuple[str, str, str]:
+        if domain not in ('spot_bond', 'money_market'):
+            raise ValueError('PARSE_DOMAIN_REQUIRED')
+        for val, limit in ((sid, 180), (mid, 191)):
+            if not isinstance(val, str) or not val.strip() or len(val.strip()) > limit:
+                raise ValueError('PARSE_ID_REQUIRED')
+        return domain, sid.strip(), mid.strip()
+
+    def phase(self, stage: str) -> None:
+        job = getattr(self._local, 'job', None)
+        if job is not None:
+            with self._lock:
+                job.advance(stage)
+
+    def for_storage(self, message: dict) -> dict:
+        job = getattr(self._local, 'job', None)
+        return {**message, '_tester_request_sha256': job.digest} if job is not None else message
+
+    def _stored(self, key: tuple) -> _Job | None:
+        if self.hub.db_store is None:
+            return None
+        stored = _storage_call(self.hub.db_store.load_tester_turn, *key)
+        if stored is None:
+            return None
+        digest, turn = stored
+        job = _Job(key, digest, state='succeeded', stage='done', code=200, turn=turn)
+        job.done.set()
+        return job
+
+    @contextmanager
+    def resetting(self, domain, sid):
+        scope = (domain, sid)
+        with self._lock:
+            if scope in self._resetting or self._reading[scope] or any(k[:2] == scope for k in self._active):
+                raise SessionBusy('SESSION_BUSY')
+            self._resetting.add(scope)
+        completed = False
+        try:
+            yield
+            completed = True
+        finally:
+            with self._lock:
+                self._resetting.remove(scope)
+                if completed:
+                    for cache in (self._finished, self._failed):
+                        for key in list(cache):
+                            if key[:2] == scope:
+                                del cache[key]
+
+    def _cached(self, key):
+        return self._active.get(key) or self._finished.get(key) or self._failed.get(key)
+
+    @contextmanager
+    def _lookup(self, key):
+        """查询数据库时放开任务锁。仅同一会话在此次读取结束前不能重置。"""
+        scope = key[:2]
+        with self._lock:
+            if scope in self._resetting:
+                raise SessionBusy('SESSION_BUSY')
+            self._reading[scope] += 1
+            job = self._cached(key)
+        try:
+            stored = self._stored(key) if job is None or job.state == 'unknown' else None
+            with self._lock:
+                cached = self._cached(key)
+                if stored and cached and cached.state == 'unknown' and stored.digest == cached.digest:
+                    cached = stored
+                yield cached or stored
+        finally:
+            with self._lock:
+                self._reading[scope] -= 1
+                if not self._reading[scope]:
+                    del self._reading[scope]
+
+    def status(self, domain, session_id, message_id) -> tuple[int, dict]:
+        key = self._key(domain, session_id, message_id)
+        with self._lookup(key) as job:
+            return job.response() if job is not None else (404, {'error': 'PARSE_TASK_NOT_FOUND'})
+
+    def submit(self, body: dict, *, wait: bool = False) -> tuple[int, dict]:
+        key = self._key(body.get('domain'), body.get('session_id'), body.get('message_id'))
+        route = body.get('route_decision')
+        if isinstance(route, dict) and route.get('domain', key[0]) != key[0]:
+            return 409, {'error': 'PARSE_DOMAIN_CONFLICT'}
+        payload = {**body, 'session_id': key[1], 'message_id': key[2]}
+        digest = hashlib.sha256(json.dumps(payload, sort_keys=True, ensure_ascii=False).encode()).hexdigest()
+        with self._lookup(key) as job:
+            if job is not None and job.digest != digest:
+                return 409, {'error': 'MESSAGE_ID_CONFLICT'}
+            if job is None:
+                if len(self._active) >= max(8, self.hub.max_workers * 8):
+                    return 429, {'error': 'PARSE_QUEUE_FULL'}
+                job = _Job(key, digest)
+                self._active[key] = job
+                try:
+                    self.hub._dispatcher.submit(
+                        {'_tester_job': job, 'message_id': key[2], 'body': payload},
+                        session_key=f'{key[0]}::{key[1]}',
+                    )
+                except Exception:
+                    del self._active[key]
+                    raise
+            if not wait:
+                return job.response()
+        job.done.wait()
+        return job.response(sync=True)
+
+    def dispatch(self, item: dict, _prev: str) -> tuple[dict, str]:
+        job = item.get('_tester_job')
+        if not isinstance(job, _Job):
+            return self.hub.parse_message(item), '{}'
+        with self._lock:
+            job.state = 'running'
+            job.advance('session')
+        self._local.job = job
+        state, code, error, turn = 'failed', 500, 'PARSE_FAILED', None
+        try:
+            turn = self.hub.parse_message(item['body'])
+            state, code, error = 'succeeded', 200, ''
+            if self.hub.db_store is not None:
+                try:
+                    _storage_call(self.hub.db_store.save_tester_reply, turn, job.digest)
+                except ParseStoreUnavailable as exc:
+                    # 业务轮次已提交，附加回执失败时也不允许再解析一次。
+                    self.hub.logger.warning('[TESTER-PARSE] reply snapshot failed: %s', type(exc).__name__)
+        except Exception as exc:
+            if isinstance(exc, ValueError):
+                code, error = 422, 'PARSE_INPUT_INVALID'
+            if (isinstance(exc, (TimeoutError, ConnectionError))
+                    or (isinstance(exc, urllib.error.HTTPError) and exc.code in (502, 503, 504))
+                    or (isinstance(exc, urllib.error.URLError) and not isinstance(exc, urllib.error.HTTPError))):
+                state, code, error = 'unknown', 504, 'PARSE_OUTCOME_UNKNOWN'
+            if self.hub.db_store is not None and job.stage in ('database', 'mq', 'delivery'):
+                # 业务事务先于下游提交。后续异常只影响回执，不应让页面重跑解析。
+                try:
+                    saved = self._stored(job.key)
+                except ParseStoreUnavailable:
+                    state, code, error = 'unknown', 504, 'PARSE_OUTCOME_UNKNOWN'
+                else:
+                    if saved is not None and saved.digest == job.digest:
+                        state, code, error, turn = 'succeeded', 200, '', saved.turn
+            self.hub.logger.warning('[TESTER-PARSE] stage=%s status=%s exception=%s',
+                                    job.stage, state, type(exc).__name__)
+            if state != 'succeeded':
+                # 外层会话调度器负责把异常登记在 Future，下面的 finally 通知回查方。
+                raise
+        finally:
+            del self._local.job
+            with self._lock:
+                job.advance('done' if state == 'succeeded' else job.stage)
+                job.state, job.code, job.error, job.turn = state, code, error, turn
+                job.done.set()
+                del self._active[job.key]
+                cache = self._finished if state == 'succeeded' else self._failed
+                cache[job.key] = job
+                limit = 256 if state == 'succeeded' and self.hub.db_store is not None else self.hub._max_sessions
+                while len(cache) > limit:
+                    cache.popitem(last=False)
+        return {}, '{}'
