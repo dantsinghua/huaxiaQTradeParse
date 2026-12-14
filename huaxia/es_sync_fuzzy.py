@@ -2832,7 +2832,10 @@ class EsFuzzyService:
             headers=self._es_headers(content_type if data is not None else None),
             method=eff_method,
         )
-        with self._opener().open(req, timeout=self.es_timeout) as resp:
+        timeout = self.es_timeout
+        if path == '/_msearch':
+            timeout = getattr(self._local_tls, 'search_timeout', timeout)
+        with self._opener().open(req, timeout=timeout) as resp:
             raw = resp.read()
             return json.loads(raw.decode('utf-8')) if raw else {}
 
@@ -4326,12 +4329,16 @@ class EsFuzzyService:
         }
 
     def _search_remote_es(self, spans: list[dict], requested_types: list[str], size: int = 5, *, full_text: str = '') -> list[dict]:
-        """在远端行内 Elasticsearch 7.17 集群（380万+主数据）执行亚 50ms 双阶段结构化骨架检索：
-        - Pass 1（单次 `_msearch`，零前导 `*` 名称通配符）：仅针对自然主词片（`composite_code`/`code_token`/`space_phrase`/`segment`/`clause`）
-          组合 `term` + 前缀锚定结构骨架通配符（如 `中粮*福*7*`、`中粮*7*`、`长城*三*`、`25*农行*1*`）+ `multi_match`，利用 Lucene FST 毫秒级定位；
-        - Pass 2（按需兜底 `_msearch`）：仅对 Pass 1 尚未覆盖的自然词片（如省略机构字头的“福临广盈7”、OCR 首字错别字“中讯证券”或无连接词黏连短句）
-          发送定向品牌骨架/OCR 通配查询，彻底根除全词片前导 `*` 导致的数秒超时。
-        """
+        """精确搜索、定向召回和必要的容错共用一次远程匹配的时间预算。"""
+        deadline = time.monotonic() + self.es_timeout
+        batch_size = 8
+
+        def _remaining() -> float:
+            seconds = deadline - time.monotonic()
+            if seconds <= 0:
+                raise TimeoutError('ELASTICSEARCH_MSEARCH_TIMEOUT')
+            return seconds
+
         cn_small = {
             1: '一', 2: '二', 3: '三', 4: '四', 5: '五', 6: '六', 7: '七', 8: '八', 9: '九', 10: '十',
             11: '十一', 12: '十二', 13: '十三', 14: '十四', 15: '十五', 16: '十六', 17: '十七', 18: '十八', 19: '十九', 20: '二十',
@@ -4386,7 +4393,7 @@ class EsFuzzyService:
             return list(dict.fromkeys(toks))
 
         def _prefix_skeleton_patterns(raw_s: str, et: str) -> list[str]:
-            """构造零前导 `*` 的前缀锚定通配模式，确保在 380 万行 ES 索引上走 FST 前缀树毫秒级扫描。"""
+            """用已知的名称字头、机构前缀或年份限制通配范围。"""
             pats: list[str] = []
             nfkc_s = ZERO_WIDTH_RE.sub('', unicodedata.normalize('NFKC', raw_s)).strip()
             nfkc_s = DECORATIVE_SYMBOL_RE.sub('', nfkc_s).strip()
@@ -4457,8 +4464,8 @@ class EsFuzzyService:
                         pats.append(f'20{y_lead}*{iss1}{st_seg}')
             return list(dict.fromkeys(pats))[:18]
 
-        def _unanchored_fallback_patterns(raw_s: str, et: str, gov_prefixes: tuple[str, ...] = ()) -> list[str]:
-            """仅在 Pass 1 未命中时构造上下文机构前缀锚定模式、定向子串、品牌+编号/期限骨架与同音单字 `?` 容错模式。"""
+        def _fallback_patterns(raw_s: str, et: str, gov_prefixes: tuple[str, ...], use_grams: bool) -> list[str]:
+            """保留机构锚点。只有未确认分词索引可用时，才为旧索引生成有限的子串和错字模式。"""
             out: list[str] = []
             nfkc_s = ZERO_WIDTH_RE.sub('', unicodedata.normalize('NFKC', raw_s)).strip()
             nfkc_s = DECORATIVE_SYMBOL_RE.sub('', nfkc_s).strip()
@@ -4480,6 +4487,9 @@ class EsFuzzyService:
                     if qf['classes']:
                         out.append(f'{gp_lit}*{_wildcard_lit(qf["classes"][0])}')
                     out.append(f'{gp_lit}*')
+
+            if use_grams:
+                return list(dict.fromkeys(out))[:12]
 
             for cand in dict.fromkeys([raw_s.strip(), nfkc_s, comp, no_dash]):
                 if 2 <= len(cand) <= 32:
@@ -4510,188 +4520,298 @@ class EsFuzzyService:
                 chars = [_wildcard_lit(c) for c in no_dash]
                 for i in range(len(chars)):
                     out.append('*' + ''.join(chars[:i]) + '?' + ''.join(chars[i + 1 :]) + '*')
-            return list(dict.fromkeys(out))[:32]
+            return list(dict.fromkeys(out))[:12]
 
-        def _msearch(bodies: list[dict]) -> list[dict]:
+        def _check_row(row: dict) -> None:
+            if row.get('timed_out'):
+                raise RuntimeError('ELASTICSEARCH_MSEARCH_TIMEOUT')
+            shards = row.get('_shards', {})
+            if (row.get('error') is not None or row.get('status', 200) != 200
+                    or not isinstance(shards, dict) or shards.get('failed')):
+                raise RuntimeError('ELASTICSEARCH_MSEARCH_FAILED')
+            hits = row.get('hits')
+            if (not isinstance(hits, dict) or not isinstance(hits.get('hits'), list)
+                    or not all(isinstance(hit, dict) for hit in hits['hits'])):
+                raise RuntimeError('ELASTICSEARCH_MSEARCH_INVALID')
+
+        def _msearch(bodies: list[dict], *, deferred: int = 0) -> list[dict]:
             if not bodies:
                 return []
-            all_res: list[dict] = []
-            step = 80
-            for i in range(0, len(bodies), step):
-                sub = bodies[i : i + step]
-                lines = []
-                for b in sub:
-                    lines.append(json.dumps({'index': self.es_index}, ensure_ascii=False))
-                    lines.append(json.dumps(b, ensure_ascii=False))
-                payload = ('\n'.join(lines) + '\n').encode('utf-8')
-                resp = self._es_request('/_msearch', body=payload, method='POST', content_type='application/x-ndjson')
-                rows = resp.get('responses')
-                if not isinstance(rows, list) or len(rows) != len(sub):
+            # 相同检索条件只发一次，按原顺序还原到每个位置，保留重复提及的跨度。
+            keys = [json.dumps(b, ensure_ascii=False, separators=(',', ':')) for b in bodies]
+            # 预取行仅在使用前验证。必需行有任何错误就中止，禁止按零命中扩大检索。
+            required = set(keys[:len(keys) - deferred])
+            unique = list(dict.fromkeys(keys))
+            header = json.dumps({'index': self.es_index}, ensure_ascii=False)
+            results = {}
+            for i in range(0, len(unique), batch_size):
+                sub = unique[i : i + batch_size]
+                payload = ''.join(f'{header}\n{body}\n' for body in sub).encode('utf-8')
+                # 不改实例共享超时，其他会话、同步任务和普通 ES 请求互不影响。
+                self._local_tls.search_timeout = _remaining()
+                try:
+                    resp = self._es_request('/_msearch', body=payload, method='POST', content_type='application/x-ndjson')
+                finally:
+                    del self._local_tls.search_timeout
+                _remaining()
+                rows = resp.get('responses') if isinstance(resp, dict) else None
+                if (not isinstance(rows, list) or len(rows) != len(sub)
+                        or not all(isinstance(row, dict) for row in rows)):
                     raise RuntimeError('ELASTICSEARCH_MSEARCH_INVALID')
-                all_res.extend(rows)
-            return all_res
+                for key, row in zip(sub, rows):
+                    if key in required:
+                        _check_row(row)
+                    results[key] = row
+            return [results[key] for key in keys]
 
-        def _build_pass1_body(sp: dict, et: str, q_size: int) -> dict:
+        name_fields = ('name.keyword', 'short_name', 'aliases.keyword')
+
+        def _patterns(values: list[str]) -> list[dict]:
+            return [
+                {'wildcard': {field: {'value': value, 'case_insensitive': True}}}
+                for value in values for field in name_fields
+            ]
+
+        def _body(et: str, should: list[dict], limit: int) -> dict:
+            # ES 截断前排除明确停用或未审核的行。历史缺字段文档仍由原评分器裁决。
+            return {
+                'size': limit,
+                'track_total_hits': False,
+                'query': {'bool': {
+                    'filter': [{'term': {'entity_type': et}}],
+                    'must_not': [{'term': {'active': False}}, {'term': {'reviewed': False}}],
+                    'should': should,
+                    'minimum_should_match': 1,
+                }},
+            }
+
+        def _primary(sp: dict, et: str) -> dict:
             st = sp['text']
-            st_nfkc = unicodedata.normalize('NFKC', st)
-            st_comp = re.sub(r'\s+', '', st_nfkc)
-            name_variants = list(dict.fromkeys([v for v in (st, st_nfkc, st_comp) if v]))
-            code_variants = list(dict.fromkeys([st, st.upper(), st.lower(), st_nfkc, st_nfkc.upper(), st_nfkc.lower()]))
-            mkey = PRIMARY_CODE_META_KEY[et]
-            should: list[dict] = []
-            for nv in name_variants:
-                should.append({'term': {'name.keyword': nv}})
-                should.append({'term': {'short_name': nv}})
-                should.append({'term': {'aliases.keyword': nv}})
-            for cv in code_variants:
-                should.append({'term': {'code': cv}})
-                should.append({'term': {'codes': cv}})
-                should.append({'term': {f'metadata.{mkey}': cv}})
+            normalized = unicodedata.normalize('NFKC', st)
+            names = dict.fromkeys((st, normalized, re.sub(r'\s+', '', normalized)))
+            codes = dict.fromkeys((st, st.upper(), st.lower(), normalized, normalized.upper(), normalized.lower()))
+            code_fields = ('code', 'codes', f'metadata.{PRIMARY_CODE_META_KEY[et]}')
+            terms = [{'term': {key: v}} for v in names if v for key in name_fields]
+            terms.extend({'term': {key: v}} for v in codes for key in code_fields)
+            # 编号、期限和人工分词的名称常与主数据写法不同。合并有明确字头的
+            # 结构化查询，避免对每个空格组合多发一轮，精确结果仍由评分器优先保留。
+            if _structured(sp, et):
+                terms.extend(_patterns(_prefix_skeleton_patterns(st, et)))
+            # 保留足够的精确并列项，不能因下游只取一条而把重名误判为唯一。
+            return _body(et, terms, max(size * 3, 25))
 
+        def _target_types(sp: dict) -> list[str]:
+            # 精确层保留跨类同名。只在请求全部四类时缩小首选范围。
+            if len(requested_types) != len(ENABLED_ENTITY_TYPES) or sp.get('code_token'):
+                return requested_types
+            intent = intents[sp['text']]
+            if intent in ('institution', 'bond'):
+                return [intent]
+            if intent == 'product_or_plan':
+                return ['plan', 'product']
+            return requested_types
+
+        def _structured(sp: dict, et: str) -> bool:
+            if sp.get('code_token') or et not in _target_types(sp):
+                return False
+            return sp.get('source') == 'space_phrase' or intents[sp['text']] == 'product_or_plan'
+
+        def _expanded(sp: dict, et: str, *, inner: list[dict] | None = None, use_grams: bool = False) -> dict:
+            fallback = inner is not None
+            st = sp['text']
+            comp = re.sub(r'\s+', '', unicodedata.normalize('NFKC', st)) or st
+            should: list[dict] = []
             if sp.get('code_token'):
-                needle = normalize_entity_code(st)
-                if len(needle) >= 4:
-                    pat = {'value': '*' + _wildcard_lit(needle) + '*', 'case_insensitive': True}
-                    should.append({'wildcard': {'code': pat}})
-                    should.append({'wildcard': {'codes': pat}})
-                    should.append({'wildcard': {f'metadata.{mkey}': pat}})
-            elif not is_generic_boilerplate_span(st):
-                should.append({
-                    'multi_match': {
-                        'query': st_comp or st,
+                pat = {'value': '*' + _wildcard_lit(normalize_entity_code(st)) + '*', 'case_insensitive': True}
+                for field in ('code', 'codes', f'metadata.{PRIMARY_CODE_META_KEY[et]}'):
+                    should.append({'wildcard': {field: pat}})
+            else:
+                # 分词索引可用时，长名称的容错走倒排检索。短词保留一字误写的召回，
+                # 旧索引则保留原有的编辑距离通路。
+                if not use_grams or len(comp) <= 4:
+                    should.append({'multi_match': {
+                        'query': comp,
                         'fields': ['name^3', 'aliases^2'],
                         'type': 'best_fields',
-                        'fuzziness': 1 if len(st_comp or st) <= 5 else 2,
-                        'prefix_length': 1,
-                        'max_expansions': 50,
+                        'fuzziness': 1 if len(comp) <= 5 else 2,
+                        'prefix_length': 0 if fallback else 1,
+                        'max_expansions': 12,
                         'lenient': True,
                         'fuzzy_transpositions': True,
-                    }
-                })
-                for p in _prefix_skeleton_patterns(st, et):
-                    wclause = {'value': p, 'case_insensitive': True}
-                    should.append({'wildcard': {'name.keyword': wclause}})
-                    should.append({'wildcard': {'short_name': wclause}})
-                    should.append({'wildcard': {'aliases.keyword': wclause}})
+                    }})
+                if inner is not None:
+                    # 只对原词片做容错。内部词片用廉价的精确条件一起取候选，
+                    # 用原有评分器在本地复核每个词片和原文位置。
+                    # 高频类型词会让大量无关计划达到分词门槛。只精简召回词，
+                    # 期号和份额仍参与召回，匹配评分和原文定位始终使用原词片。
+                    core = PLAN_GENERIC_TYPE_SUFFIX_RE.sub('', comp)
+                    compact = core != comp and len(core) >= 4
+                    min_match = '67%' if compact and len(core) >= 6 else '60%'
+                    # 全文自动扫描的无类型片段可能只是普通用语，须有更多字词重合。
+                    if len(requested_types) == len(ENABLED_ENTITY_TYPES) and intents[st] == 'ambiguous' and st != full_text.strip():
+                        min_match = '80%'
+                    should.append({'multi_match': {
+                        'query': core if compact else comp,
+                        'fields': ['name.gram', 'aliases.gram'],
+                        'minimum_should_match': min_match,
+                    }})
+                    patterns = _fallback_patterns(st, et, sp.get('gov_inst_prefixes', ()), use_grams)
+                    for part in dict.fromkeys(ng['text'] for ng in inner):
+                        should.extend({'term': {field: part}} for field in name_fields)
+                else:
+                    patterns = [] if _structured(sp, et) else _prefix_skeleton_patterns(st, et)
+                should.extend(_patterns(patterns))
+            limit = max(size * 3, 25) if sp.get('code_token') else max(size * 2, 12)
+            return _body(et, should, limit)
 
-            return {
-                'size': q_size,
-                'track_total_hits': False,
-                'query': {'bool': {'filter': [{'term': {'entity_type': et}}], 'should': should, 'minimum_should_match': 1}},
+        def _primary_rows(keys: list[tuple[dict, str]]) -> list[dict]:
+            bodies = [_primary(sp, et) for sp, et in keys]
+            if len(keys) <= batch_size:
+                return _msearch(bodies)
+
+            # 多券只合并同类型的纯等值条件。保留词片位置，结构化通配独立排序。
+            simple = defaultdict(list)
+            groups = []
+            for i, (sp, et) in enumerate(keys):
+                if _structured(sp, et):
+                    groups.append(([i], bodies[i]))
+                else:
+                    simple[et].append(i)
+            for et, indices in simple.items():
+                for i in range(0, len(indices), batch_size):
+                    members = indices[i:i + batch_size]
+                    terms = [c for j in members for c in bodies[j]['query']['bool']['should']]
+                    groups.append((members, _body(et, terms, bodies[members[0]]['size'])))
+
+            # 组内候选占满窗口时逐词复查，不能让同名项淹没其他词片或制造唯一命中。
+            rows = {}
+            retry = []
+            for (members, body), row in zip(groups, _msearch([b for _, b in groups])):
+                if len(members) > 1 and len(row['hits']['hits']) >= body['size']:
+                    retry.extend(members)
+                else:
+                    rows.update(dict.fromkeys(members, row))
+            rows.update(zip(retry, _msearch([bodies[i] for i in retry])))
+            return [rows[i] for i in range(len(keys))]
+
+        def _with_gram_check(bodies: list[dict]) -> tuple[list[dict], dict]:
+            # 复用同一个 _msearch，在调用方指定的类型中检查已索引词项，不读 mapping 或文档原文。
+            if len(requested_types) == 1:
+                scope: dict = {'term': {'entity_type': requested_types[0]}}
+            else:
+                scope = {'terms': {'entity_type': requested_types}}
+            probe = {
+                'size': 1, '_source': False, 'track_total_hits': False, 'terminate_after': 1,
+                'query': {'bool': {'filter': [scope, {'exists': {'field': 'name.gram', '_name': 'hx_gram'}}]}},
             }
+            rows = _msearch([*bodies, probe], deferred=1)
+            return rows[:-1], rows[-1]
 
-        def _build_pass2_body(sp: dict, et: str, q_size: int) -> dict | None:
-            st = sp['text']
-            if sp.get('code_token') or is_generic_boilerplate_span(st):
-                return None
-            st_nfkc = unicodedata.normalize('NFKC', st)
-            st_comp = re.sub(r'\s+', '', st_nfkc)
-            should: list[dict] = []
-            for nv in dict.fromkeys([v for v in (st, st_nfkc, st_comp) if v]):
-                should.append({'term': {'name.keyword': nv}})
-                should.append({'term': {'short_name': nv}})
-                should.append({'term': {'aliases.keyword': nv}})
-            should.append({
-                'multi_match': {
-                    'query': st_comp or st,
-                    'fields': ['name^3', 'aliases^2'],
-                    'type': 'best_fields',
-                    'fuzziness': 1 if len(st_comp or st) <= 5 else 2,
-                    'prefix_length': 0,
-                    'max_expansions': 50,
-                    'lenient': True,
-                    'fuzzy_transpositions': True,
-                }
-            })
-            for p in _unanchored_fallback_patterns(st, et, tuple(sp.get('gov_inst_prefixes') or ())):
-                wclause = {'value': p, 'case_insensitive': True}
-                should.append({'wildcard': {'name.keyword': wclause}})
-                should.append({'wildcard': {'short_name': wclause}})
-                should.append({'wildcard': {'aliases.keyword': wclause}})
-            return {
-                'size': q_size,
-                'track_total_hits': False,
-                'query': {'bool': {'filter': [{'term': {'entity_type': et}}], 'should': should, 'minimum_should_match': 1}},
-            }
+        def _has_grams(probe: dict) -> bool:
+            _check_row(probe)
+            return any('hx_gram' in (h.get('matched_queries') or ()) for h in probe['hits']['hits'])
 
-        q_size = max(size * 3, 25)
+        def _fallback_keys(unresolved: list[dict]) -> list[tuple[dict, str, list[dict]]]:
+            # 机构 + 产品简称：沿用已确认的机构锚点，按原文位置关联。
+            inst_hits = sorted(
+                (h for h in found if h['entity_type'] == 'institution' and h['matched_on'] != 'code' and h['score'] >= 0.88),
+                key=lambda h: -h['score'],
+            )
+            covered_ranges = [(h['start'], h['end']) for h in found if h['score'] >= 0.80]
+            keys = []
+            for sp in unresolved[:20]:
+                start, end = sp['start'], sp['end']
+                for ih in inst_hits:
+                    if full_text and 0 <= start - ih['end'] <= 6 and DIRECT_AFFILIATION_BRIDGE_RE.match(full_text[ih['end']:start]):
+                        sp = {**sp, 'gov_inst_prefixes': derive_institution_affiliation_prefixes(ih)}
+                        break
+                inner = []
+                if not any(a < end and start < b for a, b in covered_ranges):
+                    min_length = 2 if end - start <= 14 else 4
+                    inner = [
+                        ng for ng in spans if ng.get('source') == 'ngram'
+                        and start <= ng['start'] and ng['end'] <= end
+                        and ng['end'] - ng['start'] >= min_length and not is_generic_boilerplate_span(ng['text'])
+                    ]
+                    inner = sorted(inner, key=lambda ng: (ng['start'] - ng['end'], ng['start']))[:18]
+                # 类型推断只决定优先搜索范围。未命中时恢复调用方允许的类型，防止同名及跨类漏查。
+                for et in requested_types:
+                    keys.append((sp, et, inner))
+            return keys
+
         primary_sources = {'composite_code', 'code_token', 'space_phrase', 'segment', 'clause'}
         primary_spans = [sp for sp in spans if sp.get('source') in primary_sources] or spans[:16]
-
-        pass1_keys: list[tuple[dict, str]] = []
-        pass1_bodies: list[dict] = []
-        for sp in primary_spans:
-            for et in requested_types:
-                pass1_keys.append((sp, et))
-                pass1_bodies.append(_build_pass1_body(sp, et, q_size))
-
+        intents = {s: classify_span_entity_intent(s) for s in dict.fromkeys(sp['text'] for sp in primary_spans)}
+        primary_keys = [(sp, et) for sp in primary_spans for et in requested_types]
         found: list[dict] = []
-        for (sp, et), row in zip(pass1_keys, _msearch(pass1_bodies)):
+
+        # 单个已限定类型的名称没有跨词片依赖。首轮检查分词字段，
+        # 精确未命中后可把定向查询和倒排候选放在同一批，仍按优先级判定。
+        single_name = (
+            len(primary_spans) == 1 and not primary_spans[0].get('code_token')
+            and len(requested_types) < len(ENABLED_ENTITY_TYPES)
+        )
+        if single_name:
+            primary_rows, probe_row = _with_gram_check([_primary(sp, et) for sp, et in primary_keys])
+        else:
+            primary_rows = _primary_rows(primary_keys)
+        for (sp, et), row in zip(primary_keys, primary_rows):
+            found.extend(self._parse_es_row_hits(sp, et, row, 'auto' if _structured(sp, et) else 'exact'))
+
+        def _uncovered_names() -> list[dict]:
+            covered = [(h['start'], h['end']) for h in found if h['score'] >= 0.80]
+            return [
+                sp for sp in primary_spans
+                if not sp.get('code_token') and not is_generic_boilerplate_span(sp['text'])
+                and not any(a <= sp['start'] and sp['end'] <= b for a, b in covered)
+            ]
+
+        missing_names = _uncovered_names()
+        prefix_keys = [(sp, et) for sp in missing_names for et in _target_types(sp)]
+        # 不带市场后缀的代码可跨类型重叠，某一类精确命中不能阻止其余类别的包含匹配。
+        exact_codes = {(h['start'], h['end'], h['entity_type']) for h in found if h['matched_on'] == 'code'}
+        for sp in primary_spans:
+            if not sp.get('code_token') or len(normalize_entity_code(sp['text'])) < 4:
+                continue
+            missing = [et for et in requested_types if (sp['start'], sp['end'], et) not in exact_codes]
+            if sp.get('source') != 'composite_code' or len(missing) == len(requested_types):
+                prefix_keys.extend((sp, et) for et in missing)
+        prefix_bodies = [_expanded(sp, et) for sp, et in prefix_keys]
+        fallback_keys = []
+        if single_name and missing_names and _has_grams(probe_row):
+            fallback_keys = _fallback_keys(missing_names)
+            prefix_bodies.extend(_expanded(sp, et, inner=parts, use_grams=True) for sp, et, parts in fallback_keys)
+        if missing_names and not single_name:
+            prefix_rows, probe_row = _with_gram_check(prefix_bodies)
+        else:
+            prefix_rows = _msearch(prefix_bodies, deferred=len(fallback_keys))
+        for (sp, et), row in zip(prefix_keys, prefix_rows):
             found.extend(self._parse_es_row_hits(sp, et, row, 'auto'))
 
-        # 检查哪些自然词片尚未被 Pass 1 的高置信命中覆盖；仅对未覆盖词片（及其最长核心 ngram）触发 Pass 2
-        covered_ranges = [(h['start'], h['end']) for h in found if h['score'] >= 0.80]
-        uncovered_primary = [
-            sp
-            for sp in primary_spans
-            if not sp.get('code_token')
-            and not any(cs <= sp['start'] and sp['end'] <= ce for cs, ce in covered_ranges)
-        ]
-
-        if uncovered_primary:
-            # 将 Pass 1 已确认的机构锚点向 `<机构> 的 <产品>` 后继未命中词片传播支配前缀，确保远端 ES 精准召回对应机构名下省略字头/同音产品
-            pass1_inst_hits = [
-                h for h in found if h['entity_type'] == 'institution' and h.get('matched_on') != 'code' and h['score'] >= 0.88
-            ]
-            gov_prefs_by_start: dict[int, tuple[str, ...]] = {}
-            if full_text and pass1_inst_hits:
-                for ih in sorted(pass1_inst_hits, key=lambda x: -x['score']):
-                    i_end = ih['end']
-                    for p_sp in uncovered_primary:
-                        p_st = p_sp['start']
-                        if i_end <= p_st <= i_end + 6 and DIRECT_AFFILIATION_BRIDGE_RE.match(full_text[i_end:p_st]):
-                            if p_st not in gov_prefs_by_start:
-                                gov_prefs_by_start[p_st] = derive_institution_affiliation_prefixes(ih)
-
-            fallback_spans: list[dict] = []
-            seen_fb: set[tuple[int, int]] = set()
-            for p_sp in uncovered_primary:
-                if p_sp['start'] in gov_prefs_by_start:
-                    p_sp = {**p_sp, 'gov_inst_prefixes': gov_prefs_by_start[p_sp['start']]}
-                key_p = (p_sp['start'], p_sp['end'])
-                if key_p not in seen_fb:
-                    seen_fb.add(key_p)
-                    fallback_spans.append(p_sp)
-                # 若该自然分句内部未用连接词分隔（如“见中讯证券”“前缀中信后缀”），仅在未重叠覆盖时补充优先长 ngram
-                if not any(cs < p_sp['end'] and p_sp['start'] < ce for cs, ce in covered_ranges):
-                    min_ng_len = 2 if (p_sp['end'] - p_sp['start']) <= 14 else 4
-                    inner_ngs = [
-                        ng
-                        for ng in spans
-                        if ng.get('source') == 'ngram'
-                        and p_sp['start'] <= ng['start']
-                        and ng['end'] <= p_sp['end']
-                        and (ng['end'] - ng['start']) >= min_ng_len
-                        and not is_generic_boilerplate_span(ng['text'])
-                    ]
-                    inner_ngs.sort(key=lambda x: (-(x['end'] - x['start']), x['start']))
-                    for ng in inner_ngs[:18]:
-                        k_ng = (ng['start'], ng['end'])
-                        if k_ng not in seen_fb:
-                            seen_fb.add(k_ng)
-                            fallback_spans.append(ng)
-
-            pass2_keys: list[tuple[dict, str]] = []
-            pass2_bodies: list[dict] = []
-            for sp in fallback_spans[:20]:
-                for et in requested_types:
-                    b2 = _build_pass2_body(sp, et, q_size)
-                    if b2 is not None:
-                        pass2_keys.append((sp, et))
-                        pass2_bodies.append(b2)
-            for (sp, et), row in zip(pass2_keys, _msearch(pass2_bodies)):
-                found.extend(self._parse_es_row_hits(sp, et, row, 'auto'))
-
+        _remaining()
+        unresolved = _uncovered_names()
+        if not unresolved:
+            return found
+        if fallback_keys:
+            fallback_rows = prefix_rows[len(prefix_keys):]
+            for row in fallback_rows:
+                _check_row(row)
+        else:
+            # 多词片先等机构与覆盖关系确定。空索引或旧索引保留有上限的容错查询。
+            use_grams = _has_grams(probe_row)
+            fallback_keys = _fallback_keys(unresolved)
+            fallback_rows = _msearch([
+                _expanded(sp, et, inner=parts, use_grams=use_grams) for sp, et, parts in fallback_keys
+            ])
+        for (sp, et, inner), row in zip(fallback_keys, fallback_rows):
+            full_hits = self._parse_es_row_hits(sp, et, row, 'auto')
+            found.extend(full_hits)
+            # 完整名称已被覆盖时，内部片段只保留精确证据。避免同一文档的通用
+            # 后缀以更高的模糊分替换完整命中，继而被其他同后缀的候选挤掉。
+            stage = 'exact' if any(h['score'] >= 0.80 for h in full_hits) else 'auto'
+            for ng in inner:
+                found.extend(self._parse_es_row_hits(ng, et, row, stage))
+            _remaining()
         return found
 
     def _parse_es_row_hits(self, span: dict, entity_type: str, row: dict, stage: str) -> list[dict]:
