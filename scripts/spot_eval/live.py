@@ -1,0 +1,317 @@
+"""仅执行本地 Dify 验证。每会话串行，保留真实运行号、总耗时和断点。不启动接收或投递服务。"""
+
+from __future__ import annotations
+
+import argparse
+import hashlib
+import http.client
+import json
+import os
+import re
+import sqlite3
+import sys
+import threading
+import time
+import urllib.error
+import urllib.request
+from collections import defaultdict
+from concurrent.futures import ThreadPoolExecutor
+from pathlib import Path
+from urllib.parse import urlparse
+
+from huaxia.context_client import _model_output_invalid
+
+from . import report_failure
+
+
+def encode(obj):
+    return json.dumps(obj, ensure_ascii=False, separators=(',', ':'), allow_nan=False)
+
+
+def compact_id(v):
+    return hashlib.sha256(encode(v).encode()).hexdigest()
+
+
+def category(error):
+    s = str(error).lower()
+    if any(
+        k in s
+        for k in (
+            'insufficient_quota',
+            'quota exceeded',
+            'plan quota',
+            'quota has',
+            'quota limit',
+            'quotaexhausted',
+            'quota_exhausted',
+            'plan exhausted',
+            'allocationquota',
+            '余额不足',
+            '配额已',
+            '额度已',
+            '套餐已',
+            '额度不足',
+            'exceeded your current quota',
+            'quotaexceeded',
+        )
+    ):
+        return 'quota'
+    if any(
+        k in s for k in ('429', 'rate limit', 'rate_limit', 'rate-limit', 'throttling', '限流', 'too many requests')
+    ):
+        return 'throttle'
+    if 'shim_busy' in s:
+        return 'busy'
+    if any(k in s for k in ('401', '403', 'invalid api', 'unauthorized', 'forbidden')):
+        return 'auth'
+    if any(
+        k in s
+        for k in (
+            'length',
+            'too large',
+            'too long',
+            'max chars',
+            'string size',
+            'limit of',
+            'must be less than',
+            'maximum context',
+        )
+    ):
+        return 'size'
+    if any(
+        k in s
+        for k in (
+            '502',
+            '503',
+            '504',
+            'bad gateway',
+            'retry',
+            'timeout',
+            'time out',
+            'timed out',
+            'temporarily',
+            'connection',
+            'sandbox',
+            'incomplete',
+            'operation not permitted',
+            'upstream',
+            'internal server',
+        )
+    ):
+        return 'transient'
+    return 'run_error'
+
+
+class RunStore:
+    def __init__(self, out, source_hash):
+        out.mkdir(parents=True, exist_ok=True, mode=0o700)
+        self.db = sqlite3.connect(out / 'runs.sqlite', timeout=60, check_same_thread=False)
+        self.mu = threading.Lock()
+        self.db.executescript("""
+        pragma journal_mode=wal;
+        create table if not exists manifest(key text primary key, value text);
+        create table if not exists trace(n integer primary key, mid text, workflow text, run text, model text, ok int, category text, seconds real, tokens int, info text);
+        create table if not exists ok(mid text primary key, sid text, seq int, digest text, run text, workflow text, model text,
+           seconds real, tokens int, steps int, result text, state text);
+        create unique index if not exists unique_run on ok(run);
+        """)
+        self.db.execute("insert or ignore into manifest values ('messages',?)", (source_hash,))
+        if self.db.execute("select value from manifest where key='messages'").fetchone()[0] != source_hash:
+            raise ValueError('input_changed')
+        self.db.commit()
+        self.done = self.db.execute('select count(*) from ok').fetchone()[0]
+        self.call = 0
+
+    def resume(self, sid, ms):
+        with self.mu:
+            results = self.db.execute('select seq,mid,digest from ok where sid=? order by seq', (sid,)).fetchall()
+            for i, (seq, mid, digest) in enumerate(results):
+                if i != seq or ms[i]['message_id'] != mid or digest != compact_id(ms[i]):
+                    raise ValueError('resume_order')
+            state = self.db.execute('select state from ok where sid=? order by seq desc limit 1', (sid,)).fetchone()
+            return len(results), json.loads(state[0]) if state else {}
+
+    def record(self, mid, workflow, run, model, why, seconds, tokens, info='', success=None):
+        with self.mu:
+            self.db.execute(
+                'insert into trace(mid,workflow,run,model,ok,category,seconds,tokens,info) values(?,?,?,?,?,?,?,?,?)',
+                (mid, workflow, run, model, int(success is not None), why, seconds, tokens, str(info)[:2000]),
+            )
+            if success:
+                sid, seq, msg, steps, res, state = success
+                self.db.execute(
+                    'insert into ok values(?,?,?,?,?,?,?,?,?,?,?,?)',
+                    (
+                        mid,
+                        sid,
+                        seq,
+                        compact_id(msg),
+                        run,
+                        workflow,
+                        model,
+                        seconds,
+                        tokens,
+                        steps,
+                        encode(res),
+                        encode(state),
+                    ),
+                )
+                self.done += 1
+                self.call += int(tokens > 0)
+            self.db.commit()
+            if not success or self.done == 1 or self.done % 50 == 0:
+                print('progress', self.done, 'token_runs_since_start', self.call, why, flush=True)
+
+
+class NoRedirect(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, *args, **kwargs):
+        return None
+
+
+def run(args):
+    os.umask(0o077)
+    u = urlparse(args.url)
+    if (
+        u.scheme != 'http'
+        or u.hostname not in ('127.0.0.1', 'localhost')
+        or u.path.rstrip('/') != '/v1'
+        or u.username
+        or u.query
+        or u.fragment
+    ):
+        raise ValueError('require_local_dify')
+    raw = args.input.read_bytes()
+    groups = defaultdict(list)
+    seen = set()
+    for line in raw.splitlines():
+        row = json.loads(line)
+        if set(row) & {'gold', 'reference_test_text', 'qa_note', 'raw_cell_text'}:
+            raise ValueError('gold_leak')
+        if row['message_id'] in seen or not row['raw_text']:
+            raise ValueError('invalid_message')
+        seen.add(row['message_id'])
+        groups[row['session_id']].append(row)
+    key = args.key_file.read_text(encoding='utf-8').strip()
+    store = RunStore(args.output, hashlib.sha256(raw).hexdigest())
+    blocked = threading.Event()
+    workers = 1 if args.model == 'shim' else args.workers
+
+    def session(item):
+        sid, ms = item
+        pos, state = store.resume(sid, ms)
+        op = urllib.request.build_opener(urllib.request.ProxyHandler({}), NoRedirect())
+        for seq in range(pos, len(ms)):
+            if blocked.is_set():
+                return
+            msg = ms[seq]
+            mid = msg['message_id']
+            payload = {
+                'inputs': {
+                    'message_json': encode(msg),
+                    'state_json': encode(state),
+                    'history_json': encode(ms[max(0, seq - 16) : seq]),
+                    'images': [],
+                },
+                'response_mode': 'blocking',
+                'user': 'huaxia-spot-evaluation',
+            }
+            request = urllib.request.Request(
+                args.url.rstrip('/') + '/workflows/run',
+                data=encode(payload).encode(),
+                headers={'Authorization': 'Bearer ' + key, 'Content-Type': 'application/json'},
+            )
+            for attempt in range(6):
+                if blocked.is_set():
+                    return
+                tt = time.monotonic()
+                rid = ''
+                tok = 0
+                why = ''
+                info = ''
+                wf = args.workflow
+                try:
+                    with op.open(request, timeout=args.timeout) as resp:
+                        body = json.load(resp)
+                    data = body['data']
+                    rid = body.get('workflow_run_id') or data.get('id') or ''
+                    wf = data.get('workflow_id') or ''
+                    tok = int(data.get('total_tokens') or 0)
+                    if wf != args.workflow:
+                        why = 'workflow_changed'
+                    elif data.get('status') != 'succeeded':
+                        info = data.get('error', '')
+                        why = category(info)
+                    else:
+                        result = json.loads(data['outputs']['result_json'])
+                        if result.get('message_id') != mid or not re.fullmatch(r'[a-z0-9-]{36}', rid):
+                            why = 'identity'
+                        elif attempt == 0 and _model_output_invalid(data['outputs']):
+                            why = 'model_format'
+                        else:
+                            after = json.loads(data['outputs']['state_json'])
+                            if result.get('processing_status') == 'security_blocked':
+                                after = state
+                            if (
+                                after
+                                and after.get('conversation_id', msg['conversation_id']) != msg['conversation_id']
+                            ):
+                                why = 'conversation_changed'
+                            else:
+                                store.record(
+                                    mid,
+                                    wf,
+                                    rid,
+                                    args.model,
+                                    'ok',
+                                    time.monotonic() - tt,
+                                    tok,
+                                    success=(sid, seq, msg, data.get('total_steps'), result, after),
+                                )
+                                state = after
+                                break
+                except urllib.error.HTTPError as e:
+                    info = str(e.code) + ' ' + e.read(1800).decode('utf8', 'replace')
+                    why = category(info)
+                except (TimeoutError, ConnectionError, http.client.HTTPException, urllib.error.URLError) as e:
+                    why = 'transient'
+                    info = type(e).__name__
+                except (KeyError, ValueError, TypeError) as e:
+                    why = 'response'
+                    info = type(e).__name__
+                store.record(mid, wf, rid, args.model, why, time.monotonic() - tt, tok, info)
+                if why in ('quota', 'auth', 'identity', 'workflow_changed', 'conversation_changed') or (
+                    why == 'throttle' and attempt >= 2
+                ):
+                    blocked.set()
+                    return
+                if attempt >= 5 or (why == 'size' and attempt >= 1):
+                    return
+                blocked.wait(min(40, 2**attempt * (3 if why == 'throttle' else 1)))
+
+    print('start', len(seen), len(groups), 'resuming', store.done, 'concurrency', workers, flush=True)
+    with ThreadPoolExecutor(max_workers=workers) as pool:
+        list(pool.map(session, sorted(groups.items(), key=lambda i: -len(i[1]))))
+    print(
+        'finish',
+        store.done,
+        len(seen),
+        'failed attempts',
+        dict(store.db.execute('select category,count(*) from trace where ok=0 group by category')),
+        flush=True,
+    )
+    store.db.close()
+    return 0 if store.done == len(seen) else 2
+
+
+if __name__ == '__main__':
+    sys.excepthook = report_failure
+    p = argparse.ArgumentParser()
+    p.add_argument('input', type=Path)
+    p.add_argument('output', type=Path)
+    p.add_argument('--url', default='http://127.0.0.1:18094/v1')
+    p.add_argument('--workflow', required=True)
+    p.add_argument('--key-file', type=Path, required=True)
+    p.add_argument('--model', choices=('tokenplan', 'shim'), default='tokenplan')
+    p.add_argument('--workers', type=int, default=5)
+    p.add_argument('--timeout', type=int, default=210)
+    sys.exit(run(p.parse_args()))
