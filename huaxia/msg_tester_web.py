@@ -63,6 +63,7 @@ from huaxia.ws_hub import (
     ws_read_frame,
 )
 
+LIVE_JS_PATH = Path(__file__).with_name('tester_live.js')
 UI_HTML_PATH = Path(__file__).with_name('tester_ui.html')
 BATCH_UI_PATH = Path(__file__).with_name('tester_batch_ui.html')
 
@@ -83,6 +84,21 @@ class MockDownstreamStore:
         with self._lock:
             self.by_route.setdefault(route, deque(maxlen=300)).appendleft(payload)
         return {'accepted': True, 'delivery_id': did, 'route': route}
+
+    def observe_dry_run(self, response: dict) -> None:
+        """展示本地测试的投递草稿，多次回查同一回执只统计一次。"""
+        turn = response.get('turn') or response
+        if turn.get('domain') != 'spot_bond':
+            return
+        with self._lock:
+            for item in turn.get('downstream_deliveries') or ():
+                if item.get('status') != 'recorded_dry_run':
+                    continue
+                bucket = self.by_route.get(item.get('route'))
+                payload = item.get('payload') or {}
+                did = payload.get('delivery_id')
+                if bucket is not None and did and all(p.get('delivery_id') != did for p in bucket):
+                    bucket.appendleft(payload)
 
     def snapshot(self) -> dict:
         with self._lock:
@@ -147,6 +163,32 @@ class TesterWebHTTPServer(socketserver.ThreadingMixIn, http.server.HTTPServer):
     allow_reuse_address = True
     request_timeout = 60
 
+    def server_activate(self):
+        super().server_activate()
+        self.refresh_embedded_mock()
+
+    def refresh_embedded_mock(self):
+        # 仅供调用方显式装配的同进程纯内存回调，不发配置请求，不写持久化实例。
+        target = getattr(self.RequestHandlerClass, 'embedded_target', None)
+        if not target:
+            return
+        from huaxia.msg_receiver_service import MsgReceiverHTTPServer
+        pusher = MsgReceiverHTTPServer.embedded_pushers.get(target)
+        if self.server_address[0] == '127.0.0.1' and pusher is not None:
+            base = f'http://127.0.0.1:{self.server_port}/mock-downstream/v1'
+            urls = {k: base + '/' + k.replace('_', '-') for k in ('inquiry', 'deal', 'batch_quote')}
+            if not any(pusher.all_endpoints().values()):
+                pusher.update_endpoints(**{k + '_url': v for k, v in urls.items()})
+                self._attached_mock = (pusher, urls)
+
+    def server_close(self):
+        attached = getattr(self, '_attached_mock', None)
+        if attached:
+            pusher, urls = attached
+            pusher.update_endpoints(**{k + '_url': '' for k, v in urls.items() if pusher.urls.get(k) == v})
+            self._attached_mock = None
+        super().server_close()
+
     def finish_request(self, request, client_address) -> None:
         request.settimeout(self.request_timeout)
         super().finish_request(request, client_address)
@@ -167,7 +209,12 @@ def make_tester_handler(
     ui_cfg.setdefault('default_domain', 'spot_bond')
     ui_cfg.setdefault('demo_step_delay_ms', 2000)
     ui_cfg.setdefault('env_file', '')
-    ui_cfg.setdefault('auto_bind_spot_downstream', True)
+    # 旧版环境文件即使保留 true，启动和轮询也不能改写下游。
+    ui_cfg['auto_bind_spot_downstream'] = False
+    control_ips = frozenset(v.strip() for v in os.getenv(
+        'MSG_TESTER_LIVE_CONTROL_IPS', '127.0.0.1,::1').split(',') if v.strip())
+    viewer_ips = frozenset(v.strip() for v in os.getenv(
+        'MSG_TESTER_LIVE_VIEW_IPS', '').split(',') if v.strip())
 
     class Handler(http.server.BaseHTTPRequestHandler):
         server_version = 'HuaxiaMsgTesterWeb/1.18'
@@ -180,18 +227,58 @@ def make_tester_handler(
             self.send_response(code)
             self.send_header('Content-Type', content_type)
             self.send_header('Content-Length', str(len(data)))
+            if content_type.startswith(('text/html', 'application/javascript')) and 'Cache-Control' not in (extra_headers or {}):
+                self.send_header('Cache-Control', 'no-cache')
             if extra_headers:
                 for hk, hv in extra_headers.items():
                     self.send_header(hk, hv)
             self.end_headers()
             self.wfile.write(data)
 
-        def _send_json(self, code: int, obj: dict) -> None:
+        def _send_json(self, code: int, obj: dict, extra_headers: dict | None = None) -> None:
             self._send_bytes(
                 code,
                 'application/json; charset=utf-8',
                 json.dumps(obj, ensure_ascii=False).encode('utf-8'),
+                extra_headers,
             )
+
+        def _live(self, path: str, qs: dict, raw: bytes | None = None):
+            """只转发固定的联测查询与模式操作。私有密钥只在服务端使用。"""
+            ip = self.client_address[0]
+            writer = ip in control_ips
+            if not writer and ip not in viewer_ips:
+                return self._send_json(403, {'error': 'LIVE_VIEW_FORBIDDEN'})
+            private_path = '/v1/tester' + path[len('/api'):]
+            body = None
+            if raw is not None:
+                origin = self.headers.get('Origin')
+                host = self.headers.get('Host', '')
+                if (not writer or self.headers.get('X-Tester-Live') != '1'
+                        or self.headers.get_content_type() != 'application/json'
+                        or (origin and origin not in ('http://' + host, 'https://' + host))):
+                    return self._send_json(403, {'error': 'LIVE_CONTROL_FORBIDDEN'})
+                try:
+                    body = json.loads(raw.decode('utf-8'))
+                    if not isinstance(body, dict):
+                        raise ValueError()
+                except ValueError:
+                    return self._send_json(422, {'error': 'MODE_REQUEST_INVALID'})
+            elif path.endswith('/events'):
+                private_path += '?' + urllib.parse.urlencode({
+                    k: vs[0] for k, vs in qs.items() if k in ('after', 'limit', 'stream_id')})
+            try:
+                code, result = gateway.call('POST' if body is not None else 'GET', private_path, body)
+                if not isinstance(result, dict):
+                    raise ValueError()
+            except (OSError, ValueError, http.client.HTTPException):
+                return self._send_json(503, {'error': 'LIVE_BACKEND_UNAVAILABLE'})
+            if code == 404:
+                return self._send_json(503, {'enabled': False, 'error': 'LIVE_NOT_CONFIGURED'})
+            state = result.get('state', result)
+            if isinstance(state, dict) and 'can_switch' in state:
+                state['can_switch'] = writer and bool(state['can_switch'])
+            return self._send_json(code, result, {'Cache-Control': 'no-store'})
 
         def _read_bytes(self) -> bytes:
             try:
@@ -310,6 +397,10 @@ def make_tester_handler(
                     build_template_csv_bytes(),
                     {'Content-Disposition': 'attachment; filename="huaxia_chat_import_template.csv"'},
                 )
+            if path == '/tester_live.js':
+                return self._send_bytes(200, 'application/javascript; charset=utf-8', LIVE_JS_PATH.read_bytes())
+            if path in ('/api/live/state', '/api/live/events'):
+                return self._live(path, qs)
             if path == '/api/meta':
                 return self._send_json(200, {
                     'status': 'ok',
@@ -329,6 +420,8 @@ def make_tester_handler(
                     code, result = gateway.call('GET', '/v1/messages/parse/status?' + query)
                 except (OSError, ValueError, http.client.HTTPException):
                     code, result = 503, {'status': 'unknown', 'error': 'PARSE_STATUS_UNAVAILABLE'}
+                if code == 200:
+                    mock_ds.observe_dry_run(result)
                 return self._send_bytes(code, 'application/json; charset=utf-8',
                                         json.dumps(result, ensure_ascii=False).encode(), {'Cache-Control': 'no-store'})
             if path == '/api/workflows/config':
@@ -344,29 +437,11 @@ def make_tester_handler(
                     'receiver_workflows': wf_cfg,
                 })
             if path == '/api/health':
+                if getattr(self, 'embedded_target', None) and isinstance(self.server, TesterWebHTTPServer):
+                    self.server.refresh_embedded_mock()
                 ds_snap = mock_ds.snapshot()
                 try:
                     code, rec_health = gateway.call('GET', '/healthz')
-                    if (
-                        code == 200
-                        and isinstance(rec_health, dict)
-                        and rec_health.get('status') == 'ok'
-                        and ui_cfg.get('auto_bind_spot_downstream')
-                    ):
-                        ds_info = rec_health.get('downstream') if isinstance(rec_health.get('downstream'), dict) else {}
-                        ep = rec_health.get('spot_downstream_endpoints') or ds_info.get('endpoints') or {}
-                        if isinstance(ep, dict) and not any(ep.get(k) for k in ('inquiry', 'deal', 'batch_quote')):
-                            srv_host, srv_port = self.server.server_address[:2]
-                            cb_host = '127.0.0.1' if srv_host in ('0.0.0.0', '::', '') else srv_host
-                            cb_base = f'http://{cb_host}:{srv_port}/mock-downstream/v1'
-                            b_code, b_resp = gateway.call('POST', '/v1/downstream/config', {
-                                'inquiry_url': f'{cb_base}/inquiry',
-                                'deal_url': f'{cb_base}/deal',
-                                'batch_quote_url': f'{cb_base}/batch-quote',
-                            })
-                            if b_code == 200 and isinstance(b_resp, dict) and isinstance(b_resp.get('endpoints'), dict):
-                                if isinstance(rec_health.get('downstream'), dict):
-                                    rec_health['downstream']['endpoints'] = b_resp['endpoints']
                 except Exception as exc:
                     code, rec_health = 503, {'status': 'offline', 'error': str(exc)}
                 return self._send_json(200, {
@@ -441,6 +516,14 @@ def make_tester_handler(
             if path.startswith('/api/batch/'):
                 return self._batch(path, qs)
             raw = self._read_bytes()
+            if path in ('/api/live/mode', '/api/live/resolve'):
+                return self._live(path, qs, raw)
+            if self.client_address[0] not in control_ips and path in (
+                '/api/workflows/config', '/api/workflows/probe', '/api/router/config',
+                '/api/es/sync', '/api/es/sync-upload', '/api/es/config', '/api/es/db-probe',
+                '/api/entities/db-probe',
+            ):
+                return self._send_json(403, {'error': 'TESTER_CONFIG_FORBIDDEN'})
 
             # 【现券专属】三路下游接口真实 HTTP 接收回调端点（供独立 msg_receiver 推送调用）
             if path in ('/mock-downstream/v1/inquiry', '/mock-downstream/v1/deal', '/mock-downstream/v1/batch-quote'):
@@ -457,6 +540,8 @@ def make_tester_handler(
                         code, res = gateway.call('POST', route, body)
                     except (OSError, ValueError, http.client.HTTPException):
                         code, res = 504, {'status': 'unknown', 'error': 'RECEIVER_OUTCOME_UNKNOWN'}
+                    if code == 200:
+                        mock_ds.observe_dry_run(res)
                     return self._send_json(code, res)
 
                 if path == '/api/sessions/reset':
@@ -668,6 +753,10 @@ def make_tester_handler(
                 done_evt.set()
                 upstream.close()
 
+    if web_config and web_config.get('auto_bind_spot_downstream') is True:
+        url = urllib.parse.urlsplit(gateway.base_url)
+        if url.scheme == 'http' and url.hostname == '127.0.0.1' and not url.path:
+            Handler.embedded_target = url.port
     return Handler
 
 
@@ -678,7 +767,7 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument('--port', type=int, default=None)
     ap.add_argument('--receiver-url', default=None)
     ap.add_argument('--receiver-api-key', default=None)
-    ap.add_argument('--no-auto-bind-downstream', action='store_true', help='不自动将 msg_receiver 的现券三路下游URL绑定到本测试台回调')
+    ap.add_argument('--no-auto-bind-downstream', action='store_true', help='旧版兼容参数。当前测试台不会自动改写下游地址')
     ap.add_argument('--check-config', action='store_true', help='仅校验配置并输出 JSON 后退出')
     args = ap.parse_args(argv)
 
@@ -687,19 +776,23 @@ def main(argv: list[str] | None = None) -> int:
     port = args.port if args.port is not None else int(os.environ.get('MSG_TESTER_PORT', '18182'))
     receiver_url = args.receiver_url or os.environ.get('MSG_RECEIVER_URL', 'http://127.0.0.1:18181')
     receiver_api_key = args.receiver_api_key if args.receiver_api_key is not None else os.environ.get('MSG_RECEIVER_API_KEY', '')
+    private_port = int(os.environ.get('MSG_TESTER_INTERNAL_PORT') or 0)
+    if private_port and args.receiver_url is None:
+        # 两个离线包同机部署，测试密钥只给固定的本机测试端口。
+        receiver_url = f'http://127.0.0.1:{private_port}'
+        receiver_api_key = args.receiver_api_key or os.environ.get('MSG_TESTER_INTERNAL_KEY', '')
+        if not 1 <= private_port <= 65535 or private_port == port or not receiver_api_key.strip():
+            raise ValueError('TESTER_INTERNAL_PORT_AND_KEY_REQUIRED')
     timeout_sec = int(os.environ.get('MSG_RECEIVER_TIMEOUT_SECONDS', '120'))
     default_domain = os.environ.get('DEFAULT_DOMAIN', 'spot_bond').strip().lower()
     if default_domain not in ('spot_bond', 'money_market'):
         default_domain = 'spot_bond'
     step_delay_ms = int(os.environ.get('DEMO_STEP_DELAY_MS', '2000'))
-    env_auto_bind = os.environ.get('AUTO_BIND_SPOT_DOWNSTREAM', 'true').strip().lower() not in ('0', 'false', 'no')
-    auto_bind = (not args.no_auto_bind_downstream) and env_auto_bind
-
     web_cfg = {
         'env_file': str(resolved_env) if resolved_env else '',
         'default_domain': default_domain,
         'demo_step_delay_ms': step_delay_ms,
-        'auto_bind_spot_downstream': auto_bind,
+        'auto_bind_spot_downstream': False,
     }
     if args.check_config:
         print(json.dumps({'event': 'check-config', 'status': 'ok', 'host': host, 'port': port, 'receiver_url': receiver_url, 'config': web_cfg}, ensure_ascii=False))
@@ -720,20 +813,6 @@ def main(argv: list[str] | None = None) -> int:
         make_tester_handler(gateway, mock_ds, presets, preset_catalog=catalog, web_config=web_cfg),
     )
     actual_host, actual_port = server.server_address
-    callback_host = '127.0.0.1' if actual_host in ('0.0.0.0', '::') else actual_host
-    callback_base = f'http://{callback_host}:{actual_port}/mock-downstream/v1'
-
-    if auto_bind:
-        try:
-            code, resp = gateway.call('POST', '/v1/downstream/config', {
-                'inquiry_url': f'{callback_base}/inquiry',
-                'deal_url': f'{callback_base}/deal',
-                'batch_quote_url': f'{callback_base}/batch-quote',
-            })
-            logging.info('[LIFECYCLE] auto-bound msg_receiver Spot Bond 3 downstream endpoints -> %s (HTTP %s: %s)', callback_base, code, resp)
-        except Exception as exc:
-            logging.warning('[LIFECYCLE] msg_receiver not yet reachable during startup bind (%s); can start msg_receiver anytime', exc)
-
     def _on_signal(signum, _frame):
         logging.info('[LIFECYCLE] msg_tester_web stopping (signal=%s)', signum)
         threading.Thread(target=server.shutdown, daemon=True).start()

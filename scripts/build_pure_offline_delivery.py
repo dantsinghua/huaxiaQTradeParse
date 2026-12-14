@@ -303,7 +303,7 @@ def audit_zero_secrets_cdn_and_ascii_names(root_dir: Path) -> int:
             continue
         if 'site-packages' in p.parts:
             raise RuntimeError(f'FORBIDDEN_SITE_PACKAGES_FOUND: {p}')
-        if p.name in {'msg_receiver.env', 'msg_tester_web.env', 'spot-bond.env', 'money-batch.env'}:
+        if p.name in {'msg_receiver.env', 'msg_tester_web.env', 'tester.env', 'spot-bond.env', 'money-batch.env'}:
             raise RuntimeError(f'LIVE_ENV_FILE_MUST_NOT_BE_PACKAGED: {p}')
         if p.suffix in text_scan_suffixes:
             txt = p.read_text(encoding='utf-8', errors='ignore')
@@ -324,7 +324,7 @@ def audit_zero_secrets_cdn_and_ascii_names(root_dir: Path) -> int:
                 doc = json.loads(p.read_text(encoding='utf-8'))
                 if doc.get('workflow_sha256') != money_expected_sha:
                     raise RuntimeError(f'WORKFLOW_SHA256_MISMATCH in {p}: {doc.get("workflow_sha256")} != {money_expected_sha}')
-        if p.name in {'tester_ui.html', 'index.html', 'aurora.css'} or (p.suffix == '.js' and 'frontend' in rel.parts):
+        if p.name in {'tester_ui.html', 'tester_batch_ui.html', 'tester_live.js', 'index.html', 'aurora.css'} or (p.suffix == '.js' and 'frontend' in rel.parts):
             txt = p.read_text(encoding='utf-8')
             urls = [
                 u
@@ -399,7 +399,7 @@ def build_module_01_backend(bundle_root: Path, portable_py: Path) -> dict:
 
     huaxia_mods, script_mods = trace_ast_closure([ROOT / 'huaxia/msg_receiver_service.py'])
     for rel in huaxia_mods:
-        if Path(rel).name in {'msg_tester_web.py', 'tester_ui.html'}:
+        if Path(rel).name in {'msg_tester_web.py', 'tester_ui.html', 'tester_live.js'}:
             raise RuntimeError('FRONTEND_MODULE_LEAKED_INTO_BACKEND_CLOSURE')
         copy_file(ROOT / rel, d / rel)
     for s_rel in script_mods:
@@ -642,7 +642,8 @@ cp -n msg_receiver.env.example msg_receiver.env
 ./logs.sh
 ```
 """
-    write_text_file(d / 'README-msg-receiver-deployment.md', readme)
+    copy_file(ROOT / 'docs/部署/联网测试台.md', d / 'README-live-tester.md')
+    write_text_file(d / 'README-msg-receiver-deployment.md', readme + '\n同机配置、联测来源与回退见 README-live-tester.md。\n')
     write_sha256sums(d)
 
     tar_path = mod_dir / f'{pkg_name}-linux-x86_64.tar.gz'
@@ -660,6 +661,7 @@ def build_module_02_tester_web(bundle_root: Path, portable_py: Path) -> dict:
     for rel in huaxia_mods:
         copy_file(ROOT / rel, d / rel)
     copy_file(ROOT / 'huaxia/msg_tester_web.py', d / 'huaxia/msg_tester_web.py')
+    copy_file(ROOT / 'huaxia/tester_live.js', d / 'huaxia/tester_live.js')
     copy_file(ROOT / 'huaxia/tester_ui.html', d / 'huaxia/tester_ui.html')
     copy_file(ROOT / 'huaxia/tester_batch_ui.html', d / 'huaxia/tester_batch_ui.html')
     for rel in script_mods:
@@ -878,7 +880,7 @@ esac
 
 ## 1. 核心特性与纯离线保证
 
-- **前端 0 外网依赖**：2026 Aurora Glass 单文件原生工作台（`huaxia/tester_ui.html`），零 CDN、零外部字体、零第三方前端框架，完全断网内网浏览器直接访问。
+- **前端 0 外网依赖**：原生工作台（`huaxia/tester_ui.html`、`huaxia/tester_live.js`），零 CDN、零外部字体、零第三方前端框架，完全断网内网浏览器直接访问。
 - **后端 0 第三方包**：Linux 包内置独立 CPython 3.12.12 运行时（`./python/`），启用 `-I -S -B` 纯标准库隔离运行；同时提供跨平台纯标准库 `.zip` 包。
 - **三大功能页签集成**：
   1. **现券语料解析**：支持整数行权收益率与交割日期换算（如 `2行权 2000 12.23+0` -> `2.0%`、`2000万`、`交割日期：当年12月23日`；`12.23+1` -> `当年12月24日`）、双边盘口看板及三路下游推送观测；
@@ -894,13 +896,14 @@ cd huaxia-msg-tester-web-offline
 sha256sum -c SHA256SUMS
 
 cp -n msg_tester_web.env.example msg_tester_web.env
-# 确认 msg_tester_web.env 中 MSG_RECEIVER_URL 指向已启动的 msg_receiver 服务（默认 http://127.0.0.1:18181）
+# 按 README-live-tester.md 配对两份 env 中的 MSG_TESTER_INTERNAL_PORT 与 MSG_TESTER_INTERNAL_KEY
 ./start.sh
 ./status.sh
 # 浏览器打开 http://<server_ip>:18182
 ```
 """
-    write_text_file(d / 'README-msg-tester-web-deployment.md', readme)
+    copy_file(ROOT / 'docs/部署/联网测试台.md', d / 'README-live-tester.md')
+    write_text_file(d / 'README-msg-tester-web-deployment.md', readme + '\n同机配置、联测来源与回退见 README-live-tester.md。\n')
     write_sha256sums(d)
 
     tar_path = mod_dir / f'{pkg_name}-linux-x86_64.tar.gz'
@@ -1142,7 +1145,7 @@ TOP_MANUAL_CONTENT = """# 华夏理财｜现券与资金语料智能解析系统
 | :--- | :--- | :--- |
 | **`00-deployment-and-operations-manual.md`** | 本文档（Markdown 部署与操作手册） | 涵盖架构拓扑、Dify 1.18 导入、ES 四文件同步与模糊匹配、四套程序灵活配置、运维启停与排障 |
 | **`01-msg-receiver-backend/`** | `huaxia-msg-receiver-backend-offline-linux-x86_64.tar.gz` | 行内常驻纯后端服务（默认端口 `18181`）：负责 QTrade/HTTP 会话并发/同会话串行调度、双 Dify 工作流路由、ES 实体识别与现券三路下游推送（零前端页面代码） |
-| **`02-msg-tester-web-platform/`** | `huaxia-msg-tester-web-offline-linux-x86_64.tar.gz`<br>`huaxia-msg-tester-web-pure-stdlib-cross-platform.zip` | `华夏理财\\|语料解析测试验证` 可视化验证平台（默认端口 `18182`）：集成【现券语料解析】【资金语料解析】【ES 模糊匹配测试】三大页签及在线 Dify 工作流热配置 |
+| **`02-msg-tester-web-platform/`** | `huaxia-msg-tester-web-offline-linux-x86_64.tar.gz`<br>`huaxia-msg-tester-web-pure-stdlib-cross-platform.zip` | `华夏理财\\|语料解析测试验证` 可视化验证平台（默认端口 `18182`）：集成【现券语料解析】【资金语料解析】【ES 模糊匹配测试】三大页签、独立联网测试与测试工作流热配置 |
 | **`03-spot-bond-batch-suite-and-report/`** | `huaxia-spot-bond-batch-suite-offline-linux-x86_64.tar.gz`<br>`spot-bond-evaluation-results/` | 现券 1,138 条主集 + 20 组多报价单券回复专项集跑批套件，及真实 Dify + `Qwen3.8-27B` 统计结论（`spot_bond_real_dify_evaluation_report.pdf` + 9 工作表 Excel） |
 | **`04-money-market-batch-suite-and-report/`** | `huaxia-money-market-batch-suite-offline-linux-x86_64.tar.gz`<br>`money-market-evaluation-results/` | 资金 27 组多轮回购（222 轮）+ 14 组验券对券（18 轮）跑批套件，及真实 Dify + `Qwen3.8-27B` 统计结论（`money_market_real_dify_evaluation_report.pdf` + 5 工作表 Excel） |
 | **`05-dify-1.18-workflows/`** | `huaxia-spot-bond-context.yml`<br>`huaxia-context.yml`<br>`huaxia-single-message.yml`<br>`sandbox-no-llm/` | 适配 Dify 1.18 (`version: 0.7.0`, `dependencies: []`) 的现券与资金正式工作流 YAML（导入默认 0 检查清单报错）及无模型沙箱版 |
@@ -1196,7 +1199,7 @@ vi msg_receiver.env   # 配置端口、DIFY_SPOT_BOND_*、DIFY_MONEY_* 及 DOWNS
 ./logs.sh
 ```
 
-核心接口一览（默认公开模式 `MSG_RECEIVER_PUBLIC_ONLY=1` 只对外部 IM 采集端开放下面两个 POST，其余路径返回 404；测试环境设为 `0` 才恢复测试台/管理/查询等内部路由）：
+核心接口一览（默认公开模式 `MSG_RECEIVER_PUBLIC_ONLY=1` 只对外部 IM 采集端开放下面两个 POST，其余路径返回 404，18182 通过独立的回环端口连接测试后台）：
 - `POST /v1/messages`：一次一条聊天消息事件（go-cqhttp / OneBot v11 风格：`post_type`、`message_type` 私聊/群聊、`self_id`、`message_id`、`user_id`、`time`、`message_seq`、`message` 消息段）。按“本账号+对方/群”划分会话，入库后按会话、按发送时间串行消费，多会话并行；响应只是收下回执。没有批量、没有批次、没有心跳；
 - `POST /v1/files`：转存对话里的图片/语音/视频/文件（原始字节或 multipart），返回 `file_id`（sha256），供消息段引用；
 - `OPTIONS /v1/messages`：跨域预检（204），`service-ctl.sh` 就绪探针也使用它；
@@ -1213,10 +1216,12 @@ cd huaxia-msg-tester-web-offline
 sha256sum -c SHA256SUMS
 
 cp -n msg_tester_web.env.example msg_tester_web.env
-# 默认监听 18182 并连接 http://127.0.0.1:18181
+# 监听 18182，按 README-live-tester.md 配置同机私有端口和专用密钥
 ./start.sh
 ./status.sh
 ```
+同机联测时，两份 env 对应的 `MSG_TESTER_INTERNAL_PORT` 填相同的非零端口（建议 18185），`MSG_TESTER_INTERNAL_KEY` 填相同的测试专用密钥。只把指定测试来源加入 01 的 `MSG_TESTER_LIVE_COLLECTORS`。两个包内均有 README-live-tester.md。
+
 浏览器打开 `http://<server_ip>:18182` 即可使用【现券语料解析】【资金语料解析】【ES 模糊匹配测试】三大工作台，以及 `chat_corpus_import_template.xlsx` / `.csv` 批量语料回放。
 
 ---
