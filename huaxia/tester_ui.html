@@ -3496,8 +3496,8 @@
       return !eng.startsWith('dify-http:');
     }
 
-    function renderRiskFlagsCard(turn, cardId, countId, bodyId) {
-      const card = document.getElementById(cardId);
+    function renderRiskFlagsCard(turn, cardId, countId, bodyId, root = document) {
+      const card = root.getElementById(cardId);
       if (!card) return;
       const flags = getTurnRiskFlags(turn);
       if (!flags.length) {
@@ -3505,8 +3505,8 @@
         return;
       }
       card.style.display = 'flex';
-      document.getElementById(countId).textContent = `${flags.length} 项冲突风险`;
-      document.getElementById(bodyId).innerHTML = flags.map(fl => {
+      root.getElementById(countId).textContent = `${flags.length} 项冲突风险`;
+      root.getElementById(bodyId).innerHTML = flags.map(fl => {
         const fldLabel = fl.field ? (FIELD_LABELS_CN[fl.field] || fl.field) : '';
         const rv = fl.rule_value !== undefined && fl.rule_value !== null ? JSON.stringify(fl.rule_value) : '—';
         const sv = fl.suspected_value !== undefined && fl.suspected_value !== null ? JSON.stringify(fl.suspected_value) : '—';
@@ -3523,11 +3523,11 @@
       }).join('');
     }
 
-    function renderSpotBusinessCard(turn) {
-      const card = document.getElementById('spot-biz-card');
+    function renderSpotBusinessCard(turn, root = document) {
+      const card = root.getElementById('spot-biz-card');
       if (!card) return;
       const fast = isTurnFastPath(turn);
-      const fpBadge = document.getElementById('spot-fastpath-badge');
+      const fpBadge = root.getElementById('spot-fastpath-badge');
       if (fpBadge) {
         fpBadge.className = `mini-badge ${fast ? 'fast-path' : 'llm-path'} mono`;
         fpBadge.textContent = fast ? '⚡ 纯规则直出' : '🤖 大模型辅助';
@@ -3538,7 +3538,7 @@
         return;
       }
       card.style.display = 'flex';
-      document.getElementById('spot-biz-tbody').innerHTML = rows.map(r => {
+      root.getElementById('spot-biz-tbody').innerHTML = rows.map(r => {
         const ourPx = r.our_price != null ? `${r.our_price}${r.our_price_form && r.our_price_form !== '收益率' ? '(' + r.our_price_form + ')' : '%'}` : '--';
         const cntPx = r.counter_price != null ? `${r.counter_price}${r.counter_price_form && r.counter_price_form !== '收益率' ? '(' + r.counter_price_form + ')' : '%'}` : '--';
         const idCol = r.deal_id
@@ -3565,14 +3565,14 @@
       }).join('');
     }
 
-    function renderRepoDealsAndBusinessCard(turn) {
-      const dealCard = document.getElementById('mm-deal-card');
+    function renderRepoDealsAndBusinessCard(turn, root = document) {
+      const dealCard = root.getElementById('mm-deal-card');
       const deals = (turn.engine_result && Array.isArray(turn.engine_result.deal_results)) ? turn.engine_result.deal_results : [];
       if (dealCard) {
         if (deals.length) {
           dealCard.style.display = 'flex';
-          document.getElementById('mm-deal-id-label').textContent = deals.map(d => d.deal_id).join(', ');
-          document.getElementById('mm-deal-tbody').innerHTML = deals.map(d => {
+          root.getElementById('mm-deal-id-label').textContent = deals.map(d => d.deal_id).join(', ');
+          root.getElementById('mm-deal-tbody').innerHTML = deals.map(d => {
             const df = d.fields || {};
             const cp = df.counterparty_account_raw || df.counterparty_institution_raw || '—';
             return `
@@ -3593,10 +3593,10 @@
         }
       }
 
-      const bizCard = document.getElementById('mm-biz-card');
+      const bizCard = root.getElementById('mm-biz-card');
       if (!bizCard) return;
       const fast = isTurnFastPath(turn);
-      const fpBadge = document.getElementById('mm-fastpath-badge');
+      const fpBadge = root.getElementById('mm-fastpath-badge');
       if (fpBadge) {
         fpBadge.className = `mini-badge ${fast ? 'fast-path' : 'llm-path'} mono`;
         fpBadge.textContent = fast ? '⚡ 纯规则直出' : '🤖 大模型辅助';
@@ -3607,7 +3607,7 @@
         return;
       }
       bizCard.style.display = 'flex';
-      document.getElementById('mm-biz-tbody').innerHTML = rows.map(r => {
+      root.getElementById('mm-biz-tbody').innerHTML = rows.map(r => {
         const idCol = r.deal_id
           ? `<span style="color:#6EE7B7;font-weight:700;">${escapeHtml(r.deal_id)}</span>${r.inquiry_id ? '<br><span style="font-size:10px;color:var(--text-muted);">源:' + escapeHtml(r.inquiry_id) + '</span>' : ''}`
           : escapeHtml(r.inquiry_id || '—');
@@ -3800,59 +3800,68 @@
       document.getElementById('mm-raw-json').innerHTML = syntaxHighlight({});
     }
 
-    function renderTurnResult(turn) {
+    // 同一套结果卡既可渲染本地会话，也可渲染隔离的联网快照。选择只归属当前视图。
+    const localInspector = {
+      root: document,
+      get domain() { return currentDomain; },
+      get turns() { return sessionTurns; },
+      get selected() { return selectedTurnIdx; },
+      get sessionKey() { return loadedSessionKey; }
+    };
+
+    function renderTurnResult(turn, view = localInspector) {
       if (!turn) return;
-      renderInquiryChoices(turn);
+      renderInquiryChoices(turn, view);
       if (turn.domain === 'money_market') {
-        renderMoneyTurnResult(turn);
+        renderMoneyTurnResult(turn, view.root);
       } else {
-        renderSpotTurnResult(turn);
+        renderSpotTurnResult(turn, view);
       }
     }
 
-    function renderSpotInquiryDetail(v, selected) {
+    function renderSpotInquiryDetail(v, selected, root = document) {
       let idText = String(v.inquiry_id || '—');
       if (!selected && v.parent_fuzzy_inquiry_id && !idText.includes(v.parent_fuzzy_inquiry_id)) {
         idText += ` (源自模糊询盘 ${v.parent_fuzzy_inquiry_id})`;
       }
-      document.getElementById('res-inquiry-id').textContent = idText;
-      document.getElementById('res-intent-cn').textContent = selected ? inquiryVersion(v) : v.intent_cn || '日常沟通';
+      root.getElementById('res-inquiry-id').textContent = idText;
+      root.getElementById('res-intent-cn').textContent = selected ? inquiryVersion(v) : v.intent_cn || '日常沟通';
 
       const codePrefix = v.security_id ? v.security_id + ' ' : v.bond_code ? `${v.bond_code}${v.market && !String(v.bond_code).includes('.') ? '.' + v.market : ''} ` : '';
       const rawBondDisp = (codePrefix + (v.bond_name || '')).trim();
       if (v.focus_bond_entity && v.focus_bond_entity.code) {
         const fb = v.focus_bond_entity;
         const tip = `ES匹配[${fb.entity_type_label}·${fb.matched_field_label}] 全称: ${fb.full_name} | 简称: ${fb.short_name || '—'} | 代码: ${fb.code}`;
-        document.getElementById('res-bond-name').innerHTML = `${escapeHtml(rawBondDisp || fb.short_name || fb.code)} <span class="ent-badge bond" title="${escapeHtml(tip)}">ES债券 · ${escapeHtml(fb.code)}</span>`;
+        root.getElementById('res-bond-name').innerHTML = `${escapeHtml(rawBondDisp || fb.short_name || fb.code)} <span class="ent-badge bond" title="${escapeHtml(tip)}">ES债券 · ${escapeHtml(fb.code)}</span>`;
       } else {
-        document.getElementById('res-bond-name').textContent = rawBondDisp || '—';
+        root.getElementById('res-bond-name').textContent = rawBondDisp || '—';
       }
 
       if (v.our_direction === 'bid') {
-        document.getElementById('res-our-dir').innerHTML = `<span class="dir-pill-bid">${escapeHtml(v.our_direction_cn || '我方买入 (收券 / Bid)')}</span>`;
+        root.getElementById('res-our-dir').innerHTML = `<span class="dir-pill-bid">${escapeHtml(v.our_direction_cn || '我方买入 (收券 / Bid)')}</span>`;
       } else if (v.our_direction === 'ofr') {
-        document.getElementById('res-our-dir').innerHTML = `<span class="dir-pill-ofr">${escapeHtml(v.our_direction_cn || '我方卖出 (出券 / Ofr)')}</span>`;
+        root.getElementById('res-our-dir').innerHTML = `<span class="dir-pill-ofr">${escapeHtml(v.our_direction_cn || '我方卖出 (出券 / Ofr)')}</span>`;
       } else {
-        document.getElementById('res-our-dir').textContent = v.our_direction_cn || '—';
+        root.getElementById('res-our-dir').textContent = v.our_direction_cn || '—';
       }
 
-      document.getElementById('res-bid-price').textContent = v.bid_yield_pct !== null && v.bid_yield_pct !== undefined ? `${v.bid_yield_pct}%` : '—';
-      document.getElementById('res-bid-vol').textContent = `量 (Bid Vol)：${v.bid_volume_wan !== null && v.bid_volume_wan !== undefined ? v.bid_volume_wan + ' 万' : '—'}`;
-      document.getElementById('res-ofr-price').textContent = v.ofr_yield_pct !== null && v.ofr_yield_pct !== undefined ? `${v.ofr_yield_pct}%` : '—';
-      document.getElementById('res-ofr-vol').textContent = `量 (Ofr Vol)：${v.ofr_volume_wan !== null && v.ofr_volume_wan !== undefined ? v.ofr_volume_wan + ' 万' : '—'}`;
+      root.getElementById('res-bid-price').textContent = v.bid_yield_pct !== null && v.bid_yield_pct !== undefined ? `${v.bid_yield_pct}%` : '—';
+      root.getElementById('res-bid-vol').textContent = `量 (Bid Vol)：${v.bid_volume_wan !== null && v.bid_volume_wan !== undefined ? v.bid_volume_wan + ' 万' : '—'}`;
+      root.getElementById('res-ofr-price').textContent = v.ofr_yield_pct !== null && v.ofr_yield_pct !== undefined ? `${v.ofr_yield_pct}%` : '—';
+      root.getElementById('res-ofr-vol').textContent = `量 (Ofr Vol)：${v.ofr_volume_wan !== null && v.ofr_volume_wan !== undefined ? v.ofr_volume_wan + ' 万' : '—'}`;
 
       const hlBid = v.highlighted_target_side === 'bid';
       const hlOfr = v.highlighted_target_side === 'ofr';
-      document.getElementById('box-bid').classList.toggle('highlighted', hlBid);
-      document.getElementById('box-ofr').classList.toggle('highlighted', hlOfr);
-      document.getElementById('flag-bid').innerHTML = hlBid
+      root.getElementById('box-bid').classList.toggle('highlighted', hlBid);
+      root.getElementById('box-ofr').classList.toggle('highlighted', hlOfr);
+      root.getElementById('flag-bid').innerHTML = hlBid
         ? `<span class="target-flag">🎯 询盘目标 Bid${v.bid_yield_pct != null ? ': ' + escapeHtml(v.bid_yield_pct) + '%' : ''}</span>`
         : (v.our_direction === 'bid' && v.bid_yield_pct != null ? `<span class="our-price-flag">我方实际 Bid</span>` : '');
-      document.getElementById('flag-ofr').innerHTML = hlOfr
+      root.getElementById('flag-ofr').innerHTML = hlOfr
         ? `<span class="target-flag">🎯 询盘目标 Ofr${v.ofr_yield_pct != null ? ': ' + escapeHtml(v.ofr_yield_pct) + '%' : ''}</span>`
         : (v.our_direction === 'ofr' && v.ofr_yield_pct != null ? `<span class="our-price-flag">我方实际 Ofr</span>` : '');
 
-      const banner = document.getElementById('res-hl-banner');
+      const banner = root.getElementById('res-hl-banner');
       if (v.highlighted_note_cn) {
         banner.style.display = 'block';
         banner.textContent = '🎯 ' + v.highlighted_note_cn;
@@ -3884,9 +3893,9 @@
         const settlement = [v.delivery_date_full_cn || v.delivery_date || v.settl_date, clearing].filter(Boolean);
         if (settlement.length || selected) extraNotes.push(`清算交割：${settlement.join(' / ') || '—'}`);
       }
-      document.getElementById('res-attr-reason').textContent = extraNotes.join(' ｜ ');
+      root.getElementById('res-attr-reason').textContent = extraNotes.join(' ｜ ');
 
-      const badge = document.getElementById('deal-status-badge');
+      const badge = root.getElementById('deal-status-badge');
       const count = v.deal_list?.length || (v.deal_info ? 1 : 0);
       if (selected) {
         badge.className = ('status-badge ' + inquiryStatusClass(v)).trim();
@@ -3903,24 +3912,25 @@
       }
     }
 
-    function renderSpotTurnResult(turn) {
+    function renderSpotTurnResult(turn, view = localInspector) {
+      const { root } = view;
       const v = turn.ui_view;
-      document.getElementById('spot-turn-indicator').textContent = `#${turn.turn_no} · ${v.role_label} · ${turn.execution_engine}`;
-      document.getElementById('spot-engine-tag').textContent = `${turn.execution_engine} · ${v.elapsed_ms}ms`;
-      const dealCard = document.getElementById('deal-detail-card');
+      root.getElementById('spot-turn-indicator').textContent = `#${turn.turn_no} · ${v.role_label} · ${turn.execution_engine}`;
+      root.getElementById('spot-engine-tag').textContent = `${turn.execution_engine} · ${v.elapsed_ms}ms`;
+      const dealCard = root.getElementById('deal-detail-card');
       const rawDeals = (v.deal_list && v.deal_list.length) ? v.deal_list : (v.deal_info ? [v.deal_info] : []);
       if (v.is_deal && rawDeals.length) {
         dealCard.style.display = 'flex';
         const d = rawDeals[rawDeals.length - 1];
-        document.getElementById('deal-stage-label').textContent = `${d.deal_id} · ${d.confirmation_stage_cn}`;
-        document.getElementById('deal-headline').textContent =
+        root.getElementById('deal-stage-label').textContent = `${d.deal_id} · ${d.confirmation_stage_cn}`;
+        root.getElementById('deal-headline').textContent =
           `${d.bond_code ? d.bond_code + (d.market ? '.' + d.market : '') + ' ' : ''}${d.bond_name || ''} ｜ 成交价: ${d.price_display || fmtNum(d.yield_pct, '%')} ｜ 成交量: ${fmtNum(d.volume_wan, ' 万元')}`;
-        document.getElementById('deal-tenor').textContent = d.remaining_tenor || '未注明';
-        document.getElementById('deal-exercise').textContent = d.is_exercise_cn || d.exercise_flag || '未注明';
-        document.getElementById('deal-dir').textContent = d.our_direction_cn || '—';
-        document.getElementById('deal-cp').textContent = d.counterparty || '—';
-        document.getElementById('deal-clearing').textContent = d.clearing_time || '—';
-        document.getElementById('spot-deals-list').innerHTML = rawDeals.map((dl, di) => `
+        root.getElementById('deal-tenor').textContent = d.remaining_tenor || '未注明';
+        root.getElementById('deal-exercise').textContent = d.is_exercise_cn || d.exercise_flag || '未注明';
+        root.getElementById('deal-dir').textContent = d.our_direction_cn || '—';
+        root.getElementById('deal-cp').textContent = d.counterparty || '—';
+        root.getElementById('deal-clearing').textContent = d.clearing_time || '—';
+        root.getElementById('spot-deals-list').innerHTML = rawDeals.map((dl, di) => `
           <div class="spot-deal-item">
             <div class="spot-deal-head">
               <strong style="font-size:13px;color:#ECFDF5;">第 ${di + 1} 笔成交 · ${escapeHtml(dl.bond_name || '')} <span class="mono" style="color:#93C5FD;">${escapeHtml(dl.security_id || dl.bond_code || '')}</span></strong>
@@ -3942,7 +3952,7 @@
         dealCard.style.display = 'none';
       }
 
-      const saCard = document.getElementById('shorthand-amend-card');
+      const saCard = root.getElementById('shorthand-amend-card');
       const saLines = [];
       (v.shorthands || []).forEach(s => {
         saLines.push(`<div class="amend-item">🎯 <strong>[非标数字还原]</strong> <code class="mono">${escapeHtml(s.raw_token)}</code> → <strong style="color:#FCD34D;">${escapeHtml(s.resolved_value)}${escapeHtml(s.unit || '')}</strong>（${escapeHtml(s.explanation || '')}）</div>`);
@@ -3955,17 +3965,17 @@
       });
       if (saLines.length) {
         saCard.style.display = 'flex';
-        document.getElementById('shorthand-amend-body').innerHTML = saLines.join('');
+        root.getElementById('shorthand-amend-body').innerHTML = saLines.join('');
       } else {
         saCard.style.display = 'none';
       }
 
-      const bqCard = document.getElementById('batch-quotes-card');
+      const bqCard = root.getElementById('batch-quotes-card');
       const bqs = v.batch_quotes || [];
       if (bqs.length) {
         bqCard.style.display = 'flex';
-        document.getElementById('batch-quotes-count').textContent = `共识别 ${bqs.length} 条结构化报价`;
-        document.getElementById('batch-quotes-tbody').innerHTML = bqs.map(q => `
+        root.getElementById('batch-quotes-count').textContent = `共识别 ${bqs.length} 条结构化报价`;
+        root.getElementById('batch-quotes-tbody').innerHTML = bqs.map(q => `
           <tr>
             <td class="mono">${escapeHtml(q.item_no)}</td>
             <td class="mono">${escapeHtml(q.quote_id)}${q.parent_fuzzy_inquiry_id ? '<br><span style="color:#FCD34D;font-size:10px;">关联 ' + escapeHtml(q.parent_fuzzy_inquiry_id) + '</span>' : ''}</td>
@@ -3982,39 +3992,41 @@
         bqCard.style.display = 'none';
       }
 
-      renderRiskFlagsCard(turn, 'spot-risk-card', 'spot-risk-count', 'spot-risk-body');
-      renderSpotBusinessCard(turn);
-      renderCorpusEsEntitiesCard(v.es_entities, 'spot-es-entities-card', 'spot-es-entities-meta', 'spot-es-entities-tbody');
+      renderRiskFlagsCard(turn, 'spot-risk-card', 'spot-risk-count', 'spot-risk-body', root);
+      renderSpotBusinessCard(turn, root);
+      renderCorpusEsEntitiesCard(v.es_entities, 'spot-es-entities-card', 'spot-es-entities-meta', 'spot-es-entities-tbody', root);
 
+      // 联网仅展示该条消息的记录，不能混入本机模拟回调和 Kafka 缓存。
+      if (view.renderDeliveries) return view.renderDeliveries(turn);
       const dlvs = turn.downstream_deliveries || [];
-      document.getElementById('cnt-current').textContent = dlvs.length;
+      root.getElementById('cnt-current').textContent = dlvs.length;
       if (deliveryTab === 'mq_ws') {
         renderTesterMqStream();
       } else {
         if (deliveryTab !== 'current') {
           deliveryTab = 'current';
           ['mq_ws', 'current', 'inquiry', 'deal', 'batch_quote'].forEach(t => {
-            document.getElementById('rp-' + t)?.classList.toggle('active', t === 'current');
+            root.getElementById('rp-' + t)?.classList.toggle('active', t === 'current');
           });
         }
         renderCurrentDeliveries(dlvs);
       }
     }
 
-    function renderMoneyInquiryDetail(v, selected) {
-      const stBadge = document.getElementById('mm-status-badge');
+    function renderMoneyInquiryDetail(v, selected, root = document) {
+      const stBadge = root.getElementById('mm-status-badge');
       stBadge.textContent = selected ? inquiryStatus(v) : v.inquiry_status_cn || '已解析';
       stBadge.className = ('status-badge ' + inquiryStatusClass(v)).trim();
 
-      document.getElementById('mm-inquiry-id').textContent = v.inquiry_id || '—';
-      document.getElementById('mm-intent-cn').textContent = selected ? inquiryVersion(v) : v.intent_cn || '日常沟通';
+      root.getElementById('mm-inquiry-id').textContent = v.inquiry_id || '—';
+      root.getElementById('mm-intent-cn').textContent = selected ? inquiryVersion(v) : v.intent_cn || '日常沟通';
 
       if (v.huaxia_repo_direction === '正回购' || v.funding_direction === '借') {
-        document.getElementById('mm-repo-dir').innerHTML = `<span class="dir-pill-bid">${escapeHtml(v.repo_direction_cn || '正回购（本方融入资金 / 借）')}</span>`;
+        root.getElementById('mm-repo-dir').innerHTML = `<span class="dir-pill-bid">${escapeHtml(v.repo_direction_cn || '正回购（本方融入资金 / 借）')}</span>`;
       } else if (v.huaxia_repo_direction === '逆回购' || v.funding_direction === '出') {
-        document.getElementById('mm-repo-dir').innerHTML = `<span class="dir-pill-ofr">${escapeHtml(v.repo_direction_cn || '逆回购（本方融出资金 / 出）')}</span>`;
+        root.getElementById('mm-repo-dir').innerHTML = `<span class="dir-pill-ofr">${escapeHtml(v.repo_direction_cn || '逆回购（本方融出资金 / 出）')}</span>`;
       } else {
-        document.getElementById('mm-repo-dir').textContent = v.repo_direction_cn || '—';
+        root.getElementById('mm-repo-dir').textContent = v.repo_direction_cn || '—';
       }
 
       const acctLines = [];
@@ -4047,30 +4059,30 @@
         if (v.custody_market) acctLines.push(`<div>托管市场：${escapeHtml(v.custody_market)}</div>`);
         acctLines.push(`<div>清算速度：${escapeHtml(v.settlement_speed || '—')}</div>`);
       }
-      document.getElementById('mm-accounts').innerHTML = acctLines.length ? `<div class="acct-ent-stack">${acctLines.join('')}</div>` : '—';
+      root.getElementById('mm-accounts').innerHTML = acctLines.length ? `<div class="acct-ent-stack">${acctLines.join('')}</div>` : '—';
 
-      document.getElementById('mm-tenor').textContent = v.tenor || ((v.tenor_options && v.tenor_options.length) ? v.tenor_options.join('/') : '—');
-      document.getElementById('mm-tenor-sub').textContent = (v.tenor_options && v.tenor_options.length > 1) ? `可选期限: ${v.tenor_options.join(', ')}` : '标准期限归一';
+      root.getElementById('mm-tenor').textContent = v.tenor || ((v.tenor_options && v.tenor_options.length) ? v.tenor_options.join('/') : '—');
+      root.getElementById('mm-tenor-sub').textContent = (v.tenor_options && v.tenor_options.length > 1) ? `可选期限: ${v.tenor_options.join(', ')}` : '标准期限归一';
 
-      document.getElementById('mm-rate').textContent = v.rate_pct !== null && v.rate_pct !== undefined ? `${v.rate_pct}%` : '—';
-      document.getElementById('mm-rate-sub').textContent = (v.pricing_conditions && v.pricing_conditions.length)
+      root.getElementById('mm-rate').textContent = v.rate_pct !== null && v.rate_pct !== undefined ? `${v.rate_pct}%` : '—';
+      root.getElementById('mm-rate-sub').textContent = (v.pricing_conditions && v.pricing_conditions.length)
         ? `含 ${v.pricing_conditions.length} 档分级定价条件`
         : '协商 / 行情利率';
 
       if (v.amount_wan !== null && v.amount_wan !== undefined) {
         const yiNote = v.amount_wan >= 10000 ? `（约 ${(v.amount_wan / 10000).toFixed(4).replace(/\.?0+$/, '')} 亿）` : '';
-        document.getElementById('mm-amount').textContent = `${v.amount_wan} 万`;
-        document.getElementById('mm-amount-sub').textContent = yiNote || (v.min_ticket_wan ? `单笔起点 ${v.min_ticket_wan} 万` : '折算标准万元');
+        root.getElementById('mm-amount').textContent = `${v.amount_wan} 万`;
+        root.getElementById('mm-amount-sub').textContent = yiNote || (v.min_ticket_wan ? `单笔起点 ${v.min_ticket_wan} 万` : '折算标准万元');
       } else {
-        document.getElementById('mm-amount').textContent = '—';
-        document.getElementById('mm-amount-sub').textContent = v.min_ticket_wan ? `单笔起点 ${v.min_ticket_wan} 万` : '待补或未限定总量';
+        root.getElementById('mm-amount').textContent = '—';
+        root.getElementById('mm-amount-sub').textContent = v.min_ticket_wan ? `单笔起点 ${v.min_ticket_wan} 万` : '待补或未限定总量';
       }
 
       const colReqParts = [];
       if (v.collateral_types && v.collateral_types.length) colReqParts.push(v.collateral_types.join(' / '));
       if (v.rating_requirement_raw) colReqParts.push(`评级: ${v.rating_requirement_raw}`);
       if (v.other_requirements_raw) colReqParts.push(v.other_requirements_raw);
-      document.getElementById('mm-collateral-req').textContent = colReqParts.length ? colReqParts.join(' ｜ ') : '未附额外押券限制';
+      root.getElementById('mm-collateral-req').textContent = colReqParts.length ? colReqParts.join(' ｜ ') : '未附额外押券限制';
 
       const hintParts = [];
       if (v.missing_fields && v.missing_fields.length) hintParts.push(`待补要素: ${v.missing_fields.join('、')}`);
@@ -4079,16 +4091,16 @@
         hintParts.push(`等待回复追问: ${qf}`);
       }
       if (v.issues && v.issues.length) hintParts.push(`核验标记: ${v.issues.join(', ')}`);
-      document.getElementById('mm-missing-hint').textContent = hintParts.length ? hintParts.join(' ｜ ') : selected ? '未记录待补或核验项' : '六要素无缺失或无需补录';
+      root.getElementById('mm-missing-hint').textContent = hintParts.length ? hintParts.join(' ｜ ') : selected ? '未记录待补或核验项' : '六要素无缺失或无需补录';
     }
 
-    function renderMoneyTurnResult(turn) {
+    function renderMoneyTurnResult(turn, root = document) {
       const v = turn.ui_view;
-      document.getElementById('mm-turn-indicator').textContent = `#${turn.turn_no} · ${v.role_label} · ${turn.execution_engine}`;
-      document.getElementById('mm-engine-tag').textContent = `${turn.execution_engine} · ${v.elapsed_ms}ms`;
+      root.getElementById('mm-turn-indicator').textContent = `#${turn.turn_no} · ${v.role_label} · ${turn.execution_engine}`;
+      root.getElementById('mm-engine-tag').textContent = `${turn.execution_engine} · ${v.elapsed_ms}ms`;
 
       // 资金修改追踪卡片
-      const amCard = document.getElementById('mm-amend-card');
+      const amCard = root.getElementById('mm-amend-card');
       const amList = v.money_amendments || [];
       const amLines = [];
       amList.forEach(am => {
@@ -4098,15 +4110,15 @@
       });
       if (amLines.length) {
         amCard.style.display = 'flex';
-        document.getElementById('mm-amend-body').innerHTML = amLines.join('');
+        root.getElementById('mm-amend-body').innerHTML = amLines.join('');
       } else {
         amCard.style.display = 'none';
       }
 
-      renderTesterRepoDealsAndCollateralParty(v);
+      renderTesterRepoDealsAndCollateralParty(v, root);
 
       // 验券/对券与押券清单卡片
-      const colCard = document.getElementById('mm-collateral-card');
+      const colCard = root.getElementById('mm-collateral-card');
       const cols = v.money_collaterals || [];
       if (cols.length) {
         colCard.style.display = 'flex';
@@ -4145,23 +4157,23 @@
             `);
           }
         });
-        document.getElementById('mm-collateral-count').textContent = bondTotal ? `累计识别 ${bondTotal} 只质押券条目` : `${cols.length} 条验券请求`;
-        document.getElementById('mm-collateral-tbody').innerHTML = rows.join('');
+        root.getElementById('mm-collateral-count').textContent = bondTotal ? `累计识别 ${bondTotal} 只质押券条目` : `${cols.length} 条验券请求`;
+        root.getElementById('mm-collateral-tbody').innerHTML = rows.join('');
       } else {
         colCard.style.display = 'none';
       }
 
-      renderRiskFlagsCard(turn, 'mm-risk-card', 'mm-risk-count', 'mm-risk-body');
-      renderRepoDealsAndBusinessCard(turn);
-      renderCorpusEsEntitiesCard(v.es_entities, 'mm-es-entities-card', 'mm-es-entities-meta', 'mm-es-entities-tbody');
+      renderRiskFlagsCard(turn, 'mm-risk-card', 'mm-risk-count', 'mm-risk-body', root);
+      renderRepoDealsAndBusinessCard(turn, root);
+      renderCorpusEsEntitiesCard(v.es_entities, 'mm-es-entities-card', 'mm-es-entities-meta', 'mm-es-entities-tbody', root);
 
       // 资金市场报价池卡片
-      const qCard = document.getElementById('mm-quotes-card');
+      const qCard = root.getElementById('mm-quotes-card');
       const mQuotes = v.money_quotes || [];
       if (mQuotes.length) {
         qCard.style.display = 'flex';
-        document.getElementById('mm-quotes-count').textContent = `共 ${mQuotes.length} 条回购市场报价`;
-        document.getElementById('mm-quotes-tbody').innerHTML = mQuotes.map(q => `
+        root.getElementById('mm-quotes-count').textContent = `共 ${mQuotes.length} 条回购市场报价`;
+        root.getElementById('mm-quotes-tbody').innerHTML = mQuotes.map(q => `
           <tr>
             <td class="mono">${escapeHtml(q.item_no)}</td>
             <td class="mono">${escapeHtml(String(q.quote_id).slice(0, 14))}</td>
@@ -4177,7 +4189,7 @@
       }
 
       // 原始 Dify 工作流输出 JSON 展示
-      document.getElementById('mm-raw-json').innerHTML = syntaxHighlight(turn.engine_result || {});
+      root.getElementById('mm-raw-json').innerHTML = syntaxHighlight(turn.engine_result || {});
     }
 
     function renderCurrentDeliveries(dlvs) {
@@ -4260,13 +4272,14 @@
       return Array.isArray(list) ? list.filter(Boolean) : [];
     }
 
-    function highlightInquiryTurns(item) {
+    function highlightInquiryTurns(item, view = localInspector) {
+      const { root } = view;
       const sources = new Set([item?.created_message_id, ...(item?.source_message_ids || []), item?.updated_message_id].filter(Boolean).map(String));
       const turns = [];
-      document.querySelectorAll('#chat-list .msg-row').forEach((row, index) => {
-        const turn = sessionTurns[index];
+      root.querySelectorAll('#chat-list .msg-row').forEach((row, index) => {
+        const turn = view.turns[index];
         let matched = false;
-        if (item && turn && turn.domain === currentDomain) {
+        if (item && turn && turn.domain === view.domain) {
           const v = turn.ui_view;
           const same = inquiryItems(turn).find(i => i.inquiry_id === item.inquiry_id);
           // 老快照只有主单号和引用。仅按完整编号关联，避免同券不同单互相高亮。
@@ -4280,11 +4293,11 @@
       return turns.length ? turns.join('、') : Array.from(sources).join('、');
     }
 
-    function setInquiryHeading(prefix, item, turns) {
+    function setInquiryHeading(prefix, item, turns, root = document) {
       const name = prefix === 'mm' ? '资金' : '现券';
-      document.getElementById(prefix + '-inquiry-title').textContent = item ? name + '询价单详情' : '当前' + name + '消息结构化解析结果';
-      document.getElementById(prefix + '-inquiry-label').textContent = item ? '询价单版本' : '当前意图（中文展示）';
-      const source = document.getElementById(prefix + '-inquiry-source');
+      root.getElementById(prefix + '-inquiry-title').textContent = item ? name + '询价单详情' : '当前' + name + '消息结构化解析结果';
+      root.getElementById(prefix + '-inquiry-label').textContent = item ? '询价单版本' : '当前意图（中文展示）';
+      const source = root.getElementById(prefix + '-inquiry-source');
       if (!item) {
         source.textContent = '';
         return;
@@ -4298,15 +4311,16 @@
       source.textContent = parts.join(' ｜ ');
     }
 
-    function renderInquiryChoices(turn) {
+    function renderInquiryChoices(turn, view = localInspector) {
+      const { root } = view;
       const money = turn.domain === 'money_market';
       const prefix = money ? 'mm' : 'spot';
       const list = inquiryItems(turn);
-      const frame = document.getElementById(money ? 'mm-inquiries-wrap' : 'spot-active-bonds-card');
-      const box = document.getElementById(money ? 'mm-inquiries-tbody' : 'spot-active-bonds-grid');
-      const reset = document.getElementById(money ? 'btn-focus-all-money' : 'btn-focus-all-bonds');
+      const frame = root.getElementById(money ? 'mm-inquiries-wrap' : 'spot-active-bonds-card');
+      const box = root.getElementById(money ? 'mm-inquiries-tbody' : 'spot-active-bonds-grid');
+      const reset = root.getElementById(money ? 'btn-focus-all-money' : 'btn-focus-all-bonds');
       frame.style.display = list.length ? (money ? 'block' : 'flex') : 'none';
-      document.getElementById(money ? 'mm-inquiries-count' : 'spot-active-bonds-count').textContent = list.length + ' 笔';
+      root.getElementById(money ? 'mm-inquiries-count' : 'spot-active-bonds-count').textContent = list.length + ' 笔';
       box.innerHTML = list.map((item, index) => {
         const id = escapeHtml(item.inquiry_id || '');
         const ver = escapeHtml(inquiryVersion(item));
@@ -4341,13 +4355,13 @@
       // 选择仅属于这份轮次快照，不写会话，也不重跑解析、成交或推送。
       const rows = Array.from(box.children);
       const byId = new Map(list.map(item => [String(item.inquiry_id), item]));
-      const sessionKey = loadedSessionKey;
-      const isCurrent = () => sessionKey === loadedSessionKey && sessionTurns[selectedTurnIdx] === turn && turn.domain === currentDomain;
+      const sessionKey = view.sessionKey;
+      const isCurrent = () => sessionKey === view.sessionKey && view.turns[view.selected] === turn && turn.domain === view.domain;
       const renderDetail = money ? renderMoneyInquiryDetail : renderSpotInquiryDetail;
       function show(item) {
-        const turns = highlightInquiryTurns(item);
-        setInquiryHeading(prefix, item, turns);
-        renderDetail(item || turn.ui_view, Boolean(item));
+        const turns = highlightInquiryTurns(item, view);
+        setInquiryHeading(prefix, item, turns, root);
+        renderDetail(item || turn.ui_view, Boolean(item), root);
         reset.classList.toggle('active', !item);
         reset.setAttribute('aria-pressed', String(!item));
         rows.forEach(row => {
@@ -4375,14 +4389,14 @@
       return `<div class="repo-party-box"><div class="repo-party-lbl">${escapeHtml(title)}</div><div class="repo-party-main"><span>${escapeHtml(disp)}</span>${bdg}</div>${sub}</div>`;
     }
 
-    function renderTesterRepoDealsAndCollateralParty(v) {
-      const rdCard = document.getElementById('mm-repo-deals-card');
+    function renderTesterRepoDealsAndCollateralParty(v, root = document) {
+      const rdCard = root.getElementById('mm-repo-deals-card');
       const rDeals = v.repo_deals || [];
       if (rdCard) {
         if (rDeals.length) {
           rdCard.style.display = 'flex';
-          document.getElementById('mm-repo-deals-count').textContent = `共 ${rDeals.length} 笔`;
-          document.getElementById('mm-repo-deals-list').innerHTML = rDeals.map((rd, idx) => `
+          root.getElementById('mm-repo-deals-count').textContent = `共 ${rDeals.length} 笔`;
+          root.getElementById('mm-repo-deals-list').innerHTML = rDeals.map((rd, idx) => `
             <div class="repo-deal-card">
               <div class="spot-deal-head">
                 <strong style="color:#ECFDF5;">#${idx + 1} ${escapeHtml(rd.huaxia_repo_direction || rd.funding_direction || '')} · ${escapeHtml(rd.tenor || '')} · ${rd.rate_pct != null ? escapeHtml(rd.rate_pct) + '%' : '—'} · ${rd.amount_wan != null ? escapeHtml(rd.amount_wan) + '万' : '—'}</strong>
@@ -4400,7 +4414,7 @@
         }
       }
       const cols = v.money_collaterals || [];
-      const bannerEl = document.getElementById('mm-collateral-party-banner');
+      const bannerEl = root.getElementById('mm-collateral-party-banner');
       if (bannerEl && cols.length) {
         const c0 = cols[0];
         bannerEl.innerHTML = [
@@ -4468,10 +4482,10 @@
       };
     }
 
-    function copyPreJson(preId, btnId) {
-      const txt = document.getElementById(preId).textContent || '';
+    function copyPreJson(preId, btnId, root = document) {
+      const txt = root.getElementById(preId).textContent || '';
       navigator.clipboard?.writeText(txt);
-      const btn = document.getElementById(btnId);
+      const btn = root.getElementById(btnId);
       const old = btn.textContent;
       btn.textContent = '已复制 ✓';
       setTimeout(() => { btn.textContent = old; }, 1300);
@@ -4675,8 +4689,8 @@
     }
 
     // ==================== 语料解析联动 ES 四类主数据渲染 & ES 模糊匹配测试工作台逻辑 ====================
-    function renderCorpusEsEntitiesCard(esObj, cardId, metaId, tbodyId) {
-      const card = document.getElementById(cardId);
+    function renderCorpusEsEntitiesCard(esObj, cardId, metaId, tbodyId, root = document) {
+      const card = root.getElementById(cardId);
       if (!card) return;
       const items = (esObj && esObj.items) || [];
       if (!items.length) {
@@ -4684,8 +4698,8 @@
         return;
       }
       card.style.display = 'flex';
-      document.getElementById(metaId).textContent = `${esObj.driver || 'es'} · 识别 ${items.length} 项 (${esObj.elapsed_ms || 0}ms)`;
-      document.getElementById(tbodyId).innerHTML = items.map(it => {
+      root.getElementById(metaId).textContent = `${esObj.driver || 'es'} · 识别 ${items.length} 项 (${esObj.elapsed_ms || 0}ms)`;
+      root.getElementById(tbodyId).innerHTML = items.map(it => {
         const isNameHit = it.matched_on === 'name';
         const isAliasHit = it.matched_on === 'alias';
         const isCodeHit = it.matched_on === 'code';
@@ -4911,10 +4925,10 @@
       switchEsBottomTab('catalog');
     }
 
-    function renderEsCatalogPreviewTable(etype) {
-      document.getElementById('es-preview-type-lbl').textContent = ES_TYPE_NAMES_CN[etype] || etype;
-      const rows = (esStatusCache && esStatusCache.previews && esStatusCache.previews[etype]) || [];
-      const tbody = document.getElementById('es-catalog-preview-tbody');
+    function renderEsCatalogPreviewTable(etype, root = document, catalog = esStatusCache) {
+      root.getElementById('es-preview-type-lbl').textContent = ES_TYPE_NAMES_CN[etype] || etype;
+      const rows = (catalog && catalog.previews && catalog.previews[etype]) || [];
+      const tbody = root.getElementById('es-catalog-preview-tbody');
       if (!rows.length) {
         tbody.innerHTML = `<tr><td colspan="5" style="text-align:center;color:var(--text-muted);padding:16px;">当前类别暂无已同步数据</td></tr>`;
         return;
@@ -4930,12 +4944,12 @@
       `).join('');
     }
 
-    function switchEsBottomTab(tab) {
-      esBottomTab = tab;
-      document.getElementById('es-tab-json').classList.toggle('active', tab === 'json');
-      document.getElementById('es-tab-catalog').classList.toggle('active', tab === 'catalog');
-      document.getElementById('es-raw-json').style.display = tab === 'json' ? 'block' : 'none';
-      document.getElementById('es-catalog-preview-wrap').style.display = tab === 'catalog' ? 'block' : 'none';
+    function switchEsBottomTab(tab, root = document) {
+      if (root === document) esBottomTab = tab;
+      root.getElementById('es-tab-json').classList.toggle('active', tab === 'json');
+      root.getElementById('es-tab-catalog').classList.toggle('active', tab === 'catalog');
+      root.getElementById('es-raw-json').style.display = tab === 'json' ? 'block' : 'none';
+      root.getElementById('es-catalog-preview-wrap').style.display = tab === 'catalog' ? 'block' : 'none';
     }
 
     function toggleEsTypeFilter(etype) {
@@ -5027,15 +5041,15 @@
       return html;
     }
 
-    function renderEsFuzzyResult(queryText, data) {
+    function renderEsFuzzyResult(queryText, data, root = document) {
       const matches = data.matches || [];
-      document.getElementById('es-latency-badge').textContent = `${data.driver || 'es'} · ${data.elapsed_ms ?? 0}ms · 候选词片 ${data.candidate_span_count ?? 0}`;
-      document.getElementById('es-highlighted-text').innerHTML = buildHighlightedQueryHtml(queryText, matches);
+      root.getElementById('es-latency-badge').textContent = `${data.driver || 'es'} · ${data.elapsed_ms ?? 0}ms · 候选词片 ${data.candidate_span_count ?? 0}`;
+      root.getElementById('es-highlighted-text').innerHTML = buildHighlightedQueryHtml(queryText, matches);
 
-      document.getElementById('es-matches-summary').textContent =
+      root.getElementById('es-matches-summary').textContent =
         `共识别 ${matches.length} 条命中（覆盖范围：${(data.searched_type_labels || []).join(' / ')}）`;
 
-      const tbody = document.getElementById('es-matches-tbody');
+      const tbody = root.getElementById('es-matches-tbody');
       if (!matches.length) {
         tbody.innerHTML = `<tr><td colspan="7" style="text-align:center;color:var(--text-muted);padding:18px;">未命中任何已启用的四类主数据实体</td></tr>`;
       } else {
@@ -5047,7 +5061,7 @@
           const stageShort = String(m.match_stage_label || '').replace(/匹配|容错|代码/g, '').trim() || m.match_stage || '';
           return `
             <tr>
-              <td style="white-space:nowrap;"><strong class="mono" style="color:#F8FAFC;">${escapeHtml(m.text)}</strong><br><span class="mono" style="font-size:10.5px;color:var(--text-muted);">[${m.start}, ${m.end})</span></td>
+              <td style="white-space:nowrap;"><strong class="mono" style="color:#F8FAFC;">${escapeHtml(m.text)}</strong><br><span class="mono" style="font-size:10.5px;color:var(--text-muted);">[${escapeHtml(m.start)}, ${escapeHtml(m.end)})</span></td>
               <td style="white-space:nowrap;"><span class="ent-badge ${escapeHtml(m.entity_type)}">${escapeHtml(m.entity_type_label)}</span></td>
               <td style="white-space:nowrap;"><span class="mini-badge ${stageCls}">${escapeHtml(m.matched_field_label)}${stageShort ? ' · ' + escapeHtml(stageShort) : ''}</span></td>
               <td><span class="${hitName ? 'matched-val-hl' : ''}">${escapeHtml(m.full_name || '—')}</span></td>
@@ -5059,9 +5073,9 @@
         }).join('');
       }
 
-      document.getElementById('es-raw-json').innerHTML = syntaxHighlight(data);
-      if (esBottomTab !== 'json') {
-        switchEsBottomTab('json');
+      root.getElementById('es-raw-json').innerHTML = syntaxHighlight(data);
+      if (root !== document || esBottomTab !== 'json') {
+        switchEsBottomTab('json', root);
       }
     }
 
@@ -5093,7 +5107,13 @@
       loadEsStatus();
       setInterval(checkBackendHealth, 8000);
     }
+    // 在加载任何本地会话之前保留空卡片，联网只复用布局，不读取本地结果。
+    const inspectorTemplates = {
+      business: document.getElementById('result-pane').cloneNode(true),
+      fuzzy: document.querySelector('#es-workspace .inspector-scroll').cloneNode(true),
+    };
     bootstrapApp();
   </script>
+  <script src="tester_live.js"></script>
 </body>
 </html>

@@ -19,7 +19,7 @@ import argparse
 import base64
 from collections import Counter, OrderedDict, deque
 import copy
-from contextlib import nullcontext
+from contextlib import ExitStack, contextmanager, nullcontext
 from datetime import datetime, timedelta, timezone
 import hashlib
 import hmac
@@ -43,6 +43,7 @@ import urllib.error
 import urllib.parse
 import urllib.request
 import uuid
+import weakref
 
 ROOT = Path(__file__).resolve().parents[1]
 if str(ROOT) not in sys.path:
@@ -69,6 +70,7 @@ from huaxia.corpus_io import (
 from huaxia.im_protocol import ImEventError, build_dispatch_payload, normalize_event
 from huaxia.media_store import FileUploadError, MediaStore, parse_upload
 from huaxia.tester_jobs import ParseStoreUnavailable, SessionBusy, TesterJobs
+from huaxia.tester_live_runtime import LiveChannel, check_scope, exclusive_directory, make_channel, tester_paths, tester_settings
 
 _PUBLIC_PATHS = frozenset({'/v1/messages', '/v1/files'})
 # 上游（DMZ nginx）传入的 X-Request-ID 只接受安全字符，否则由本服务生成，避免日志注入
@@ -3205,7 +3207,11 @@ class SessionEngineHub:
         repo_engine_driver: str | None = None,
         repo_parser_driver=None,
         parser_router: ParserMasterRouter | None = None,
+        tester_sandbox: bool = False,
+        workflow_source: SessionEngineHub | None = None,
     ) -> None:
+        self.tester_sandbox = tester_sandbox
+        self.workflow_source = workflow_source
         self.logger = logger or logging.getLogger('huaxia.msg_receiver')
         self.max_workers = max(1, int(max_workers))
         self._max_sessions = max(16, int(max_sessions))
@@ -3377,7 +3383,8 @@ class SessionEngineHub:
             logger=self.logger,
         )
         self.pusher.on_retry_queued = self._bg_coordinator.deliver_wakeup.notify_all
-        self._restore_persisted_runtime_configs()
+        if not tester_sandbox:
+            self._restore_persisted_runtime_configs()
         if self.db_store is not None and start_background_workers:
             self._bg_coordinator.start()
         # MQ outbox 后台自动补投（MQ_OUTBOX_RETRY_INTERVAL_S，默认 5 秒，0 关闭）
@@ -4286,18 +4293,19 @@ class SessionEngineHub:
         verified_files: list[dict] | None = None,
         llm_enabled_override: bool | None = None,
     ) -> tuple[dict, str]:
-        with self._config_lock:
-            eff_llm = self.llm_enabled if llm_enabled_override is None else (self.llm_enabled and bool(llm_enabled_override))
-            spot_mode = self._workflow_cfg['spot_bond']['mode']
-            client = self._dify_clients.get('spot_bond') if eff_llm else None
-            dsl_exec = self._dsl_executors['spot_bond']
+        src = self.workflow_source or self
+        with src._config_lock:
+            eff_llm = src.llm_enabled if llm_enabled_override is None else (src.llm_enabled and bool(llm_enabled_override))
+            spot_mode = src._workflow_cfg['spot_bond']['mode']
+            client = src._dify_clients.get('spot_bond') if eff_llm else None
+            dsl_exec = src._dsl_executors['spot_bond']
             spot_drv = self.spot_engine_driver
             sp_driver = self.spot_parser_driver
         self._last_dispatched_files = list(verified_files or [])
         self._tls.last_parser_meta = None
 
         use_bond_parser = spot_drv in ('msg_parser', 'bond_parser') or (
-            spot_drv == 'auto'
+            spot_drv == 'auto' and not self.tester_sandbox
             and bool((os.environ.get('BOND_PARSER_URL') or os.environ.get('BOND_PARSER_DRIVER') or '').strip())
         )
         if use_bond_parser:
@@ -4357,18 +4365,19 @@ class SessionEngineHub:
         verified_files: list[dict] | None = None,
         llm_enabled_override: bool | None = None,
     ) -> tuple[dict, str]:
-        with self._config_lock:
-            eff_llm = self.llm_enabled if llm_enabled_override is None else (self.llm_enabled and bool(llm_enabled_override))
-            money_mode = self._workflow_cfg['money_market']['mode']
-            client = self._dify_clients.get('money_market') if eff_llm else None
-            dsl_exec = self._dsl_executors['money_market']
+        src = self.workflow_source or self
+        with src._config_lock:
+            eff_llm = src.llm_enabled if llm_enabled_override is None else (src.llm_enabled and bool(llm_enabled_override))
+            money_mode = src._workflow_cfg['money_market']['mode']
+            client = src._dify_clients.get('money_market') if eff_llm else None
+            dsl_exec = src._dsl_executors['money_market']
             repo_drv = self.repo_engine_driver
             rp_driver = self.repo_parser_driver
         self._last_dispatched_files = list(verified_files or [])
         self._tls.last_parser_meta = None
 
         use_repo_parser = repo_drv == 'repo_parser' or (
-            repo_drv == 'auto'
+            repo_drv == 'auto' and not self.tester_sandbox
             and bool((os.environ.get('REPO_PARSER_URL') or os.environ.get('REPO_PARSER_DRIVER') or '').strip())
         )
         if use_repo_parser:
@@ -4516,9 +4525,10 @@ class SessionEngineHub:
                     self._annotate_im_message(sess, message, engine_out)
                     ui_view = (build_spot_ui_view if domain == 'spot_bond' else build_money_ui_view)(message, engine_out, elapsed_ms)
                 elif domain == 'spot_bond':
-                    with self._config_lock:
-                        eff_llm = self.llm_enabled if req_llm_override is None else (self.llm_enabled and req_llm_override)
-                        using_dify = bool(eff_llm and self._dify_clients.get('spot_bond') is not None)
+                    src = self.workflow_source or self
+                    with src._config_lock:
+                        eff_llm = src.llm_enabled if req_llm_override is None else (src.llm_enabled and req_llm_override)
+                        using_dify = bool(eff_llm and src._dify_clients.get('spot_bond') is not None)
                     eff_vision = self._effective_spot_vision(message, avail_images, using_dify)
                     if eff_vision is not None:
                         message['vision'] = eff_vision
@@ -6303,15 +6313,33 @@ class MsgReceiverHTTPServer(socketserver.ThreadingMixIn, http.server.HTTPServer)
     daemon_threads = True
     allow_reuse_address = True
     request_timeout = 60
+    # 仅供进程内显式装配的纯内存演示使用。不能跨进程写入部署中的接收器。
+    embedded_pushers = weakref.WeakValueDictionary()
+
+    def server_activate(self):
+        super().server_activate()
+        pusher = getattr(self.RequestHandlerClass, 'embedded_pusher', None)
+        if pusher is not None and self.server_address[0] == '127.0.0.1':
+            self.embedded_pushers[self.server_port] = pusher
+
+    def server_close(self):
+        port = getattr(self, 'server_port', None)
+        if self.embedded_pushers.get(port) is getattr(self.RequestHandlerClass, 'embedded_pusher', None):
+            self.embedded_pushers.pop(port, None)
+        super().server_close()
 
     def finish_request(self, request, client_address) -> None:
         request.settimeout(self.request_timeout)
         super().finish_request(request, client_address)
 
 
-def make_receiver_handler(hub: SessionEngineHub, api_token: str | None = None):
+def make_receiver_handler(hub: SessionEngineHub, api_token: str | None = None, *,
+                          live: LiveChannel | None = None, tester_private: bool = False):
     preset_catalog = build_preset_catalog()
     preset_map = build_presets()
+
+    def public_only():
+        return not tester_private and public_routes_only()
 
     class Handler(http.server.BaseHTTPRequestHandler):
         server_version = 'HuaxiaMsgReceiver/2.0'
@@ -6330,7 +6358,7 @@ def make_receiver_handler(hub: SessionEngineHub, api_token: str | None = None):
                 if int(code) == 501:
                     code, obj = 405, {'error': 'METHOD_NOT_ALLOWED', 'retryable': False, 'request_id': self._request_id()}
                     # RFC 9110 §15.5.6：405 必须带 Allow
-                    extra = {'Allow': 'POST, OPTIONS' if public_routes_only() else 'GET, POST, DELETE, OPTIONS'}
+                    extra = {'Allow': 'POST, OPTIONS' if public_only() else 'GET, POST, DELETE, OPTIONS'}
                 else:
                     try:
                         err = http.HTTPStatus(int(code)).name
@@ -6424,7 +6452,7 @@ def make_receiver_handler(hub: SessionEngineHub, api_token: str | None = None):
                 allow_source_token=allow_source_token,
             )
 
-        def _authenticate_public(self, raw_body: bytes) -> tuple[bool, str | None, str | None]:
+        def _authenticate_public(self, raw_body: bytes, *, dedicated=False) -> tuple[bool, str | None, str | None]:
             """对外多采集端鉴权：支持采集端专属密钥（COLLECTOR_API_KEYS_JSON / COLLECTOR_POST_SECRETS_JSON）
             以及全局 Bearer/X-API-Key 或 go-cqhttp X-Signature；旧企点席位密钥 QIDIAN_SOURCE_KEYS_JSON 仍仅用于 /v1/qidian/batches。
             """
@@ -6438,8 +6466,8 @@ def make_receiver_handler(hub: SessionEngineHub, api_token: str | None = None):
                 x_huaxia_timestamp=self.headers.get('X-Huaxia-Timestamp'),
                 x_huaxia_signature=self.headers.get('X-Huaxia-Signature'),
                 claimed_collector_id=hdr_cid,
-                global_api_token=api_token,
-                global_post_secret=secret,
+                global_api_token=None if dedicated else api_token,
+                global_post_secret=None if dedicated else secret,
             )
 
         def _check_auth(self) -> bool:
@@ -6518,7 +6546,7 @@ def make_receiver_handler(hub: SessionEngineHub, api_token: str | None = None):
             self.end_headers()
 
         def do_DELETE(self):
-            if public_routes_only():
+            if public_only():
                 return self._send_json(404, {'error': 'NOT_FOUND'})
             if not self._check_auth():
                 return self._send_json(401, {'error': 'UNAUTHORIZED'})
@@ -6540,8 +6568,23 @@ def make_receiver_handler(hub: SessionEngineHub, api_token: str | None = None):
             parsed = urllib.parse.urlsplit(self.path)
             path = parsed.path
             qs = urllib.parse.parse_qs(parsed.query)
-            if public_routes_only():
+            if public_only():
                 return self._send_json(404, {'error': 'NOT_FOUND'})
+            if tester_private and api_token and not self._check_auth():
+                return self._send_json(401, {'error': 'UNAUTHORIZED'})
+            if tester_private and path in ('/v1/tester/live/state', '/v1/tester/live/events'):
+                if not live:
+                    return self._send_json(503, {'enabled': False, 'error': 'LIVE_NOT_CONFIGURED'})
+                if path.endswith('/state'):
+                    return self._send_json(200, live.inbox.state())
+                try:
+                    after = int(qs.get('after', ['0'])[0])
+                    limit = int(qs.get('limit', ['100'])[0])
+                    if qs.get('stream_id', [live.inbox.stream])[0] != live.inbox.stream:
+                        after = 0
+                    return self._send_json(200, live.inbox.events(after, limit))
+                except ValueError:
+                    return self._send_json(422, {'error': 'LIVE_CURSOR_INVALID'})
             if path in ('/healthz', '/v1/health'):
                 return self._send_json(200, hub.health_snapshot())
             if path in ('/v1/templates/import.xlsx', '/v1/templates/import.csv') or path.startswith('/v1/entities/es-samples/'):
@@ -6752,8 +6795,26 @@ def make_receiver_handler(hub: SessionEngineHub, api_token: str | None = None):
             parsed = urllib.parse.urlsplit(self.path)
             path = parsed.path
             qs = urllib.parse.parse_qs(parsed.query)
-            if public_routes_only() and path not in _PUBLIC_PATHS:
+            if public_only() and path not in _PUBLIC_PATHS:
                 return self._send_json(404, {'error': 'NOT_FOUND'})
+            if tester_private:
+                if not self._check_auth():
+                    return self._send_json(401, {'error': 'UNAUTHORIZED'})
+                if path in ('/v1/tester/live/mode', '/v1/tester/live/resolve'):
+                    if not live:
+                        return self._send_json(503, {'error': 'LIVE_NOT_CONFIGURED'})
+                    body = self._read_json()
+                    if body is not None:
+                        fn = live.resolve if path.endswith('/resolve') else live.inbox.switch
+                        return self._send_json(*fn(body))
+                    return
+                if path not in (
+                    '/v1/messages/parse', '/v1/sessions/reset', '/v1/sessions/batch-parse',
+                    '/v1/workflows/config', '/v1/workflows/probe', '/v1/entities/fuzzy-match',
+                    '/v1/entities/es-sync', '/v1/entities/es-sync-upload', '/v1/entities/db-probe',
+                    '/v1/entities/es-config',
+                ):
+                    return self._send_json(404, {'error': 'NOT_FOUND'})
 
             # 0. 异步复核结果回写接口（POST /v1/internal/review-flags，支持 HMAC 签名或管理员 Bearer Token）
             if path == '/v1/internal/review-flags':
@@ -6860,13 +6921,29 @@ def make_receiver_handler(hub: SessionEngineHub, api_token: str | None = None):
                 raw_pub = self._read_raw_body(allow_empty=False)
                 if raw_pub is None:
                     return
-                ok_pub, authed_cid, pub_err = self._authenticate_public(raw_pub)
+                try:
+                    app_id = live.qtrade_source(self.headers, raw_pub, self.path) if (
+                        live and path == '/v1/messages') else ''
+                except PermissionError:
+                    return self._send_json(401, {'error': 'UNAUTHORIZED'})
+                if app_id:
+                    ok_pub, authed_cid, pub_err = True, app_id, None
+                else:
+                    ok_pub, authed_cid, pub_err = self._authenticate_public(raw_pub)
                 if not ok_pub:
                     err_code = 403 if pub_err == 'COLLECTOR_ID_MISMATCH' else 401
                     return self._send_json(err_code, {'error': pub_err or 'UNAUTHORIZED'})
                 try:
+                    if live and authed_cid in live.collectors and not app_id:
+                        # 专用联测席位不接受仅凭全局令牌或报文字段指定身份。
+                        bound = self._authenticate_public(raw_pub, dedicated=True)
+                        if not hub.parser_router.has_collector_credentials() or not bound[0] or bound[1] != authed_cid:
+                            raise PermissionError('LIVE_COLLECTOR_AUTH_REQUIRED')
                     if path == '/v1/files':
                         hdr_dict = {k: v for k, v in self.headers.items()}
+                        if live and authed_cid in live.collectors:
+                            return self._send_json(200, live.receive_file(
+                                authed_cid, self.headers.get('Content-Type') or '', raw_pub, qs, hdr_dict))
                         return self._send_json(
                             200,
                             hub.receive_im_file(self.headers.get('Content-Type') or '', raw_pub, qs, headers=hdr_dict),
@@ -6874,6 +6951,9 @@ def make_receiver_handler(hub: SessionEngineHub, api_token: str | None = None):
                     body_pub = self._parse_json_bytes(raw_pub)
                     if body_pub is None:
                         return
+                    if live and live.belongs(authed_cid, body_pub):
+                        parse_live = qs.get('parse', ['1'])[0].strip().lower() not in ('0', 'false', 'no')
+                        return self._send_json(*live.receive(authed_cid, body_pub, parse=parse_live))
                     raw_pt = body_pub.get('post_type')
                     if raw_pt is None or not isinstance(raw_pt, str) or not raw_pt.strip():
                         return self._send_json(422, {'error': 'POST_TYPE_REQUIRED'})
@@ -7181,7 +7261,7 @@ def make_receiver_handler(hub: SessionEngineHub, api_token: str | None = None):
                     return self._send_json(200, sync_res)
                 if path == '/v1/entities/db-probe':
                     if isinstance(body.get('master_db'), dict):
-                        tmp_db = MasterDataDbSource.from_env()
+                        tmp_db = MasterDataDbSource() if tester_private else MasterDataDbSource.from_env()
                         tmp_db.update_settings(hub.es_service.db_source.public_config_snapshot())
                         if hub.es_service.db_source.password:
                             tmp_db.password = hub.es_service.db_source.password
@@ -7256,6 +7336,10 @@ def make_receiver_handler(hub: SessionEngineHub, api_token: str | None = None):
                 return self._send_json(500, {'error': f'{type(exc).__name__}:{exc}'})
             return self._send_json(404, {'error': 'NOT_FOUND'})
 
+    if (not public_only() and not tester_private and not api_token and isinstance(hub, SessionEngineHub)
+            and hub.db_store is None
+            and hub.pusher.db_store is None):
+        Handler.embedded_pusher = hub.pusher
     return Handler
 
 
@@ -7348,6 +7432,99 @@ def build_hub_from_env(logger: logging.Logger, env_file_path: Path | None = None
     )
 
 
+def _build_test_engine(directory: Path, cfg_path: Path, cfg: dict,
+                       local: SessionEngineHub | None = None) -> SessionEngineHub:
+    """本地与联网各自拥有会话、媒体、线程池和输出。仅共享测试工作流和测试实体库。"""
+    directory.mkdir(parents=True, exist_ok=True)
+    logger = logging.getLogger('huaxia.tester.sandbox')
+    # 测试消息正文不进入接收器业务日志。
+    logger.setLevel(logging.WARNING)
+    if local is None:
+        sync_dir = Path(cfg.get('ES_SYNC_DIR') or ROOT / 'datasets' / 'es_sync_samples')
+        service = EsFuzzyService(
+            es_base_url=cfg.get('ES_BASE_URL'), es_api_key=cfg.get('ES_API_KEY'),
+            es_index=cfg.get('ES_INDEX') or 'huaxia_tester_entities',
+            es_timeout=int(cfg.get('ES_TIMEOUT_SECONDS', '10')),
+            sync_dir=sync_dir if sync_dir.is_absolute() else ROOT / sync_dir,
+            sync_schedule=cfg.get('ES_SYNC_SCHEDULE'), auto_start_scheduler=True,
+            require_ok_file=_parse_bool_flag(cfg.get('ES_SYNC_REQUIRE_OK'), False),
+            storage_path=directory / 'es_local_index.json', ca_file=cfg.get('HTTP_CA_FILE'),
+            source_mode=cfg.get('MASTER_DATA_SOURCE_MODE') or 'file_schedule',
+            db_source=MasterDataDbSource.from_env(cfg), inherit_env_credentials=False,
+            preserve_existing=True, index_schema_path=_resolve_entity_index_schema_path(),
+        )
+    else:
+        service = local.es_service
+    store = UnifiedRelationalStore.from_sqlite(directory / 'huaxia_parse.sqlite3')
+    try:
+        return SessionEngineHub(
+            tester_sandbox=True, workflow_source=local, env_file_path=cfg_path,
+            engine_mode=cfg.get('ENGINE_MODE') or 'auto', llm_enabled=_parse_bool_flag(cfg.get('LLM_ENABLED'), True),
+            spot_mode=cfg.get('DIFY_SPOT_BOND_MODE'), money_mode=cfg.get('DIFY_MONEY_MODE'),
+            spot_engine_driver='auto', repo_engine_driver='auto',
+            spot_dify_url=cfg.get('DIFY_SPOT_BOND_BASE_URL'), spot_dify_key=cfg.get('DIFY_SPOT_BOND_API_KEY'),
+            money_dify_url=cfg.get('DIFY_MONEY_BASE_URL'), money_dify_key=cfg.get('DIFY_MONEY_API_KEY'),
+            spot_workflow_name=cfg.get('DIFY_SPOT_BOND_WORKFLOW_NAME'),
+            money_workflow_name=cfg.get('DIFY_MONEY_WORKFLOW_NAME'),
+            spot_dsl_path=cfg.get('DIFY_SPOT_BOND_DSL_PATH'), money_dsl_path=cfg.get('DIFY_MONEY_DSL_PATH'),
+            spot_timeout=int(cfg.get('DIFY_SPOT_BOND_TIMEOUT_SECONDS', '120')),
+            money_timeout=int(cfg.get('DIFY_MONEY_TIMEOUT_SECONDS', '120')),
+            logger=logger, db_store=store, max_workers=4, es_service=service, im_atomic_file_check=True,
+            media_store=MediaStore(directory / 'media', db_store=store),
+            ca_file=cfg.get('HTTP_CA_FILE'), kafka_bootstrap_servers='',
+            source_auth=SourceAuthRegistry(), parser_router=ParserMasterRouter(),
+        )
+    except BaseException:
+        store.close()
+        if local is None:
+            service.stop_auto_sync_scheduler()
+        raise
+
+
+def _tester_config(hub, public_port):
+    """预检和实际启动使用相同校验。此处不能认领队列或初始化测试库。"""
+    port = int(os.environ.get('MSG_TESTER_INTERNAL_PORT') or 0)
+    key = (os.environ.get('MSG_TESTER_INTERNAL_KEY') or '').strip()
+    if not port:
+        if any(os.getenv(k, '').strip() for k in ('MSG_TESTER_LIVE_COLLECTORS', 'MSG_TESTER_QTRADE_SECRETS_JSON')):
+            raise ValueError('MSG_TESTER_INTERNAL_PORT_REQUIRED')
+        return None
+    if not 1 <= port <= 65535 or not key or port == public_port:
+        raise ValueError('TESTER_INTERNAL_PORT_AND_KEY_REQUIRED')
+    root = tester_paths(os.environ, ROOT)
+    check_scope(root, hub)
+    return root, port, key
+
+
+@contextmanager
+def tester_runtime(hub, options):
+    """仅在部署显式启用时启动内部测试能力。禁止将启用失败的测试流量转回普通路径。"""
+    if not options:
+        yield None
+        return
+    root, port, key = options
+    with ExitStack() as cleanup:
+        cleanup.callback(exclusive_directory(root).close)
+        cfg_path = root / 'tester.env'
+        cfg = tester_settings(cfg_path, _parse_env_value)
+        local = _build_test_engine(root / 'local', cfg_path, cfg)
+        cleanup.callback(local.close)
+        cleanup.callback(local.es_service.stop_auto_sync_scheduler)
+        live = make_channel(local, lambda path, src: _build_test_engine(path, cfg_path, cfg, src), root, hub)
+        if live:
+            cleanup.callback(live.close)
+        private = MsgReceiverHTTPServer(('127.0.0.1', port),
+                                       make_receiver_handler(local, key, live=live, tester_private=True))
+        cleanup.callback(private.server_close)
+        listener = threading.Thread(target=private.serve_forever, name='tester-loopback', daemon=True)
+        listener.start()
+        cleanup.callback(private.shutdown)
+        if live:
+            live.start()
+        hub.logger.info('[LIFECYCLE] tester loopback ready port=%d live=%s', port, bool(live))
+        yield live
+
+
 def main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser(description='华夏理财（现券+资金）独立纯后端消息接收与实时 Dify/DSL 解析服务')
     ap.add_argument('--env-file', default=os.environ.get('MSG_RECEIVER_ENV_FILE', 'msg_receiver.env'))
@@ -7366,11 +7543,23 @@ def main(argv: list[str] | None = None) -> int:
 
     logger = setup_receiver_logger(log_dir)
     hub = build_hub_from_env(logger, env_file_path=resolved_env, start_background_tasks=not args.check_config)
-    if args.check_config:
-        print(json.dumps({'event': 'check-config', 'status': 'ok', 'health': hub.health_snapshot()}, ensure_ascii=False))
-        return 0
+    try:
+        options = _tester_config(hub, port)
+        if args.check_config:
+            print(json.dumps({'event': 'check-config', 'status': 'ok', 'health': hub.health_snapshot(),
+                              'tester_internal_port': options[1] if options else None}, ensure_ascii=False))
+            return 0
+        with tester_runtime(hub, options) as live:
+            return _serve(hub, host, port, api_token, live)
+    finally:
+        hub.es_service.stop_auto_sync_scheduler()
+        hub.close()
+        logger.info('[LIFECYCLE] msg_receiver stopped cleanly')
 
-    server = MsgReceiverHTTPServer((host, port), make_receiver_handler(hub, api_token=api_token))
+
+def _serve(hub, host, port, api_token, live):
+    logger = hub.logger
+    server = MsgReceiverHTTPServer((host, port), make_receiver_handler(hub, api_token=api_token, live=live))
     stopping = threading.Event()
 
     def _on_signal(signum, _frame):
@@ -7395,10 +7584,7 @@ def main(argv: list[str] | None = None) -> int:
     try:
         server.serve_forever(poll_interval=0.5)
     finally:
-        hub.es_service.stop_auto_sync_scheduler()
-        hub.close()
         server.server_close()
-        logger.info('[LIFECYCLE] msg_receiver stopped cleanly')
     return 0
 
 
