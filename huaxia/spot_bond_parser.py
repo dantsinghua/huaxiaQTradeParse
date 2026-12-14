@@ -1089,113 +1089,439 @@ def parse_deal_tickets(text: str) -> tuple[list[dict], str]:
     return deals, remainder.strip()
 
 
-def _parse_tabular_quotes(s: str) -> list[dict] | None:
-    """解析带表头的做市/推荐报价表（如批量语料 #26、#29）。"""
+_SIDE_WORD_RE = re.compile(r'(?<![a-z])(ofr|offer|bid)(?![a-z])', re.I)
+_TABLE_CODE_RE = re.compile(r'(\d{6,9})(?:\.(IB|SH|SZ|BJ))?', re.I)
+_MARKET_AMOUNT = r'(?:\d{1,3}(?:,\d{3})+|\d+)(?:\.\d+)?(?:kw?|ed?|w|千万|亿元?|万元?)?'
+_DIRECTED_PROPOSAL_RE = re.compile(
+    rf'(?:^|[\s,;、。])(?P<proposal>(?P<price>\d{{1,2}}\.\d+)%?\s*给[你我]\s*'
+    rf'(?P<amount>{_MARKET_AMOUNT}))\s*[!。~]*$', re.I,
+)
+
+
+def _split_directed_proposal(line: str) -> tuple[str, str]:
+    """只拆独立、肯定的定向价量。条件、疑问、否定仍由对话层判断。"""
+    match = _DIRECTED_PROPOSAL_RE.search(line)
+    if not match or not 0.3 <= float(match['price']) <= 15 or not parse_single_volume(match['amount']):
+        return line, ''
+    prefix = line[:match.start()].strip()
+    if re.search(r'如果|要是|假如|不行|不能|不给|撤销|取消|[?？]', prefix):
+        return line, ''
+    return prefix, match['proposal']
+
+
+def _market_side(word: str) -> str | None:
+    if word.lower() in ('ofr', 'offer', '卖', '卖出', '出'):
+        return 'ofr'
+    if word.lower() in ('bid', '买', '买入', '收'):
+        return 'bid'
+    return None
+
+
+def _header_side(text: str) -> str | None:
+    sides = {_market_side(m.group()) for m in _SIDE_WORD_RE.finditer(text)}
+    if not sides:
+        sides = {_market_side(w) for w in re.findall(r'卖出|买入', text)}
+    return next(iter(sides)) if len(sides) == 1 else None
+
+
+def _quantity_columns(keys: list[str]) -> dict[str, int]:
+    cols = {}
+    for i, key in enumerate(keys):
+        label = re.fullmatch(r'(bid|ofr|offer|买入|卖出|买|卖)?[-_]?(?:挂单|挂牌|报)?'
+                             r'(?:金额|数量|量|面额)(?:万元?|亿元?)?', key)
+        if label:
+            side = _market_side(label[1]) if label[1] else 'shared'
+            if side in cols:
+                return {}  # 同侧多个数量列不能仅靠先后顺序确定
+            cols[side] = i
+    return cols
+
+
+def _table_amount(token: str, heading: str) -> float | None:
+    """明确的数量列可含小额。显式单位优先，无单位时才跟随列头。"""
+    value = token.replace(',', '').strip('* ')
+    if re.fullmatch(r'\d+(?:\.\d+)?', value):
+        unit = '亿' if '亿' in heading else '万'
+        value += unit
+    return parse_single_volume(value)
+
+
+# 每券每侧独立定价。净价、全价、收益率、待核和只报量分别为 N、F、Y、X、Z。
+_PRICE_MONEY = r'(?:人民币(?:元)?|CNY|RMB|¥|元|USD|HKD|美元|港元|\$|€|EUR|JPY)'
+_PRICE_LABEL = r'(?:净价|全价|净值|报(?:价)?|价格)'
+_PRICE_HEAD = rf'(?:(?:人民币(?:元)?|CNY|RMB|¥|USD|HKD|美元|港元|\$|€|EUR|JPY|{_PRICE_LABEL})[ \t]*[:：]?[ \t]*)'
+_PRICE_CLASS_RE = re.compile(
+    rf'(?<![0-9A-Za-z.])(?P<pre>(?:{_PRICE_HEAD}){{0,4}})'
+    r'(?P<amount>\d{1,6}(?:\.\d+)?)(?![0-9.%万亿千年月日]|[kwe](?![a-z])|[DY]\b)'
+    rf'(?P<label>(?:[ \t]*(?:{_PRICE_MONEY}|净价|全价)){{0,5}})'
+    r'(?P<notes>(?:[ \t]*\([^()\n]{1,40}\)){0,3})'
+    r'(?P<after>(?:[ \t]*(?:全价|净价))?)'
+    r'(?P<rate>[ \t]*(?:[,，]\s*)?(?:折(?:合|算))?(?:收益率|到期收益率|YTM)?\s*[:：]?\s*\d{1,2}(?:\.\d+)?\s*%)?',
+    # 保留紧随独立百分比的价型词，在下面的标记范围中识别。
+    re.I,
+)
+_PRICE_FORM_MARK = re.compile(r'净价|全价|(?<=[(%\s,，])(?:净|全)(?=[)\s,，\d]|$)')
+_PRICE_META = re.compile(r'(?:票面(?:利率)?|估值|中债|中证|久期|利差|基准|到期日|发行利率)[^()，,;]{0,18}', re.I)
+_PRICE_Y = re.compile(r'(?<![\d.])(-?\d{1,2}(?:\.\d+)?)\s*%')
+_PRICE_RISK_TEXT = {
+    'QUOTE_PRICE_FORM_UNKNOWN': '有价格，但未说明净价或全价，也没有可用收益率。请确认价型。',
+    'QUOTE_PRICE_FORM_CONFLICT': '同一侧的净价和全价标记冲突或缺少对应金额。请核对。',
+    'QUOTE_PRICE_AMBIGUOUS': '同一侧存在多个报价，无法唯一确定有效价格。',
+    'QUOTE_CURRENCY_UNKNOWN': '币种不在本次人民币报价识别范围，请核对。',
+}
+
+
+def _price_result(kind, value=None, ref=None, risk=None):
+    x = {'kind': kind, 'value': value}
+    if ref is not None:
+        x['ref_yield_pct'] = ref
+    if risk:
+        x['risk'] = risk
+    return x
+
+
+def _price_error(code='QUOTE_PRICE_FORM_UNKNOWN'):
+    return _price_result('X', risk=code)
+
+
+def _price_candidates(text, header=''):
+    s = norm_spot_text(text)
+    found = []
+    for m in _PRICE_CLASS_RE.finditer(s):
+        value = float(m['amount'])
+        pre = (m['pre'] or '') + (m['label'] or '')
+        notes = (m['notes'] or '') + (m['after'] or '') + (m['rate'] or '')
+        continuation = re.match(r'\s*(净价|全价)', s[m.end() :]) if m['rate'] else None
+        end = m.end()
+        if continuation:
+            notes += continuation[0]
+            end += len(continuation[0])
+        tags = {w[0] for w in _PRICE_FORM_MARK.findall(pre + notes)}
+        tags.update(w[0] for w in _PRICE_FORM_MARK.findall(header))
+        has_money = bool(re.search(_PRICE_MONEY, pre + header, re.I))
+        # 量在前收益率在后是正常报量，不按小括号内的收益率解释。
+        explicit = bool(tags or has_money or ('%' in (m['notes'] or '')) or re.search('价格|报价', pre))
+        if not explicit:
+            separate_vol = bool(re.search(r'\d+\s*(?:kw|k|w|亿|万|e)\b', s[: m.start()] + ' ' + s[end:], re.I))
+            if not (
+                15 < value < 1000
+                and (header or ('.' in m['amount'] and (separate_vol or not m['amount'].endswith('.00'))))
+            ):
+                continue
+        if re.search(r'USD|HKD|美元|港元|\$|€|EUR|JPY', pre + notes + header, re.I):
+            dec = _price_error('QUOTE_CURRENCY_UNKNOWN')
+        elif len(tags) > 1:
+            dec = _price_error('QUOTE_PRICE_FORM_CONFLICT')
+        else:
+            rate_note = _PRICE_META.sub(' ', notes)
+            rates = set(float(x) for x in _PRICE_Y.findall(rate_note))
+            rates.update(
+                float(x)
+                for x in re.findall(r'(?:收益率|YTM)\s*[:：]?\s*(-?\d{1,2}(?:\.\d+)?)(?![\d.])', rate_note, re.I)
+            )
+            if len(rates) > 1:
+                dec = _price_error('QUOTE_PRICE_AMBIGUOUS')
+            elif tags:
+                dec = _price_result('N' if '净' in tags else 'F', value, next(iter(rates), None))
+            elif rates:
+                dec = _price_result('Y', next(iter(rates)))
+            else:
+                dec = _price_error()
+        found.append((m.start(), end, dec))
+    if not found:
+        # 标记只跟着百分比，没有可以绑定的金额时不推断元价。
+        bad = re.search(r'(?:\d+(?:\.\d+)?\s*%\s*(?:净价|全价)|(?:净价|全价)\s*\d+(?:\.\d+)?\s*%)', s)
+        if bad:
+            return [(bad.start(), bad.end(), _price_error('QUOTE_PRICE_FORM_CONFLICT'))]
+    return found
+
+
+def _market_price_atom(txt, header=''):
+    value = norm_spot_text(txt).strip(' *')
+    clauses = _price_candidates(value, header)
+    if clauses:
+        if len(clauses) != 1:
+            return _price_error('QUOTE_PRICE_AMBIGUOUS')
+        return clauses[0][2]
+    if re.fullmatch(r'\d+(?:\.\d+)?\s*%?', value):
+        v = float(value.rstrip('%'))
+        if 0.3 <= v <= 15 or value.endswith('%'):
+            return _price_result('Y', v)
+        if header and v > 0:
+            return _price_error()
+    return None
+
+
+def _align_price_columns(tokens, headers, price_slots):
+    # 非价格列各保留一个位置。只允许价格列吸收可完整解释的币种或修饰语。
+    if len(tokens) <= len(headers):
+        return tokens
+    paths = []
+
+    def visit(j, n, cells):
+        if len(paths) > 1:
+            return
+        if j == len(headers):
+            if n == len(tokens):
+                paths.append(cells)
+            return
+        kmax = len(tokens) - n - (len(headers) - j - 1)
+        if kmax < 1:
+            return
+        if j not in price_slots:
+            visit(j + 1, n + 1, cells + [tokens[n]])
+            return
+        for length in range(1, min(8, kmax) + 1):
+            piece = ' '.join(tokens[n : n + length])
+            if length > 1:
+                matches = _price_candidates(piece, headers[j])
+                if len(matches) != 1 or matches[0][0] != 0 or matches[0][1] != len(piece):
+                    continue
+            visit(j + 1, n + length, cells + [piece])
+
+    visit(0, 0, [])
+    return paths[0] if len(paths) == 1 else tokens
+
+
+def _put_market_prices(q, legs):
+    if not legs:
+        return
+    q['market_prices'] = legs
+    for side in ('bid', 'ofr'):
+        d = legs.get(side, {})
+        q[side + '_yield_pct'] = d.get('value') if d.get('kind') == 'Y' else None
+        q.pop(side + '_price_yuan', None)
+    q['net_price'] = q['full_price'] = q['yield_pct'] = None
+    q['price_notation'] = None
+    q['anchor_yield_pct'] = None
+    if len(legs) == 1:
+        k = next(iter(legs.values()))
+        name = {'Y': 'yield_pct', 'N': 'net_price', 'F': 'full_price'}.get(k['kind'])
+        if name:
+            q[name] = k['value']
+            q['price_notation'] = {'Y': 'ABSOLUTE', 'N': 'NET_PRICE', 'F': 'FULL_PRICE'}[k['kind']]
+            if k['kind'] == 'Y':
+                q['anchor_yield_pct'] = k['value']
+    q['raw_price_token'] = None if any(leg.get('risk') for leg in legs.values()) else q.get('raw_price_token')
+
+
+def _market_leg_plan(text, side_hint=None):
+    # 不使用虚拟价格或整行的最后一个数字。先绑定金额及其注释，再解析独立报量。
+    hits = _price_candidates(text)
+    if not hits:
+        return None
+    s = re.sub(r'QP\d+Q', lambda m: ' ' * len(m[0]), text)
+    for idx, (a, b, _) in reversed(list(enumerate(hits))):
+        s = s[:a] + f' QP{idx}Q ' + s[b:]
+    s = re.sub(r'\([^()]*\)', ' ', s)
+
+    def amount(v):
+        z = re.search(
+            r'(?<![.\dA-Za-z])(\d+(?:,\d{3})*(?:\.\d+)?\s*(?:kw|k|ed|e|w|千万|亿元|万元|亿|万)|\d{2,6})(?:\*)?(?![A-Za-z0-9.%])',
+            v,
+            re.I,
+        )
+        return parse_volume_expr(z[0].strip()) if z else (None, [])
+
+    def price(token):
+        km = re.fullmatch(r'QP(\d+)Q', token.strip('* '))
+        if km:
+            return hits[int(km[1])][2]
+        return _market_price_atom(token)
+
+    def side_row(v):
+        markers = list(re.finditer(r'QP(\d+)Q', v))
+        if len(markers) > 1:
+            return _price_error('QUOTE_PRICE_AMBIGUOUS'), amount(v)
+        if markers:
+            return price(markers[0][0]), amount(v)
+        py = re.search(r'(?<![.\dA-Za-z])(?:\d+\.\d+%?|\d+%)(?![\d.])', v)
+        return (price(py[0]) if py else None), amount(v)
+
+    left, sep, right = s.partition('/')
+    if sep:
+        if '/' in right:
+            # 分离的双边价格对、数量对。
+            p = re.search(
+                r'(QP\d+Q|--|\d+(?:\.\d+)?%?)\s*\*?\s*/\s*(QP\d+Q|--|\d+(?:\.\d+)?%?)\s*\*?\s+([\d.,*+kw亿万-]+)\s*/\s*([\d.,*+kw亿万-]+)',
+                s,
+                re.I,
+            )
+            if p:
+                return {'bid': (price(p[1]), parse_volume_expr(p[3])), 'ofr': (price(p[2]), parse_volume_expr(p[4]))}
+        x, y = side_row(left), side_row(right)
+        if x[0] and y[0]:
+            return {'bid': x, 'ofr': y}
+        if x[0] and '--' in right:
+            return {'bid': x}
+        if y[0] and '--' in left:
+            return {'ofr': y}
+    sd = _SIDE_WORD_RE.search(s)
+    direction = _market_side(sd[0]) if sd else side_hint
+    if direction not in ('bid', 'ofr'):
+        c = re.search(r'买入|卖出|买|卖|收|出', s)
+        direction = _market_side(c[0]) if c else 'ofr'
+    return {direction: side_row(s)}
+
+
+def _parse_tabular_quotes(s: str, *, remainder: list[str] | None = None) -> list[dict] | None:
+    """按表头对齐列，保留空单元格。估值、评级、票面不能递补为报价。"""
     lines = [ln.strip() for ln in s.splitlines() if ln.strip()]
-    if len(lines) < 2:
-        return None
-
-    # 表头格式1：年限说明 债券代码 债券名称 量 ofr
-    header_idx = None
-    mode = None
     for idx, ln in enumerate(lines[:4]):
-        if '债券代码' in ln and '债券名称' in ln and ('ofr' in ln.lower() or 'bid' in ln.lower()):
-            header_idx = idx
-            mode = 'sh_mm'
+        if '代码' not in ln or not re.search('简称|名称', ln):
+            continue
+        headers = ln.split()
+        keys = [re.sub(r'\(.*?\)', '', h).rstrip('%:').lower() for h in headers]
+        code_col = next((i for i, k in enumerate(keys) if k.endswith('代码')), None)
+        name_col = next((i for i, k in enumerate(keys) if k.endswith(('简称', '名称'))), None)
+        qty_cols = _quantity_columns(keys)
+        px_cols = {}
+        for i, k in enumerate(keys):
+            if i in qty_cols.values():
+                continue
+            if k in ('bid', 'bid价', '买价', '买入价') or k.startswith('bid-'):
+                px_cols['bid'] = i
+            elif k in ('ofr', 'ofr价', 'offer', '卖价', '卖出价') or k.startswith('ofr-'):
+                px_cols['ofr'] = i
+            elif k in ('价格', '挂单价', '挂单价格', '挂牌价', '报价', '收益率', '净价', '全价'):
+                px_cols['single'] = i
+        if code_col is not None and name_col is not None and qty_cols and px_cols:
             break
-        if '代码' in ln and '简称' in ln and 'bid' in ln.lower() and 'ofr' in ln.lower():
-            header_idx = idx
-            mode = 'cnbd_table'
-            break
-    if header_idx is None:
+    else:
         return None
 
+    def column(key: str) -> int | None:
+        return next((i for i, k in enumerate(keys) if key in k), None)
+
+    title = '\n'.join(lines[:idx])
+    common_side = _header_side(title)
+    if not common_side and len(qty_cols) == 1 and 'shared' not in qty_cols:
+        common_side = next(iter(qty_cols))
+    side_col = column('方向')
+    tenor_col = column('期限') if column('期限') is not None else column('年限')
+    rating_col = column('评级')
+    valuation_col = column('估值')
+    coupon_col = column('票面')
+    is_mm = '年限说明' in ln and '债券名称' in ln
+    count = len(headers)
     quotes = []
-    for ln in lines[header_idx + 1:]:
-        code_m = re.search(r'(\d{6,9}\.(?:SH|SZ|IB|BJ)|\d{6,9})', ln, re.I)
-        if not code_m:
+    for line in lines[idx + 1:]:
+        body, proposal = _split_directed_proposal(line)
+        if proposal and not body and quotes:
+            if remainder is not None:
+                quotes[-1]['_directed_proposal'] = proposal
+                remainder.append(proposal)
             continue
-        code, mkt = split_code_market(code_m.group(1))
-        before = ln[:code_m.start()].strip()
-        after = ln[code_m.end():].strip()
-        if mode == 'sh_mm':
-            tenor_raw = before or None
-            tail_m = re.search(r'(\d+(?:,\d{3})*(?:\.\d+)?)\s+(\d+\.\d+)\s*$', after)
-            if not tail_m:
+        if proposal and body:
+            line = body
+        clean = strip_broker_decor(line).strip(' ')
+        tabular = '\t' in clean
+        cells = [c.strip() for c in clean.split('\t')] if tabular else clean.split()
+        row_side = _market_side(cells[0]) if cells else None
+        if row_side and side_col != 0:
+            cells.pop(0)
+        if not tabular and len(cells) > count:
+            cells = _align_price_columns(cells, headers, set(px_cols.values()))
+        if tabular and len(cells) < count:
+            # 消息清洗可能已经去掉行尾的制表符。只补空列，绝不移动既有单元格。
+            cells.extend([''] * (count - len(cells)))
+        # 做市列表的期限、括注可含空格。用代码定位起点，用末端价格/数量限定券名。
+        if len(cells) != count or not _TABLE_CODE_RE.fullmatch(cells[code_col]):
+            match = BOND_CODE_FULL_RE.search(clean)
+            if match:
+                left = clean[:match.start()].strip().split()
+                right = clean[match.end():].strip().split()
+                if row_side and left and side_col != 0:
+                    left.pop(0)
+                if is_mm and code_col == 1 and name_col == 2 and len(right) >= 3:
+                    left = [' '.join(left)]
+                    right = [''.join(right[:-2]), *right[-2:]]
+                if len(right) == count - code_col - 1 and len(left) == code_col:
+                    cells = [*left, match[0], *right]
+        local_side = _header_side(clean)
+        other_side = local_side and 'single' not in px_cols and local_side not in px_cols
+        if other_side or len(cells) != count or not _TABLE_CODE_RE.fullmatch(cells[code_col]):
+            # 表格之后可能跟着另一个方向的独立报价或真正的口语回复。
+            dialogue = re.search(
+                r'我[要买卖收出]|成交|修改|改价|撤单|给我|给你|继续|[吗么呢?？]'
+                r'|^(?:拿|收|出|买|卖|可以|好|确认|不要|不出|改|撤|[+\-]?\d+(?:\.\d+)?$)'
+                r'|(?<![a-z])(?:done|gvn|tkn|ref|ok)(?![a-z])', clean, re.I,
+            )
+            if not dialogue and _SIDE_WORD_RE.search(clean) and (BOND_CODE_FULL_RE.search(clean) or BOND_NAME_QUOTE_RE.search(clean)):
+                q, tail = _parse_single_quote_segment(clean, assume_market=True)
+                if q and any(q.get(k) is not None for k in ('yield_pct', 'volume_wan')):
+                    quotes.append(q)
+                    if tail and remainder is not None:
+                        remainder.append(tail)
+                    continue
+            if remainder is not None and dialogue:
+                remainder.append(line)
+            continue
+        if side_col is not None:
+            row_side = _market_side(cells[side_col])
+        prices = dict(px_cols)
+        if 'single' in prices:
+            side = row_side or common_side
+            if not side or len(prices) != 1:
                 continue
-            bname = after[:tail_m.start()].strip()
-            vol_wan, _ = parse_volume_expr(tail_m.group(1))
-            ofr_y = float(tail_m.group(2))
-            quotes.append({
-                'bond_code': code,
-                'market': mkt,
-                'bond_name': re.sub(r'\s+', '', bname),
-                'tenor_raw': tenor_raw,
-                'exercise_flag': None,
-                'quote_side': 'ofr',
-                'side_source': 'structure',  # 表头列名给出 ofr
-                'bid_yield_pct': None,
-                'ofr_yield_pct': ofr_y,
-                'bid_volume_wan': None,
-                'ofr_volume_wan': vol_wan,
-                'bid_volume_parts_wan': [],
-                'ofr_volume_parts_wan': [vol_wan] if vol_wan else [],
-                'yield_pct': ofr_y,
-                'volume_wan': vol_wan,
-                'net_price': None,
-                'valuation_cnbd': None,
-                'valuation_csi': None,
-                'coupon_pct': None,
-                'rating_raw': None,
-                'settlement_raw': None,
-                'broker_raw': None,
-                'price_notation': 'ABSOLUTE',
-                'raw_price_token': tail_m.group(2),
-                'anchor_yield_pct': None,
-                'tags': ['做市券'],
-                'evidence_text': ln,
-            })
-        elif mode == 'cnbd_table':
-            tokens = after.split()
-            if len(tokens) < 6:
-                continue
-            bname = tokens[0]
-            rating = tokens[1] if RATING_TOKEN_RE.fullmatch(tokens[1]) else None
-            nums = [float(t) for t in tokens[2 if rating else 1:] if re.fullmatch(r'\d+(?:\.\d+)?', t)]
-            if len(nums) >= 4:
-                cnbd, bid_y, ofr_y, vol_w = nums[0], nums[1], nums[2], nums[3]
-                tenor_toks = before.split()
-                tenor_raw = (tenor_toks[-1] + 'Y') if tenor_toks else None
-                quotes.append({
-                    'bond_code': code,
-                    'market': mkt,
-                    'bond_name': bname,
-                    'tenor_raw': tenor_raw,
-                    'exercise_flag': None,
-                    'quote_side': 'bilateral',
-                    'side_source': 'structure',  # 表头列名给出 bid/ofr
-                    'bid_yield_pct': bid_y,
-                    'ofr_yield_pct': ofr_y,
-                    'bid_volume_wan': vol_w,
-                    'ofr_volume_wan': vol_w,
-                    'bid_volume_parts_wan': [vol_w],
-                    'ofr_volume_parts_wan': [vol_w],
-                    'yield_pct': ofr_y,
-                    'volume_wan': vol_w,
-                    'net_price': None,
-                    'valuation_cnbd': cnbd,
-                    'valuation_csi': None,
-                    'coupon_pct': None,
-                    'rating_raw': rating,
-                    'settlement_raw': None,
-                    'broker_raw': None,
-                    'price_notation': 'ABSOLUTE',
-                    'raw_price_token': f'{bid_y}/{ofr_y}',
-                    'anchor_yield_pct': cnbd,
-                    'tags': [],
-                    'evidence_text': ln,
-                })
-    return quotes or None
+            prices = {side: prices['single']}
+        code, market = split_code_market(cells[code_col])
+        tenor = cells[tenor_col] if tenor_col is not None else None
+        if tenor and '年' in headers[tenor_col] and re.fullmatch(r'\d+(?:\.\d+)?', tenor):
+            tenor += 'Y'
+        def rate_at(col: int | None) -> float | None:
+            value = cells[col].rstrip('%') if col is not None else ''
+            return float(value) if re.fullmatch(r'\d+(?:\.\d+)?', value) else None
+
+        q = {
+            'bond_code': code, 'market': market, 'bond_name': cells[name_col],
+            'tenor_raw': tenor, 'exercise_flag': None, 'side_source': 'structure',
+            'bid_yield_pct': None, 'ofr_yield_pct': None,
+            'bid_volume_wan': None, 'ofr_volume_wan': None,
+            'bid_volume_parts_wan': [], 'ofr_volume_parts_wan': [],
+            'net_price': None, 'valuation_cnbd': rate_at(valuation_col),
+            'valuation_csi': None, 'coupon_pct': rate_at(coupon_col),
+            'rating_raw': cells[rating_col] if rating_col is not None else None,
+            'settlement_raw': None, 'broker_raw': _extract_broker(line),
+            'price_notation': 'ABSOLUTE', 'tags': ['做市券'] if is_mm else ['表格报价'],
+            'evidence_text': line,
+        }
+        sides = []
+        bound = {}
+        typed = False
+        for side, col in prices.items():
+            qty_col = qty_cols.get(side, qty_cols.get('shared'))
+            qty = _table_amount(cells[qty_col], headers[qty_col]) if qty_col is not None else None
+            token = cells[col]
+            decision = _market_price_atom(token, headers[col])
+            if decision is not None:
+                bound[side] = decision
+                if decision['kind'] == 'Y':
+                    q[side + '_yield_pct'] = decision['value']
+                if decision['kind'] != 'Y' or _price_candidates(token, headers[col]):
+                    typed = True
+            else:
+                # 共用量不能复制到双边报价的空侧。明确单侧但只报量时保留量。
+                if not qty or (len(prices) > 1 and side not in qty_cols and '票面' not in token):
+                    continue
+                bound[side] = _price_result('Z')
+            sides.append(side)
+            q[side + '_volume_wan'] = qty
+            q[side + '_volume_parts_wan'] = [qty] if qty is not None else []
+        if not sides:
+            continue
+        q['quote_side'] = sides[0] if len(sides) == 1 else 'bilateral'
+        q['yield_pct'] = q['ofr_yield_pct'] if q['ofr_yield_pct'] is not None else q['bid_yield_pct']
+        q['volume_wan'] = q['ofr_volume_wan'] if q['ofr_volume_wan'] is not None else q['bid_volume_wan']
+        q['raw_price_token'] = '/'.join(cells[prices[k]] for k in ('bid', 'ofr') if k in sides)
+        q['anchor_yield_pct'] = q['valuation_cnbd']
+        if typed:
+            _put_market_prices(q, bound)
+        if proposal and remainder is not None:
+            q['_directed_proposal'] = proposal
+            remainder.append(proposal)
+        quotes.append(q)
+    return quotes
 
 
 def _mask_quote_metadata(segment: str) -> tuple[str, dict]:
@@ -1269,6 +1595,10 @@ def _mask_quote_metadata(segment: str) -> tuple[str, dict]:
     settle_m = SETTLEMENT_TOKEN_RE.search(work)
     if settle_m:
         meta['settlement_raw'] = re.sub(r'\s+', '', settle_m.group(0)).upper()
+        # 括注中并列的清算选项不能擅自确定为第一个日期。
+        options = re.search(r'\([^()]*?(?<![\d.])(\+[01])(?:\s*[/或、,]\s*|\s+)(\+[01])(?!\d)[^()]*\)', work)
+        if options and options[1] != options[2] and options.start() <= settle_m.start() < options.end():
+            meta['settlement_raw'] = options[1] + '/' + options[2]
     work = SETTLEMENT_DATE_TOKEN_RE.sub(blank, work)
 
     # 严格行权判定：仅当有效报价/有效报量数字本身含『行权』字样（排除空缺位 "--(* 行权)" 及估值说明）时才标为行权
@@ -1278,6 +1608,8 @@ def _mask_quote_metadata(segment: str) -> tuple[str, dict]:
         meta['exercise_flag'] = '行权'
     elif re.search(rf'\d+(?:\.\d+)?\s*{_vol_u}\s*\*?%?\s*(?:\(\s*\*?\s*[,，]?\s*)?到期(?:\s|$|[)）,，*])', work_for_ex, re.I):
         meta['exercise_flag'] = '到期'
+    elif re.search(r'到期\s*[:：]?\s*\d{1,2}\.\d+(?![\d./年月日YD])', work_for_ex, re.I):
+        meta['exercise_flag'] = '到期'
 
     # 评级
     rm = RATING_TOKEN_RE.search(work)
@@ -1286,6 +1618,47 @@ def _mask_quote_metadata(segment: str) -> tuple[str, dict]:
         work = RATING_TOKEN_RE.sub(blank, work)
 
     return work, meta
+
+
+_TIMED_QUOTE_RE = re.compile(
+    r'\d{1,2}:\d{2}:\d{2}\s+(\d{1,2}\.\d+)\*?%?\s*(ofr|offer|bid)'
+    rf'(?:\s*({_MARKET_AMOUNT}))?\s*$', re.I,
+)
+_ONLY_AMOUNT_RE = re.compile(
+    rf'(?<![a-z])(?:ofr|offer|bid|卖出|买入)\s*({_MARKET_AMOUNT})\s*$', re.I,
+)
+
+
+def _independent_market_lines(text: str) -> tuple[list[str], str | None] | None:
+    """多条独立报价优先按券行切分。纯券头、折行元数据及口语保留原来的分段路径。"""
+    if '\n' not in text:
+        return None
+    lines = [ln.strip() for ln in text.splitlines() if ln.strip()]
+    if len(lines) < 2:
+        return None
+    first = strip_broker_decor(lines[0]).strip()
+    heading = _header_side(first) if not re.search(r'\d|[?？]|不要|不出|取消|撤单', first) else None
+    body = lines[1:] if heading else lines
+    if not body:
+        return None
+    timed_book = any(_TIMED_QUOTE_RE.search(line) for line in body)
+    marked = 0
+    for line in body:
+        code = BOND_CODE_FULL_RE.search(line)
+        decorated = re.search(r'\(\d{6,9}\)\s*[,;:、]?\s*(?:卖出|买入)\s*\d', line)
+        if not (code or decorated or (heading and BOND_NAME_QUOTE_RE.search(line))):
+            continue
+        if not re.search(r'\d', line[(code.end() if code else 0):]):
+            continue
+        if heading or decorated or (code and (
+            (TENOR_TOKEN_RE.search(line) and re.search(r'(?:卖出|买入)\s*\d', line))
+            or (_ONLY_AMOUNT_RE.search(line) and re.search(r'发行规模|票面利率|债券余额', line))
+            or (timed_book and TENOR_TOKEN_RE.search(line) and '/' in line)
+        )):
+            marked += 1
+    if marked < (1 if heading else 2) or marked < len(body) - 1:
+        return None
+    return body, heading
 
 
 def _parse_single_quote_segment(segment: str, inherited_side: str | None = None, *, assume_market: bool = False) -> tuple[dict | None, str]:
@@ -1309,12 +1682,18 @@ def _parse_single_quote_segment(segment: str, inherited_side: str | None = None,
         else:
             break
     core_seg = ' '.join(lines)
+    body, proposal = _split_directed_proposal(core_seg)
+    if proposal and body and ('/' in body or re.search(r'中债|中证|票面|估值', body)):
+        core_seg = body
+        trailing_utterances.insert(0, proposal)
 
     # 提取期限、券码、券名
     tenor_m = TENOR_TOKEN_RE.search(core_seg)
     tenor_raw = tenor_m.group(0).strip() if tenor_m else None
 
     code_m = BOND_CODE_FULL_RE.search(core_seg)
+    if not code_m and assume_market:
+        code_m = re.search(r'(?<=\()\d{6,9}(?=\)\s*[,;:、]?\s*(?:卖出|买入))', core_seg)
     if not code_m:
         code_m = re.search(r'(?<![0-9.])(\d{6,9})(?=\s+[\dA-Za-z\u4e00-\u9fff]{2,}|\s+--|\s+\d+\.\d+)', core_seg)
     bond_code, market = (None, None)
@@ -1329,9 +1708,11 @@ def _parse_single_quote_segment(segment: str, inherited_side: str | None = None,
         work = work.replace(code_m.group(0), ' ', 1)
 
     # 提取债券简称（含可转债/科创债后缀括号如 25顺德农商二级资本债01(免)、26中建一局SCP001(科创债)、共建02优、GC厦轨01；剔除纯16进制哈希串）
+    name_search = work
+    for a, b, _ in reversed(_price_candidates(work)):
+        name_search = name_search[:a] + ' ' * (b - a) + name_search[b:]
     name_candidates = [
-        nc for nc in BOND_NAME_QUOTE_RE.findall(work)
-        if not re.fullmatch(r'[0-9a-f]{6,}', nc, re.I)
+        nc for nc in BOND_NAME_QUOTE_RE.findall(name_search) if not re.fullmatch(r'[0-9a-f]{6,}', nc, re.I)
     ]
     name_candidates = [
         n for n in name_candidates
@@ -1360,9 +1741,11 @@ def _parse_single_quote_segment(segment: str, inherited_side: str | None = None,
         if tail_txt:
             trailing_utterances.append(tail_txt)
 
+    price_plan = _market_leg_plan(work, inherited_side)
     bid_y, ofr_y = None, None
     bid_vol, ofr_vol = None, None
     bid_parts, ofr_parts = [], []
+    single_tail_side = None
     quote_side = inherited_side
     # 方向来源：explicit=片段里有方向词（出/卖/要/收/买/ofr/bid）；structure=斜杠双边盘口；
     # inherited=批量表头继承；default=单边且无任何方向词，沿用历史口径按 ofr 记（下游可据此区分）
@@ -1435,27 +1818,33 @@ def _parse_single_quote_segment(segment: str, inherited_side: str | None = None,
             half_slash = re.search(rf'(?<=\s)/(\d[\d*+]*{unit_pat}?)(?![A-Za-z0-9])', clean_work, re.I)
             if half_slash:
                 ofr_vol, ofr_parts = parse_volume_expr(half_slash.group(1))
+        if used_price_idx is not None and len(pair_slashes) == 1 and bid_vol is None and ofr_vol is None:
+            # 只在一侧明确缺盘时，才把紧随价格对的独立数量分给有价侧。
+            pair = pair_slashes[used_price_idx]
+            tail = clean_work[pair.end():].split()
+            if tail and re.fullmatch(rf'(?:--\*?\+)?\d+(?:\.\d+)?{unit_pat}?\*?(?:\+\d+(?:\.\d+)?{unit_pat}?\*?)*', tail[0], re.I):
+                if ofr_y is not None and pair[1].strip('*') in ('-', '--'):
+                    ofr_vol, ofr_parts = parse_volume_expr(tail[0])
+                    if ofr_vol is not None:
+                        single_tail_side = 'ofr'
+                elif bid_y is not None and pair[2].strip('*') in ('-', '--'):
+                    bid_vol, bid_parts = parse_volume_expr(tail[0])
+                    if bid_vol is not None:
+                        single_tail_side = 'bid'
 
     # 模式C：单边行情（如 "1.72*出2200"、"--1.80请示"、"1.82 offer 1k"、"AAA 2000 1.44*"、"2.01行权 可以出2k"）
     if bid_y is None and ofr_y is None:
         # 「还能要 1000」「要 2000」：对手要买，记 bid 侧（FR-06.1）；「要吗/要不要/需要」不算方向词
         side_m = re.search(
-            r'(?:(?<![A-Za-z])(ofr|offer|bid)(?![A-Za-z])|(双边))|(?<![发退需不想])(出|卖|收|买|要)(?=\s*\d|请示|$)',
+            r'(?:(?<![A-Za-z])(ofr|offer|bid)(?![A-Za-z])|(双边))|(?<![发退需不想])(买入|卖出|出|卖|收|买|要)(?=\s*\d|请示|$)',
             clean_work,
             re.I,
         )
         detected_side = inherited_side
         if side_m:
             tok = (side_m.group(1) or side_m.group(2) or side_m.group(3)).lower()
-            if tok in ('ofr', 'offer', '出', '卖'):
-                detected_side = 'ofr'
-                side_source = 'explicit'
-            elif tok in ('bid', '收', '买', '要'):
-                detected_side = 'bid'
-                side_source = 'explicit'
-            elif tok == '双边':
-                detected_side = 'bilateral'
-                side_source = 'explicit'
+            detected_side = 'bilateral' if tok == '双边' else ('bid' if tok == '要' else _market_side(tok))
+            side_source = 'explicit'
 
         # 提取收益率与数量
         # 先找明确形式 "--1.80请示" 或 "1.72*出2200"
@@ -1484,7 +1873,9 @@ def _parse_single_quote_segment(segment: str, inherited_side: str | None = None,
             explicit_vols = []
             for vm in re.finditer(rf'(?<![0-9.])(\d{{1,3}}(?:,\d{{3}})+(?:\.\d+)?|\d+(?:\.\d+)?\s*{unit_pat})(?![A-Za-z0-9])', masked_for_y, re.I):
                 vv, vp = parse_volume_expr(vm.group(1))
-                if vv is not None and vv >= 100:
+                if vv is not None and (vv >= 100 or (
+                    (inherited_side or assume_market) and vv > 0 and re.search(unit_pat, vm[1], re.I)
+                )):
                     explicit_vols.append((vv, vp))
                     masked_for_y = masked_for_y[:vm.start()] + ' ' * (vm.end() - vm.start()) + masked_for_y[vm.end():]
 
@@ -1513,6 +1904,21 @@ def _parse_single_quote_segment(segment: str, inherited_side: str | None = None,
 
             y_main = yields_found[-1] if len(yields_found) > 1 and '行权 ofr' in core_seg else (yields_found[0] if yields_found else None)
             v_main, vp_main = explicit_vols[0] if explicit_vols else (None, [])
+            # 明示单侧报价中的小额数量。数字必须来自该行的报量位，不放宽口语数字阈值。
+            if v_main is None and (inherited_side or assume_market or meta['rating_raw'] or meta['valuation_cnbd'] is not None):
+                amount = re.search(r'(?<![\d.+-])(\d{1,2})\s*(kw?|ed?|w|千万|亿元?|万元?)?\*?\s*$', clean_work, re.I)
+                if amount and int(amount[1]) > 0 and (
+                    amount[2] or (y_main is not None and tenor_raw and side_m and code_m)
+                ):
+                    v_main = _table_amount(amount[1] + (amount[2] or ''), '万')
+                    vp_main = [v_main] if v_main is not None else []
+            if amount_only := _ONLY_AMOUNT_RE.search(core_seg):
+                # 发行信息中的日期、票面、规模等数值不能充当报价。
+                if re.search(r'发行规模|票面利率|债券余额', core_seg[:amount_only.start()]) and not re.search(
+                    r'\d+\.\d+\*?%?\s*$', core_seg[:amount_only.start()]
+                ):
+                    y_main = None
+                    v_main, vp_main = parse_volume_expr(amount_only[1])
             if detected_side is None:
                 side_source = 'default'
             detected_side = detected_side or 'ofr'
@@ -1522,6 +1928,34 @@ def _parse_single_quote_segment(segment: str, inherited_side: str | None = None,
                 ofr_y, ofr_vol, ofr_parts = y_main, v_main, vp_main
             quote_side = detected_side
 
+    # 行情快照后在时间戳右侧另附明确的单侧报价，只更新指定一侧。
+    update = _TIMED_QUOTE_RE.search(core_seg)
+    if update and 0.3 <= float(update[1]) <= 15.0 and (tenor_raw or meta['valuation_cnbd'] is not None):
+        new_side = _market_side(update[2])
+        side_source = 'explicit'
+        # 仅单侧标题下的空价占位才舍弃另一侧参考价。真实双边报价仍保留对侧。
+        if inherited_side == new_side and assume_market and update[3]:
+            if new_side == 'bid' and bid_y is None and ofr_vol is None:
+                ofr_y = None
+            if new_side == 'ofr' and ofr_y is None and bid_vol is None:
+                bid_y = None
+        if new_side == 'bid':
+            bid_y = float(update[1])
+            if update[3]:
+                bid_vol, bid_parts = parse_volume_expr(update[3])
+        else:
+            ofr_y = float(update[1])
+            if update[3]:
+                ofr_vol, ofr_parts = parse_volume_expr(update[3])
+
+    if price_plan:
+        quote_side = 'bilateral' if len(price_plan) > 1 else next(iter(price_plan))
+        side_source = 'structure' if quote_side == 'bilateral' else side_source or 'explicit'
+        det = {side: (entry or _price_result('Z')) for side, (entry, _) in price_plan.items()}
+        bid_y = det['bid']['value'] if det.get('bid', {}).get('kind') == 'Y' else None
+        ofr_y = det['ofr']['value'] if det.get('ofr', {}).get('kind') == 'Y' else None
+        bid_vol, bid_parts = price_plan.get('bid', (None, (None, [])))[1]
+        ofr_vol, ofr_parts = price_plan.get('ofr', (None, (None, [])))[1]
     if side_source is None:
         side_source = 'structure' if (bid_y is not None or ofr_y is not None or '/' in clean_work) else 'default'
     if bid_y is not None and ofr_y is not None:
@@ -1585,6 +2019,15 @@ def _parse_single_quote_segment(segment: str, inherited_side: str | None = None,
         'side_source': side_source,
         'evidence_text': core_seg,
     }
+    if price_plan:
+        quote['quote_side'] = 'bilateral' if len(price_plan) > 1 else next(iter(price_plan))
+        _put_market_prices(quote, det)
+    if single_tail_side:
+        quote['_single_tail_side'] = single_tail_side
+    if len(trailing_utterances) == 1:
+        prefix, direct = _split_directed_proposal(trailing_utterances[0])
+        if direct and not prefix:
+            quote['_directed_proposal'] = direct
     return quote, '\n'.join(trailing_utterances)
 
 
@@ -1658,8 +2101,8 @@ def parse_market_quotes(text: str, *, segment_log: list[dict] | None = None) -> 
                 segment_log.append({'line_no': idx_q + 1, 'text': pq.get('evidence_text') or '', 'span': None, 'status': 'PARSED', 'quote_index': idx_q})
         return pledge_quotes, '\n'.join(extra_utterances)
 
-    tabular = _parse_tabular_quotes(s_clean)
-    if tabular:
+    tabular = _parse_tabular_quotes(s_clean, remainder=extra_utterances)
+    if tabular is not None:
         if segment_log is not None:
             for idx_q, tq in enumerate(tabular):
                 segment_log.append({'line_no': idx_q + 1, 'text': tq.get('evidence_text') or '', 'span': None, 'status': 'PARSED', 'quote_index': idx_q})
@@ -1680,7 +2123,10 @@ def parse_market_quotes(text: str, *, segment_log: list[dict] | None = None) -> 
     s_dec = strip_broker_decor(s_clean)
     if len(s_dec) != len(s_clean):
         s_dec = s_clean
-    if inherited_side and '\n' in s_clean and not TENOR_TOKEN_RE.search(s_clean):
+    independent = _independent_market_lines(s_clean)
+    if independent:
+        row_segments, inherited_side = independent
+    elif inherited_side and '\n' in s_clean and not TENOR_TOKEN_RE.search(s_clean):
         row_segments = [ln.strip() for ln in s_clean.splitlines() if ln.strip()]
     elif re.search(r'\d+\.\d+%?(?:行权)?\s+ofr\s+\d{6,9}\s+', s_dec, re.I):
         starts = [m.start() for m in re.finditer(r'\d+\.\d+%?(?:行权)?\s+ofr\s+\d{6,9}\s+', s_dec, re.I)]
@@ -1725,7 +2171,7 @@ def parse_market_quotes(text: str, *, segment_log: list[dict] | None = None) -> 
     row_segments, split_siblings = _split_same_line_multi_code_segments(row_segments)
     for seg_idx, seg in enumerate(row_segments, 1):
         seg_side = inherited_side
-        local_head = re.match(r'^(双边|Ofr|OFR|Bid)\s+', seg)
+        local_head = re.match(r'^(双边|ofr|bid)\s+', seg, re.I)
         if local_head:
             tok = local_head.group(1).lower()
             seg_side = 'bilateral' if tok == '双边' else ('ofr' if tok == 'ofr' else 'bid')
@@ -1733,8 +2179,20 @@ def parse_market_quotes(text: str, *, segment_log: list[dict] | None = None) -> 
         seg_span = (pos, pos + len(seg)) if pos >= 0 else None
         if pos >= 0:
             search_cursor = pos + len(seg)
-        q, tail = _parse_single_quote_segment(seg, seg_side, assume_market=(seg_idx - 1) in split_siblings)
+        q, tail = _parse_single_quote_segment(
+            seg, seg_side, assume_market=bool(independent) or (seg_idx - 1) in split_siblings,
+        )
         if q is not None:
+            if (
+                independent
+                and (re.search(r'--\s*/\s*--', seg) or (not q.get('bond_code') and not seg_side))
+                and q['yield_pct'] is None
+                and q['volume_wan'] is None
+                and not q.get('market_prices')
+            ):
+                if segment_log is not None:
+                    segment_log.append({'line_no': seg_idx, 'text': seg, 'span': seg_span, 'status': 'IGNORED', 'quote_index': None})
+                continue
             q_idx = len(quotes)
             quotes.append(q)
             if segment_log is not None:

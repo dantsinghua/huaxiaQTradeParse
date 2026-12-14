@@ -40,6 +40,7 @@ try:
         SETTLEMENT_TOKEN_RE,
         TENOR_TOKEN_RE,
         _mask_quote_metadata,
+        _PRICE_RISK_TEXT,
         classify_bond_category,
         classify_settlement_form,
         enrich_delivery_date_fields,
@@ -1174,7 +1175,13 @@ def _stamp_counter_market(inq: dict, quote_entity: dict | None, state: dict | No
     if quote_entity.get('message_direction') != 'received':
         return False
     qf = quote_entity.get('fields') or {}
-    if qf.get('bid_yield_pct') is None and qf.get('ofr_yield_pct') is None and qf.get('bid_volume_wan') is None and qf.get('ofr_volume_wan') is None:
+    if (
+        not qf.get('market_prices')
+        and qf.get('bid_yield_pct') is None
+        and qf.get('ofr_yield_pct') is None
+        and qf.get('bid_volume_wan') is None
+        and qf.get('ofr_volume_wan') is None
+    ):
         return False
     f = inq.setdefault('fields', {})
     before = tuple(f.get(k) for k in COUNTER_MARKET_FIELDS)
@@ -1183,6 +1190,10 @@ def _stamp_counter_market(inq: dict, quote_entity: dict | None, state: dict | No
     f['counter_market_ofr_yield_pct'] = qf.get('ofr_yield_pct')
     f['counter_market_ofr_volume_wan'] = qf.get('ofr_volume_wan')
     f['counter_market_quote_side'] = qf.get('quote_side')
+    if qf.get('market_prices'):
+        f['counter_market_prices'] = copy.deepcopy(qf['market_prices'])
+    else:
+        f.pop('counter_market_prices', None)
     f['counter_market_quote_id'] = quote_entity.get('quote_id')
     f['counter_market_source_message_id'] = quote_entity.get('updated_message_id') or quote_entity.get('source_message_id')
     src_rec = ((state or {}).get('sources') or {}).get(str(f['counter_market_source_message_id'] or '')) or {}
@@ -1584,6 +1595,7 @@ def _upsert_bond_anchor(
     full_price: float | None = None,
     book_source: str | None = None,
     quote_id: str | None = None,
+    replace_price_form: bool = False,
     inquiry_id: str | None = None,
     message_id: str | None = None,
 ) -> dict:
@@ -1640,9 +1652,10 @@ def _upsert_bond_anchor(
         rec['exercise_flag'] = exercise_flag
     if valuation_cnbd is not None:
         rec['valuation_cnbd'] = valuation_cnbd
-    if net_price is not None:
+    # 更换净价、全价或元价时清除上次价型，普通行情不改变既有询价锚点规则。
+    if net_price is not None or replace_price_form:
         rec['net_price'] = net_price
-    if full_price is not None:
+    if full_price is not None or replace_price_form:
         rec['full_price'] = full_price
     if book_source in ('sent', 'received'):
         rec['book_source'] = book_source
@@ -1687,7 +1700,7 @@ def _upsert_bond_anchor(
             if last_yield_pct is not None
             else (ofr_yield_pct if ofr_yield_pct is not None else bid_yield_pct)
         )
-        if q_latest_y is not None:
+        if q_latest_y is not None or replace_price_form:
             rec['latest_quote_yield_pct'] = q_latest_y
     if inquiry_id:
         rec['last_inquiry_id'] = inquiry_id
@@ -2222,6 +2235,41 @@ def _apply_deal_amendment(
     return True
 
 
+def _quote_fields_for_inquiry(quote: dict) -> dict:
+    """行情单侧尾量只表示市场可供量，保留其原来在对话中的未报量语义。"""
+    fields = quote['fields']
+    side = quote.get('market_volume_only_side')
+    if side not in ('bid', 'ofr'):
+        return fields
+    return {**fields, side + '_volume_wan': None, side + '_volume_parts_wan': [], 'volume_wan': None}
+
+
+def _blocked_price_leg(quote, side, issues):
+    if not quote:
+        return False
+    prices = quote.get('fields', {}).get('market_prices') or {}
+    if not prices:
+        return False
+    leg = prices.get(side, {})
+    if not leg.get('risk') and leg.get('value') is not None:
+        return False
+    if leg.get('kind') == 'Z' and not any(t.get('risk') for t in prices.values()):
+        return False
+    code = leg.get('risk') or 'QUOTE_PRICE_FORM_UNKNOWN'
+    issues.append(
+        {
+            'code': code,
+            'source': 'quote_price',
+            'field': side + '_price',
+            'quote_id': quote['quote_id'],
+            'target_ref': quote['quote_id'],
+            'side': side,
+            'reason': '这侧没有可承接的确定报价，请先澄清价格。',
+        }
+    )
+    return True
+
+
 def _open_or_update_inquiry_from_sent_quote(
     state: dict,
     q_entity: dict,
@@ -2233,7 +2281,7 @@ def _open_or_update_inquiry_from_sent_quote(
     allow_multi_lot: bool = False,
 ) -> dict:
     """只服务拍板路径（批量承接『这几只都收了』或针对对手盘口直接说『给我吧/给你吧/点吧』时，从行情建立会话询价单）。"""
-    qf = q_entity['fields']
+    qf = _quote_fields_for_inquiry(q_entity)
     anchor_key = _bond_key(qf.get('bond_code'), qf.get('bond_name'))
     existing = None
     for inq in reversed(_active_inquiries(state)):
@@ -2257,6 +2305,14 @@ def _open_or_update_inquiry_from_sent_quote(
         counter_y = qf.get('bid_yield_pct') if qf.get('bid_yield_pct') is not None else target_yield
         counter_v = qf.get('bid_volume_wan') if qf.get('bid_volume_wan') is not None else target_vol
 
+    selected_side = 'ofr' if inferred_dir == 'bid' else 'bid'
+    selected = (qf.get('market_prices') or {}).get(selected_side)
+    if selected:
+        target_yield = counter_y = selected['value'] if selected.get('kind') == 'Y' else None
+        target_vol = counter_v = qf.get(selected_side + '_volume_wan')
+        qf = dict(qf)
+        qf['net_price'] = selected['value'] if selected.get('kind') == 'N' else None
+        qf['full_price'] = selected['value'] if selected.get('kind') == 'F' else None
     if existing is None:
         inq_id = _alloc_id(state, 'inquiry', 'si')
         inq = {
@@ -2301,6 +2357,15 @@ def _open_or_update_inquiry_from_sent_quote(
                 'anchor_yield_pct': qf.get('anchor_yield_pct'),
             },
         }
+        if selected and selected.get('kind') in ('N', 'F'):
+            selected_form = '净价' if selected['kind'] == 'N' else '全价'
+            inq['fields'].update(
+                our_price_form=selected_form,
+                counter_price_form=selected_form,
+                counter_net_price=qf['net_price'],
+                counter_full_price=qf['full_price'],
+                price_notation='NET_PRICE' if selected['kind'] == 'N' else 'FULL_PRICE',
+            )
         _link_inquiry_to_fuzzy_if_candidate(state, inq, anchor_key)
         enrich_delivery_date_fields(inq['fields'], message.get('message_time'))
         _stamp_counter_market(inq, q_entity, state)
@@ -2367,11 +2432,12 @@ def _ingest_market_quote(
     prev_quote = None
     for q in reversed(state['quotes']):
         if q.get('status') == 'active' and _bond_key(q['fields'].get('bond_code'), q['fields'].get('bond_name')) == bkey:
-            if q.get('sender_id') == message.get('sender_id') and q.get('message_direction') == direction and q.get('source_message_id') != mid:
+            if (q.get('sender_id') == message.get('sender_id') and q.get('message_direction') == direction
+                    and mid not in (q.get('source_message_id'), q.get('updated_message_id'))):
                 prev_quote = q
                 break
 
-    clean_fields = _default_quote_fields(**{k: v for k, v in q_dict.items() if k != 'evidence_text'})
+    clean_fields = _default_quote_fields(**{k: v for k, v in q_dict.items() if k not in ('evidence_text', '_single_tail_side')})
     enrich_delivery_date_fields(clean_fields, message.get('message_time'))
     ev_text = str(q_dict.get('evidence_text') or '')[:200]
     before_q_snapshot = copy.deepcopy(prev_quote['fields']) if prev_quote is not None else {}
@@ -2385,21 +2451,32 @@ def _ingest_market_quote(
         'ofr_volume_parts_wan',
         'yield_pct',
         'volume_wan',
+        'net_price',
+        'full_price',
+        'price_notation',
         'raw_price_token',
     }
     if prev_quote is not None and (
-        prev_quote['fields'].get('bid_yield_pct') != clean_fields.get('bid_yield_pct')
+        prev_quote['fields'].get('market_prices') != clean_fields.get('market_prices')
+        or prev_quote['fields'].get('bid_yield_pct') != clean_fields.get('bid_yield_pct')
         or prev_quote['fields'].get('ofr_yield_pct') != clean_fields.get('ofr_yield_pct')
         or prev_quote['fields'].get('bid_volume_wan') != clean_fields.get('bid_volume_wan')
         or prev_quote['fields'].get('ofr_volume_wan') != clean_fields.get('ofr_volume_wan')
         or prev_quote['fields'].get('net_price') != clean_fields.get('net_price')
         or prev_quote['fields'].get('full_price') != clean_fields.get('full_price')
+        or prev_quote['fields'].get('bid_price_yuan') != clean_fields.get('bid_price_yuan')
+        or prev_quote['fields'].get('ofr_price_yuan') != clean_fields.get('ofr_price_yuan')
     ):
         before_q = copy.deepcopy(prev_quote['fields'])
         prev_quote['version'] += 1
         prev_quote['updated_message_id'] = mid
         if mid not in prev_quote['source_message_ids']:
             prev_quote['source_message_ids'].append(mid)
+        for key in ('bid_price_yuan', 'ofr_price_yuan', 'market_prices'):
+            if key not in clean_fields:
+                prev_quote['fields'].pop(key, None)
+        if clean_fields.get('market_prices') or before_q_snapshot.get('market_prices'):
+            prev_quote['fields']['anchor_yield_pct'] = clean_fields.get('anchor_yield_pct')
         for k, v in clean_fields.items():
             if k in book_side_keys or v is not None:
                 prev_quote['fields'][k] = v
@@ -2460,6 +2537,20 @@ def _ingest_market_quote(
                 opp_v_key = 'ofr_volume_wan' if our_dir == 'bid' else 'bid_volume_wan'
                 cy = clean_fields.get(opp_y_key)
                 cv = clean_fields.get(opp_v_key)
+                price_leg = (clean_fields.get('market_prices') or {}).get('ofr' if our_dir == 'bid' else 'bid')
+                if price_leg or before_q_snapshot.get('market_prices'):
+                    inq['firm_counter_yield_pct'] = None
+                    inq['fields']['counter_yield_pct'] = None
+                    inq['fields']['counter_net_price'] = None
+                    inq['fields']['counter_full_price'] = None
+                    inq['fields']['counter_price_form'] = None
+                    if price_leg:
+                        pk = price_leg.get('kind')
+                        inq['fields']['counter_price_form'] = {'N': '净价', 'F': '全价', 'Y': '收益率'}.get(pk)
+                        if pk in ('N', 'F'):
+                            inq['fields']['counter_net_price' if pk == 'N' else 'counter_full_price'] = price_leg.get(
+                                'value'
+                            )
                 if q_side not in ('bid', 'ofr', 'bilateral'):
                     if cy is None:
                         cy = clean_fields.get('yield_pct')
@@ -2551,6 +2642,10 @@ def _ingest_market_quote(
         else:
             state['focus_inquiry_id'] = None
 
+    # 券的完整价量属于行情簿。只记录本轮的量来源，不延用上一轮的推断。
+    q_entity.pop('market_volume_only_side', None)
+    if direction == 'sent' and q_dict.get('_single_tail_side'):
+        q_entity['market_volume_only_side'] = q_dict['_single_tail_side']
     quote_results.append(copy.deepcopy(q_entity))
     current_items.append(copy.deepcopy(q_entity))
     state['focus_quote_id'] = q_entity['quote_id']
@@ -2558,6 +2653,12 @@ def _ingest_market_quote(
         state['focus_quote_turn'] = state.get('turn_seq', 0)
     _link_message_entity(state, mid, q_entity['quote_id'])
 
+    inquiry_fields = _quote_fields_for_inquiry(q_entity)
+    replace_price_form = bool(clean_fields.get('market_prices') or before_q_snapshot.get('market_prices')) or any(
+        fields.get(key) is not None
+        for fields in (clean_fields, before_q_snapshot)
+        for key in ('net_price', 'full_price', 'bid_price_yuan', 'ofr_price_yuan')
+    )
     _upsert_bond_anchor(
         state,
         bond_code=clean_fields.get('bond_code'),
@@ -2570,10 +2671,11 @@ def _ingest_market_quote(
         ofr_yield_pct=clean_fields.get('ofr_yield_pct'),
         valuation_cnbd=clean_fields.get('valuation_cnbd'),
         last_yield_pct=clean_fields.get('yield_pct'),
-        bid_volume_wan=clean_fields.get('bid_volume_wan'),
-        ofr_volume_wan=clean_fields.get('ofr_volume_wan'),
+        bid_volume_wan=inquiry_fields.get('bid_volume_wan'),
+        ofr_volume_wan=inquiry_fields.get('ofr_volume_wan'),
         net_price=clean_fields.get('net_price'),
         full_price=clean_fields.get('full_price'),
+        replace_price_form=replace_price_form,
         book_source=direction,
         quote_id=q_entity['quote_id'],
         message_id=mid,
@@ -3785,6 +3887,8 @@ def _process_utterance_text(
                 q = next((x for x in state['quotes'] if x['quote_id'] == qid), None)
                 if q is None:
                     continue
+                if _blocked_price_leg(q, 'ofr', issues):
+                    continue
                 inq = _open_or_update_inquiry_from_sent_quote(state, q, message, current_items, allow_multi_lot=True)
                 inq['fields']['our_direction'] = 'bid'
                 inq['status'] = 'matched'
@@ -4499,6 +4603,8 @@ def _process_utterance_text(
                     q_obj = next((x for x in state['quotes'] if x['quote_id'] == qid), None)
                     if q_obj is None:
                         continue
+                    if _blocked_price_leg(q_obj, 'ofr' if pref_d == 'bid' else 'bid', issues):
+                        continue
                     inq_b = _open_or_update_inquiry_from_sent_quote(
                         state,
                         q_obj,
@@ -4713,6 +4819,28 @@ def _process_utterance_text(
                 if filled_inq is not None:
                     inq = filled_inq
                     already_filled_by_ticket = (filled_inq.get('status') == 'filled')
+            if (
+                anc is not None
+                and not already_filled_by_ticket
+                and act_sub in ('B1', 'B2', 'B3_TKN', 'B3_GVN', 'B4', 'B5', 'BROKER_HIT')
+            ):
+                last_book = next(
+                    (q for q in reversed(state['quotes']) if q['quote_id'] == anc.get('last_quote_id')), None
+                )
+                inf = (inq or {}).get('fields') or {}
+                side = (
+                    'bid'
+                    if act_sub in ('B2', 'B3_TKN') or (act_sub in ('B4', 'B5') and inf.get('our_direction') == 'ofr')
+                    else 'ofr'
+                )
+                has_fresh = any(
+                    inf.get(t) is not None for t in ('counter_yield_pct', 'counter_net_price', 'counter_full_price')
+                )
+                if not has_fresh and _blocked_price_leg(last_book, side, issues):
+                    gate_reasons.append('NO_TARGET')
+                    if not intents:
+                        intents.append('ACK')
+                    continue
             if inq is None and anc is not None and ((is_sent and act_sub in ('B1', 'B2')) or (not is_sent and act_sub in ('B3_TKN', 'B3_GVN'))):
                 last_q = next((q for q in reversed(state['quotes']) if q['quote_id'] == anc.get('last_quote_id')), None)
                 if last_q is not None:
@@ -4841,7 +4969,23 @@ def _process_utterance_text(
                             f['counter_yield_pct'] = anc['bid_yield_pct']
                         if anc.get('bid_volume_wan') is not None:
                             f['counter_volume_wan'] = anc['bid_volume_wan']
-                if f.get('counter_yield_pct') is not None:
+                chosen = (f.get('counter_market_prices') or {}).get(
+                    'ofr' if f.get('our_direction') == 'bid' else 'bid', {}
+                )
+                if (
+                    chosen.get('kind') in ('N', 'F')
+                    and chosen.get('value') is not None
+                    and f.get('counter_yield_pct') is None
+                ):
+                    net = chosen['kind'] == 'N'
+                    f.update(
+                        yield_pct=None,
+                        net_price=chosen['value'] if net else None,
+                        full_price=None if net else chosen['value'],
+                        our_price_form='净价' if net else '全价',
+                        price_notation='NET_PRICE' if net else 'FULL_PRICE',
+                    )
+                elif f.get('counter_yield_pct') is not None:
                     f['yield_pct'] = f['counter_yield_pct']
                     if f.get('counter_price_form'):
                         f['our_price_form'] = f['counter_price_form']
@@ -7399,7 +7543,9 @@ def process_spot_message(
         rep.quote_lines.extend(q_seg_log)
     batch_qids = []
     last_ingested_quote = None
+    proposal_quotes = []
     for mq in market_quotes:
+        proposal = mq.pop('_directed_proposal', '')
         q_ent = _ingest_market_quote(
             state,
             mq,
@@ -7412,6 +7558,21 @@ def process_spot_message(
             target_fuzzy_inquiry_ids=target_fuzzy_inquiry_ids,
         )
         last_ingested_quote = q_ent
+        for side, leg in (q_ent['fields'].get('market_prices') or {}).items():
+            if leg.get('risk'):
+                issues.append(
+                    {
+                        'source': 'quote_price',
+                        'code': leg['risk'],
+                        'field': side + '_price',
+                        'target_ref': q_ent['quote_id'],
+                        'quote_id': q_ent['quote_id'],
+                        'side': side,
+                        'reason': _PRICE_RISK_TEXT[leg['risk']],
+                    }
+                )
+        if proposal:
+            proposal_quotes.append((proposal, q_ent))
         batch_qids.append(q_ent['quote_id'])
         target_quote_ids.append(q_ent['quote_id'])
 
@@ -7475,6 +7636,11 @@ def process_spot_message(
             attribution_records.append(('L1_EXPLICIT_BOND', f"格式化现券行情 {b_label}"))
 
     same_msg_quote = last_ingested_quote if len(batch_qids) == 1 else None
+    # 多券行情里的独立定向提议归属它所在的券行。后续普通盘口刷新不能抢走提议。
+    if (len(batch_qids) > 1 and len(proposal_quotes) == 1
+            and message.get('message_direction') == 'received'
+            and remaining_utterance.strip().rstrip('!。~').strip() == proposal_quotes[0][0]):
+        same_msg_quote = proposal_quotes[0][1]
     same_msg_anchor = None
     if same_msg_quote is not None:
         ak = _find_anchor_key(state, same_msg_quote['fields'].get('bond_code'), same_msg_quote['fields'].get('bond_name'))
@@ -7621,7 +7787,8 @@ def process_spot_message(
         rep.finish_message()
 
     if not intents:
-        intents.append('CHAT')
+        # 我方再次发布同一只券可能更新原报价编号，仍是行情而非闲聊。
+        intents.append('NEW_QUOTE' if market_quotes and quote_results and not target_inquiry_ids and not deal_results else 'CHAT')
 
     state['version'] += 1
     if issues:
@@ -7681,6 +7848,14 @@ def process_spot_message(
     )
 
 
+def is_market_quote_intent(intents, target_inquiry_ids, deal_results) -> bool:
+    """只认本轮的行情意图，不把同时指向询价或成交的对话改成纯行情。"""
+    if target_inquiry_ids or deal_results:
+        return False
+    actions = set(intents or ()) - {'ACK', 'CHAT'}
+    return bool(actions) and actions <= {'NEW_QUOTE', 'COUNTER_QUOTE'}
+
+
 def _format_spot_output(
     state: dict,
     message: dict,
@@ -7727,6 +7902,12 @@ def _format_spot_output(
             or (now_h - inq['updated_epoch_hours']) <= 18.0
         )
     ]
+    # 返回行字段齐全，历史行情不重复存两列空的元价，以免挤占会话上下文。
+    for quote in quote_results:
+        fields = quote.get('fields')
+        if fields is not None:
+            fields.setdefault('bid_price_yuan', None)
+            fields.setdefault('ofr_price_yuan', None)
     business_records = build_business_records(state)
     mid_str = str(message['message_id'])
     changes = []
@@ -7802,9 +7983,11 @@ def _format_spot_output(
         primary_intent = 'NEEDS_CLARIFICATION'
     else:
         primary_intent = 'CHAT'
+    market_only = quote_results and is_market_quote_intent(intents, target_inquiry_ids, deal_results)
     intents_cn = [
-        ('批量报价' if (it == 'NEW_QUOTE' and len(quote_results) >= 2) else SPOT_INTENT_LABELS_CN.get(it, it))
-        for it in intents
+        '批量报价' if ((market_only and it in ('NEW_QUOTE', 'COUNTER_QUOTE'))
+                   or (it == 'NEW_QUOTE' and len(quote_results) >= 2))
+        else SPOT_INTENT_LABELS_CN.get(it, it) for it in intents
     ]
     if intents_cn:
         primary_intent_cn = intents_cn[0]

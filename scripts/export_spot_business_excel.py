@@ -66,7 +66,7 @@ SHEET_NOTES = {
         '成交单逐轮一行：成交ID、询价ID、方向、成交价(含形式)、量、对手方、行权、清算日(含换算)、交易日、状态与版本；'
         '[withdraw msg] 撤回行单列“撤回”，不计入成交笔数（S8）；成交后的账户分配补充写入本方户名/分配明细（S7）。'
     ),
-    '批量语料解析原文': '对 datasets/spot_bond/批量语料解析原文.xlsx（Sheet1）逐条单独跑批量报价解析，逐券列出双边字段；未解析出报价的原文单列说明。',
+    '批量语料解析原文': '输入文件的每条批量原文独立解析，按券列出买卖两侧的价格和数量。未识别到报价时单列说明。',
     '消息覆盖核对': '逐消息核对：旧表行数 vs 三表行数；没有业务行的消息写明原因（闲聊、确认应答、撤回等）。',
 }
 
@@ -214,10 +214,10 @@ def summary_rows_from_summary_json(summary: dict[str, Any]) -> list[dict[str, An
 
 
 # ---------------------------------------------------------------------------
-# 批量语料解析原文（29 条）
+# 批量语料解析原文
 # ---------------------------------------------------------------------------
-def _xlsx_first_column(xlsx_path: Path) -> list[tuple[int, str | None]]:
-    """纯标准库读取 xlsx（优先 Sheet1，否则第一个工作表）的 A 列：[(行号, 文本)]。
+def _xlsx_corpus_column(xlsx_path: Path) -> list[tuple[int, str | None]]:
+    """读取行方「批量语料」表的原始语料列，兼容单列文件（优先 Sheet1）的 A 列。
     离线包要求零第三方依赖（python -I -S -B），所以不用 openpyxl。"""
     import re as _re
     import xml.etree.ElementTree as _ET
@@ -234,7 +234,8 @@ def _xlsx_first_column(xlsx_path: Path) -> list[tuple[int, str | None]]:
         sheets = wb.findall('.//m:sheet', ns)
         if not sheets:
             raise ValueError('XLSX_NO_WORKSHEET')
-        sheet = next((s for s in sheets if s.attrib.get('name') == 'Sheet1'), sheets[0])
+        default_sheet = next((s for s in sheets if s.attrib.get('name') == 'Sheet1'), sheets[0])
+        sheet = next((s for s in sheets if s.attrib.get('name') == '批量语料'), default_sheet)
         target = rels[sheet.attrib.get(rel_ns, '')].lstrip('/')
         entry = target if target.startswith('xl/') else f'xl/{target}'
         sst: list[str] = []
@@ -242,6 +243,27 @@ def _xlsx_first_column(xlsx_path: Path) -> list[tuple[int, str | None]]:
             for si in _ET.fromstring(zf.read('xl/sharedStrings.xml')).findall('m:si', ns):
                 sst.append(''.join(t.text or '' for t in si.findall('.//m:t', ns)))
         root = _ET.fromstring(zf.read(entry))
+    def cell_text(c):
+        t = c.attrib.get('t')
+        if t == 's':
+            idx = (c.findtext('m:v', '', ns) or '').strip()
+            return sst[int(idx)] if idx else ''
+        if t == 'inlineStr':
+            return ''.join(x.text or '' for x in c.findall('.//m:t', ns))
+        return c.findtext('m:v', None, ns)
+
+    source_col = 'A'
+    if sheet.attrib.get('name') == '批量语料':
+        column_names = []
+        for cell in root.findall('.//m:sheetData/m:row[@r="1"]/m:c', ns):
+            match = _re.fullmatch(r'([A-Z]+)1', cell.attrib.get('r', ''))
+            if match and (cell_text(cell) or '').strip() == '原始语料':
+                column_names.append(match[1])
+        if len(column_names) == 1:
+            source_col = column_names[0]
+        elif column_names or any(not _re.fullmatch(r'A\d+', c.get('r', '')) and cell_text(c)
+                                 for c in root.findall('.//m:sheetData/m:row/m:c', ns)):
+            raise ValueError('批量语料工作表需要唯一的“原始语料”列')
     out: list[tuple[int, str | None]] = []
     for r in root.findall('.//m:sheetData/m:row', ns):
         row_no = int(r.attrib.get('r') or (out[-1][0] + 1 if out else 1))
@@ -249,16 +271,9 @@ def _xlsx_first_column(xlsx_path: Path) -> list[tuple[int, str | None]]:
         for c in r.findall('m:c', ns):
             ref = c.attrib.get('r', '')
             col = _re.match(r'[A-Z]+', ref)
-            if col and col.group(0) != 'A':
+            if col and col.group(0) != source_col:
                 continue
-            t = c.attrib.get('t')
-            if t == 's':
-                idx = (c.findtext('m:v', '', ns) or '').strip()
-                val = sst[int(idx)] if idx else ''
-            elif t == 'inlineStr':
-                val = ''.join(x.text or '' for x in c.findall('.//m:t', ns))
-            else:
-                val = c.findtext('m:v', None, ns)
+            val = cell_text(c)
             break
         out.append((row_no, val))
     return out
@@ -266,7 +281,7 @@ def _xlsx_first_column(xlsx_path: Path) -> list[tuple[int, str | None]]:
 
 def read_batch_corpus(xlsx_path: Path) -> list[tuple[int, str]]:
     out: list[tuple[int, str]] = []
-    for i, val in _xlsx_first_column(xlsx_path):
+    for i, val in _xlsx_corpus_column(xlsx_path):
         if i == 1 and str(val or '').strip() == '原始语料':
             continue
         if val is None or not str(val).strip():
@@ -419,7 +434,7 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument('--runs-dir', type=Path, required=True, help='已有跑批输出目录（含 runs.jsonl，可选 summary.json）')
     ap.add_argument('--messages', type=Path, default=ROOT / 'datasets/spot_bond/messages.jsonl', help='结构化消息 JSONL（补消息时间等）')
     ap.add_argument('--output', type=Path, help='输出 xlsx 路径（默认 <runs-dir>/现券语料_业务可感知解析结果_三表.xlsx）')
-    ap.add_argument('--batch-corpus', type=Path, default=DEFAULT_BATCH_CORPUS, help='批量语料原文 xlsx（Sheet1，第1行表头“原始语料”）')
+    ap.add_argument('--batch-corpus', type=Path, default=DEFAULT_BATCH_CORPUS, help='行方“批量语料”页的“原始语料”列，或单独的 Sheet1 A 列')
     ap.add_argument('--skip-batch-corpus', action='store_true', help='不跑批量语料解析原文')
     ap.add_argument('--batch-engine', choices=('dsl', 'source', 'dify'), default='dsl', help='批量语料解析引擎（默认本地 DSL 内嵌节点）')
     ap.add_argument('--dsl-path', type=Path, help='batch-engine=dsl 时的工作流 YAML（默认 dify/huaxia-spot-bond-context.yml）')

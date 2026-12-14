@@ -1745,7 +1745,7 @@ def main(argv=None) -> int:
         '--batch-corpus',
         type=Path,
         default=DEFAULT_BATCH_CORPUS,
-        help='批量语料原文 xlsx（Sheet1，第1行表头“原始语料”），逐条单独跑批量报价解析并写入业务可感知表“批量语料解析原文”页',
+        help='批量语料 xlsx，支持行方“批量语料”页的“原始语料”列或单独的 Sheet1 A 列。每条消息独立解析并写入“批量语料解析原文”页',
     )
     parser.add_argument('--skip-batch-corpus', action='store_true', help='不跑批量语料解析原文')
     parser.add_argument(

@@ -347,11 +347,25 @@ def _side_heading(raw_text: str, evidence: str) -> str:
 
 
 def _quote_price_form(qf: dict[str, Any]) -> str:
+    typed = qf.get('market_prices') or {}
+    if typed:
+        labels = {'N': '净价', 'F': '全价', 'Y': '收益率', 'X': '', 'Z': ''}
+        if len(typed) == 1:
+            return labels[next(iter(typed.values()))['kind']]
+        return '、'.join(
+            ('买' if s == 'bid' else '卖') + labels[d['kind']] for s, d in typed.items() if labels[d['kind']]
+        )
     notation = str(qf.get('price_notation') or '')
     if notation == 'DISCOUNT_QUOTE':
         return '质押折扣'
     if notation == 'PLEDGE_REPO':
         return '质押式回购'
+    if any(qf.get(k + '_price_yuan') is not None for k in ('bid', 'ofr')):
+        return '、'.join(
+            label + ('元价' if qf.get(k + '_price_yuan') is not None else '收益率')
+            for k, label in (('bid', '买'), ('ofr', '卖'))
+            if qf.get(k + '_price_yuan') is not None or qf.get(k + '_yield_pct') is not None
+        )
     has_yield = any(qf.get(k) is not None for k in ('bid_yield_pct', 'ofr_yield_pct', 'yield_pct'))
     if has_yield:
         return '收益率(估值±bp)' if notation == 'VALUATION_BP' else '收益率'
@@ -373,6 +387,8 @@ def _bond_match(a: tuple[str, str], b: tuple[str, str]) -> bool:
 def _risk_text(review_flags: list | None, parser_trace: dict | None) -> str:
     seen: list[str] = []
     for f in list(review_flags or []) + list((parser_trace or {}).get('risk_flags') or []):
+        if isinstance(f, dict) and f.get('source') == 'quote_price':
+            continue
         if isinstance(f, dict):
             code = str(f.get('code') or f.get('flag') or '').strip()
             fld = str(f.get('field') or '').strip()
@@ -606,6 +622,10 @@ class SpotBusinessSheetBuilder:
         form = _quote_price_form(qf)
         bid_p = format_business_price(qf.get('bid_yield_pct'), price_notation=notation)
         ofr_p = format_business_price(qf.get('ofr_yield_pct'), price_notation=notation)
+        if bid_p is None:
+            bid_p = qf.get('bid_price_yuan')
+        if ofr_p is None:
+            ofr_p = qf.get('ofr_price_yuan')
         bid_v = qf.get('bid_volume_wan')
         ofr_v = qf.get('ofr_volume_wan')
         single = qf.get('yield_pct')
@@ -616,6 +636,9 @@ class SpotBusinessSheetBuilder:
                 bid_p = format_business_price(single, price_notation=notation)
             elif side == 'ofr':
                 ofr_p = format_business_price(single, price_notation=notation)
+        if qf.get('market_prices'):
+            bid_p = qf['market_prices'].get('bid', {}).get('value')
+            ofr_p = qf['market_prices'].get('ofr', {}).get('value')
         if bid_v is None and ofr_v is None and qf.get('volume_wan') is not None:
             if side == 'bid':
                 bid_v = qf.get('volume_wan')
@@ -642,6 +665,16 @@ class SpotBusinessSheetBuilder:
             notes.append('未解析出量')
         if not bcode:
             notes.append('无债券代码(主数据未补全)')
+        from huaxia.spot_bond_parser import _PRICE_RISK_TEXT
+
+        for leg_side, leg in (qf.get('market_prices') or {}).items():
+            label = '买价' if leg_side == 'bid' else '卖价'
+            if leg.get('risk'):
+                description = label + ' ' + _PRICE_RISK_TEXT[leg['risk']]
+                notes.append(description)
+                risk_txt = ' / '.join(k for k in (risk_txt, description) if k)
+            if leg.get('ref_yield_pct') is not None:
+                notes.append(label + '对应收益率 ' + str(leg['ref_yield_pct']) + '%')
         side_src = str(qf.get('side_source') or '')
         if side_src == 'default':
             notes.append('方向推断(原文无方向词，按ofr)')
@@ -695,6 +728,9 @@ class SpotBusinessSheetBuilder:
         engine_present = any(k in inq_fields for k in COUNTER_MARKET_PRESENCE_KEYS)
         eng = {k: _first_present(inq_fields, names) for k, names in COUNTER_MARKET_ENGINE_FIELDS.items()}
         if engine_present:
+            if inq_fields.get('counter_market_prices'):
+                for sd in ('bid', 'ofr'):
+                    eng[sd + '_yield_pct'] = inq_fields['counter_market_prices'].get(sd, {}).get('value')
             has_val = any(eng[k] is not None for k in ('bid_yield_pct', 'bid_volume_wan', 'ofr_yield_pct', 'ofr_volume_wan'))
             self._counter_origin[COUNTER_MARKET_ORIGIN_ENGINE if has_val else '无对手行情'] += 1
             side = str(eng['quote_side'] or '')
@@ -730,7 +766,10 @@ class SpotBusinessSheetBuilder:
                         bid_v = qf.get('volume_wan')
                     elif side == 'ofr':
                         ofr_v = qf.get('volume_wan')
-                if all(v is None for v in (bid_y, ofr_y, bid_v, ofr_v)):
+                if qf.get('market_prices'):
+                    bid_y = qf['market_prices'].get('bid', {}).get('value')
+                    ofr_y = qf['market_prices'].get('ofr', {}).get('value')
+                if not qf.get('market_prices') and all(v is None for v in (bid_y, ofr_y, bid_v, ofr_v)):
                     continue
                 self._counter_origin[COUNTER_MARKET_ORIGIN_FALLBACK] += 1
                 notation = qf.get('price_notation')

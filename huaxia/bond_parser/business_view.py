@@ -330,6 +330,10 @@ def _extract_price_and_form(fields: dict[str, Any], side: str) -> tuple[float | 
     else:
         form = fields.get('counter_price_form')
         y = fields.get('counter_yield_pct')
+        if fields.get('counter_market_prices') and not any(
+            fields.get(k) is not None for k in ('counter_yield_pct', 'counter_net_price', 'counter_full_price')
+        ):
+            return None, None
         fp = fields.get('counter_full_price') if fields.get('counter_full_price') is not None else fields.get('full_price')
         np = fields.get('counter_net_price') if fields.get('counter_net_price') is not None else fields.get('net_price')
 
@@ -384,6 +388,8 @@ def build_bond_business_rows(
     all_flags = list(review_flags or []) + list(trace.get('risk_flags') or [])
     seen_fcodes: list[str] = []
     for f in all_flags:
+        if isinstance(f, dict) and f.get('source') == 'quote_price':
+            continue
         if isinstance(f, dict):
             code = str(f.get('code') or f.get('flag') or '').strip()
             fld = str(f.get('field') or '').strip()
@@ -661,31 +667,41 @@ def build_bond_business_rows(
             our_dir_q = ''
 
         q_ev_ex = _current_text_exercise_flag(str(q.get('evidence_text') or raw_msg_text))
+        leg_flags = list(seen_fcodes)
+        for sd, decision in (qf.get('market_prices') or {}).items():
+            if decision.get('risk'):
+                leg_flags.append(('买侧' if sd == 'bid' else '卖侧') + '价格待核')
+        if qf.get('market_prices') and q_side in ('bid', 'ofr') and (is_side_supplement or has_trailing_phrase):
+            price = qf['market_prices'].get(q_side, {})
+            cnt_p = price.get('value')
+            q_form = {'N': '净价', 'F': '全价', 'Y': '收益率'}.get(price.get('kind'), '')
         q_ex_ok = (qf.get('exercise_flag') == '行权' and q_ev_ex == '行权' and (not raw_msg_text.strip() or cur_msg_ex == '行权'))
 
-        rows.append({
-            'intent_category': intent_cls,
-            'sub_intent': sub,
-            'bond_name': bname or '',
-            'bond_code': bcode or '',
-            'our_direction': our_dir_q,
-            'our_price': our_p,
-            'our_price_form': q_form if our_p is not None else '',
-            'our_volume_wan': our_v,
-            'counter_price': cnt_p,
-            'counter_price_form': q_form if cnt_p is not None else '',
-            'counter_volume_wan': cnt_v,
-            'deal_id': '',
-            'inquiry_id': '',
-            'deal_volume_wan': None,
-            'deal_price_display': '',
-            'counterparty_name': qf.get('broker_raw') or '',
-            'exercise_type': '行权' if q_ex_ok else '',
-            'settlement_date': '',
-            'fast_path': fast_path,
-            'fast_path_label': fast_label,
-            'risk_flags': list(seen_fcodes),
-            'risk_flags_text': risk_text,
-        })
+        rows.append(
+            {
+                'intent_category': intent_cls,
+                'sub_intent': sub,
+                'bond_name': bname or '',
+                'bond_code': bcode or '',
+                'our_direction': our_dir_q,
+                'our_price': our_p,
+                'our_price_form': q_form if our_p is not None else '',
+                'our_volume_wan': our_v,
+                'counter_price': cnt_p,
+                'counter_price_form': q_form if cnt_p is not None else '',
+                'counter_volume_wan': cnt_v,
+                'deal_id': '',
+                'inquiry_id': '',
+                'deal_volume_wan': None,
+                'deal_price_display': '',
+                'counterparty_name': qf.get('broker_raw') or '',
+                'exercise_type': '行权' if q_ex_ok else '',
+                'settlement_date': '',
+                'fast_path': fast_path,
+                'fast_path_label': fast_label,
+                'risk_flags': leg_flags,
+                'risk_flags_text': ' / '.join(leg_flags),
+            }
+        )
 
     return rows

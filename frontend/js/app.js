@@ -32,6 +32,7 @@ let composerRole = 'sent';
 let sessionTurns = [];
 let selectedTurnIdx = -1;
 let focusedBondKey = '';
+let focusedQuoteId = '';
 let selectedMqEventId = '';
 let deliveryTab = 'mq_ws';
 let moneyMqTopicTab = 'ALL';
@@ -616,12 +617,14 @@ function applyChatBondFocusClasses() {
   }
 }
 
-function selectFocusedBond(bondKey, evt) {
+function selectFocusedBond(bondKey, evt, quoteId = '') {
   if (evt && typeof evt.stopPropagation === 'function') {
     evt.stopPropagation();
   }
   const next = String(bondKey || '').trim();
-  focusedBondKey = (next && focusedBondKey === next) ? '' : next;
+  const same = focusedBondKey === next && (!quoteId || focusedQuoteId === quoteId);
+  focusedBondKey = same ? '' : next;
+  focusedQuoteId = focusedBondKey ? quoteId : '';
   applyChatBondFocusClasses();
   if (selectedTurnIdx >= 0 && sessionTurns[selectedTurnIdx]) {
     renderTurnResult(sessionTurns[selectedTurnIdx]);
@@ -1090,6 +1093,11 @@ function collectSpotActiveBondsForTurn(turn) {
       on_behalf_of_comp_id: '',
       settlement_raw: '',
     };
+    // 行情每次都是该档的完整快照。空侧不能继承早先的价格或数量。
+    if (patch.stage_label === '市场报价') {
+      bondMap.set(key, { ...patch, bond_key: key });
+      return;
+    }
     const merged = { ...prev };
     Object.entries(patch).forEach(([k, val]) => {
       if (val !== undefined && val !== null && val !== '') {
@@ -1190,8 +1198,14 @@ function renderSpotActiveBondsCard(activeBonds) {
   grid.innerHTML = activeBonds.map((b) => {
     const isFocused = focusedBondKey === b.bond_key;
     const isDone = b.step_idx >= 3 || b.status === 'filled';
-    const bidStr = b.bid_yield_pct != null ? `${b.bid_yield_pct}%` : (b.net_price != null && b.our_direction === 'bid' ? `${b.net_price}净` : '--');
-    const ofrStr = b.ofr_yield_pct != null ? `${b.ofr_yield_pct}%` : (b.net_price != null && b.our_direction === 'ofr' ? `${b.net_price}净` : '--');
+    const cardPrice = (side) => {
+      if (b.stage_label === '市场报价') return quoteSidePrice(b, side);
+      const rate = b[side + '_yield_pct'];
+      if (rate != null) return rate + '%';
+      return b.net_price != null && b.our_direction === side ? b.net_price + '净' : '--';
+    };
+    const bidStr = cardPrice('bid');
+    const ofrStr = cardPrice('ofr');
     const bidVol = b.bid_volume_wan != null ? `${b.bid_volume_wan}万` : '--';
     const ofrVol = b.ofr_volume_wan != null ? `${b.ofr_volume_wan}万` : '--';
     const badgeCls = isDone ? 'deal' : (b.status === 'cancelled' ? 'cancel' : 'quote');
@@ -1224,13 +1238,73 @@ function renderSpotActiveBondsCard(activeBonds) {
   }).join('');
 }
 
+function quoteBondKey(q) {
+  return q.security_id || (q.bond_code ? q.bond_code + (q.market ? '.' + q.market : '') : q.bond_name || q.quote_id);
+}
+
+function quoteSidePrice(q, side, empty = '--') {
+  const part = q.market_prices?.[side];
+  if (part) {
+    if (part.risk || part.value == null) return empty;
+    const text = { N: '元净价', F: '元全价', Y: '%' }[part.kind];
+    return part.value + text + (part.ref_yield_pct == null ? '' : '（参考收益率 ' + part.ref_yield_pct + '%）');
+  }
+  const leg = q.market_prices?.[side];
+  if (leg) {
+    if (leg.risk || leg.value == null) return empty;
+    const label = { N: '元净价', F: '元全价', Y: '%' }[leg.kind];
+    const ref = leg.ref_yield_pct == null ? '' : '（参考收益率 ' + leg.ref_yield_pct + '%）';
+    return label ? leg.value + label + ref : empty;
+  }
+  const rate = q[side + '_yield_pct'];
+  const yuan = q[side + '_price_yuan'];
+  let price = empty;
+  if (rate != null) price = rate + '%';
+  else if (yuan != null) price = yuan + '元';
+  else if (q.quote_side === side && q.net_price != null) price = q.net_price + '元净价';
+  else if (q.quote_side === side && q.full_price != null) price = q.full_price + '元全价';
+  else if (side === 'ofr' && q.discount_pct != null) price = q.discount_pct + '%折';
+  return price;
+}
+
+function quoteSideDisplay(q, side) {
+  const price = quoteSidePrice(q, side);
+  const star = q[side + '_bargain_flag'];
+  const amount = q[side + '_volume_wan'] ?? '--';
+  const split = q[side + '_quote_divided_flag'] === 'Y' ? 'P' : '';
+  return price + (star === '2' ? '**' : star === '1' ? '*' : '') + ' / ' + amount + split;
+}
+
+function quoteTypeDisplay(q) {
+  if (Object.keys(q.market_prices || {}).length) {
+    return Object.entries(q.market_prices).map(([side,p])=>
+      (side === 'bid' ? '买' : '卖') + (p.risk ? '价待核' : ({N:'净价',F:'全价',Y:'收益率'}[p.kind] || '未报价'))).join(' / ');
+  }
+  if (Object.keys(q.market_prices || {}).length) {
+    return Object.entries(q.market_prices).map(([sd,d]) =>
+      (sd==='bid'?'买':'卖') + (d.risk?'价待核':({N:'净价',F:'全价',Y:'收益率'}[d.kind]||'未报价'))).join(' / ');
+  }
+  if (q.bid_price_yuan != null || q.ofr_price_yuan != null) {
+    const mixed = q.bid_yield_pct != null || q.ofr_yield_pct != null;
+    return mixed ? '收益率 / 元价' : '元价（未注明净全价）';
+  }
+  const form = { '1': '净价', '2': '全价', '4': '利差' }[q.price_type] || '收益率';
+  return (q.yield_type === 'EXERCISE' ? '行权' : '到期') + ' · ' + form;
+}
+
 function renderSpotTurnResult(turn) {
   const v = turn.ui_view;
   const activeBonds = collectSpotActiveBondsForTurn(turn);
   renderSpotActiveBondsCard(activeBonds);
 
-  const focusedObj = focusedBondKey ? activeBonds.find((b) => b.bond_key === focusedBondKey) : null;
-  const eff = focusedObj || v;
+  const selectedQuote = focusedBondKey && focusedQuoteId
+    ? (v.batch_quotes || []).find((q) => q.quote_id === focusedQuoteId && quoteBondKey(q) === focusedBondKey)
+    : null;
+  const focusedObj = selectedQuote
+    ? { ...selectedQuote, inquiry_id: selectedQuote.quote_id, stage_label: '市场报价' }
+    : (focusedBondKey ? activeBonds.find((b) => b.bond_key === focusedBondKey) : null);
+  const singleQuote = !focusedObj && v.batch_quotes?.length === 1 && v.primary_intent_cn?.startsWith('批量报价');
+  const eff = focusedObj || (singleQuote ? { ...v, ...v.batch_quotes[0], stage_label: '市场报价' } : v);
 
   const stClock = v.send_time_ms ? ` · sendTime ${formatSendTimeMs(v.send_time_ms)}` : '';
   document.getElementById('spot-turn-indicator').textContent = `#${turn.turn_no} · ${v.role_label}${stClock} · ${turn.execution_engine}`;
@@ -1267,6 +1341,7 @@ function renderSpotTurnResult(turn) {
   }
 
   const fmtSidePrice = (yieldVal, objRef, sideKey) => {
+    if (objRef.stage_label === '市场报价') return quoteSidePrice(objRef, sideKey, '—');
     if (yieldVal != null) return `${yieldVal}%`;
     if (objRef.price_type === '1' && objRef.net_price != null && (!objRef.our_direction || objRef.our_direction === sideKey)) return `${objRef.net_price}净价`;
     if (objRef.price_type === '2' && objRef.full_price != null && (!objRef.our_direction || objRef.our_direction === sideKey)) return `${objRef.full_price}全价`;
@@ -1399,14 +1474,14 @@ function renderSpotTurnResult(turn) {
     quoteRows = v.batch_quotes.map((q, i) => ({
       idx: q.item_no || (i + 1),
       id: q.quote_id,
-      bond_key: q.security_id || (q.bond_code ? `${q.bond_code}${q.market ? '.' + q.market : ''}` : q.bond_name),
+      bond_key: quoteBondKey(q),
       security_id: q.security_id || (q.bond_code ? `${q.bond_code}${q.market ? '.' + q.market : ''}` : ''),
       bond_name: q.bond_name || '—',
       tenor: q.tenor_raw || '—',
       dir_label: q.quote_side === 'bilateral' ? '双边报价' : (q.quote_side ? q.quote_side.toUpperCase() : '行情'),
-      bid_disp: `${q.bid_yield_pct != null ? q.bid_yield_pct + '%' : '--'}${q.bid_bargain_flag === '2' ? '**' : (q.bid_bargain_flag === '1' ? '*' : '')} / ${q.bid_volume_wan != null ? q.bid_volume_wan : '--'}${q.bid_quote_divided_flag === 'Y' ? 'P' : ''}`,
-      ofr_disp: `${q.ofr_yield_pct != null ? q.ofr_yield_pct + '%' : (q.discount_pct != null ? q.discount_pct + '%折' : '--')}${q.ofr_bargain_flag === '2' ? '**' : (q.ofr_bargain_flag === '1' ? '*' : '')} / ${q.ofr_volume_wan != null ? q.ofr_volume_wan : '--'}${q.ofr_quote_divided_flag === 'Y' ? 'P' : ''}`,
-      type_disp: `${q.yield_type === 'EXERCISE' ? '行权' : '到期'} · ${q.price_type === '1' ? '净价' : (q.price_type === '2' ? '全价' : (q.price_type === '4' ? '利差' : '收益率'))}`,
+      bid_disp: quoteSideDisplay(q, 'bid'),
+      ofr_disp: quoteSideDisplay(q, 'ofr'),
+      type_disp: quoteTypeDisplay(q),
       chips_html: buildQuebeeChipsHtml(q),
       val_clear: [q.valuation_cnbd != null ? `估值:${q.valuation_cnbd}` : '', q.clear_speed || q.settlement_raw || '', q.rating_raw || ''].filter(Boolean).join(' · ') || '—',
     }));
@@ -1431,9 +1506,9 @@ function renderSpotTurnResult(turn) {
     bqCard.style.display = 'flex';
     document.getElementById('batch-quotes-count').textContent = `共识别 ${quoteRows.length} 只债券报价（点击行可聚焦切换）`;
     document.getElementById('batch-quotes-tbody').innerHTML = quoteRows.map((r) => {
-      const isRowFocused = focusedBondKey && focusedBondKey === r.bond_key;
+      const isRowFocused = focusedBondKey && focusedBondKey === r.bond_key && (!focusedQuoteId || r.id === focusedQuoteId);
       return `
-        <tr style="cursor:pointer;${isRowFocused ? 'background:rgba(37,99,235,0.22);' : ''}" onclick="window.hxApp.selectFocusedBond('${escapeHtml(r.bond_key)}', event)">
+        <tr style="cursor:pointer;${isRowFocused ? 'background:rgba(37,99,235,0.22);' : ''}" data-bond="${escapeHtml(r.bond_key)}" data-quote="${escapeHtml(r.id || '')}" onclick="window.hxApp.selectFocusedBond(this.dataset.bond, event, this.dataset.quote)">
           <td class="mono">${escapeHtml(r.idx)}</td>
           <td><strong>${escapeHtml(r.bond_name)}</strong><br><span class="mono" style="font-size:11px;color:#93C5FD;">${escapeHtml(r.security_id || r.id)}</span></td>
           <td class="mono">${escapeHtml(r.tenor)}</td>

@@ -237,17 +237,11 @@ def extract_bilateral_side_flags(
         # 收集所有 `left / right` 对（含交错式 `1.87* 2000P / 1.85** 3000` 或分离式 `1.87*/1.85**  2000P/3000`）
         left_chunks: list[str] = []
         right_chunks: list[str] = []
-        # 交错式：斜杠两侧带空格与多个 token（右侧末尾不得紧跟第二个 '/'，否则属于 `价1/价2 量1/量2` 分离式）
-        interleaved = re.search(
-            r'((?:--|-|Bid\*?|\d+(?:\.\d+)?[\*Pp]*)(?:\s+(?:--|\d+(?:\.\d+)?(?:kw|k|ed|e|w|万|亿|千万)?[\*Pp+0-9\-]*))?(?:\s*\([^()]{0,16}\))?)'
-            r'\s*/\s*'
-            r'((?:--|-|Ofr\*?|\d+(?:\.\d+)?[\*Pp]*)(?:\s+(?:--|\d+(?:\.\d+)?(?:kw|k|ed|e|w|万|亿|千万)?[\*Pp+0-9\-]*))?(?:\s*\([^()]{0,16}\))?)(?!\s*/)',
-            work,
-            re.I,
-        )
-        if work.count('/') == 1 and interleaved and (' ' in interleaved.group(1).strip() or ' ' in interleaved.group(2).strip()):
-            left_chunks.append(interleaved.group(1))
-            right_chunks.append(interleaved.group(2))
+        # 一条分隔线时，星号可能在价格与数量之间的括注中，不能只取紧挨斜杠的数字。
+        if work.count('/') == 1:
+            left, right = work.split('/')
+            left_chunks.append(left)
+            right_chunks.append(right)
         else:
             for pm in re.finditer(r'([^\s/]+(?:\([^()]{0,16}\))?)\s*/\s*([^\s/]+(?:\([^()]{0,16}\))?)', work):
                 left_chunks.append(pm.group(1))

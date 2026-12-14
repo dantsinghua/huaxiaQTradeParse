@@ -445,6 +445,12 @@ class BondPipeline(SpotPipeline):
             review_pending = False
             req_id = str((req_or_payload.get('request_id') if isinstance(req_or_payload, Mapping) else '') or '')
 
+        for risk in enriched.get('issues') or []:
+            if isinstance(risk, dict) and risk.get('source') == 'quote_price':
+                if risk not in review_flags:
+                    review_flags.append(dict(risk))
+                if risk not in trace['risk_flags']:
+                    trace['risk_flags'].append(dict(risk))
         b_rows = build_bond_business_rows(
             enriched,
             message=msg,

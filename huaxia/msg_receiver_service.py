@@ -222,7 +222,7 @@ from huaxia.repo_parser.business_view import build_repo_business_rows
 from huaxia.repo_parser.fuzzy_enrichment import enrich_repo_result_with_fuzzy_entities
 from huaxia.repo_parser.mq_format import build_repo_mq_messages, build_repo_raw_message_mq_item
 from huaxia.session_dispatcher import SessionParallelDispatcher, build_session_pair_id
-from huaxia.spot_bond_context import SPOT_INTENT_LABELS_CN
+from huaxia.spot_bond_context import SPOT_INTENT_LABELS_CN, is_market_quote_intent
 from huaxia.ws_hub import MqWebSocketStreamHub
 
 CST_TZ = timezone(timedelta(hours=8))
@@ -1798,7 +1798,8 @@ def build_spot_ui_view(message: dict, result: dict, elapsed_ms: float, *, es_ent
     all_inqs = merge_inquiry_results(result.get('current_results'), result.get('final_results'))
 
     primary_intent_cn = analysis.get('primary_intent_cn') or (intents_cn[0] if intents_cn else '日常沟通')
-    if len(q_list) >= 2 and 'NEW_QUOTE' in intents:
+    if q_list and (is_market_quote_intent(intents, analysis.get('target_inquiry_ids'), dl_list)
+                   or (len(q_list) >= 2 and 'NEW_QUOTE' in intents)):
         primary_intent_cn = f'批量报价 ({len(q_list)}条)'
 
     focus_inq = None
@@ -1943,48 +1944,53 @@ def build_spot_ui_view(message: dict, result: dict, elapsed_ms: float, *, es_ent
         q_code = qf.get('bond_code') or ''
         q_mkt = qf.get('market') or ''
         q_sec_id = qf.get('security_id') or (f'{q_code}.{q_mkt}' if (q_code and q_mkt and '.' not in str(q_code)) else q_code)
-        batch_quotes_view.append({
-            'item_no': idx,
-            'quote_id': q.get('quote_id') or f'sq-{idx}',
-            'parent_fuzzy_inquiry_id': q.get('parent_fuzzy_inquiry_id') or '',
-            'security_id': q_sec_id or '',
-            'bond_code': q_code,
-            'market': q_mkt,
-            'bond_name': qf.get('symbol') or qf.get('bond_name') or '',
-            'tenor_raw': qf.get('tenor_raw') or '',
-            'exercise_flag': qf.get('exercise_flag') or '',
-            'yield_type': qf.get('yield_type') or 'MATURITY',
-            'price_type': qf.get('price_type') or '3',
-            'net_price': qf.get('net_price'),
-            'full_price': qf.get('full_price'),
-            'rating_raw': qf.get('rating_raw') or '',
-            'quote_side': qf.get('quote_side') or '',
-            'bid_yield_pct': qf.get('bid_yield_pct'),
-            'bid_volume_wan': qf.get('bid_volume_wan'),
-            'ofr_yield_pct': qf.get('ofr_yield_pct'),
-            'ofr_volume_wan': qf.get('ofr_volume_wan'),
-            'bargain_flag': qf.get('bargain_flag', '0'),
-            'bid_bargain_flag': qf.get('bid_bargain_flag', '0'),
-            'ofr_bargain_flag': qf.get('ofr_bargain_flag', '0'),
-            'quote_divided_flag': qf.get('quote_divided_flag', 'N'),
-            'bid_quote_divided_flag': qf.get('bid_quote_divided_flag', 'N'),
-            'ofr_quote_divided_flag': qf.get('ofr_quote_divided_flag', 'N'),
-            'oco_flag': qf.get('oco_flag', '0'),
-            'private_quote': qf.get('private_quote', 'N'),
-            'on_behalf_of_comp_id': qf.get('on_behalf_of_comp_id', ''),
-            'valuation_cnbd': qf.get('valuation_cnbd'),
-            'coupon_pct': qf.get('coupon_pct'),
-            'discount_pct': qf.get('discount_pct'),
-            'eligibility': qf.get('eligibility') or '',
-            'broker_raw': qf.get('broker_raw') or '',
-            'settlement_raw': qf.get('settlement_raw') or '',
-            'clear_speed': qf.get('clear_speed') or '',
-            'settl_type': qf.get('settl_type') or '',
-            'settl_date': qf.get('settl_date') or '',
-            'delivery_date': qf.get('delivery_date') or '',
-            'delivery_date_cn': qf.get('delivery_date_cn') or '',
-            'delivery_date_full_cn': qf.get('delivery_date_full_cn') or '',
-        })
+        batch_quotes_view.append(
+            {
+                'item_no': idx,
+                'quote_id': q.get('quote_id') or f'sq-{idx}',
+                'parent_fuzzy_inquiry_id': q.get('parent_fuzzy_inquiry_id') or '',
+                'security_id': q_sec_id or '',
+                'bond_code': q_code,
+                'market': q_mkt,
+                'bond_name': qf.get('symbol') or qf.get('bond_name') or '',
+                'tenor_raw': qf.get('tenor_raw') or '',
+                'exercise_flag': qf.get('exercise_flag') or '',
+                'yield_type': qf.get('yield_type') or 'MATURITY',
+                'price_type': qf.get('price_type') if qf.get('market_prices') else (qf.get('price_type') or '3'),
+                'market_prices': qf.get('market_prices') or {},
+                'net_price': qf.get('net_price'),
+                'full_price': qf.get('full_price'),
+                'bid_price_yuan': qf.get('bid_price_yuan'),
+                'ofr_price_yuan': qf.get('ofr_price_yuan'),
+                'rating_raw': qf.get('rating_raw') or '',
+                'quote_side': qf.get('quote_side') or '',
+                'bid_yield_pct': qf.get('bid_yield_pct'),
+                'bid_volume_wan': qf.get('bid_volume_wan'),
+                'ofr_yield_pct': qf.get('ofr_yield_pct'),
+                'ofr_volume_wan': qf.get('ofr_volume_wan'),
+                'bargain_flag': qf.get('bargain_flag', '0'),
+                'bid_bargain_flag': qf.get('bid_bargain_flag', '0'),
+                'ofr_bargain_flag': qf.get('ofr_bargain_flag', '0'),
+                'quote_divided_flag': qf.get('quote_divided_flag', 'N'),
+                'bid_quote_divided_flag': qf.get('bid_quote_divided_flag', 'N'),
+                'ofr_quote_divided_flag': qf.get('ofr_quote_divided_flag', 'N'),
+                'oco_flag': qf.get('oco_flag', '0'),
+                'private_quote': qf.get('private_quote', 'N'),
+                'on_behalf_of_comp_id': qf.get('on_behalf_of_comp_id', ''),
+                'valuation_cnbd': qf.get('valuation_cnbd'),
+                'coupon_pct': qf.get('coupon_pct'),
+                'discount_pct': qf.get('discount_pct'),
+                'eligibility': qf.get('eligibility') or '',
+                'broker_raw': qf.get('broker_raw') or '',
+                'settlement_raw': qf.get('settlement_raw') or '',
+                'clear_speed': qf.get('clear_speed') or '',
+                'settl_type': qf.get('settl_type') or '',
+                'settl_date': qf.get('settl_date') or '',
+                'delivery_date': qf.get('delivery_date') or '',
+                'delivery_date_cn': qf.get('delivery_date_cn') or '',
+                'delivery_date_full_cn': qf.get('delivery_date_full_cn') or '',
+            }
+        )
 
     active_inquiries_view = []
     for inq in all_inqs.values():
@@ -2685,7 +2691,8 @@ class ThreeRouteDownstreamPusher:
         t_fzs = analysis.get('target_fuzzy_inquiry_ids') or []
 
         # 路由 3：批量报价接口
-        if len(q_list) >= 2 or (len(q_list) == 1 and message.get('message_direction') == 'received'):
+        if q_list and (is_market_quote_intent(intents, t_inqs, dl_list)
+                       or len(q_list) >= 2 or message.get('message_direction') == 'received'):
             did = self._make_delivery_id('batch_quote', session_id, mid, session_epoch=session_epoch)
             routes_to_push.append((
                 'batch_quote',

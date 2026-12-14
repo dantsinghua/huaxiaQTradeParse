@@ -661,7 +661,7 @@
    "message_id": "批量语料::b029_C30",
    "source_row": 30,
    "kind": "bilateral",
-   "expected_quote_count": 28,
+   "expected_quote_count": 40,
    "quote_sides": [
     "bilateral"
    ],

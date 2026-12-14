@@ -184,6 +184,12 @@ def enrich_spot_result_with_quebee_fields(
     state = res.get('state') if isinstance(res.get('state'), dict) else {}
 
     global_oco = extract_oco_flag(raw_text)
+    if global_oco != '0' and len(res.get('quote_results') or []) > 1:
+        # 券行内的互斥条件只约束该券。仅独立的组合标题可由各行继承。
+        first_line = raw_text.strip().split('\n', 1)[0]
+        if any(extract_oco_flag(q.get('evidence_text')) != '0'
+               for q in res['quote_results'] if isinstance(q, dict)):
+            global_oco = extract_oco_flag(first_line) if not re.search(r'\d', first_line) else '0'
     global_private = extract_private_quote_flag(raw_text)
     global_conds = extract_trade_conditions(raw_text)
     global_broker_id = extract_broker_comp_id(
@@ -244,14 +250,20 @@ def enrich_spot_result_with_quebee_fields(
         seg_priv = extract_private_quote_flag(ev_text)
         priv_val = 'Y' if (seg_priv == 'Y' or global_private == 'Y' or '暗盘' in (qf.get('tags') or ())) else 'N'
 
-        p_type, p_str, _ = extract_price_type_and_value(
-            ev_text,
-            yield_pct=qf.get('yield_pct') if qf.get('yield_pct') is not None else (
-                qf.get('ofr_yield_pct') if qf.get('ofr_yield_pct') is not None else qf.get('bid_yield_pct')
-            ),
-            net_price=qf.get('net_price'),
-            full_price=qf.get('full_price'),
-        )
+        typed = qf.get('market_prices') or {}
+        if typed:
+            one = next(iter(typed.values())) if len(typed) == 1 else {}
+            p_type = {'N': '1', 'F': '2', 'Y': '3'}.get(one.get('kind'), '')
+            p_str = format_quebee_number(one.get('value')) if p_type else ''
+        else:
+            p_type, p_str, _ = extract_price_type_and_value(
+                ev_text,
+                yield_pct=qf.get('yield_pct')
+                if qf.get('yield_pct') is not None
+                else (qf.get('ofr_yield_pct') if qf.get('ofr_yield_pct') is not None else qf.get('bid_yield_pct')),
+                net_price=qf.get('net_price'),
+                full_price=qf.get('full_price'),
+            )
         y_type = extract_yield_type(ev_text, price_type=p_type)
         settl = extract_settlement_quebee(qf.get('settlement_raw'), ev_text, msg_time)
         conds = extract_trade_conditions(ev_text)
@@ -731,9 +743,37 @@ def build_quebee_mq_messages(
         p_type = str(qf.get('price_type') or '3')
         y_type = str(qf.get('yield_type') or ('MATURITY' if p_type == '3' else ''))
 
+        def size_for_side(side: str) -> str:
+            amount = qf.get(side + '_volume_wan')
+            other = 'ofr' if side == 'bid' else 'bid'
+            if amount is None and qf.get(other + '_volume_wan') is None and qf.get('quote_side') == side:
+                amount = qf.get('volume_wan')
+            return format_quebee_size(amount)
+
         # 组装该券需要拆出的单边盘口项：(quoteID, price_str, size_str, bargainFlag, quoteDividedFlag)
         legs: list[tuple[str, str, str, str, str]] = []
-        if bid_y is not None and ofr_y is not None:
+        typed = qf.get('market_prices') or {}
+        leg_types = {}
+        if typed:
+            for sd in ('bid', 'ofr'):
+                leg = typed.get(sd, {})
+                if leg.get('risk') or leg.get('value') is None:
+                    continue
+                pt = {'N': '1', 'F': '2', 'Y': '3'}.get(leg.get('kind'))
+                if not pt:
+                    continue
+                qid = base_qid if len(typed) == 1 else base_qid + ('-b' if sd == 'bid' else '-o')
+                legs.append(
+                    (
+                        qid,
+                        format_quebee_number(leg['value']),
+                        format_quebee_size(qf.get(sd + '_volume_wan')),
+                        str(qf.get(sd + '_bargain_flag') or '0'),
+                        str(qf.get(sd + '_quote_divided_flag') or 'N'),
+                    )
+                )
+                leg_types[qid] = pt
+        elif bid_y is not None and ofr_y is not None:
             legs.append((
                 f'{base_qid}-b',
                 format_quebee_number(bid_y),
@@ -752,7 +792,7 @@ def build_quebee_mq_messages(
             legs.append((
                 base_qid,
                 format_quebee_number(bid_y),
-                format_quebee_size(qf.get('bid_volume_wan') if qf.get('bid_volume_wan') is not None else qf.get('volume_wan')),
+                size_for_side('bid'),
                 str(qf.get('bid_bargain_flag') or qf.get('bargain_flag') or '0'),
                 str(qf.get('bid_quote_divided_flag') or qf.get('quote_divided_flag') or 'N'),
             ))
@@ -760,7 +800,7 @@ def build_quebee_mq_messages(
             legs.append((
                 base_qid,
                 format_quebee_number(ofr_y),
-                format_quebee_size(qf.get('ofr_volume_wan') if qf.get('ofr_volume_wan') is not None else qf.get('volume_wan')),
+                size_for_side('ofr'),
                 str(qf.get('ofr_bargain_flag') or qf.get('bargain_flag') or '0'),
                 str(qf.get('ofr_quote_divided_flag') or qf.get('quote_divided_flag') or 'N'),
             ))
@@ -782,6 +822,9 @@ def build_quebee_mq_messages(
         for leg_qid, leg_price, leg_size, leg_bf, leg_pf in legs:
             if not leg_price:
                 continue
+            if leg_qid in leg_types:
+                p_type = leg_types[leg_qid]
+                y_type = extract_yield_type(q.get('evidence_text') or '', price_type=p_type)
             sub_msg_id = f'{msg_id}{10 + quote_split_idx}'
             q_data = {
                 'quoteID': leg_qid,
