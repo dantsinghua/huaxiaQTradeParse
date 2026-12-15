@@ -472,8 +472,11 @@ class MainDefectAuditRegressionsTest(unittest.TestCase):
         self.assertEqual({c['code'] for c in amb_bond['ambiguous_candidates']}, {'880101.IB', '880102.SH'})
 
         # 2) 现券代码补全与业务行：平局简称绝不静默填上第一只债券代码
-        c_code, c_name = complete_bond_identity(None, '25平局测试债', fuzzy_service=srv)
-        self.assertIsNone(c_code)
+        identity_risks = []
+        c_code, c_name = complete_bond_identity(None, '25平局测试债', fuzzy_service=srv, risks=identity_risks)
+        expected_ib = '880101.IB'
+        self.assertEqual(c_code, expected_ib)
+        self.assertTrue(any('高风险' in reason and expected_ib in reason for reason in identity_risks))
         self.assertEqual(c_name, '25平局测试债')
 
         spot_msg = _spot_msg('tie-s1', '25平局测试债 2.15 bid 2000', 'sent')
@@ -481,7 +484,35 @@ class MainDefectAuditRegressionsTest(unittest.TestCase):
         b_rows = build_bond_business_rows(spot_out, message=spot_msg, fuzzy_service=srv)
         self.assertEqual(len(b_rows), 1)
         self.assertEqual(b_rows[0]['bond_name'], '25平局测试债')
-        self.assertEqual(b_rows[0]['bond_code'], '')
+        self.assertEqual(b_rows[0]['bond_code'], expected_ib)
+        self.assertIn('高风险', b_rows[0]['risk_flags_text'])
+        self.assertIn(expected_ib, b_rows[0]['risk_flags_text'])
+
+        # 显式构造相反的本地分与 ES 原始分。同分时交换候选顺序，预期也随之交换。
+        from unittest.mock import Mock
+
+        other_market = '880102.SH'
+        other_ib = other_market.split('.')[0] + '.IB'
+        for case, candidates, expected in (
+            ('cross-market', [(other_market, 9, 90), (expected_ib, 1, 10)], expected_ib),
+            ('highest-es', [(expected_ib, 1, 90), (other_ib, 9, 10)], other_ib),
+            ('tie', [(expected_ib, 9, 10), (other_ib, 9, 90)], expected_ib),
+            ('tie-reversed', [(other_ib, 9, 10), (expected_ib, 9, 90)], other_ib),
+        ):
+            with self.subTest(bond_selection=case):
+                ranked = Mock(spec_set=['fuzzy_match'])
+                ranked.fuzzy_match.return_value = {
+                    'matches': [
+                        {'entity_type': 'bond', 'short_name': c_name, 'code': code, 'es_score': es, 'score': local}
+                        for code, es, local in candidates
+                    ]
+                }
+                rows = build_bond_business_rows(spot_out, message=spot_msg, fuzzy_service=ranked)
+                self.assertEqual(len(rows), 1)
+                self.assertEqual(rows[0]['bond_code'], expected)
+                self.assertEqual(rows[0]['bond_name'], c_name)
+                self.assertIn('高风险', rows[0]['risk_flags_text'])
+                self.assertIn(expected, rows[0]['risk_flags_text'])
 
         # 3) 资金解析与 Kafka 报文：平局产品简称只保留原文，绝不写入任一并列候选的编号/主键
         repo_pipe = RepoPipeline(llm_enabled=False, fuzzy_service=srv)

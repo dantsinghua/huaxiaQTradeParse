@@ -476,6 +476,7 @@ class RepoPipeline:
                 prev_deal_seq=prev_deal_seq,
             )
             final_state = enriched_res.get('state') if isinstance(enriched_res.get('state'), dict) else final_state
+            risk_flags.extend(es_resolved.get('risk_flags') or [])
             fz_ms = (time.perf_counter() - t_fz0) * 1000.0
 
             total_ms = (time.perf_counter() - t0) * 1000.0

@@ -3,7 +3,7 @@
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
-  <title>华夏理财｜现券跑批测试</title>
+  <title>华夏理财｜跑批测试</title>
   <style>
     :root {
       color-scheme: dark;
@@ -74,7 +74,16 @@
     .btn.small { font-size: 12px; padding: 5px 9px; border-radius: 8px; }
     .btn.small svg { width: 15px; height: 15px; }
     .btn[aria-pressed=true] { background: #3b82f629; border-color: #60a5fa57; color: #bae6fd; }
-    .topbar { border-bottom: 1px solid var(--line); padding: 10px 22px; min-height: 60px; background: #090e1cf5; }
+    .topbar {
+      display: grid;
+      grid-template-columns: auto auto 1fr;
+      align-items: center;
+      gap: 8px 12px;
+      border-bottom: 1px solid var(--line);
+      padding: 9px 22px;
+      min-height: 60px;
+      background: #090e1cf5;
+    }
     .brand { font-size: 15px; font-weight: 600; }
     .brand::before {
       content: "华"; display: grid; place-items: center; width: 28px; height: 28px;
@@ -82,8 +91,25 @@
       box-shadow: 0 0 18px #3b82f673;
     }
     .brand h1 { border-left: 1px solid #ffffff33; padding-left: 12px; margin-left: 2px; line-height: 1.3; }
-    .topbar nav { gap: 6px; }
-    .topbar .btn { font-size: 12px; padding: 7px 10px; }
+    .test-switcher,.domain-switcher {
+      display: flex; flex-wrap: wrap; gap: 3px;
+      padding: 3px; border-radius: 11px; background: var(--panel); border: 1px solid var(--line);
+    }
+    .topbar a {
+      border: 1px solid transparent; border-radius: 8px; padding: 6px 11px;
+      font-size: 12.5px; font-weight: 600; line-height: 1.45; color: var(--muted); white-space: nowrap;
+    }
+    .test-switcher [aria-current] { background: linear-gradient(115deg,#0891b237,#6366f133); border-color: #67e8f94d; color: #a5f3fc; }
+    .topbar .batch-link { background: linear-gradient(135deg,#3b82f64d,#6366f14d); border-color: #60a5fa66; color: white; }
+    .topbar a:hover,#batch-tabs button:hover { color: white; }
+    .subbar { padding: 0 22px; background: #0d1527d9; border-bottom: 1px solid var(--line); min-height: 48px; }
+    #batch-tabs { gap: 18px; }
+    #batch-tabs button { position: relative; padding: 13px 4px; color: var(--muted); font-size: 13px; font-weight: 600; }
+    #batch-tabs [aria-selected=true] { color: var(--cyan); }
+    #batch-tabs [aria-selected=true]::after { content: ""; position: absolute; inset: auto 0 0; height: 2px; background: var(--accent); }
+    #batch-tools .btn { font-size: 12px; padding: 6px 9px; }
+    #batch-pending { flex: 1; display: grid; place-items: center; color: var(--muted); }
+    #batch-pending h2 { font-size: 20px; font-weight: 500; }
     .shell { display: flex; flex-direction: column; height: 100vh; height: 100dvh; min-height: 560px; }
     main { flex: 1; display: flex; flex-direction: column; gap: 14px; width: min(100%,1920px); margin: 0 auto; padding: 16px 22px 18px; min-height: 0; }
     .panel { background: var(--panel); border: 1px solid var(--line); border-radius: 18px; box-shadow: 0 18px 36px -16px #0009,inset 0 1px 0 #ffffff0a; }
@@ -233,14 +259,22 @@
       .row.actions { gap: 6px; }
       #setup { width: min(100%,640px); }
     }
+    @media (max-width: 780px) {
+      .topbar { grid-template-columns: auto 1fr; gap: 8px; padding: 9px 12px; }
+      .domain-switcher { grid-column: 1/-1; justify-self: start; }
+      .brand { grid-column: 2; grid-row: 1; justify-self: end; }
+      .topbar a { font-size: 12px; padding: 6px 8px; }
+      .subbar { padding: 0 12px; gap: 0; }
+    }
     @media (max-width: 560px) {
-      .topbar { gap: 10px 5px; }
       .brand,.brand h1 { font-size: 14px; }
       .brand { gap: 6px; }
-      .brand h1 { padding-left: 7px; }
-      .topbar nav { width: 100%; gap: 0; justify-content: space-between; }
-      .topbar .btn { padding: 6px; font-size: 12px; }
-      .topbar nav svg { width: 14px; }
+      .brand h1 { display: none; }
+      #batch-tabs,#batch-tools { width: 100%; justify-content: space-between; gap: 4px; }
+      #batch-tabs button { font-size: 12px; }
+      #batch-tools { padding: 7px 0; }
+      #batch-tools .btn { padding: 6px; }
+      #batch-tools svg { width: 14px; }
       main { padding: 10px; }
       .settings,.guide { padding: 14px; }
       .intro { margin-bottom: 15px; }
@@ -276,15 +310,33 @@
     <symbol id="target" viewBox="0 0 24 24"><circle cx="12" cy="12" r="7"/><path d="M12 2v4m0 12v4M2 12h4m12 0h4"/><circle cx="12" cy="12" r="2"/></symbol>
   </svg>
   <div class="shell">
-    <header class="topbar between">
-      <div class="brand row">华夏理财<h1>现券跑批测试</h1></div>
-      <nav class="row" aria-label="工作台和模板">
+    <header class="topbar">
+      <nav class="test-switcher" aria-label="测试模式">
+        <a id="local-current" href="/" aria-current="true" title="返回本地测试台">本地测试</a>
+        <a id="live-enter" href="/#live">联网测试</a>
+      </nav>
+      <nav class="domain-switcher" aria-label="本地测试业务">
+        <a id="tab-spot" href="/#spot">现券解析</a>
+        <a id="tab-money" href="/#money">资金解析</a>
+        <a id="tab-es" href="/#es">模糊匹配</a>
+        <a class="batch-link" href="/batch" aria-current="page">跑批测试</a>
+      </nav>
+      <div class="brand row">华夏理财<h1>跑批测试</h1></div>
+    </header>
+    <div class="subbar between">
+      <div class="row" id="batch-tabs" role="tablist" aria-label="跑批业务">
+        <button id="batch-spot" role="tab" aria-selected="true" aria-controls="batch-workspace">现券批量测试</button>
+        <button id="batch-money" role="tab" aria-selected="false" aria-controls="batch-pending" tabindex="-1">资金批量测试</button>
+        <button id="batch-es" role="tab" aria-selected="false" aria-controls="batch-pending" tabindex="-1">模糊匹配跑批</button>
+      </div>
+      <nav class="row" id="batch-tools" aria-label="工作台和模板">
         <a class="btn bare" href="/"><svg aria-hidden="true"><use href="#back"/></svg>实时测试台</a>
         <a class="btn" href="/api/batch/template.xlsx?mode=raw" download><svg aria-hidden="true"><use href="#download"/></svg>原始模板</a>
         <a class="btn" href="/api/batch/template.xlsx?mode=gold" download><svg aria-hidden="true"><use href="#download"/></svg>带标注模板</a>
       </nav>
-    </header>
-    <main>
+    </div>
+    <section id="batch-pending" role="tabpanel" hidden><h2>待完善</h2></section>
+    <main id="batch-workspace" role="tabpanel" aria-labelledby="batch-spot">
       <div class="notice" id="notice" role="status" aria-live="polite"></div>
       <input type="file" id="file" accept=".xlsx,.xls" aria-label="选择现券语料" hidden>
       <input type="file" id="labelFile" accept=".xlsx,.xls" aria-label="选择后补标注" hidden>
@@ -412,6 +464,41 @@
     let task = null, filter = 'all', following = true, current = null;
     let keys = [], pageKeys = [], page = 0, activeKey = null;
     let busy = false, timer = 0, detailId = 0, detailRequest;
+    let deferredPoll = null, deferredDetails = false;
+
+    // 待完善页只切换视图。保留现券任务、选中项和轮询进度。
+    const tabs = Array.from($('batch-tabs').children);
+    function openBatchTab(tab) {
+      if (tab.getAttribute('aria-selected') === 'true') return;
+      for (const button of tabs) {
+        button.setAttribute('aria-selected', button === tab);
+        button.tabIndex = button === tab ? 0 : -1;
+      }
+      const spot = tab === $('batch-spot');
+      $('batch-workspace').hidden = $('batch-tools').hidden = !spot;
+      $('batch-pending').hidden = spot;
+      if (!spot) {
+        $('batch-pending').setAttribute('aria-labelledby',tab.id);
+        clearTimeout(timer);
+        return;
+      }
+      if (deferredDetails) showDetails();
+      if (deferredPoll) schedule(deferredPoll,0);
+    }
+    for (const tab of tabs) tab.onclick = () => openBatchTab(tab);
+    $('batch-tabs').onkeydown = event => {
+      const i = tabs.indexOf(event.target);
+      const next = {ArrowLeft:i-1, ArrowRight:i+1, Home:0, End:tabs.length-1}[event.key];
+      if (next == null) return;
+      event.preventDefault();
+      const tab = tabs[(next + tabs.length) % tabs.length];
+      openBatchTab(tab);
+      tab.focus();
+    };
+    document.querySelector('.batch-link').onclick = event => {
+      event.preventDefault();
+      openBatchTab($('batch-spot'));
+    };
 
     // Excel 和服务返回的所有文本都经 textContent 插入。
     function node(tag, cls, value) {
@@ -464,7 +551,7 @@
       const gold = mode === 'gold';
       const done = m.completed + m.failed;
       const percent = m.total ? Math.min(100, 100 * done / m.total) : 0;
-      $('jobMode').textContent = gold ? '带标注' : '原始语料';
+      $('jobMode').textContent = (gold ? '带标注' : '原始语料') + (task.engine === 'dsl' ? ' · 本地规则' : '');
       $('phase').textContent = phases[phase][0];
       $('phase').className = 'tag ' + phases[phase][1];
       $('progress').textContent = done + ' / ' + m.total;
@@ -668,6 +755,9 @@
       if (reference) card.append(node('p','note reason','此档仅供核对，整句解析未产生这一档实测。'));
       if (detail.bad.length) card.append(node('p','note bad','差异字段　' + detail.bad.join('、')));
       card.append(task.mode === 'gold' ? compareTable(detail,reference) : actualGrid(detail.actual));
+      if (detail.actual?.['经纪商']) card.append(node('p','note','经纪商　' + detail.actual['经纪商']));
+      const risk = detail.actual?.['风险标记'];
+      if (risk) card.append(node('p', risk.includes('高风险') ? 'note bad' : 'note reason', '风险标记　' + risk));
       if (detail.source) card.append(node('p','note','核对来源　' + detail.source));
       if (detail.reason) card.append(node('p','note reason','复核原因　' + detail.reason));
       return card;
@@ -716,6 +806,8 @@
       appendDetails();
     }
     async function showDetails() {
+      deferredDetails = $('batch-workspace').hidden;
+      if (deferredDetails) return;
       const ticket = ++detailId;
       detailRequest?.abort();
       const panel = $('details');
@@ -808,9 +900,11 @@
     }
     function schedule(id,delay = 800) {
       clearTimeout(timer);
-      timer = setTimeout(() => refresh(id),delay);
+      deferredPoll = id;
+      if (!$('batch-workspace').hidden) timer = setTimeout(() => refresh(id),delay);
     }
     async function refresh(id) {
+      deferredPoll = null;
       const restore = !task;
       if (!restore && task.id !== id) return;
       const query = restore ? '' : '?since=' + task.version;

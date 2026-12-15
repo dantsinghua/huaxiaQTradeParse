@@ -27,6 +27,7 @@ from huaxia.bond_parser.business_view import (
     complete_bond_identity,
     format_business_price,
 )
+from huaxia.money_brokers import broker_name
 from huaxia.spot_bond_parser import format_deal_price_display
 
 CELL_CHAR_LIMIT = 30000
@@ -97,7 +98,7 @@ QUOTE_SHEET_COLUMNS: tuple[tuple[str, str], ...] = (
     ('coupon_pct', '票面(%)'),
     ('settlement_raw', '清算速度(原文)'),
     ('settlement_date', '清算日'),
-    ('broker_raw', '经纪商/来源'),
+    ('broker_name', '经纪商/来源'),
     ('tags', '标签'),
     ('discount_pct', '折算率(折)'),
     ('eligibility', '可押/通过'),
@@ -182,7 +183,7 @@ DEAL_SHEET_COLUMNS: tuple[tuple[str, str], ...] = (
     ('counterparty_name', '对手方'),
     ('seller_raw', '卖方(原文)'),
     ('buyer_raw', '买方(原文)'),
-    ('broker_raw', '经纪商'),
+    ('broker_name', '经纪商'),
     ('exercise_type', '行权/非行权'),
     ('settlement_raw', '清算(原文)'),
     ('settlement_date', '清算日'),
@@ -387,7 +388,7 @@ def _bond_match(a: tuple[str, str], b: tuple[str, str]) -> bool:
 def _risk_text(review_flags: list | None, parser_trace: dict | None) -> str:
     seen: list[str] = []
     for f in list(review_flags or []) + list((parser_trace or {}).get('risk_flags') or []):
-        if isinstance(f, dict) and f.get('source') == 'quote_price':
+        if isinstance(f, dict) and f.get('source') in ('quote_price', 'bond_identity'):
             continue
         if isinstance(f, dict):
             code = str(f.get('code') or f.get('flag') or '').strip()
@@ -613,9 +614,12 @@ class SpotBusinessSheetBuilder:
     def _quote_row(self, base, q, idx, *, raw_text, msg_time, state, is_sent, mid, step12_keys, inq_pool,
                    fast_lbl, risk_txt, source_kind) -> dict[str, Any]:
         qf = q.get('fields') or {}
+        identity_risks = []
         bcode, bname = complete_bond_identity(
             qf.get('bond_code'), qf.get('bond_name'), market=qf.get('market'), state=state, fuzzy_service=self.fuzzy_service,
+            risks=identity_risks,
         )
+        risk_txt = " / ".join(x for x in [*identity_risks, risk_txt] if x)
         key = _bond_key(bcode, bname)
         side = str(qf.get('quote_side') or '')
         notation = qf.get('price_notation')
@@ -709,6 +713,7 @@ class SpotBusinessSheetBuilder:
             'settlement_raw': qf.get('settlement_raw') or '',
             'settlement_date': s_date or '',
             'broker_raw': qf.get('broker_raw') or '',
+            'broker_name': broker_name(qf, q.get('evidence_text'), raw_text),
             'tags': ', '.join(str(t) for t in (qf.get('tags') or [])),
             'discount_pct': qf.get('discount_pct'),
             'eligibility': qf.get('eligibility') or '',
@@ -849,7 +854,9 @@ class SpotBusinessSheetBuilder:
             cpty = lrow.get('counterparty_name') or ''
             sub = lrow.get('sub_intent') or ''
         else:
-            c, n = complete_bond_identity(df.get('bond_code'), df.get('bond_name'), market=df.get('market'), state=state, fuzzy_service=self.fuzzy_service)
+            identity_risks = []
+            c, n = complete_bond_identity(df.get('bond_code'), df.get('bond_name'), market=df.get('market'), state=state, fuzzy_service=self.fuzzy_service, risks=identity_risks)
+            risk_txt = " / ".join(x for x in [*identity_risks, risk_txt] if x)
             bcode, bname = c or '', n or ''
             _pf, _pv, p_disp = format_deal_price_display(
                 df.get('yield_pct'), net_price=df.get('net_price'), full_price=df.get('full_price'), price_form=df.get('price_form'),
@@ -953,6 +960,7 @@ class SpotBusinessSheetBuilder:
             'seller_raw': df.get('seller_raw') or '',
             'buyer_raw': df.get('buyer_raw') or '',
             'broker_raw': df.get('broker_raw') or '',
+            'broker_name': broker_name(df, d.get('evidence_text'), raw_text),
             'exercise_type': ex_type,
             'settlement_raw': df.get('settlement_raw') or df.get('clearing_time') or '',
             'settlement_date': s_date,

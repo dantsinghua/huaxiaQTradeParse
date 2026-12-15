@@ -23,9 +23,10 @@ import os
 import re
 from typing import Any
 
+from huaxia.bond_identity import bond_code_display, bond_hit_matches, bound_bond_entity, lookup_bond_entity
 from huaxia.bond_parser.extractors import format_epoch_ms, format_trade_date_yyyymmdd
+from huaxia.money_brokers import BROKERS, broker_label_id
 from huaxia.mq_publisher import resolve_repo_deal_topic
-from huaxia.spot_bond_parser import split_code_market
 
 REPO_TOPIC_DEAL_DEFAULT = 'huaxia.repo.deal'
 REPO_TOPIC_QUOTE_DEFAULT = 'huaxia.repo.quote'
@@ -282,13 +283,12 @@ def _alloc_prefixed_id(ledger: dict[str, Any], counter_key: str, prefix: str, da
 
 
 def _bond_code_consistent(raw_code: str, entity: dict[str, Any] | None) -> bool:
-    """原文有完整券码（6–12 位数字，可带市场后缀）时，实体券码的数字部分必须与之完全一致。"""
-    raw_digits = re.match(r'\s*(\d{6,12})(?:\.[A-Za-z]{2,4})?\s*$', str(raw_code or ''))
-    if not raw_digits or not isinstance(entity, dict):
+    """报文落券前核对完整原券码，显式市场也必须一致。缺码时允许按简称补齐。"""
+    code = str(raw_code or '').strip()
+    if not re.fullmatch(r'[0-9]{6,12}(?:\.[A-Za-z]{2,4})?', code) or not isinstance(entity, dict):
         return True
-    ent_code = str(entity.get('code') or entity.get('bond_code') or entity.get('matched_value') or '').strip()
-    ent_digits = re.match(r'\s*(\d{6,12})', ent_code)
-    return bool(ent_digits) and ent_digits.group(1) == raw_digits.group(1)
+    candidate = entity.get('code') or entity.get('bond_code') or entity.get('matched_value')
+    return bond_hit_matches({'code': candidate}, code=code)
 
 
 def _parse_collateral_eligibility(raw_elig: Any) -> bool | None:
@@ -397,7 +397,11 @@ def build_repo_mq_messages(
             or q.get('quote_party_raw')
             or (cp_inst_default if msg_dir == 'received' else our_trader_default)
         ).strip()
-        inst_std, inst_pk, _ = _resolve_entity_alignment(raw_inst, cp_inst_slot if msg_dir == 'received' else None, fuzzy_service, ('institution',))
+        broker = broker_label_id(raw_inst)
+        if broker:
+            inst_std, inst_pk = BROKERS[broker][0], ''
+        else:
+            inst_std, inst_pk, _ = _resolve_entity_alignment(raw_inst, cp_inst_slot if msg_dir == 'received' else None, fuzzy_service, ('institution',))
 
         # 同一方向+期限（或引用被改价的原行情消息 / base_quote_id）复用同一个 QT- 编号
         slot_key = ''
@@ -590,6 +594,8 @@ def build_repo_mq_messages(
             cp_prod_pk = str(prev_snap.get('counterpartyProductId') or '')
 
         cp_inst_raw = str(inf.get('counterparty_institution_raw') or cp_inst_default).strip()
+        if broker_label_id(cp_inst_raw):
+            cp_inst_raw = ''
         cp_inst_std, cp_inst_pk, _ = _resolve_entity_alignment(
             cp_inst_raw,
             cp_inst_slot,
@@ -754,32 +760,18 @@ def build_repo_mq_messages(
             raw_bcode = str(b.get('bond_code') or '').strip()
             raw_bmkt = str(b.get('market') or '').strip()
             raw_bname = str(b.get('bond_name_raw') or '').strip()
-            comb_code = f'{raw_bcode}.{raw_bmkt}' if (raw_bcode and raw_bmkt and '.' not in raw_bcode) else raw_bcode
+            comb_code = bond_code_display(raw_bcode, raw_bmkt)
+            b_ent = bound_bond_entity(b, bond_lookup)
+            if b_ent is None and 'bond_lookup' not in es_info:
+                # 单独跑批构造报文时没有解析服务的逐券绑定。已有绑定时沿用其未命中或歧义结论。
+                b_ent = lookup_bond_entity(fuzzy_service, raw_bcode, raw_bmkt, raw_bname)
 
-            b_ent = b.get('es_entity') or bond_lookup.get(comb_code) or bond_lookup.get(raw_bcode) or bond_lookup.get(raw_bname)
-            if isinstance(b_ent, dict) and b_ent.get('match_status') == 'ambiguous':
-                b_ent = None
-            # 原文已给出完整券码时以券码精确匹配为准：候选券码不同则不采用模糊结果
-            if isinstance(b_ent, dict) and not _bond_code_consistent(raw_bcode, b_ent):
-                b_ent = None
-            if b_ent is None and fuzzy_service is not None and hasattr(fuzzy_service, 'lookup_best_entity'):
-                q_tok = comb_code or raw_bcode or raw_bname
-                if q_tok:
-                    try:
-                        cand_b = fuzzy_service.lookup_best_entity(q_tok, ('bond',))
-                        if (isinstance(cand_b, dict) and cand_b.get('match_status') != 'ambiguous' and float(cand_b.get('score') or 0.0) >= 0.75
-                                and _bond_code_consistent(raw_bcode, cand_b)):
-                            b_ent = cand_b
-                    except Exception:  # noqa: BLE001
-                        b_ent = None
-
-            if isinstance(b_ent, dict) and b_ent.get('match_status') != 'ambiguous':
+            if isinstance(b_ent, dict) and b_ent.get('match_status') != 'ambiguous' and _bond_code_consistent(comb_code, b_ent):
                 std_bcode = str(b_ent.get('code') or comb_code).strip()
                 std_bname = _entity_standard_name(b_ent, raw_bname)
                 b_pk = _entity_primary_key(b_ent)
             else:
-                c_part, m_part = split_code_market(comb_code)
-                std_bcode = f'{c_part}.{m_part}' if (c_part and m_part) else (comb_code if '.' in comb_code else raw_bcode)
+                std_bcode = comb_code
                 std_bname = raw_bname
                 b_pk = ''
 

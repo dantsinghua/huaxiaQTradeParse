@@ -283,7 +283,7 @@ def row_to_fuzzy_document(
     if not full_name:
         full_name = short_name
     code = _combine_bond_code_market(raw_code, raw_mkt) if entity_type == 'bond' else raw_code
-    eff_pk = pk or code or hashlib.sha1_hex(f'{entity_type}:{full_name}') if False else (pk or code or full_name)
+    eff_pk = pk or code or full_name
 
     act_set = {str(x).strip().lower() for x in (active_values or ['1', 'active', 'y', '启用', '有效'])}
     is_active = (raw_status.lower() in act_set) if act_set else True

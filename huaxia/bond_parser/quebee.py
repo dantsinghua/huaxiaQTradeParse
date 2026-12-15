@@ -31,6 +31,7 @@ from huaxia.bond_parser.extractors import (
     format_quebee_size,
     format_transact_time_ms,
 )
+from huaxia.money_brokers import broker_id as broker_for_row, broker_label_id
 from huaxia.spot_bond_parser import parse_volume_expr, split_code_market
 
 QUEBEE_TOPIC_INQUIRY_DEFAULT = 'quebee.inquiry'
@@ -137,7 +138,7 @@ def _resolve_sender_receiver_names(message: dict[str, Any]) -> dict[str, str]:
 
 def _lookup_exact_institution_code(name: str | None, fuzzy_service: Any | None) -> str:
     s = str(name or '').strip()
-    if not s or fuzzy_service is None or not hasattr(fuzzy_service, 'lookup_best_entity'):
+    if not s or broker_label_id(s) or fuzzy_service is None or not hasattr(fuzzy_service, 'lookup_best_entity'):
         return ''
     try:
         hit = fuzzy_service.lookup_best_entity(s, ('institution',))
@@ -198,6 +199,7 @@ def enrich_spot_result_with_quebee_fields(
         sender_name=sender_name,
     )
 
+    # 主数据补全只写 security_id / symbol，不把补出的码、名或市场当成原话带入下一轮。
     # 1. 丰富格式化行情 quote_results（星标、P标记、OCO、暗盘、行权、价格类型、清算速度、券码补全）
     for q in res.get('quote_results') or []:
         if not isinstance(q, dict):
@@ -211,15 +213,6 @@ def enrich_spot_result_with_quebee_fields(
             state=state,
             fuzzy_service=fuzzy_service,
         )
-        if sec_id:
-            cc, cm = split_code_market(sec_id)
-            if not qf.get('bond_code'):
-                qf['bond_code'] = cc
-            if cm and not qf.get('market'):
-                qf['market'] = cm
-        if sym and not qf.get('bond_name'):
-            qf['bond_name'] = sym
-
         side_flags = extract_bilateral_side_flags(ev_text, quote_side=qf.get('quote_side'))
         p_bid_vol, p_ofr_vol, p_single_vol = _extract_p_divided_volumes(
             ev_text,
@@ -270,12 +263,7 @@ def enrich_spot_result_with_quebee_fields(
         for ck, cv in global_conds.items():
             if not conds.get(ck) and cv:
                 conds[ck] = cv
-        broker_id = extract_broker_comp_id(
-            ev_text,
-            counterparty_name=cp_name,
-            sender_name=sender_name,
-            broker_raw=qf.get('broker_raw'),
-        ) or global_broker_id
+        broker_id = broker_for_row(qf, ev_text, raw_text) or global_broker_id
         sec_type = extract_security_type(
             sec_id or qf.get('bond_code'),
             sym or qf.get('bond_name'),
@@ -328,15 +316,6 @@ def enrich_spot_result_with_quebee_fields(
             state=state,
             fuzzy_service=fuzzy_service,
         )
-        if sec_id:
-            cc, cm = split_code_market(sec_id)
-            if not inf.get('bond_code'):
-                inf['bond_code'] = cc
-            if cm and not inf.get('market'):
-                inf['market'] = cm
-        if sym and not inf.get('bond_name'):
-            inf['bond_name'] = sym
-
         src_text = raw_text if is_touched else ''
         if is_touched and inf.get('volume_wan') is None:
             _, _, p_inq_vol = _extract_p_divided_volumes(
@@ -391,11 +370,14 @@ def enrich_spot_result_with_quebee_fields(
             is_market_quote=False,
             is_deal=False,
         )
-        broker_id = extract_broker_comp_id(
-            src_text or raw_text,
-            counterparty_name=cp_name,
-            sender_name=sender_name,
-        ) or inf.get('on_behalf_of_comp_id', '')
+        broker_id = inf.get('on_behalf_of_comp_id', '')
+        if is_touched:
+            broker_id = extract_broker_comp_id(
+                src_text,
+                counterparty_name=cp_name,
+                sender_name=sender_name,
+                broker_raw=inf.get('broker_raw'),
+            ) or broker_id
         sec_type = extract_security_type(
             sec_id or inf.get('bond_code'),
             sym or inf.get('bond_name'),
@@ -437,15 +419,6 @@ def enrich_spot_result_with_quebee_fields(
             state=state,
             fuzzy_service=fuzzy_service,
         )
-        if sec_id:
-            cc, cm = split_code_market(sec_id)
-            if not df.get('bond_code'):
-                df['bond_code'] = cc
-            if cm and not df.get('market'):
-                df['market'] = cm
-        if sym and not df.get('bond_name'):
-            df['bond_name'] = sym
-
         p_type, p_str, y_str = extract_price_type_and_value(
             ev_text,
             yield_pct=df.get('yield_pct'),

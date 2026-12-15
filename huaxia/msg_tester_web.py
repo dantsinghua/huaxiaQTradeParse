@@ -51,7 +51,7 @@ from huaxia.corpus_io import (
     rows_to_batch_messages as _rows_to_batch_messages,
 )
 from huaxia.msg_receiver_service import load_env_file
-from huaxia.tester_batch import BatchError, BatchService
+from huaxia.tester_batch import BatchError, BatchService, configured_parser
 from huaxia.tester_batch_export import export_batch
 from huaxia.tester_batch_io import MAX_BYTES as BATCH_MAX_BYTES
 from huaxia.tester_batch_io import import_workbook, template_bytes
@@ -808,9 +808,13 @@ def main(argv: list[str] | None = None) -> int:
     catalog = build_preset_catalog()
     presets = {item['preset_id']: (item['domain'], item['messages']) for item in catalog}
 
+    # 只有上方明确选择的同机私有测试端口可以为跑批提供证券补全。
+    tester_gateway = gateway if private_port and args.receiver_url is None else None
+    batches = BatchService(lambda: configured_parser(tester_gateway=tester_gateway))
     server = TesterWebHTTPServer(
         (host, port),
-        make_tester_handler(gateway, mock_ds, presets, preset_catalog=catalog, web_config=web_cfg),
+        make_tester_handler(gateway, mock_ds, presets, preset_catalog=catalog, web_config=web_cfg,
+                            batch_service=batches),
     )
     actual_host, actual_port = server.server_address
     def _on_signal(signum, _frame):

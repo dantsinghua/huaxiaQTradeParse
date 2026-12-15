@@ -38,8 +38,10 @@ import urllib.parse
 import urllib.request
 import zipfile
 
+from huaxia.bond_identity import bond_code_display, bond_lookup_key, bond_name_key, bond_span_matches, resolve_bond_identity
 from huaxia.entity_resolution import _critical_tokens, normalize_entity_code, normalize_entity_name
 from huaxia.master_db_source import MasterDataDbSource, normalize_source_mode
+from huaxia.money_brokers import BROKERS, broker_id, broker_label_id, mask_broker_mentions
 
 # 四类启用实体类型及其中文标准标签
 ENABLED_ENTITY_TYPES: tuple[str, ...] = ('institution', 'bond', 'plan', 'product')
@@ -3872,7 +3874,7 @@ class EsFuzzyService:
             'score': score,
         }
         if es_score is not None:
-            item['es_score'] = round(float(es_score), 6)
+            item['es_score'] = float(es_score) if entity_type == 'bond' else round(float(es_score), 6)
         return item
 
     def _search_local_index(self, spans: list[dict], requested_types: list[str]) -> list[dict]:
@@ -4118,12 +4120,65 @@ class EsFuzzyService:
 
         raw_text = str(message.get('raw_text') or '').strip()
 
+        ambiguous_keys: set[str] = set()
+        primary_keys: set[str] = set()
+        bond_mentions: set[str] = set()
+        bond_cache: dict[tuple[str, str, str], tuple[dict | None, dict | None]] = {}
+        risk_flags: list[dict] = []
+
+        def _register_bond(fields: dict, role: str, label: str, ref: str) -> None:
+            code = str(fields.get('bond_code') or '').strip()
+            market = str(fields.get('market') or '').strip()
+            name = str(fields.get('bond_name_raw') or fields.get('bond_name') or '').strip()
+            combined = bond_code_display(code, market)
+            bond_mentions.update(bond_name_key(k) for k in (combined, code, name) if k)
+            key = code, market, name
+            if key not in bond_cache:
+                bond_cache[key] = resolve_bond_identity(self, code, market, name)
+            hit, risk = bond_cache[key]
+            if risk and ref:
+                risk_flags.append({**risk, 'target_ref': ref})
+            rec = _register(role, label, hit, combined or name)
+            if _is_unambiguous(rec) and domain == 'spot_bond' and slots['focus_bond'] is None:
+                slots['focus_bond'] = rec
+            if not _is_unambiguous(rec):
+                return
+            # 按原文直接查询的键优先，其他行附带的简称和裸码不能覆盖直接查询的选择。
+            primary = bond_lookup_key(code, market, name)
+            bond_lookup[primary] = hit
+            primary_keys.add(primary)
+            for k in (combined, code, name):
+                if not k or k in ambiguous_keys or k in primary_keys:
+                    continue
+                if k in bond_lookup and bond_lookup[k]['entity_id'] != hit['entity_id']:
+                    ambiguous_keys.add(k)
+                    bond_lookup.pop(k, None)
+                else:
+                    bond_lookup[k] = hit
+
+        def _register_broker(record: dict) -> None:
+            fields = record.get('fields') or record
+            code = broker_id(fields, record.get('evidence_text') or fields.get('evidence_text'), raw_text)
+            if not code:
+                return
+            full, short, *_ = BROKERS[code]
+            mention = fields.get('broker_raw') or (fields.get('quote_party_raw') if broker_label_id(fields.get('quote_party_raw')) else short)
+            _register('broker_institution', '经纪商机构', {
+                'entity_id': f'broker-{code}', 'primary_key': '', 'entity_type': 'institution',
+                'entity_type_label': '机构', 'short_name': short, 'full_name': full, 'code': code,
+                'matched_on': 'alias', 'matched_field_label': '经纪商名录', 'matched_value': mention,
+                'match_stage': 'exact', 'match_stage_label': '精确', 'match_status': 'matched',
+                'review_required': False, 'score': 1.0,
+            }, mention)
+
         if domain == 'money_market':
             cur_inqs = engine_out.get('current_results') or []
             state_inqs = (engine_out.get('state') or {}).get('inquiries') or []
             all_inqs = [*cur_inqs, *[x for x in state_inqs if x.get('inquiry_id') not in {c.get('inquiry_id') for c in cur_inqs}]]
             collaterals = engine_out.get('collateral_results') or []
             msg_items = engine_out.get('message_items') or []
+            for quote in engine_out.get('quote_results') or []:
+                _register_broker(quote)
 
             # 1. 识别本方账户（优先匹配理财产品 product / 资管计划 plan / 机构 institution）与对手账户（优先匹配资管计划 plan / 产品 product / 机构 institution）
             for inq in reversed(all_inqs):
@@ -4145,14 +4200,15 @@ class EsFuzzyService:
                         slots['counterparty_account'] = rec
 
                 inst_raw = str(inf.get('counterparty_institution_raw') or '').strip()
-                if inst_raw:
+                if inst_raw and not broker_label_id(inst_raw):
                     hit = self.lookup_best_entity(inst_raw, ('institution', 'plan', 'product'))
                     rec = _register('counterparty_institution', '对手机构', hit, inst_raw)
                     if _is_unambiguous(rec) and slots['counterparty_institution'] is None:
                         slots['counterparty_institution'] = rec
 
             # 2. 识别验券 / 对券与质押债券清单中的每一只债券（即使仅输入纯数字代码如 1105001 或简称如 11工行01 也能自动补齐 ES 全称/简称/代码.市场）
-            for col in [*collaterals, *[x for x in msg_items if isinstance(x, dict) and x.get('bond_items')]]:
+            columns = [*collaterals, *[x for x in msg_items if isinstance(x, dict) and x.get('bond_items')]]
+            for index, col in enumerate(columns, 1):
                 b_acct = str(col.get('borrower_account_raw') or '').strip()
                 if b_acct and slots['our_account'] is None:
                     rec = _register('our_account', '融入方产品/账户', self.lookup_best_entity(b_acct, ('product', 'plan', 'institution')), b_acct)
@@ -4164,109 +4220,54 @@ class EsFuzzyService:
                     if _is_unambiguous(rec):
                         slots['counterparty_account'] = rec
 
-                for b in (col.get('bond_items') or []):
-                    b_code = str(b.get('bond_code') or '').strip()
-                    b_mkt = str(b.get('market') or '').strip()
-                    b_name = str(b.get('bond_name_raw') or '').strip()
-                    combined = combine_bond_code(b_code, b_mkt) if b_code else ''
-                    hit = None
-                    if combined:
-                        hit = self.lookup_best_entity(combined, ('bond',))
-                    if hit is None and b_code:
-                        hit = self.lookup_best_entity(b_code, ('bond',))
-                    if hit is None and b_name:
-                        hit = self.lookup_best_entity(b_name, ('bond',))
-                    # 资金验券：原文已有完整券码时以券码精确匹配为准，模糊命中的其他券码不得改写原券
-                    code_digits = re.match(r'\s*(\d{6,12})(?:\.[A-Za-z]{2,4})?\s*$', b_code)
-                    if hit and code_digits:
-                        hit_digits = re.match(r'\s*(\d{6,12})', str(hit.get('code') or hit.get('matched_value') or ''))
-                        if not hit_digits or hit_digits.group(1) != code_digits.group(1):
-                            hit = None
-                    if hit:
-                        raw_disp = combined or b_code or b_name
-                        rec_b = _register('collateral_bond', '质押/验券债券', hit, raw_disp)
-                        if _is_unambiguous(rec_b):
-                            raw_pair = f'{b_code}.{b_mkt}' if (b_code and b_mkt and '.' not in b_code) else ''
-                            for k in (combined, raw_pair, b_code, b_name):
-                                if k:
-                                    bond_lookup[k] = hit
+                mid = message.get('message_id')
+                current = not col.get('source_message_id') or mid == col.get('source_message_id') or mid in (col.get('source_message_ids') or [])
+                for number, b in enumerate(col.get('bond_items') or [], 1):
+                    ref = f"{col.get('record_id') or 'collateral-' + str(index)}#{number}"
+                    _register_bond(b, 'collateral_bond', '质押/验券债券', ref if current and (index <= len(collaterals) or not collaterals) else '')
         else:
-            # 现券场景 (spot_bond)：识别询价/报价/成交中的目标现券、本方产品户、对手方与经纪商机构
-            cur_inqs = engine_out.get('current_results') or []
-            quotes = engine_out.get('quote_results') or []
-            deals = engine_out.get('deal_results') or []
-
-            for d in deals:
+            # 经纪商使用六家固定名录，独立于交易对手、产品和一般机构召回。
+            for index, d in enumerate(engine_out.get('deal_results') or [], 1):
                 df = d.get('fields') or {}
-                d_code_raw = str(df.get('bond_code') or '').strip()
-                d_mkt_raw = str(df.get('market') or '').strip()
-                bc = combine_bond_code(d_code_raw, d_mkt_raw)
-                bn = str(df.get('bond_name') or '').strip()
-                hit = (self.lookup_best_entity(bc, ('bond',)) if bc else None) or (self.lookup_best_entity(bn, ('bond',)) if bn else None)
-                if hit:
-                    rec = _register('deal_bond', '成交现券', hit, bc or bn)
-                    if _is_unambiguous(rec):
-                        if slots['focus_bond'] is None:
-                            slots['focus_bond'] = rec
-                        raw_pair = f'{d_code_raw}.{d_mkt_raw}' if (d_code_raw and d_mkt_raw and '.' not in d_code_raw) else ''
-                        for k in (bc, raw_pair, d_code_raw, bn):
-                            if k:
-                                bond_lookup[k] = hit
+                _register_bond(df, 'deal_bond', '成交现券', d.get('deal_id') or f'deal-{index}')
+                _register_broker(d)
                 for cp_fld, r_code, r_lbl in (
                     (df.get('counterparty_name'), 'counterparty_institution', '成交对手方'),
                     (df.get('our_party_name'), 'our_account', '成交本方机构/产品'),
-                    (df.get('broker_raw'), 'broker_institution', '经纪商机构'),
                 ):
                     s_val = str(cp_fld or '').strip()
-                    if s_val:
+                    if s_val and not broker_label_id(s_val):
                         _register(r_code, r_lbl, self.lookup_best_entity(s_val, ('institution', 'product', 'plan')), s_val)
 
-            for inq in reversed(cur_inqs):
-                inf = inq.get('fields') or {}
-                i_code_raw = str(inf.get('bond_code') or '').strip()
-                i_mkt_raw = str(inf.get('market') or '').strip()
-                bc = combine_bond_code(i_code_raw, i_mkt_raw)
-                bn = str(inf.get('bond_name') or '').strip()
-                hit = (self.lookup_best_entity(bc, ('bond',)) if bc else None) or (self.lookup_best_entity(bn, ('bond',)) if bn else None)
-                if hit:
-                    rec = _register('inquiry_bond', '询价现券', hit, bc or bn)
-                    if _is_unambiguous(rec):
-                        if slots['focus_bond'] is None:
-                            slots['focus_bond'] = rec
-                        raw_pair = f'{i_code_raw}.{i_mkt_raw}' if (i_code_raw and i_mkt_raw and '.' not in i_code_raw) else ''
-                        for k in (bc, raw_pair, i_code_raw, bn):
-                            if k:
-                                bond_lookup[k] = hit
+            inquiries = list(engine_out.get('current_results') or [])
+            current_ids = {it.get('inquiry_id') for it in inquiries}
+            inquiries.extend(it for it in engine_out.get('final_results') or [] if it.get('inquiry_id') not in current_ids)
+            for index, inq in enumerate(reversed(inquiries), 1):
+                inf = inq.get('fields') or inq
+                _register_bond(inf, 'inquiry_bond', '询价现券', inq.get('inquiry_id') or f'inquiry-{index}')
+                _register_broker(inq)
                 our_acct = str(inf.get('our_account_raw') or '').strip()
                 if our_acct:
                     rec = _register('our_account', '本方产品/账户', self.lookup_best_entity(our_acct, ('product', 'plan', 'institution')), our_acct)
                     if _is_unambiguous(rec) and slots['our_account'] is None:
                         slots['our_account'] = rec
 
-            for q in quotes[:100]:
-                qf = q.get('fields') or {}
-                q_code_raw = str(qf.get('bond_code') or '').strip()
-                q_mkt_raw = str(qf.get('market') or '').strip()
-                bc = combine_bond_code(q_code_raw, q_mkt_raw)
-                bn = str(qf.get('bond_name') or '').strip()
-                hit = (self.lookup_best_entity(bc, ('bond',)) if bc else None) or (self.lookup_best_entity(bn, ('bond',)) if bn else None)
-                if hit:
-                    rec = _register('quote_bond', '报价现券', hit, bc or bn)
-                    if _is_unambiguous(rec):
-                        if slots['focus_bond'] is None:
-                            slots['focus_bond'] = rec
-                        raw_pair = f'{q_code_raw}.{q_mkt_raw}' if (q_code_raw and q_mkt_raw and '.' not in q_code_raw) else ''
-                        for k in (bc, raw_pair, q_code_raw, bn):
-                            if k:
-                                bond_lookup[k] = hit
+            for index, q in enumerate(engine_out.get('quote_results') or [], 1):
+                _register_bond(q.get('fields') or {}, 'quote_bond', '报价现券', q.get('quote_id') or f'sq-{index}')
+                _register_broker(q)
 
         # 3. 对当前消息原文补充一次四类全自动分词扫描（捕捉尚未落槽位的资管产品/理财产品/债券/机构提及）
-        if raw_text and len(raw_text) <= 600:
+        scan_text = mask_broker_mentions(raw_text)
+        if scan_text.strip() and len(scan_text) <= 600:
             try:
-                raw_scan = precomputed_fuzzy if isinstance(precomputed_fuzzy, dict) else self.fuzzy_match({'text': raw_text})
+                raw_scan = precomputed_fuzzy if isinstance(precomputed_fuzzy, dict) else self.fuzzy_match({'text': scan_text})
                 scan_matches = raw_scan.get('matches') or []
                 already_ids = {r['entity_id'] for r in recognitions}
                 for m in scan_matches:
+                    if m.get('entity_type') == 'bond' and (
+                        bond_name_key(m.get('text')) in bond_mentions or not bond_span_matches(m)
+                    ):
+                        continue
                     if m['entity_id'] in already_ids:
                         continue
                     already_ids.add(m['entity_id'])
@@ -4327,6 +4328,7 @@ class EsFuzzyService:
             'counts_by_type': by_category_counts,
             'slots': slots,
             'bond_lookup': bond_lookup,
+            'risk_flags': risk_flags,
             'items': recognitions,
             'elapsed_ms': round((time.perf_counter() - t0) * 1000.0, 2),
         }

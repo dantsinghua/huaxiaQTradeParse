@@ -97,7 +97,7 @@ def build_repo_business_rows(
     all_flags = list(review_flags or []) + list(trace.get('risk_flags') or [])
     seen_fcodes: list[str] = []
     for fl in all_flags:
-        if isinstance(fl, dict) and fl.get('code'):
+        if isinstance(fl, dict) and fl.get('code') and fl.get('source') != 'bond_identity':
             c_str = str(fl['code'])
             if fl.get('field'):
                 c_str = f"{c_str}({fl['field']})"

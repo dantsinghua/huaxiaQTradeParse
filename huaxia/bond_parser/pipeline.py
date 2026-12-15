@@ -104,6 +104,7 @@ def _default_fuzzy_service() -> EsFuzzyService:
     return EsFuzzyService(
         sync_dir=samples if samples.is_dir() else None,
         index_schema_path=schema_p if schema_p.is_file() else None,
+        use_env_credentials=False,
     )
 
 
@@ -199,8 +200,13 @@ class BondPipeline(SpotPipeline):
         self.policy_store.update(dict(changes), actor=actor, reason=reason)
         return self.policy_store.to_status_dict()
 
-    def _get_fuzzy_service(self) -> EsFuzzyService | None:
-        return self.fuzzy_service
+    def _get_fuzzy_service(self) -> EsFuzzyService:
+        if self.fuzzy_service is not None:
+            return self.fuzzy_service
+        with self._fuzzy_lock:
+            if self.fuzzy_service is None:
+                self.fuzzy_service = _default_fuzzy_service()
+            return self.fuzzy_service
 
     def _get_dsl_executor(self):
         if self._dsl_executor is None:
@@ -377,7 +383,7 @@ class BondPipeline(SpotPipeline):
 
         # 2. 在 bond_parser 解析动作内运行模糊匹配主数据识别
         es_resolved: dict[str, Any] = {}
-        if eff_fuzzy is not None:
+        if eff_fuzzy is not None and raw_out.get('processing_status') != 'security_blocked':
             es_resolved = eff_fuzzy.resolve_corpus_entities('spot_bond', msg, enriched)
             enriched['es_entity_recognitions'] = {k: v for k, v in es_resolved.items() if k != 'bond_lookup'}
 
@@ -445,8 +451,8 @@ class BondPipeline(SpotPipeline):
             review_pending = False
             req_id = str((req_or_payload.get('request_id') if isinstance(req_or_payload, Mapping) else '') or '')
 
-        for risk in enriched.get('issues') or []:
-            if isinstance(risk, dict) and risk.get('source') == 'quote_price':
+        for risk in [*(enriched.get('issues') or []), *(es_resolved.get('risk_flags') or [])]:
+            if isinstance(risk, dict) and risk.get('source') in ('quote_price', 'bond_identity'):
                 if risk not in review_flags:
                     review_flags.append(dict(risk))
                 if risk not in trace['risk_flags']:

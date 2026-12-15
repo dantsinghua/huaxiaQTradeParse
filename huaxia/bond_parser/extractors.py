@@ -20,6 +20,7 @@ from decimal import Decimal, InvalidOperation
 import re
 from typing import Any
 
+from huaxia.money_brokers import extract_broker_comp_id as extract_broker_comp_id
 from huaxia.spot_bond_parser import (
     BOND_CODE_FULL_RE,
     RATING_TOKEN_RE,
@@ -70,23 +71,6 @@ _FULL_PRICE_RE = re.compile(
 )
 _SPREAD_PRICE_RE = re.compile(
     r'利差\s*[:：]?\s*([+\-]?\d+(?:\.\d+)?)\s*(?:bp|BP|%)?|([+\-]?\d+(?:\.\d+)?)\s*(?:bp|BP)?\s*利差',
-)
-
-# 六家经纪商精确识别（排除非经纪商金融机构如平安银行/平安证券/中诚信托/华能国际/海岳国际信托）
-_NON_BROKER_NOISE_RE = re.compile(
-    r'平安(?:银行|证券|理财|资管|资产|信托|基金|保险|人寿|财险|产险|租赁|普惠|养老)'
-    r'|中诚(?:信托|国际|基金|证券|资本)'
-    r'|(?:海岳|华能|中芯|中银|建银|工银|交银|招银|兴银|信银|中信|华泰|国泰|海通|广发|东方|光大)国际[\u4e00-\u9fff]*'
-    r'|国际(?:信托|电力|集团|控股|实业|租赁|银行|证券|大厦|机场|港务|物流)',
-)
-
-_BROKER_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
-    ('1', re.compile(r'国利|(?<![A-Za-z])TPSC(?![A-Za-z])|(?<![A-Za-z])tullett(?![A-Za-z])', re.I)),
-    ('2', re.compile(r'【\s*国际\s*】|上海国际货币|国际货币|国际(?:信用债?|利率债?|存单|资金|经纪)|(?<![A-Za-z])CNEX(?![A-Za-z])', re.I)),
-    ('3', re.compile(r'【\s*中诚\s*】|中诚宝捷思|中诚(?:货币|信用债?|利率债?|存单|经纪)|(?<![A-Za-z])CCTB(?![A-Za-z])', re.I)),
-    ('4', re.compile(r'【\s*平安\s*】|平安利顺|利顺|平安(?:货币|信用债?|利率债?|存单|经纪)|(?<![A-Za-z])PTCN(?![A-Za-z])', re.I)),
-    ('5', re.compile(r'信唐|(?<![A-Za-z])CTTJ(?![A-Za-z])', re.I)),
-    ('6', re.compile(r'上田(?:八木)?|(?<![A-Za-z])UEDA(?![A-Za-z])', re.I)),
 )
 
 
@@ -420,33 +404,6 @@ def extract_quebee_side(
         if 'MATCH_CONFIRM' in intent_set and (_SENT_GIVE_PHRASE_RE.search(s) or '给你' in s):
             return '4'
     return '2'
-
-
-def extract_broker_comp_id(
-    raw_text: str | None,
-    *,
-    counterparty_name: str | None = None,
-    sender_name: str | None = None,
-    broker_raw: str | None = None,
-) -> str:
-    """识别六家货币经纪商码值：
-    '1' TPSC 国利，'2' CNEX 国际，'3' CCTB 中诚，'4' PTCN 平安，'5' CTTJ 信唐，'6' UEDA 上田。
-    未明确出现时不猜测，返回 ""。
-    """
-    candidates = [
-        f'【{broker_raw}】' if broker_raw else '',
-        str(raw_text or ''),
-        str(counterparty_name or ''),
-        str(sender_name or ''),
-    ]
-    for src in candidates:
-        if not src.strip():
-            continue
-        cleaned = _NON_BROKER_NOISE_RE.sub(' ', norm_spot_text(src))
-        for code, pat in _BROKER_PATTERNS:
-            if pat.search(cleaned):
-                return code
-    return ''
 
 
 def extract_security_type(

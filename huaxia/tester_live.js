@@ -6,39 +6,7 @@
     queued: '排队中', running: '解析中', unknown: '结果待核对',
     succeeded: '已完成', failed: '处理失败', waiting_file: '等待补件', skipped: '已跳过',
   };
-  const entry = document.createElement('button');
-  entry.className = 'ghost-btn';
-  entry.id = 'live-enter';
-  entry.textContent = '联网测试';
-  entry.setAttribute('aria-haspopup', 'dialog');
-  entry.setAttribute('aria-expanded', 'false');
-  const topbar = document.querySelector('.topbar');
-  topbar.append(entry);
-
-  // 优先使用原导航栏留白，单行布局临界宽度下才精简品牌文案。
-  const title = document.getElementById('brand-title-text');
-  const fullTitle = title.textContent;
-  const brand = topbar.querySelector('.brand-group');
-  const actions = topbar.querySelector('.topbar-actions');
-  function placeEntry() {
-    const left = brand.getBoundingClientRect();
-    const right = actions.getBoundingClientRect();
-    const width = entry.offsetWidth;
-    const compact = (right.top < left.bottom ? right.left : topbar.clientWidth) - left.right < width + 20;
-    const text = compact ? fullTitle.split('|')[0] : fullTitle;
-    if (compact && !title.style.width) title.style.width = title.getBoundingClientRect().width + 'px';
-    if (!compact) title.style.removeProperty('width');
-    if (title.textContent !== text) title.textContent = text;
-    const anchor = compact ? title.getBoundingClientRect() : left;
-    const bar = topbar.getBoundingClientRect();
-    entry.style.left = (anchor.right - bar.left + (compact ? -width : 12)) + 'px';
-    entry.style.top = (anchor.top - bar.top + (anchor.height - entry.offsetHeight) / 2) + 'px';
-  }
-  entry.style.cssText = 'position:absolute;white-space:nowrap;transition:background-color .2s,color .2s';
-  placeEntry();
-  new MutationObserver(placeEntry).observe(title, { childList: true });
-  const resize = new ResizeObserver(placeEntry);
-  [topbar, brand, actions].forEach(el => resize.observe(el));
+  const entry = document.getElementById('live-enter');
 
   // 复用原页的空面板与样式。影子树的相同字段 ID 和事件处理不影响本地解析。
   const dialog = document.createElement('dialog');
@@ -55,7 +23,6 @@
       .session-bar,.topbar-actions { flex-wrap:wrap; }
       .topbar-actions { min-width:0; max-width:100%; }
       #live-channel { display:block; min-width:0; max-width:min(42vw,460px); overflow:hidden; text-overflow:ellipsis; }
-      #live-exit { flex:none; }
       #live-resolve,#live-recheck { align-self:flex-start; margin-top:12px; }
       .session-meta,.meta-chip { min-width:0; max-width:100%; overflow-wrap:anywhere; }
       .meta-chip b { color:var(--text-primary); font-weight:500; }
@@ -86,12 +53,19 @@
     <div class="aurora-bg"><div class="aurora-orb orb-1"></div><div class="aurora-orb orb-2"></div></div>
     <header class="topbar">
       <div class="brand-group">
+        <div class="test-switcher" role="group" aria-label="测试模式">
+          <button class="test-btn" id="live-exit" aria-label="返回本地测试" aria-pressed="false" autofocus>本地测试</button>
+          <button class="test-btn" id="live-current" aria-pressed="true">联网测试</button>
+        </div>
+        <div class="domain-switcher" role="group" aria-label="新消息解析模式" aria-describedby="live-lock">
+          <button id="live-mode-spot_bond" class="domain-btn" disabled>现券解析</button>
+          <button id="live-mode-money_market" class="domain-btn money-active" disabled>资金解析</button>
+          <button id="live-mode-es_fuzzy" class="domain-btn es-active" disabled>模糊匹配</button>
+        </div>
         <div class="brand-title"><div class="brand-logo">华</div><span>华夏理财|语料解析测试验证</span></div>
-        <span class="ws-pill">联网测试</span>
       </div>
       <div class="topbar-actions">
         <span class="ws-pill" id="live-channel" role="status">正在读取通道</span>
-        <button class="ghost-btn" id="live-exit" autofocus>返回本地测试</button>
       </div>
     </header>
     <main class="workspace" id="chat-workspace">
@@ -117,11 +91,6 @@
       <section class="inspector-column">
         <div class="session-bar glass-panel" id="live-settings">
           <div class="card-title"><span class="spark"></span>新消息解析模式</div>
-          <div class="domain-switcher" role="group" aria-label="新消息解析模式">
-            <button id="live-mode-money_market" class="domain-btn money-active" disabled>资金解析</button>
-            <button id="live-mode-spot_bond" class="domain-btn" disabled>现券解析</button>
-            <button id="live-mode-es_fuzzy" class="domain-btn" disabled>仅模糊匹配</button>
-          </div>
           <span id="live-lock" class="mini-badge" role="status">等待同步</span>
         </div>
         <p id="live-warning" role="status" hidden></p>
@@ -723,6 +692,7 @@
     dialog.close();
     dialog.remove();
     entry.setAttribute('aria-expanded', 'false');
+    if (location.hash === '#live') history.replaceState(history.state, '', location.pathname + location.search);
     entry.focus({ preventScroll: true });
   }
   get('live-exit').onclick = leave;
@@ -731,4 +701,5 @@
     leave();
   };
   resetFeed();
+  if (location.hash === '#live') entry.click();
 })();

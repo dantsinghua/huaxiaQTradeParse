@@ -6,6 +6,7 @@ import threading
 import time
 import unittest
 from collections import deque
+from html.parser import HTMLParser
 from io import BytesIO
 from struct import pack
 from types import SimpleNamespace
@@ -202,6 +203,46 @@ def group_g():
         OSError("synthetic-final-failure"),
     ]
     return rows, records
+
+
+class _Navigation(HTMLParser):
+    """只收集导航里的实际按钮、链接和跑批面板，忽略脚本及其他区域的同名文字。"""
+
+    def __init__(self, markup):
+        super().__init__()
+        self.groups = []
+        self.panels = {}
+        self.container = self.caption = None
+        self.feed(markup)
+
+    def handle_starttag(self, tag, attributes):
+        attrs = dict(attributes)
+        key = attrs.get("id")
+        classes = attrs.get("class", "").split()
+        if key == "batch-tabs" or {"test-switcher", "domain-switcher"}.intersection(
+            classes
+        ):
+            self.container = tag
+            self.groups.append([])
+        elif self.container and tag in ("a", "button"):
+            attrs.update(tag=tag, text="")
+            self.groups[-1].append(attrs)
+            self.caption = attrs
+        elif key in ("batch-workspace", "batch-pending"):
+            self.panels[key] = attrs
+            if key == "batch-pending":
+                attrs.update(tag=tag, text="")
+                self.caption = attrs
+
+    def handle_data(self, text):
+        if self.caption is not None:
+            self.caption["text"] += text.strip()
+
+    def handle_endtag(self, tag):
+        if tag == self.container:
+            self.container = None
+        if self.caption is not None and tag == self.caption["tag"]:
+            self.caption = None
 
 
 class BatchApiTest(unittest.TestCase):
@@ -401,20 +442,71 @@ class BatchApiTest(unittest.TestCase):
     def test_i01_batch_and_existing_entry_points(self):
         home = self.request("/", binary=True).decode()
         batch = self.request("/batch", binary=True).decode()
+        live = self.request("/tester_live.js", binary=True).decode()
+        self.assertTrue(
+            'src="tester_live.js"' in home or 'src="/tester_live.js"' in home
+        )
         for part in (
-            'href="/batch"',
-            "现券跑批",
-            "tab-spot",
-            "tab-money",
-            "tab-es",
-            "import-file",
+            'id="import-file"',
             'href="/api/template.xlsx"',
             'href="/api/template.csv"',
         ):
-            self.assertIn(part, home)
-        self.assertIn('href="/"', batch)
+            self.assertTrue(part in home, part)
         for mode in ("raw", "gold"):
-            self.assertIn(API + "template.xlsx?mode=" + mode, batch)
+            self.assertTrue(f'href="{API}template.xlsx?mode={mode}"' in batch, mode)
+
+        modes = ["本地测试", "联网测试"]
+        domains = ["现券解析", "资金解析", "模糊匹配"]
+        primary = [modes, domains + ["跑批测试"]]
+        sub = ["现券批量测试", "资金批量测试", "模糊匹配跑批"]
+        local = _Navigation(home)
+        online = _Navigation(live)
+        page = _Navigation(batch)
+        for nav, expected in (
+            (local, primary),
+            (online, [modes, domains]),
+            (page, primary + [sub]),
+        ):
+            self.assertEqual(
+                [[c["text"] for c in group] for group in nav.groups], expected
+            )
+        for nav in (local, page):
+            self.assertEqual(
+                [c["id"] for c in nav.groups[1][:3]],
+                ["tab-spot", "tab-money", "tab-es"],
+            )
+            self.assertEqual(nav.groups[1][3]["href"], "/batch")
+        for nav, pressed in ((local, ["true", "false"]), (online, ["false", "true"])):
+            self.assertEqual([c["aria-pressed"] for c in nav.groups[0]], pressed)
+        self.assertEqual(
+            [c["id"] for c in local.groups[0]], ["local-current", "live-enter"]
+        )
+        self.assertEqual(
+            [c["id"] for c in online.groups[0]], ["live-exit", "live-current"]
+        )
+        self.assertEqual(
+            [c["id"] for c in online.groups[1]],
+            ["live-mode-spot_bond", "live-mode-money_market", "live-mode-es_fuzzy"],
+        )
+        self.assertEqual([c["href"] for c in page.groups[0]], ["/", "/#live"])
+        self.assertEqual(
+            [c["href"] for c in page.groups[1]], ["/#spot", "/#money", "/#es", "/batch"]
+        )
+        self.assertEqual(page.groups[1][-1]["aria-current"], "page")
+
+        tabs = page.groups[2]
+        self.assertEqual(
+            [c["id"] for c in tabs], ["batch-spot", "batch-money", "batch-es"]
+        )
+        self.assertTrue(all(c["tag"] == "button" and c["role"] == "tab" for c in tabs))
+        self.assertEqual([c["aria-selected"] for c in tabs], ["true", "false", "false"])
+        self.assertEqual(
+            [c["aria-controls"] for c in tabs],
+            ["batch-workspace", "batch-pending", "batch-pending"],
+        )
+        self.assertNotIn("hidden", page.panels["batch-workspace"])
+        self.assertIn("hidden", page.panels["batch-pending"])
+        self.assertEqual(page.panels["batch-pending"]["text"], "待完善")
 
     def template(self, mode):
         return self.request(API + "template.xlsx?mode=" + mode, binary=True)

@@ -2,6 +2,7 @@ import http.server
 import json
 import os
 from pathlib import Path
+import re
 import socketserver
 import sys
 import tempfile
@@ -574,7 +575,10 @@ class MsgReceiverAndTesterWebIntegrationTests(unittest.TestCase):
         # 1. 核验测试平台已包含 ES 模糊匹配测试页且默认加载 4 类示例同步数据
         _, html_bytes, _ = self._web_get('/')
         html = html_bytes.decode('utf-8')
-        self.assertIn('ES模糊匹配测试 (ES Fuzzy)', html)
+        self.assertIsNotNone(re.search(
+            r"""<button\b(?=[^>]*\bid="tab-es")(?=[^>]*\bswitchDomain\('es_fuzzy'\))[^>]*>\s*模糊匹配\s*</button>""",
+            html,
+        ))
         self.assertIn('id="es-workspace"', html)
         self.assertNotIn('https://', html)
 

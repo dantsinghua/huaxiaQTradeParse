@@ -1,0 +1,264 @@
+"""现券和资金共用的主数据校验及逐券风险，不修改消息原文和交易状态。"""
+
+from __future__ import annotations
+
+import math
+import re
+import unicodedata
+from typing import Any
+
+_CODE = re.compile(r'([0-9]{6,12})(?:\.([A-Z]{2,4}))?')
+
+
+def bond_code_parts(code: str | None, market: str | None = None) -> tuple[str, str]:
+    """只拆显式市场，不通过券码前缀猜市场，也不截断长券码。"""
+    raw = str(code or '').strip().upper()
+    suffix = str(market or '').strip().upper().lstrip('.')
+    match = _CODE.fullmatch(raw)
+    if match:
+        return match[1], match[2] or suffix
+    return raw, suffix if not raw else ''
+
+
+def bond_code_display(code: str | None, market: str | None = None) -> str:
+    digits, suffix = bond_code_parts(code, market)
+    return f'{digits}.{suffix}' if digits and suffix else digits
+
+
+def bond_lookup_key(code: str, market: str, name: str) -> str:
+    suffix = str(market or '').strip().upper().lstrip('.')
+    combined = bond_code_display(code, suffix)
+    if combined:
+        return f'{combined}@{name}' if name else combined
+    return f'{name}@{suffix}' if suffix else name
+
+
+def bond_name_key(name: str | None) -> str:
+    """保留 BC、分层和括号中的品种标识。"""
+    return re.sub(r'\s+', '', unicodedata.normalize('NFKC', str(name or ''))).upper()
+
+
+def _name_matches(name: str, hit: dict) -> bool:
+    key = bond_name_key(name)
+    short = bond_name_key(
+        hit.get('short_name') or hit.get('name') or hit.get('bond_name') or hit.get('entity_name')
+    )
+    if not key:
+        return False
+    if key in (short, bond_name_key(hit.get('full_name'))):
+        return True
+    if any(key == bond_name_key(alias) for alias in hit.get('aliases') or []):
+        return True
+    if (
+        hit.get('matched_on') == 'alias'
+        and hit.get('match_stage') == 'exact'
+        and key == bond_name_key(hit.get('matched_value'))
+    ):
+        return True
+
+    # 允许简称省略通用债券字样及格式分隔符，发行人、年份、期次、品种和分层必须一致。
+    def compact(text: str) -> str:
+        text = re.sub(r'(?<=[\u4e00-\u9fffA-Z])[-·](?=\d)', '', text)
+        return re.sub(r'债券?(?=\d+[A-Z]*$)', '', text)
+
+    core = compact(key)
+    return bool(
+        re.search(r'\d', core) and len(re.findall(r'[\u4e00-\u9fff]', core)) >= 2 and core == compact(short)
+    )
+
+
+def _score(hit: dict) -> float:
+    for field in ('es_score', '_score', 'score'):
+        if hit.get(field) is not None:
+            try:
+                score = float(hit[field])
+            except (TypeError, ValueError):
+                return 0.0
+            return score if math.isfinite(score) else 0.0
+    return 0.0
+
+
+def bond_hit_matches(hit: dict | None, code: str = '', market: str = '', name: str = '') -> bool:
+    """槽位、历史附带实体及跨行索引在使用前均需核对同一只券。"""
+    if (
+        not isinstance(hit, dict)
+        or hit.get('entity_type', 'bond') != 'bond'
+        or hit.get('match_status') == 'ambiguous'
+    ):
+        return False
+    digits, suffix = bond_code_parts(code, market)
+    candidate = str(hit.get('code') or hit.get('bond_code') or hit.get('entity_code') or '').strip().upper()
+    match = _CODE.fullmatch(candidate)
+    if not match or (digits and digits != match[1]) or (suffix and suffix != match[2]):
+        return False
+    if market and str(market).strip().upper().lstrip('.') != suffix:
+        return False
+    name = str(name or '').strip()
+    if name and not _name_matches(name, hit):
+        return False
+    if hit.get('match_status') == 'review_required' or hit.get('review_required'):
+        return bool(
+            (digits and hit.get('matched_on') == 'code' and hit.get('match_stage') == 'contains')
+            or (name and _name_matches(name, hit) and not digits)
+        )
+    return bool(digits or name)
+
+
+def bond_span_matches(hit: dict) -> bool:
+    """全文分词可能只命中较长券码的一截，不可据此生成一只新的押券。"""
+    token = str(hit.get('text') or '').strip()
+    if hit.get('matched_on') == 'code' or _CODE.fullmatch(token.upper()):
+        return bond_hit_matches(hit, code=token)
+    return bond_hit_matches(hit, name=token)
+
+
+def _search(service: Any, query: str) -> list[dict]:
+    if not query or service is None:
+        return []
+    try:
+        if hasattr(service, 'fuzzy_match'):
+            hits = service.fuzzy_match({'text': query, 'entity_types': ['bond'], 'size': 100}).get('matches')
+        elif hasattr(service, 'lookup_best_entity'):
+            hits = [service.lookup_best_entity(query, ('bond',))]
+        elif hasattr(service, 'search_entities'):
+            hits = service.search_entities(query, entity_types=['bond'], top_k=100)
+        elif hasattr(service, 'search'):
+            res = service.search(query, category='bond', size=100)
+            hits = (res.get('items') or res.get('hits')) if isinstance(res, dict) else res
+        else:
+            return []
+        return [h for h in hits or [] if isinstance(h, dict) and h.get('match_status') != 'ambiguous']
+    except Exception:  # noqa: BLE001 - 检索后端可插拔，查询失败时保留原值。
+        return []
+
+
+def _risk(field: str, original: str, master: str, reason: str) -> dict:
+    return {
+        'source': 'bond_identity',
+        'severity': 'high',
+        'code': 'BOND_IDENTITY_CONFLICT',
+        'field': field,
+        'rule_value': original,
+        'suspected_value': master,
+        'reason': '高风险，' + reason,
+    }
+
+
+def _select(hits: list[dict], market: str, name: str, code: str) -> tuple[dict | None, dict | None]:
+    # 同一只券的多个词片只计一次。同分时保留服务顺序。
+    unique: dict[str, dict] = {}
+    for hit in hits:
+        key = bond_code_display(hit.get('code') or hit.get('bond_code') or hit.get('entity_code'))
+        if key not in unique or _score(hit) > _score(unique[key]):
+            unique[key] = hit
+    if not unique:
+        return None, None
+    markets = {bond_code_parts(k)[1] for k in unique}
+    prefer_ib = not market and 'IB' in markets and len(markets) > 1
+    eligible = [h for k, h in unique.items() if not prefer_ib or k.endswith('.IB')]
+    chosen = dict(max(eligible, key=_score))
+    chosen.setdefault('match_status', 'matched')
+    chosen.setdefault('review_required', False)
+    if len(unique) == 1:
+        return chosen, None
+    chosen_code = bond_code_display(
+        chosen.get('code') or chosen.get('bond_code') or chosen.get('entity_code')
+    )
+    by_es = chosen.get('es_score') is not None or chosen.get('_score') is not None
+    basis = ('跨市场优先银行间，' if prefer_ib else '') + ('按 ES 原始分' if by_es else '按本地匹配分')
+    reason = f'匹配到 {len(unique)} 只债券，{basis}最高选取 {chosen_code}，同分按返回顺序'
+    risk = _risk('bond_code', code or name, chosen_code, reason)
+    risk.update(
+        code='BOND_MULTIPLE_MATCHES',
+        candidate_count=len(unique),
+        selection_basis=basis,
+        selected_code=chosen_code,
+        es_score=_score(chosen) if by_es else None,
+    )
+    return chosen, risk
+
+
+def resolve_bond_identity(
+    service: Any, code: str = '', market: str = '', name: str = ''
+) -> tuple[dict | None, dict | None]:
+    """先限制原文明示条件，再消歧。仅独立可验证的码名冲突才标记为主数据冲突。"""
+    name = str(name or '').strip()
+    digits, suffix = bond_code_parts(code, market)
+    combined = bond_code_display(code, market)
+    if not (combined or name) or (combined and not _CODE.fullmatch(combined)):
+        return None, None
+    if market and str(market).strip().upper().lstrip('.') != suffix:
+        return None, _risk('market', str(market), suffix, f'券码 {combined} 的市场与所填市场 {market} 不一致')
+
+    code_hits = [h for h in _search(service, combined) if bond_hit_matches(h, digits)]
+    if suffix and digits and not code_hits:
+        code_hits = [h for h in _search(service, digits) if bond_hit_matches(h, digits)]
+    exact_code = [h for h in code_hits if bond_hit_matches(h, digits, suffix)]
+    if exact_code and not name:
+        return _select(exact_code, suffix, name, combined)
+    compatible = [h for h in exact_code if _name_matches(name, h)]
+    if compatible:
+        return _select(compatible, suffix, name, combined)
+    name_hits = [h for h in _search(service, name) if bond_hit_matches(h, name=name)]
+    compatible = [h for h in name_hits if bond_hit_matches(h, digits, suffix, name)]
+    if compatible:
+        return _select(compatible, suffix, name, combined)
+
+    if suffix and ((code_hits and not exact_code) or (not digits and name_hits)):
+        other = bond_code_parts((code_hits or name_hits)[0].get('code'))[1]
+        if other:
+            return None, _risk(
+                'market', suffix, other, f'{combined or name} 的显式市场 {suffix} 与主数据市场 {other} 不一致'
+            )
+    if name_hits and digits:
+        same_digits = [h for h in name_hits if bond_code_parts(h.get('code'))[0] == digits]
+        best, _ = _select(same_digits or name_hits, '', name, combined)
+        other = str((best or {}).get('code') or '')
+        if same_digits and suffix and bond_code_parts(other)[1]:
+            return None, _risk(
+                'market',
+                suffix,
+                bond_code_parts(other)[1],
+                f'原券码 {combined} 与简称 {name} 对应的 {other} 市场不一致',
+            )
+        if other and not same_digits:
+            reason = f'原券码 {combined} 与主数据中简称 {name} 对应的 {other} 不一致'
+            if len(exact_code) == 1 and exact_code[0].get('short_name'):
+                reason += f'，该券码对应简称 {exact_code[0]["short_name"]}'
+            return None, _risk('bond_code', combined, other, reason)
+    if exact_code and name:
+        shorts = {str(h.get('short_name') or '') for h in exact_code}
+        if len(shorts) == 1 and '' not in shorts:
+            other = next(iter(shorts))
+            return None, _risk(
+                'bond_name', name, other, f'原简称 {name} 与主数据中券码 {combined} 对应的 {other} 不一致'
+            )
+    return None, None
+
+
+def lookup_bond_entity(service: Any, code: str = '', market: str = '', name: str = '') -> dict | None:
+    return resolve_bond_identity(service, code, market, name)[0]
+
+
+def bound_bond_entity(fields: dict, lookup: dict) -> dict | None:
+    """页面与 MQ 使用相同的逐券校验，跨行复用的裸码和简称不覆盖本行。"""
+    code = str(fields.get('bond_code') or '').strip()
+    market = str(fields.get('market') or '').strip()
+    name = str(fields.get('bond_name_raw') or fields.get('bond_name') or '').strip()
+    for key in (
+        bond_lookup_key(code, market, name),
+        bond_code_display(code, market),
+        code,
+        name,
+        bond_lookup_key('', market, name),
+    ):
+        if key and bond_hit_matches(lookup.get(key), code, market, name):
+            return lookup[key]
+    hit = fields.get('es_entity')
+    return hit if bond_hit_matches(hit, code, market, name) else None
+
+
+def bond_risk_text(flags: list[dict], ref: str) -> str:
+    return ' / '.join(
+        f['reason'] for f in flags if f.get('source') == 'bond_identity' and f.get('target_ref') == ref
+    )

@@ -7,6 +7,15 @@ import re
 import threading
 from typing import Any
 
+from huaxia.bond_identity import (
+    bond_code_display,
+    bond_code_parts,
+    bond_hit_matches,
+    bond_name_key as _norm_short_name,
+    bond_risk_text,
+    resolve_bond_identity,
+)
+from huaxia.money_brokers import broker_name
 from huaxia.spot_bond_parser import (
     BOND_CODE_FULL_RE,
     SETTLEMENT_DATE_TOKEN_RE,
@@ -19,7 +28,6 @@ from huaxia.spot_bond_parser import (
     parse_deal_tickets,
     resolve_delivery_date,
     round_half_up_2,
-    split_code_market,
     strip_placeholder_noise,
 )
 
@@ -106,46 +114,12 @@ def _current_text_settlement_raw(raw_text: str | None) -> str | None:
     return re.sub(r'\s+', '', m.group(0)).upper()
 
 
-def _norm_short_name(name: str | None) -> str:
-    return re.sub(r'\s+|\([^()]*\)|（[^（）]*）|【[^【】]*】|BC$', '', str(name or '')).strip().upper()
-
-
-def _norm_short_name_strict(name: str | None) -> str:
-    return re.sub(r'\s+|\([^()]*\)|（[^（）]*）|【[^【】]*】', '', str(name or '')).strip().upper()
-
-
-def _is_safe_fuzzy_bond_match(query_name: str | None, hit_name: str | None, score: float) -> bool:
-    """校验 ES 模糊召回简称与查询简称是否同一只券，防止跨年份/跨期次/跨BC品种误补全错误债券代码。"""
-    nq = _norm_short_name_strict(query_name)
-    nh = _norm_short_name_strict(hit_name)
-    if not nq or not nh:
-        return False
-    if nq == nh:
-        return True
-    if re.match(r'^(?:1[89]|2\d)', nq):
-        if len(nh) < 2 or nq[:2] != nh[:2]:
-            return False
-        tail_q = re.findall(r'\d+[A-Z]*$', nq)
-        tail_h = re.findall(r'\d+[A-Z]*$', nh)
-        if tail_q != tail_h:
-            return False
-        return (nq in nh) or (nh in nq)
-    if score < 0.85:
-        return False
-    q_nums = [x.lstrip('0') or '0' for x in re.findall(r'\d+', nq)]
-    h_nums = [x.lstrip('0') or '0' for x in re.findall(r'\d+', nh)]
-    if q_nums and not all(num in h_nums for num in q_nums):
-        return False
-    return True
-
-
 class BondIdentityResolver:
-    """基于会话上下文、离线主数据快照及可选 ES 模糊匹配服务（EsFuzzyService）双向补全债券代码与简称。"""
+    """主数据优先，离线快照和会话只在同券唯一时补缺，不修改输入状态。"""
 
     def __init__(self, *, fuzzy_service: Any | None = None, entity_index_path: Path | None = None) -> None:
         self.fuzzy_service = fuzzy_service
-        self._code_to_name: dict[str, tuple[str, str]] = {}
-        self._name_to_code: dict[str, str | None] = {}
+        self._index: dict[str, set[tuple[str, str]]] = {}
         self._loaded = False
         self._lock = threading.Lock()
         self._index_path = Path(entity_index_path) if entity_index_path else (ROOT / 'deploy' / 'intranet' / 'runtime' / 'entity_index.json')
@@ -156,36 +130,21 @@ class BondIdentityResolver:
         with self._lock:
             if self._loaded:
                 return
-            self._loaded = True
             if self._index_path.is_file():
                 try:
                     raw = json.loads(self._index_path.read_text(encoding='utf-8'))
                     items = raw if isinstance(raw, list) else (raw.get('entities') or raw.get('items') or [])
                     for it in items:
-                        if not isinstance(it, dict):
+                        if not isinstance(it, dict) or it.get('entity_type') not in (None, '', 'bond'):
                             continue
-                        if str(it.get('entity_type') or 'bond') not in ('bond', ''):
-                            continue
-                        code_raw = str(it.get('code') or it.get('bond_code') or it.get('entity_code') or '').strip()
-                        name_raw = str(it.get('short_name') or it.get('name') or it.get('bond_name') or it.get('entity_name') or '').strip()
-                        if not code_raw or not name_raw:
-                            continue
-                        c_clean, mkt = split_code_market(code_raw)
-                        if not re.fullmatch(r'\d{4,9}', c_clean):
-                            continue
-                        eff_m = mkt or infer_market(c_clean)
-                        full_c = f'{c_clean}.{eff_m}' if eff_m else c_clean
-                        self._code_to_name.setdefault(c_clean, (name_raw, full_c))
-                        for nk_cand in (_norm_short_name_strict(name_raw), _norm_short_name(name_raw)):
-                            if not nk_cand:
-                                continue
-                            if nk_cand not in self._name_to_code:
-                                self._name_to_code[nk_cand] = full_c
-                            elif self._name_to_code[nk_cand] is not None and self._name_to_code[nk_cand] != full_c:
-                                # 同名不同码视为平局歧义，禁止按排序盲填第一只
-                                self._name_to_code[nk_cand] = None
-                except Exception:  # noqa: BLE001
-                    pass
+                        code = bond_code_display(it.get('code') or it.get('bond_code') or it.get('entity_code'), it.get('market'))
+                        name = str(it.get('short_name') or it.get('name') or it.get('bond_name') or it.get('entity_name') or '').strip()
+                        if code and name:
+                            for key in (bond_code_parts(code)[0], _norm_short_name(name)):
+                                self._index.setdefault(key, set()).add((code, name))
+                except (OSError, ValueError, TypeError, AttributeError):
+                    self._index.clear()
+            self._loaded = True
 
     def complete(
         self,
@@ -194,115 +153,73 @@ class BondIdentityResolver:
         *,
         market: str | None = None,
         state: dict[str, Any] | None = None,
+        fuzzy_service: Any | None = None,
+        risks: list[str] | None = None,
     ) -> tuple[str | None, str | None]:
-        """返回 (补全后的债券代码, 补全后的债券简称)。"""
+        name = str(bond_name or '').strip() or None
+        digits, suffix = bond_code_parts(bond_code, market)
+        original = bond_code_display(bond_code, market) or None
+        if not original and not name:
+            return None, None
+        if digits and name and suffix and risks is None:
+            return original, name
+        hit, risk = resolve_bond_identity(fuzzy_service or self.fuzzy_service, bond_code, market, name)
+        if risk and risks is not None:
+            risks.append(risk['reason'])
+        if (risk and not hit) or (digits and name and suffix):
+            return original, name
+        if hit:
+            code = hit.get('code') or hit.get('bond_code') or hit.get('entity_code')
+            short = hit.get('short_name') or hit.get('name') or hit.get('bond_name') or hit.get('full_name') or hit.get('entity_name')
+            parts = bond_code_parts(code)
+            return bond_code_display(code, parts[1] or infer_market(parts[0])), name or short or None
+
         self._ensure_loaded()
-        code_str = str(bond_code or '').strip() or None
-        name_str = str(bond_name or '').strip() or None
-        clean_code, code_mkt = split_code_market(code_str) if code_str else ('', None)
-        eff_mkt = code_mkt or (str(market).strip().upper() if market else None) or (infer_market(clean_code) if clean_code else None)
-        full_code = f'{clean_code}.{eff_mkt}' if (clean_code and eff_mkt) else (clean_code or None)
+        candidates = set(self._index.get(digits or _norm_short_name(name), ()))
+        if state:
+            for collection in ('market_quotes', 'inquiries'):
+                for record in state.get(collection) or []:
+                    if isinstance(record, dict):
+                        fields = record.get('fields') or record
+                        code = bond_code_display(fields.get('bond_code'), fields.get('market'))
+                        short = str(fields.get('bond_name') or '').strip()
+                        if code and short:
+                            candidates.add((code, short))
+            aliases = state.get('bond_aliases')
+            if not digits and isinstance(aliases, dict):
+                candidates.update((str(value), key) for key, value in aliases.items() if value)
+        # 同一会话常在报价里写完整代码、在询价或别名中只存数字。先合并相同的
+        # 数字和简称，已有显式市场时不用前缀再猜一个市场，避免把同一只券算成两只。
+        groups = {}
+        for code, short in sorted(candidates):
+            number, venue = bond_code_parts(code)
+            if not number or (digits and digits != number):
+                continue
+            if name and _norm_short_name(name) != _norm_short_name(short):
+                continue
+            key = (number, _norm_short_name(short))
+            venues, label = groups.setdefault(key, (set(), short))
+            if venue:
+                venues.add(venue)
 
-        # 1. 从会话状态缓存（market_quotes / inquiries）优先精确继承
-        if state and (not full_code or not name_str):
-            pool: list[dict[str, Any]] = []
-            for q in state.get('market_quotes') or []:
-                if isinstance(q, dict):
-                    pool.append(q.get('fields') or q)
-            for inq in state.get('inquiries') or []:
-                if isinstance(inq, dict):
-                    pool.append(inq.get('fields') or inq)
-            for pf in reversed(pool):
-                pc, pm = split_code_market(str(pf.get('bond_code') or ''))
-                pn = str(pf.get('bond_name') or '').strip()
-                pm_eff = pm or str(pf.get('market') or '').strip().upper() or infer_market(pc)
-                if clean_code and pc == clean_code and pn and not name_str:
-                    name_str = pn
-                    if not eff_mkt and pm_eff:
-                        full_code = f'{clean_code}.{pm_eff}'
-                    break
-                if name_str and pn and _norm_short_name(pn) == _norm_short_name(name_str) and pc and not clean_code:
-                    clean_code = pc
-                    eff_mkt = pm_eff
-                    full_code = f'{clean_code}.{eff_mkt}' if eff_mkt else clean_code
-                    break
-            st_aliases = state.get('bond_aliases') or {}
-            if name_str and not clean_code and isinstance(st_aliases, dict):
-                nkey = _norm_short_name(name_str)
-                for ak, av in st_aliases.items():
-                    if _norm_short_name(ak) == nkey and av:
-                        ac, am = split_code_market(str(av))
-                        clean_code = ac
-                        eff_mkt = am or infer_market(ac)
-                        full_code = f'{ac}.{eff_mkt}' if eff_mkt else ac
-                        break
-
-        # 2. 本地离线实体索引双向精确/规范化补全
-        if clean_code and not name_str and clean_code in self._code_to_name:
-            name_str, full_c = self._code_to_name[clean_code]
-            if not eff_mkt and '.' in full_c:
-                full_code = full_c
-        elif name_str and not clean_code:
-            nk = _norm_short_name_strict(name_str)
-            if self._name_to_code.get(nk):
-                full_code = self._name_to_code[nk]
-
-        # 3. ES 模糊匹配服务补全（若已挂载 EsFuzzyService，含裸代码补齐 .MARKET 后缀；平局 ambiguous 一律禁止落标）
-        if self.fuzzy_service is not None and (not full_code or not name_str or (full_code and '.' not in full_code)):
-            query = full_code or clean_code or name_str
-            if query:
-                try:
-                    is_ambig_hit = False
-                    if hasattr(self.fuzzy_service, 'lookup_best_entity'):
-                        best_hit = self.fuzzy_service.lookup_best_entity(query, ('bond',))
-                        if best_hit is None and clean_code and query != clean_code:
-                            best_hit = self.fuzzy_service.lookup_best_entity(clean_code, ('bond',))
-                        if isinstance(best_hit, dict) and best_hit.get('match_status') == 'ambiguous':
-                            is_ambig_hit = True
-                            hits = []
-                        else:
-                            hits = [best_hit] if isinstance(best_hit, dict) else []
-                    elif hasattr(self.fuzzy_service, 'fuzzy_match'):
-                        fm = self.fuzzy_service.fuzzy_match({'text': query, 'entity_types': ['bond'], 'size': 5})
-                        hits = (fm.get('matches') or []) if isinstance(fm, dict) else []
-                    elif hasattr(self.fuzzy_service, 'search_entities'):
-                        hits = self.fuzzy_service.search_entities(query, entity_types=['bond'], top_k=3)
-                    elif hasattr(self.fuzzy_service, 'search'):
-                        res = self.fuzzy_service.search(query, category='bond', size=3)
-                        hits = res.get('items') or res.get('hits') or [] if isinstance(res, dict) else res
-                    else:
-                        hits = []
-                    if not is_ambig_hit and len(hits) >= 2 and isinstance(hits[0], dict) and isinstance(hits[1], dict):
-                        s0 = float(hits[0].get('score') or hits[0].get('_score') or 1.0)
-                        s1 = float(hits[1].get('score') or hits[1].get('_score') or 1.0)
-                        c0 = split_code_market(str(hits[0].get('code') or hits[0].get('bond_code') or hits[0].get('entity_code') or ''))[0]
-                        c1 = split_code_market(str(hits[1].get('code') or hits[1].get('bond_code') or hits[1].get('entity_code') or ''))[0]
-                        sp0 = (hits[0].get('start'), hits[0].get('end'))
-                        sp1 = (hits[1].get('start'), hits[1].get('end'))
-                        if abs(s0 - s1) <= 1e-9 and sp0 == sp1 and c0 != c1:
-                            is_ambig_hit = True
-                    if not is_ambig_hit and hits and isinstance(hits[0], dict):
-                        top = hits[0]
-                        if top.get('match_status') == 'ambiguous':
-                            top = {}
-                        score = float(top.get('score') or top.get('_score') or 0.0)
-                        if top and score >= 0.72:
-                            hc = str(top.get('code') or top.get('bond_code') or top.get('entity_code') or '').strip()
-                            hn = str(top.get('short_name') or top.get('name') or top.get('bond_name') or top.get('full_name') or top.get('entity_name') or '').strip()
-                            if hc and (not full_code or '.' not in full_code):
-                                cc, cm = split_code_market(hc)
-                                code_ok = (not clean_code) or (cc == clean_code)
-                                name_ok = (not name_str) or _is_safe_fuzzy_bond_match(name_str, hn, score)
-                                if code_ok and name_ok:
-                                    em = cm or eff_mkt or infer_market(cc)
-                                    full_code = f'{cc}.{em}' if (cc and em) else (cc or hc)
-                            if hn and not name_str:
-                                if not clean_code or (hc and split_code_market(hc)[0] == clean_code):
-                                    name_str = hn
-                except Exception:  # noqa: BLE001
-                    pass
-
-        return full_code, name_str
+        matches = {}
+        for (number, normalized), (venues, short) in groups.items():
+            for venue in sorted(venues or {infer_market(number) or ''}):
+                code = bond_code_display(number, venue)
+                if bond_hit_matches({'code': code, 'short_name': short}, bond_code, market, name):
+                    matches[code, normalized] = short
+        if len(matches) > 1:
+            ib = [pair for pair in matches if pair[0].endswith('.IB')]
+            if suffix or len(ib) != 1:
+                return original or None, name
+            if risks is not None:
+                risks.append(f'高风险，历史记录中有多只同名或同码债券，跨市场优先银行间 {ib[0][0]}')
+            return ib[0][0], name or matches[ib[0]]
+        if matches:
+            (code, _), short = next(iter(matches.items()))
+            digits, suffix = bond_code_parts(code)
+            name = name or short
+        return bond_code_display(digits, suffix or infer_market(digits)) or None, name
 
 
 _DEFAULT_RESOLVER = BondIdentityResolver()
@@ -315,9 +232,9 @@ def complete_bond_identity(
     market: str | None = None,
     state: dict[str, Any] | None = None,
     fuzzy_service: Any | None = None,
+    risks: list[str] | None = None,
 ) -> tuple[str | None, str | None]:
-    resolver = BondIdentityResolver(fuzzy_service=fuzzy_service) if fuzzy_service is not None else _DEFAULT_RESOLVER
-    return resolver.complete(bond_code, bond_name, market=market, state=state)
+    return _DEFAULT_RESOLVER.complete(bond_code, bond_name, market=market, state=state, fuzzy_service=fuzzy_service, risks=risks)
 
 
 def _extract_price_and_form(fields: dict[str, Any], side: str) -> tuple[float | None, str | None]:
@@ -388,7 +305,7 @@ def build_bond_business_rows(
     all_flags = list(review_flags or []) + list(trace.get('risk_flags') or [])
     seen_fcodes: list[str] = []
     for f in all_flags:
-        if isinstance(f, dict) and f.get('source') == 'quote_price':
+        if isinstance(f, dict) and f.get('source') in ('quote_price', 'bond_identity'):
             continue
         if isinstance(f, dict):
             code = str(f.get('code') or f.get('flag') or '').strip()
@@ -400,7 +317,24 @@ def build_bond_business_rows(
             c_str = str(f).strip()
             if c_str and c_str not in seen_fcodes:
                 seen_fcodes.append(c_str)
-    risk_text = '; '.join(seen_fcodes)
+
+    def row_identity(fields: dict, ref: str):
+        flags = []
+        code = fields.get('bond_code')
+        name = fields.get('bond_name')
+        market = fields.get('market')
+        if fuzzy_service is None:
+            # 恢复历史时沿用当时的展示快照与逐券风险，不用今天的主数据改旧记录。
+            code = code or fields.get('security_id')
+            name = name or fields.get('symbol')
+            market = market or bond_code_parts(fields.get('security_id'))[1]
+            saved = bond_risk_text([f for f in all_flags if isinstance(f, dict)], ref)
+            if saved:
+                flags.append(saved)
+        full, short = complete_bond_identity(
+            code, name, market=market, state=state, fuzzy_service=fuzzy_service, risks=flags,
+        )
+        return full, short, [*flags, *seen_fcodes]
 
     raw_msg_text = str(msg.get('raw_text') or engine_result.get('raw_text') or '')
     if raw_msg_text.lstrip().lower().startswith('[withdraw msg]'):
@@ -417,13 +351,7 @@ def build_bond_business_rows(
         if not isinstance(d, dict):
             continue
         df = d.get('fields') or {}
-        bcode, bname = complete_bond_identity(
-            df.get('bond_code'),
-            df.get('bond_name'),
-            market=df.get('market'),
-            state=state,
-            fuzzy_service=fuzzy_service,
-        )
+        bcode, bname, row_flags = row_identity(df, d.get('deal_id') or '')
         d_status = str(d.get('status') or 'confirmed')
         d_ver = int(d.get('version') or 1)
         if d_status == 'cancelled':
@@ -474,8 +402,8 @@ def build_bond_business_rows(
             'settlement_date': s_date or '',
             'fast_path': fast_path,
             'fast_path_label': fast_label,
-            'risk_flags': list(seen_fcodes),
-            'risk_flags_text': risk_text,
+            'risk_flags': row_flags,
+            'risk_flags_text': ' / '.join(row_flags),
         })
 
     # 2. 询价记录（仅输出本轮消息实际新增 / 修改 / 撤销 / 锁定的目标询价单，不重复输出会话内未触碰的历史活跃询价）
@@ -541,13 +469,7 @@ def build_bond_business_rows(
         else:
             sub = f'{actor_lbl}修改询价'
 
-        bcode, bname = complete_bond_identity(
-            inf.get('bond_code'),
-            inf.get('bond_name'),
-            market=inf.get('market'),
-            state=state,
-            fuzzy_service=fuzzy_service,
-        )
+        bcode, bname, row_flags = row_identity(inf, inq.get('inquiry_id') or '')
         our_p, our_pf = _extract_price_and_form(inf, 'our')
         cnt_p, cnt_pf = _extract_price_and_form(inf, 'counter')
         cnt_vol = inf.get('counter_volume_wan')
@@ -603,8 +525,8 @@ def build_bond_business_rows(
             'settlement_date': s_date or '',
             'fast_path': fast_path,
             'fast_path_label': fast_label,
-            'risk_flags': list(seen_fcodes),
-            'risk_flags_text': risk_text,
+            'risk_flags': row_flags,
+            'risk_flags_text': ' / '.join(row_flags),
         })
 
     # 3. 纯行情记录 & 对手方跟帖补充方向（"ofr"/"bid"）批量转询价记录
@@ -612,13 +534,7 @@ def build_bond_business_rows(
     inq_bnames = {_norm_short_name(r['bond_name']) for r in rows if r.get('bond_name')}
     for q in quote_results_list:
         qf = q.get('fields') or {}
-        bcode, bname = complete_bond_identity(
-            qf.get('bond_code'),
-            qf.get('bond_name'),
-            market=qf.get('market'),
-            state=state,
-            fuzzy_service=fuzzy_service,
-        )
+        bcode, bname, row_flags = row_identity(qf, q.get('quote_id') or '')
         cc = (bcode or '').split('.')[0]
         nn = _norm_short_name(bname)
         if (cc and cc in inq_bcodes) or (nn and nn in inq_bnames):
@@ -667,7 +583,7 @@ def build_bond_business_rows(
             our_dir_q = ''
 
         q_ev_ex = _current_text_exercise_flag(str(q.get('evidence_text') or raw_msg_text))
-        leg_flags = list(seen_fcodes)
+        leg_flags = row_flags
         for sd, decision in (qf.get('market_prices') or {}).items():
             if decision.get('risk'):
                 leg_flags.append(('买侧' if sd == 'bid' else '卖侧') + '价格待核')
@@ -694,7 +610,8 @@ def build_bond_business_rows(
                 'inquiry_id': '',
                 'deal_volume_wan': None,
                 'deal_price_display': '',
-                'counterparty_name': qf.get('broker_raw') or '',
+                'counterparty_name': qf.get('counterparty_name') or '',
+                'broker_name': broker_name(qf, q.get('evidence_text'), raw_msg_text),
                 'exercise_type': '行权' if q_ex_ok else '',
                 'settlement_date': '',
                 'fast_path': fast_path,

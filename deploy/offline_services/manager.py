@@ -1,0 +1,593 @@
+"""华夏解析服务运维入口。只管理精确识别的两个 Linux 进程，状态目录与安装包分离。"""
+
+from __future__ import annotations
+
+import argparse
+import errno
+import fcntl
+import hashlib
+import http.client
+import importlib
+import json
+import os
+import re
+import secrets
+import signal
+import stat
+import subprocess
+import sys
+import tempfile
+import time
+from dataclasses import dataclass
+from pathlib import Path
+
+BASE = Path(__file__).resolve().parents[1]
+RUN = BASE / 'run'
+LOG = BASE / 'logs'
+PROC = Path('/proc')
+SERVICES = ('receiver', 'web')
+SCRIPTS = {'receiver': 'msg_receiver_service.py', 'web': 'msg_tester_web.py'}
+PREFIX = {'receiver': 'msg_receiver', 'web': 'msg_tester_web'}
+PORT_KEYS = {'receiver': 'MSG_RECEIVER_PORT', 'web': 'MSG_TESTER_PORT'}
+DEFAULT = {'receiver': 18181, 'web': 18182}
+LINK_PORT = 'MSG_TESTER_INTERNAL_PORT'
+LINK_KEY = 'MSG_TESTER_INTERNAL_KEY'
+TIMEOUT = 60
+os.umask(0o077)
+sys.path.insert(0, str(BASE))
+
+
+class ServiceError(Exception):
+    pass
+
+
+def env_file(name):
+    return BASE / (PREFIX[name] + '.env')
+
+
+def write_file(path, text, *, create=False):
+    """写入新文件或替换本工具自己的状态文件，不覆盖任何已有环境配置。"""
+    with tempfile.NamedTemporaryFile(dir=path.parent, mode='w', encoding='utf-8', delete=False) as out:
+        stage = Path(out.name)
+        out.write(text)
+        out.flush()
+        os.fsync(out.fileno())
+    try:
+        if create:
+            os.link(stage, path)
+        else:
+            stage.replace(path)
+    finally:
+        stage.unlink(missing_ok=True)
+
+
+def config(name):
+    from huaxia.msg_receiver_service import _parse_env_value
+
+    path = env_file(name)
+    if not path.exists():
+        path = path.with_suffix('.env.example')
+    values = {}
+    for line in path.read_text(encoding='utf-8-sig').splitlines():
+        if line.lstrip().startswith('#') or '=' not in line:
+            continue
+        key, value = line.split('=', 1)
+        key = key.strip().removeprefix('export ').strip()
+        if key:
+            values.setdefault(key, _parse_env_value(value))
+    return values
+
+
+def initialize():
+    from huaxia.msg_receiver_service import _format_env_value
+
+    missing = [s for s in SERVICES if not env_file(s).exists()]
+    if not missing:
+        return
+    prior = next((config(s) for s in SERVICES if s not in missing), {})
+    link = prior.get(LINK_KEY) or secrets.token_hex(32)
+    port = prior.get(LINK_PORT) or '18185'
+    for name in missing:
+        path = env_file(name)
+        template = path.with_suffix('.env.example').read_text(encoding='utf-8')
+        edits = {LINK_PORT: port, LINK_KEY: _format_env_value(link)}
+        for key, value in edits.items():
+            template, n = re.subn(
+                '^' + key + '=.*$', lambda _, new=key + '=' + value: new, template, flags=re.MULTILINE
+            )
+            if n != 1:
+                raise ServiceError('配置模板字段缺失或重复 ' + key)
+        write_file(path, template, create=True)
+        print('created', path.name)
+
+
+def port_number(value, key):
+    if not str(value).isdecimal() or not 1 <= int(value) <= 65535:
+        raise ServiceError('端口无效 ' + key)
+    return int(value)
+
+
+def ports_for(cfg):
+    return {s: port_number(cfg[s].get(PORT_KEYS[s]) or DEFAULT[s], PORT_KEYS[s]) for s in SERVICES}
+
+
+def verify():
+    amount = 0
+    for line in (BASE / 'SHA256SUMS').read_text(encoding='utf-8').splitlines():
+        digest, rel = line.split('  ', 1)
+        path = BASE / rel
+        if not path.is_file() or not path.resolve().is_relative_to(BASE):
+            raise ServiceError('缺失文件 ' + path.name)
+        with path.open('rb') as handle:
+            if hashlib.file_digest(handle, 'sha256').hexdigest() != digest:
+                raise ServiceError('文件校验失败 ' + path.name)
+        amount += 1
+    if not amount:
+        raise ServiceError('缺少校验记录')
+    print('verify=ok files=' + str(amount))
+
+
+def batch_engine(web):
+    # 只有老配置没有模式字段时才推断。出现任何专用远端配置都不能悄悄降级。
+    if 'MSG_TESTER_BATCH_MODE' in web:
+        return web['MSG_TESTER_BATCH_MODE'].strip().lower() or 'dify'
+    return 'dify' if any(k.startswith('MSG_TESTER_BATCH_') and v.strip() for k, v in web.items()) else 'dsl'
+
+
+def legacy_link(cfg, *, preview=False):
+    """旧版两份环境文件都不含测试端口时，另存同机测试密钥，不写回原文件。"""
+    if any(LINK_PORT in values or LINK_KEY in values for values in cfg.values()):
+        return
+    path = RUN / 'tester-internal.key'
+    if not preview and not path.exists():
+        RUN.mkdir(exist_ok=True, mode=0o700)
+        write_file(path, secrets.token_hex(32), create=True)
+    link = 'preview' if preview else path.read_text(encoding='ascii').strip()
+    for values in cfg.values():
+        values[LINK_PORT] = '18185'
+        values[LINK_KEY] = link
+
+
+def validate(cfg, ports):
+    """检查双服务及工作流，不创建业务数据库，不接入行方系统。"""
+    from huaxia.msg_receiver_service import get_or_compile_dsl_executor
+    from huaxia.msg_tester_web import BATCH_UI_PATH, LIVE_JS_PATH, UI_HTML_PATH
+    from huaxia.tester_live_runtime import tester_paths
+
+    for driver in ('pymysql', 'oracledb'):
+        importlib.import_module(driver)
+    rec, web = (cfg[s] for s in SERVICES)
+    link_port = port_number(rec.get(LINK_PORT, ''), LINK_PORT)
+    if (
+        str(link_port) != web.get(LINK_PORT)
+        or not rec.get(LINK_KEY, '').strip()
+        or rec[LINK_KEY] != web.get(LINK_KEY)
+    ):
+        raise ServiceError('请核对两个配置文件的 MSG_TESTER_INTERNAL_PORT 和 MSG_TESTER_INTERNAL_KEY')
+    if len({link_port, *ports.values()}) != 3:
+        raise ServiceError('服务端口和内部端口不得重复')
+    if not all(p.is_file() for p in (UI_HTML_PATH, BATCH_UI_PATH, LIVE_JS_PATH)):
+        raise ServiceError('缺少测试台页面或脚本')
+    tester_paths(rec, BASE)
+    for dom, key, filename in (
+        ('spot_bond', 'DIFY_SPOT_BOND_DSL_PATH', 'huaxia-spot-bond-context.yml'),
+        ('money_market', 'DIFY_MONEY_DSL_PATH', 'huaxia-context.yml'),
+    ):
+        path = Path(rec.get(key) or 'dify/' + filename)
+        get_or_compile_dsl_executor(BASE / path, domain=dom)
+    engine = batch_engine(web)
+    if engine not in ('dify', 'dsl'):
+        raise ServiceError('MSG_TESTER_BATCH_MODE 只允许 dsl 或 dify')
+    if engine == 'dify':
+        path = web.get('MSG_TESTER_BATCH_KEY_FILE', '').strip()
+        if not path or not (BASE / path).is_file() or not web.get('MSG_TESTER_BATCH_DIFY_URL', '').strip():
+            raise ServiceError('请配置跑批专用的 Dify 地址与密钥文件，或显式使用 dsl')
+    backend = rec.get('DB_BACKEND', 'auto').lower()
+    uses_mysql = backend == 'mysql' or (backend == 'auto' and rec.get('MYSQL_HOST'))
+    if uses_mysql and rec.get('DB_AUTO_MIGRATE', '').lower() not in ('false', '0', 'no'):
+        raise ServiceError('外部 MySQL 不自动迁移，请核实表结构并配置 DB_AUTO_MIGRATE=false')
+    print(f'config=ok batch={engine} link=127.0.0.1:{link_port} workflows=2')
+    return link_port
+
+
+@dataclass(frozen=True)
+class Process:
+    pid: int
+    birth: int
+    root: Path
+
+
+@dataclass(frozen=True)
+class Slot:
+    service: str
+    port: int
+    state: str
+    process: Process | None = None
+
+    def show(self):
+        suffix = f' pid={self.process.pid}' if self.process else ''
+        print(f'{self.service} port={self.port} state={self.state}{suffix}', flush=True)
+
+
+def listeners(port):
+    sockets = set()
+    for table in ('net/tcp', 'net/tcp6'):
+        source = PROC / table
+        if table.endswith('6') and not source.exists():
+            continue
+        for line in source.read_text().splitlines()[1:]:
+            fields = line.split()
+            if fields[3] == '0A' and int(fields[1].split(':')[-1], 16) == port:
+                sockets.add('socket:[' + fields[9] + ']')
+    return sockets
+
+
+def parents():
+    family = {1}
+    pid = os.getpid()
+    while pid > 1 and pid not in family:
+        family.add(pid)
+        pid = int((PROC / str(pid) / 'stat').read_text().rsplit(')', 1)[-1].split()[1])
+    return family
+
+
+def identify(name, pid):
+    """只接受本用户的 Python 主程序。忽略参数中提到文件名的其他进程。"""
+    proc = PROC / str(pid)
+    if pid in parents() or proc.stat().st_uid != os.geteuid():
+        return None
+    fields = (proc / 'stat').read_text().rsplit(')', 1)[-1].split()
+    if fields[0] in ('Z', 'X'):
+        return None
+    exe = os.readlink(proc / 'exe').removesuffix(' (deleted)')
+    if not re.fullmatch(r'python(?:3(?:\.\d+)?)?', Path(exe).name):
+        return None
+    argv = [os.fsdecode(s) for s in (proc / 'cmdline').read_bytes().split(b'\0') if s]
+    parts = argv[1:]
+    while parts and re.fullmatch(r'-[BIEsSuOq]+', parts[0]):
+        parts.pop(0)
+    if not parts:
+        return None
+    cwd = (proc / 'cwd').resolve(strict=True)
+    expected = SCRIPTS[name]
+    if parts[0] == '-m' and len(parts) > 1 and parts[1] == 'huaxia.' + Path(expected).stem:
+        entry = cwd / 'huaxia' / expected
+    elif not parts[0].startswith('-'):
+        entry = (cwd / parts[0]).resolve(strict=True)
+    else:
+        return None
+    if entry.name != expected or entry.parent.name != 'huaxia':
+        return None
+    root = entry.parent.parent
+    if not (root / (PREFIX[name] + '.env.example')).is_file() or not (root / 'huaxia/__init__.py').is_file():
+        return None
+    src = entry.read_bytes()
+    expected_class = b'class MsgReceiverHTTPServer' if name == 'receiver' else b'class TesterWebHTTPServer'
+    if expected_class not in src or PORT_KEYS[name].encode() not in src:
+        return None
+    return Process(pid, int(fields[19]), root)
+
+
+def locate(name, port):
+    owned = listeners(port)
+    if not owned:
+        return Slot(name, port, 'stopped')
+    conflict = Slot(name, port, 'conflict')
+    if len(owned) != 1:
+        return conflict
+    candidates = []
+    for proc in PROC.iterdir():
+        if not proc.name.isdecimal():
+            continue
+        try:
+            if proc.stat().st_uid != os.geteuid():
+                continue
+            for fd in (proc / 'fd').iterdir():
+                try:
+                    if os.readlink(fd) in owned:
+                        candidates.append(int(proc.name))
+                        break
+                except FileNotFoundError:
+                    continue
+        except OSError:
+            continue
+    if len(candidates) != 1:
+        return conflict
+    try:
+        live = identify(name, candidates[0])
+    except OSError:
+        return conflict
+    if live is None:
+        return conflict
+    state = 'running' if live.root == BASE else 'legacy'
+    return Slot(name, port, state, live)
+
+
+def unchanged(name, identity):
+    try:
+        return identify(name, identity.pid) == identity
+    except (FileNotFoundError, ProcessLookupError):
+        return False
+
+
+def clean_receipt(name, identity):
+    receipt = identity.root / 'run' / (PREFIX[name] + '.pid')
+    try:
+        if not receipt.is_symlink() and receipt.read_text().strip() == str(identity.pid):
+            receipt.unlink()
+    except OSError:
+        pass
+    if identity.root == BASE:
+        (RUN / (name + '.json')).unlink(missing_ok=True)
+
+
+def terminate(slot):
+    identity = slot.process
+    if not identity:
+        return
+    name = slot.service
+    fd = None
+    try:
+        if hasattr(os, 'pidfd_open') and hasattr(signal, 'pidfd_send_signal'):
+            try:
+                fd = os.pidfd_open(identity.pid)
+            except OSError as exc:
+                if exc.errno not in (errno.ENOSYS, errno.EINVAL):
+                    raise
+        if locate(name, slot.port).process != identity or not unchanged(name, identity):
+            raise ServiceError(name + ' 进程身份已变化，已取消停止')
+        if fd is not None:
+            signal.pidfd_send_signal(fd, signal.SIGTERM)
+        else:
+            # 旧内核没有 pidfd 时，前一行已重新核对用户、进程出生时间、脚本和监听套接字。
+            os.kill(identity.pid, signal.SIGTERM)
+    finally:
+        if fd is not None:
+            os.close(fd)
+    deadline = time.monotonic() + TIMEOUT
+    while unchanged(name, identity):
+        if time.monotonic() >= deadline:
+            raise ServiceError(name + ' 未在等待期内退出，保留进程与状态')
+        time.sleep(0.15)
+    clean_receipt(name, identity)
+    print(f'{name} port={slot.port} state=stopped pid={identity.pid} previous={slot.state}', flush=True)
+
+
+def existing(name, requested):
+    """配置改端口后仍能找到当前安装的旧进程，不按 PID 文件向无关进程发信号。"""
+    receipt = RUN / (name + '.json')
+    if receipt.is_file():
+        try:
+            rec = json.loads(receipt.read_text())
+            if rec['port'] != requested:
+                old = locate(name, rec['port'])
+                if old.state == 'running' and (old.process.pid, old.process.birth) == (
+                    rec['pid'],
+                    rec['birth'],
+                ):
+                    return old
+        except (ValueError, TypeError, KeyError):
+            pass
+    return locate(name, requested)
+
+
+def probe(port, path, method='GET'):
+    conn = http.client.HTTPConnection('127.0.0.1', port, timeout=2)
+    try:
+        conn.request(method, path)
+        res = conn.getresponse()
+        data = res.read(1048576)
+        return res.status, json.loads(data) if data and method == 'GET' else {}
+    except (OSError, ValueError, http.client.HTTPException):
+        return 0, {}
+    finally:
+        conn.close()
+
+
+def healthy(name, ports):
+    if name == 'receiver':
+        return probe(ports[name], '/v1/messages', 'OPTIONS')[0] in (200, 204)
+    code, body = probe(ports[name], '/api/meta')
+    if code != 200 or body.get('service') != 'msg_tester_web':
+        return False
+    code, result = probe(ports[name], '/api/health')
+    return (
+        code == 200
+        and result.get('tester_web') == 'ok'
+        and result.get('receiver_http') == 200
+        and (result.get('receiver') or {}).get('status') == 'ok'
+    )
+
+
+def bring_up(name, ports, link, cfg):
+    exe = BASE / 'python/bin/python3.12'
+    entry = BASE / 'huaxia' / SCRIPTS[name]
+    command = [str(exe), '-I', '-S', '-B', str(entry), '--env-file', str(env_file(name))]
+    isolated = {
+        k: os.environ[k]
+        for k in ('HOME', 'LANG', 'LC_ALL', 'TZ', 'SSL_CERT_FILE', 'SSL_CERT_DIR')
+        if k in os.environ
+    }
+    isolated.update(
+        PATH='/usr/bin:/bin', LD_LIBRARY_PATH=str(BASE / 'python/lib'), NO_PROXY='localhost,127.0.0.1,::1'
+    )
+    if LINK_PORT not in config(name):
+        isolated[LINK_PORT] = cfg[name][LINK_PORT]
+        isolated[LINK_KEY] = cfg[name][LINK_KEY]
+    if name == 'web':
+        isolated['MSG_TESTER_BATCH_MODE'] = batch_engine(cfg['web'])
+    logfile = LOG / (PREFIX[name] + '.log')
+    with logfile.open('ab') as stream:
+        child = subprocess.Popen(
+            command,
+            cwd=BASE,
+            stdin=subprocess.DEVNULL,
+            stdout=stream,
+            stderr=stream,
+            close_fds=True,
+            start_new_session=True,
+            env=isolated,
+        )
+    deadline = time.monotonic() + TIMEOUT
+    try:
+        while time.monotonic() < deadline:
+            if child.poll() is not None:
+                break
+            if listeners(ports[name]):
+                slot = locate(name, ports[name])
+                if slot.state == 'running' and slot.process.pid == child.pid and healthy(name, ports):
+                    if name == 'receiver' and locate(name, link).process != slot.process:
+                        raise ServiceError('内部测试端口没有由该接收服务监听')
+                    identity = slot.process
+                    write_file(RUN / (PREFIX[name] + '.pid'), str(child.pid) + '\n')
+                    receipt = {'pid': child.pid, 'birth': identity.birth, 'port': slot.port}
+                    write_file(RUN / (name + '.json'), json.dumps(receipt) + '\n')
+                    slot.show()
+                    return slot
+            time.sleep(0.2)
+        raise ServiceError(name + ' 未就绪，请查看 logs/' + logfile.name)
+    except BaseException:
+        if child.poll() is None:
+            child.terminate()
+            child.wait(timeout=TIMEOUT)
+        raise
+
+
+def service_status(slots, ports):
+    rc = 0
+    for s in SERVICES:
+        slot = slots[s]
+        slot.show()
+        if slot.state == 'conflict':
+            rc = 1
+        elif slot.state != 'running' and not rc:
+            rc = 3
+        elif slot.state == 'running' and slot.port != ports[s]:
+            print(f'{s} configured_port={ports[s]} restart_required=true')
+            rc = 1
+    if not rc:
+        good = all(healthy(s, ports) for s in SERVICES)
+        print('ready=' + ('yes' if good else 'no'))
+        if not good:
+            return 1
+    return rc
+
+
+def manage(action):
+    if action == 'verify':
+        verify()
+        return 0
+    if action == 'logs':
+        path = LOG / 'operations.log'
+        if path.exists():
+            from collections import deque
+
+            with path.open(encoding='utf-8') as lines:
+                print(''.join(deque(lines, 60)), end='')
+        print('logs/msg_receiver.log  logs/msg_tester_web.log')
+        return 0
+    if action in ('start', 'restart', 'init', 'check-config'):
+        verify()
+    if action in ('start', 'restart', 'init'):
+        initialize()
+    cfg = {s: config(s) for s in SERVICES}
+    if action in ('start', 'restart', 'check-config', 'init'):
+        legacy_link(cfg, preview=action == 'check-config')
+    if action == 'check-config' and any(not env_file(s).exists() for s in SERVICES):
+        existing_key = next((e.get(LINK_KEY) for e in cfg.values() if e.get(LINK_KEY)), 'preview')
+        for name in SERVICES:
+            if not env_file(name).exists():
+                cfg[name][LINK_KEY] = existing_key
+    ports = ports_for(cfg)
+    if action in ('check-config', 'init'):
+        validate(cfg, ports)
+        return 0
+    slots = {s: existing(s, ports[s]) for s in SERVICES}
+    if action == 'status':
+        return service_status(slots, ports)
+    if action == 'stop':
+        rejected = False
+        for s in reversed(SERVICES):
+            if slots[s].state == 'conflict':
+                slots[s].show()
+                rejected = True
+            elif slots[s].process:
+                terminate(slots[s])
+            else:
+                slots[s].show()
+        return int(rejected)
+    link = validate(cfg, ports)
+    # 先检查所有目标，再停旧版。任一端口身份不明不得中断另一个服务。
+    for s, slot in slots.items():
+        if slot.state == 'conflict' or (slot.port != ports[s] and listeners(ports[s])):
+            raise ServiceError(f'{s} port={ports[s]} state=conflict，保留已有进程')
+    if listeners(link):
+        owner = locate('receiver', link)
+        if not owner.process or owner.process != slots['receiver'].process:
+            raise ServiceError(f'internal port={link} state=conflict，保留已有进程')
+    restart = action == 'restart' or any(slots[s].port != ports[s] for s in SERVICES)
+    for s in reversed(SERVICES):
+        slot = slots[s]
+        if slot.process and (slot.state == 'legacy' or restart):
+            terminate(slot)
+    RUN.mkdir(exist_ok=True, mode=0o700)
+    LOG.mkdir(exist_ok=True, mode=0o700)
+    started = []
+    try:
+        for name in SERVICES:
+            slot = locate(name, ports[name])
+            if slot.state == 'running':
+                if not healthy(name, ports):
+                    raise ServiceError(name + ' 在运行但业务检查未通过，请核对配置并使用 restart')
+                slot.show()
+            elif slot.state == 'stopped':
+                started.append(bring_up(name, ports, link, cfg))
+            else:
+                raise ServiceError(name + ' 端口状态已变化，停止本次操作')
+        if not all(healthy(s, ports) for s in SERVICES):
+            raise ServiceError('两端服务状态不一致')
+    except BaseException:
+        for item in reversed(started):
+            if unchanged(item.service, item.process):
+                terminate(item)
+        raise
+    print(f'ready=yes http://127.0.0.1:{ports["web"]}/  http://127.0.0.1:{ports["web"]}/batch')
+    return 0
+
+
+def main():
+    parser = argparse.ArgumentParser(description='华夏理财离线服务管理')
+    actions = ('start', 'stop', 'restart', 'status', 'verify', 'check-config', 'init', 'logs')
+    parser.add_argument('action', choices=actions, nargs='?', default='status')
+    action = parser.parse_args().action
+    rc = 1
+    change = action in ('start', 'stop', 'restart', 'init')
+    try:
+        # 同用户同机的并发升级、启动和停止串行，不依赖之前安装的 PID 文件。
+        fd = os.open(
+            f'/tmp/huaxia-services-{os.geteuid()}.lock',
+            os.O_CLOEXEC | os.O_NOFOLLOW | os.O_CREAT | os.O_RDWR,
+            0o600,
+        )
+        with os.fdopen(fd, 'r+') as lock:
+            meta = os.fstat(lock.fileno())
+            if not stat.S_ISREG(meta.st_mode) or meta.st_uid != os.geteuid():
+                raise ServiceError('服务锁文件无效')
+            fcntl.flock(lock, fcntl.LOCK_EX if change else fcntl.LOCK_SH)
+            rc = manage(action)
+    except ServiceError as exc:
+        print('ERROR', exc, file=sys.stderr)
+    except Exception as exc:  # noqa: BLE001 - 错误正文可能包含现场配置，只输出类型。
+        print('ERROR', action, type(exc).__name__, '请检查配置、文件权限和服务日志', file=sys.stderr)
+    finally:
+        if change and LOG.is_dir():
+            try:
+                with (LOG / 'operations.log').open('a', encoding='utf-8') as handle:
+                    handle.write(time.strftime('%Y-%m-%d %H:%M:%S') + f' action={action} result={rc}\n')
+            except OSError:
+                pass
+    return rc
+
+
+if __name__ == '__main__':
+    raise SystemExit(main())

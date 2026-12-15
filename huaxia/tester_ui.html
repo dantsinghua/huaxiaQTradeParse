@@ -120,8 +120,9 @@
       display: flex;
       align-items: center;
       flex-wrap: wrap;
-      gap: 8px 16px;
+      gap: 8px 12px;
       min-width: 0;
+      max-width: 100%;
     }
 
     .brand-title {
@@ -153,9 +154,10 @@
     }
 
     /* 业务域分段控制器 */
-    .domain-switcher {
+    .domain-switcher, .test-switcher {
       display: flex;
       flex-wrap: wrap;
+      max-width: 100%;
       gap: 3px;
       padding: 3px;
       border-radius: 11px;
@@ -163,22 +165,42 @@
       border: 1px solid var(--border-subtle);
     }
 
-    .domain-btn {
+    .domain-btn, .test-btn, .batch-link {
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
       border: 1px solid transparent;
       background: transparent;
       color: var(--text-secondary);
+      font-family: inherit;
       font-size: 12.5px;
       font-weight: 600;
-      padding: 6px 14px;
+      line-height: 1.45;
+      text-decoration: none;
+      padding: 6px 11px;
       border-radius: 8px;
       cursor: pointer;
       transition: all 0.22s cubic-bezier(0.22, 1, 0.36, 1);
       white-space: nowrap;
     }
 
-    .domain-btn:hover:not(:disabled) {
+    .domain-btn:hover:not(:disabled), .test-btn:hover, .batch-link:hover {
       color: #fff;
     }
+
+    .test-btn[aria-pressed="true"] {
+      color: #a5f3fc;
+      background: linear-gradient(115deg,#0891b237,#6366f133);
+      border-color: #67e8f94d;
+      cursor: default;
+    }
+    .test-btn:focus-visible, .domain-btn:focus-visible, .batch-link:focus-visible {
+      outline: 2px solid #67e8f9;
+      outline-offset: 1px;
+    }
+    /* 联网弹窗覆盖期间，保留本地布局并隐藏其导航和键盘入口。 */
+    .topbar:has(#live-enter[aria-expanded="true"]) { visibility: hidden; }
+    .topbar :is(button,a) { transition-property: background-color, color, border-color, box-shadow; }
 
     .domain-btn.active {
       background: linear-gradient(135deg, rgba(59, 130, 246, 0.30), rgba(99, 102, 241, 0.30));
@@ -196,8 +218,9 @@
     .topbar-actions {
       display: flex;
       align-items: center;
+      flex-wrap: wrap;
+      max-width: 100%;
       gap: 9px;
-      flex-shrink: 0;
     }
 
     .status-pill {
@@ -256,10 +279,17 @@
       border-color: var(--border-highlight);
     }
 
-    .ghost-btn.batch-link {
-      color: #A5F3FC;
-      border-color: rgba(103, 232, 249, 0.3);
-      background: linear-gradient(115deg, rgba(8, 145, 178, 0.18), rgba(99, 102, 241, 0.2));
+    @media (max-width: 1480px) {
+      .brand-title > span { overflow: hidden; max-width: 4.15em; }
+    }
+    @media (max-width: 700px) {
+      .topbar { padding: 9px 12px; gap: 8px; }
+      .topbar .brand-group { width: 100%; display: grid; grid-template-columns: auto 1fr; }
+      .topbar .brand-title { grid-column: 2; grid-row: 1; justify-self: end; }
+      .topbar .domain-switcher { grid-column: 1 / -1; justify-self: start; }
+      .topbar .domain-btn, .topbar .batch-link, .topbar .test-btn { padding: 6px 8px; font-size: 12px; }
+      .topbar-actions { gap: 6px; }
+      .topbar-actions .status-pill, .topbar-actions .ws-pill { max-width: 100%; white-space: normal; overflow-wrap: anywhere; }
     }
 
     .ghost-btn:disabled, button:disabled {
@@ -1422,7 +1452,7 @@
     }
 
     /* ==================== ES 文件同步与分词模糊匹配测试页 & 语料实体识别样式 ==================== */
-    .domain-btn.es-active {
+    .domain-btn.active.es-active {
       background: linear-gradient(135deg, rgba(99, 102, 241, 0.34), rgba(14, 165, 233, 0.28));
       border-color: rgba(129, 140, 248, 0.58);
       color: #fff;
@@ -1753,6 +1783,8 @@
     .quebee-chip.exer { background:rgba(16,185,129,0.18); border-color:rgba(52,211,153,0.44); color:#A7F3D0; }
     .spot-deals-stack, .repo-deals-stack { display:flex; flex-direction:column; gap:10px; margin-top:6px; }
     .spot-deal-item, .repo-deal-card { padding:11px 13px; border-radius:12px; background:rgba(6,78,59,0.24); border:1px solid rgba(52,211,153,0.34); display:flex; flex-direction:column; gap:8px; }
+    .broker-source { display:block; font-size:11.5px; font-weight:500; line-height:1.55; color:#93c5fd; margin-top:4px; white-space:normal; overflow-wrap:anywhere; }
+    td .broker-source { min-width:140px; max-width:210px; }
     .spot-deal-head { display:flex; align-items:center; justify-content:space-between; gap:8px; flex-wrap:wrap; }
     .deal-core-grid { display:grid; grid-template-columns:repeat(4, minmax(0, 1fr)); gap:7px; }
     .deal-core-cell { padding:6px 9px; border-radius:8px; background:rgba(15,23,42,0.62); border:1px solid rgba(255,255,255,0.07); }
@@ -1775,21 +1807,20 @@
   <!-- 顶部纤细毛玻璃导航栏 -->
   <header class="topbar">
     <div class="brand-group">
+      <div class="test-switcher" role="group" aria-label="测试模式">
+        <button class="test-btn" id="local-current" aria-pressed="true">本地测试</button>
+        <button class="test-btn" id="live-enter" aria-pressed="false" aria-haspopup="dialog" aria-expanded="false">联网测试</button>
+      </div>
+      <div class="domain-switcher" role="group" aria-label="本地测试业务">
+        <button class="domain-btn active" id="tab-spot" aria-pressed="true" onclick="switchDomain('spot_bond')">现券解析</button>
+        <button class="domain-btn" id="tab-money" aria-pressed="false" onclick="switchDomain('money_market')">资金解析</button>
+        <button class="domain-btn" id="tab-es" aria-pressed="false" onclick="switchDomain('es_fuzzy')">模糊匹配</button>
+        <a class="batch-link" href="/batch">跑批测试</a>
+      </div>
       <div class="brand-title">
         <div class="brand-logo">华</div>
         <span id="brand-title-text">华夏理财|语料解析测试验证</span>
       </div>
-      <div class="domain-switcher">
-        <button class="domain-btn active" id="tab-spot" onclick="switchDomain('spot_bond')">现券语料解析 (Spot Bond)</button>
-        <button class="domain-btn" id="tab-money" onclick="switchDomain('money_market')">资金语料解析 (Money Market)</button>
-        <button class="domain-btn" id="tab-es" onclick="switchDomain('es_fuzzy')">ES模糊匹配测试 (ES Fuzzy)</button>
-      </div>
-      <a class="ghost-btn batch-link" href="/batch">
-        <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linejoin="round" aria-hidden="true">
-          <path d="m12 3 10 5-10 5L2 8zM2 12l10 5 10-5M2 16l10 5 10-5"/>
-        </svg>
-        现券跑批
-      </a>
     </div>
 
     <div class="topbar-actions">
@@ -1961,7 +1992,7 @@
             <div class="card-header" style="margin-bottom:8px;">
               <div class="card-title">
                 <span class="spark" style="background:linear-gradient(135deg,#F87171,#FBBF24);"></span>
-                <span style="color:#FCA5A5;">⚠️ 规则与大模型冲突风险标记 (Risk Flags)</span>
+                <span style="color:#FCA5A5;">风险标记 (Risk Flags)</span>
               </div>
               <span class="mini-badge risk mono" id="spot-risk-count">0 项风险</span>
             </div>
@@ -2197,7 +2228,7 @@
             <div class="card-header" style="margin-bottom:8px;">
               <div class="card-title">
                 <span class="spark" style="background:linear-gradient(135deg,#F87171,#FBBF24);"></span>
-                <span style="color:#FCA5A5;">⚠️ 规则与大模型冲突风险标记 (Risk Flags)</span>
+                <span style="color:#FCA5A5;">风险标记 (Risk Flags)</span>
               </div>
               <span class="mini-badge risk mono" id="mm-risk-count">0 项风险</span>
             </div>
@@ -2865,12 +2896,16 @@
       const isSpot = dom === 'spot_bond';
       const isMoney = dom === 'money_market';
       const isEs = dom === 'es_fuzzy';
-      document.getElementById('tab-spot').classList.toggle('active', isSpot);
+      const spotBtn = document.getElementById('tab-spot');
+      spotBtn.classList.toggle('active', isSpot);
+      spotBtn.setAttribute('aria-pressed', isSpot);
       const moneyBtn = document.getElementById('tab-money');
+      moneyBtn.setAttribute('aria-pressed', isMoney);
       moneyBtn.classList.toggle('active', isMoney);
       moneyBtn.classList.toggle('money-active', isMoney);
       const esBtn = document.getElementById('tab-es');
       if (esBtn) {
+        esBtn.setAttribute('aria-pressed', isEs);
         esBtn.classList.toggle('active', isEs);
         esBtn.classList.toggle('es-active', isEs);
       }
@@ -3517,8 +3552,27 @@
         return;
       }
       card.style.display = 'flex';
-      root.getElementById(countId).textContent = `${flags.length} 项冲突风险`;
+      const high = flags.filter(f => f.severity === 'high').length;
+      root.getElementById(countId).textContent = `${flags.length} 项风险` + (high ? ` · 高风险 ${high} 项` : '');
       root.getElementById(bodyId).innerHTML = flags.map(fl => {
+        if (fl.source === 'bond_identity') {
+          const multi = fl.code === 'BOND_MULTIPLE_MATCHES';
+          const field = ({bond_code:'证券代码', bond_name:'证券简称', market:'市场'})[fl.field] || '债券';
+          const heading = multi ? '多只债券匹配' : field + '与主数据不一致';
+          const evidence = [
+            fl.target_ref && '对应记录 ' + fl.target_ref,
+            fl.rule_value != null && '原文 ' + JSON.stringify(fl.rule_value),
+            fl.suspected_value != null && '主数据 ' + JSON.stringify(fl.suspected_value),
+            fl.candidate_count && '候选 ' + fl.candidate_count + ' 只',
+            fl.selected_code && '选用 ' + fl.selected_code,
+            fl.es_score != null && 'ES 评分 ' + fl.es_score,
+          ].filter(Boolean);
+          return `<div class="risk-flag-item bond-identity-risk">
+            <strong style="color:#FCA5A5;">高风险 · ${escapeHtml(heading)}</strong>
+            <div style="margin-top:4px;color:#FDE68A;overflow-wrap:anywhere">${escapeHtml(evidence.join(' ｜ '))}</div>
+            <div style="margin-top:4px">${escapeHtml(fl.reason || '请核对原文和证券主数据。')}</div>
+          </div>`;
+        }
         const fldLabel = fl.field ? (FIELD_LABELS_CN[fl.field] || fl.field) : '';
         const rv = fl.rule_value !== undefined && fl.rule_value !== null ? JSON.stringify(fl.rule_value) : '—';
         const sv = fl.suspected_value !== undefined && fl.suspected_value !== null ? JSON.stringify(fl.suspected_value) : '—';
@@ -3684,7 +3738,7 @@
         : `<span class="mini-badge llm-path" title="触发大模型辅助节点与八道门控仲裁">🤖模型辅助</span>`;
       const riskFlags = getTurnRiskFlags(turn);
       const riskBadge = riskFlags.length
-        ? `<span class="mini-badge risk" title="大模型输出与规则存在冲突或复核告警">⚠️ 风险标记(${riskFlags.length})</span>`
+        ? `<span class="mini-badge risk" title="查看风险标记和复核依据">${riskFlags.some(f => f.severity === 'high') ? '高风险' : '风险标记'}(${riskFlags.length})</span>`
         : '';
 
       const summaryText = turn.domain === 'spot_bond' ? (v.bond_name || '') : (v.summary_badge || '');
@@ -3831,6 +3885,22 @@
       }
     }
 
+    function displayBondCode(item) {
+      const code = String(item.security_id || item.bond_code || '').trim();
+      const market = String(item.market || '').replace(/^\./, '').trim();
+      return code && market && !code.includes('.') ? code + '.' + market : code;
+    }
+
+    function brokerSource(item) {
+      return item.broker_name ? '<span class="broker-source">经纪商 · ' + escapeHtml(item.broker_name) + '</span>' : '';
+    }
+
+    function bondRisk(item) {
+      const note = item.risk_flags_text || '';
+      return note.includes('高风险')
+        ? '<span class="broker-source" style="color:#fca5a5">' + escapeHtml(note) + '</span>' : '';
+    }
+
     function renderSpotInquiryDetail(v, selected, root = document) {
       let idText = String(v.inquiry_id || '—');
       if (!selected && v.parent_fuzzy_inquiry_id && !idText.includes(v.parent_fuzzy_inquiry_id)) {
@@ -3839,8 +3909,7 @@
       root.getElementById('res-inquiry-id').textContent = idText;
       root.getElementById('res-intent-cn').textContent = selected ? inquiryVersion(v) : v.intent_cn || '日常沟通';
 
-      const codePrefix = v.security_id ? v.security_id + ' ' : v.bond_code ? `${v.bond_code}${v.market && !String(v.bond_code).includes('.') ? '.' + v.market : ''} ` : '';
-      const rawBondDisp = (codePrefix + (v.bond_name || '')).trim();
+      const rawBondDisp = [displayBondCode(v), v.bond_name].filter(Boolean).join(' ');
       if (v.focus_bond_entity && v.focus_bond_entity.code) {
         const fb = v.focus_bond_entity;
         const tip = `ES匹配[${fb.entity_type_label}·${fb.matched_field_label}] 全称: ${fb.full_name} | 简称: ${fb.short_name || '—'} | 代码: ${fb.code}`;
@@ -3848,6 +3917,9 @@
       } else {
         root.getElementById('res-bond-name').textContent = rawBondDisp || '—';
       }
+
+      const source = v.broker_name ? v : (v.active_inquiries || []).find(i => v.inquiry_id && i.inquiry_id === v.inquiry_id);
+      if (source?.broker_name) root.getElementById('res-bond-name').insertAdjacentHTML('beforeend', brokerSource(source));
 
       if (v.our_direction === 'bid') {
         root.getElementById('res-our-dir').innerHTML = `<span class="dir-pill-bid">${escapeHtml(v.our_direction_cn || '我方买入 (收券 / Bid)')}</span>`;
@@ -3936,7 +4008,7 @@
         const d = rawDeals[rawDeals.length - 1];
         root.getElementById('deal-stage-label').textContent = `${d.deal_id} · ${d.confirmation_stage_cn}`;
         root.getElementById('deal-headline').textContent =
-          `${d.bond_code ? d.bond_code + (d.market ? '.' + d.market : '') + ' ' : ''}${d.bond_name || ''} ｜ 成交价: ${d.price_display || fmtNum(d.yield_pct, '%')} ｜ 成交量: ${fmtNum(d.volume_wan, ' 万元')}`;
+          `${[displayBondCode(d), d.bond_name].filter(Boolean).join(' ')} ｜ 成交价: ${d.price_display || fmtNum(d.yield_pct, '%')} ｜ 成交量: ${fmtNum(d.volume_wan, ' 万元')}`;
         root.getElementById('deal-tenor').textContent = d.remaining_tenor || '未注明';
         root.getElementById('deal-exercise').textContent = d.is_exercise_cn || d.exercise_flag || '未注明';
         root.getElementById('deal-dir').textContent = d.our_direction_cn || '—';
@@ -3948,6 +4020,7 @@
               <strong style="font-size:13px;color:#ECFDF5;">第 ${di + 1} 笔成交 · ${escapeHtml(dl.bond_name || '')} <span class="mono" style="color:#93C5FD;">${escapeHtml(dl.security_id || dl.bond_code || '')}</span></strong>
               <span class="mini-badge deal mono">${escapeHtml(dl.deal_id || '')} · ${escapeHtml(dl.confirmation_stage_cn || '')}</span>
             </div>
+            ${brokerSource(dl)}${bondRisk(dl)}
             <div class="deal-core-grid">
               <div class="deal-core-cell"><div class="meta-box-label">1. 债券</div><div class="meta-box-value">${escapeHtml(dl.bond_name || '—')} <span class="mono" style="color:#93C5FD;font-size:11px;">${escapeHtml(dl.security_id || '')}</span></div></div>
               <div class="deal-core-cell"><div class="meta-box-label">2. 剩余期限</div><div class="meta-box-value mono">${escapeHtml(dl.remaining_tenor || '未注明')}</div></div>
@@ -3991,8 +4064,8 @@
           <tr>
             <td class="mono">${escapeHtml(q.item_no)}</td>
             <td class="mono">${escapeHtml(q.quote_id)}${q.parent_fuzzy_inquiry_id ? '<br><span style="color:#FCD34D;font-size:10px;">关联 ' + escapeHtml(q.parent_fuzzy_inquiry_id) + '</span>' : ''}</td>
-            <td class="mono">${escapeHtml(q.bond_code)}${q.market ? '.' + escapeHtml(q.market) : ''}</td>
-            <td><strong>${escapeHtml(q.bond_name)}</strong></td>
+            <td class="mono">${escapeHtml(displayBondCode(q))}</td>
+            <td><strong>${escapeHtml(q.bond_name || q.es_entity?.short_name || '—')}</strong>${brokerSource(q)}${bondRisk(q)}</td>
             <td class="mono">${escapeHtml(q.tenor_raw)}</td>
             <td class="mono" style="color:#6EE7B7;">${q.bid_yield_pct != null ? escapeHtml(q.bid_yield_pct) + '%' : '--'} / ${q.bid_volume_wan != null ? escapeHtml(q.bid_volume_wan) : '--'}</td>
             <td class="mono" style="color:#FDA4AF;">${q.ofr_yield_pct != null ? escapeHtml(q.ofr_yield_pct) + '%' : (q.discount_pct != null ? escapeHtml(q.discount_pct) + '%折' : '--')} / ${q.ofr_volume_wan != null ? escapeHtml(q.ofr_volume_wan) : '--'}</td>
@@ -4143,7 +4216,7 @@
               const elig = b.eligibility || '待核验';
               const eligCls = elig === '通过' ? 'deal' : (elig === '不通过' ? 'cancel' : '');
               const esb = b.es_entity;
-              const codeDisp = (esb && esb.code) ? esb.code : `${b.bond_code || ''}${b.market ? '.' + b.market : ''}`;
+              const codeDisp = displayBondCode(b) || esb?.code || '—';
               const shortDisp = b.bond_name_raw || (esb && esb.short_name) || '—';
               const esSub = esb
                 ? `<div style="margin-top:2px;font-size:10.5px;color:#6EE7B7;" title="${escapeHtml(esb.full_name)}">ES标准全称: ${escapeHtml(esb.full_name)}</div>`
@@ -4152,7 +4225,7 @@
                 <tr>
                   <td>${escapeHtml(c.kind_cn)}</td>
                   <td class="mono">${escapeHtml(codeDisp)}${esb ? ' <span class="ent-badge bond" style="padding:1px 6px;font-size:10px;">ES已匹配</span>' : ''}</td>
-                  <td><strong>${escapeHtml(shortDisp)}</strong>${esSub}</td>
+                  <td><strong>${escapeHtml(shortDisp)}</strong>${esSub}${bondRisk(b)}</td>
                   <td><span class="mini-badge ${eligCls}">${escapeHtml(elig)}</span></td>
                   <td class="mono" style="color:#FCD34D;">${escapeHtml(b.discount_raw || '—')}</td>
                   <td style="color:var(--text-secondary);">${escapeHtml(b.reason_raw || c.evidence_text.slice(0, 36))}</td>
@@ -4189,7 +4262,7 @@
           <tr>
             <td class="mono">${escapeHtml(q.item_no)}</td>
             <td class="mono">${escapeHtml(String(q.quote_id).slice(0, 14))}</td>
-            <td>${escapeHtml(q.direction_cn)}</td>
+            <td>${escapeHtml(q.direction_cn)}${brokerSource(q)}</td>
             <td class="mono">${escapeHtml(q.tenor || '—')}</td>
             <td class="mono" style="color:#FCD34D;">${q.rate_pct != null ? escapeHtml(q.rate_pct) + '%' : '未明示'}</td>
             <td class="mono">${q.amount_wan != null ? escapeHtml(q.amount_wan) + '万' : '--'}${q.min_ticket_wan != null ? ' (单笔' + escapeHtml(q.min_ticket_wan) + '万起)' : ''}</td>
@@ -5102,7 +5175,8 @@
       } catch (_) { /* 浏览器存储不可用 */ }
       applyDomainUI(currentDomain);
       const data = await checkBackendHealth();
-      const defDom = data && data.tester_config && data.tester_config.default_domain;
+      const linkedDomain = { '#spot':'spot_bond', '#money':'money_market', '#es':'es_fuzzy' }[location.hash];
+      const defDom = linkedDomain || (data && data.tester_config && data.tester_config.default_domain);
       if (defDom && (defDom === 'spot_bond' || defDom === 'money_market') && defDom !== currentDomain) {
         currentDomain = defDom;
         const saved = domainPartyState[defDom];
@@ -5114,6 +5188,7 @@
       await loadPresets();
       startTesterMqWebSocket();
       if (pendingParse) await recheckParse();
+      else if (linkedDomain === 'es_fuzzy') switchDomain(linkedDomain);
       else await loadSessionHistory();
       refreshDeliveries(false);
       loadEsStatus();

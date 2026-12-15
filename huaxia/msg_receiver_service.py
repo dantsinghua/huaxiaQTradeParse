@@ -52,6 +52,7 @@ _VENDOR_DIR = ROOT / 'vendor'
 if _VENDOR_DIR.is_dir() and str(_VENDOR_DIR) not in sys.path:
     sys.path.insert(0, str(_VENDOR_DIR))
 
+from huaxia.bond_identity import bond_code_parts, bond_risk_text, bound_bond_entity
 from huaxia.bond_parser import BondPipeline, format_epoch_ms
 from huaxia.bond_parser.business_view import build_bond_business_rows
 from huaxia.bond_parser.extractors import parse_message_datetime
@@ -200,6 +201,7 @@ from huaxia.integrations import (
     verify_webhook_signature,
 )
 from huaxia.master_db_source import MasterDataDbSource
+from huaxia.money_brokers import broker_label_id, broker_name
 from huaxia.mq_publisher import MqQueuePublisher
 from huaxia.parser_router import (
     DOMAIN_TO_PARSER,
@@ -1744,11 +1746,14 @@ def _format_spot_deal_info(
     y_type = df.get('yield_type') or ('EXERCISE' if (ex_flag == '行权' or df.get('is_exercise') is True) else 'MATURITY')
     is_ex = True if y_type == 'EXERCISE' else (df.get('is_exercise') if df.get('is_exercise') is not None else False)
     cp_raw = df.get('counter_party_name') or df.get('counterparty_name') or message.get('counterparty_name') or '待成交单确认'
+    if broker_label_id(cp_raw):
+        cp_raw = '待成交单确认'
 
     cp_ent = None
     for it in ((es_entities or {}).get('items') or []):
-        if isinstance(it, dict) and it.get('entity_type') == 'institution':
-            if cp_raw and (cp_raw in (it.get('short_name') or '') or cp_raw in (it.get('full_name') or '') or (it.get('text') or '') in cp_raw):
+        if (isinstance(it, dict) and it.get('entity_type') == 'institution'
+                and it.get('role_code') != 'broker_institution' and it.get('match_status') == 'matched'):
+            if cp_raw and cp_raw in (it.get('short_name'), it.get('full_name'), it.get('raw_mention'), it.get('text')):
                 cp_ent = it
                 break
 
@@ -1769,6 +1774,8 @@ def _format_spot_deal_info(
         'yield_type': y_type,
         'volume_wan': df.get('volume_wan'),
         'broker_raw': df.get('broker_raw') or '',
+        'broker_name': broker_name(df, deal_obj.get('evidence_text'), message.get('raw_text')),
+        'risk_flags_text': bond_risk_text((es_entities or {}).get('risk_flags') or [], deal_obj.get('deal_id') or 'deal-1'),
         'remaining_tenor': df.get('tenor_raw') or '未注明',
         'exercise_flag': ex_flag or ('行权' if is_ex else '未注明(非行权/到期)'),
         'is_exercise': is_ex,
@@ -1794,10 +1801,27 @@ def build_spot_ui_view(message: dict, result: dict, elapsed_ms: float, *, es_ent
     analysis = result.get('message_analysis') if isinstance(result.get('message_analysis'), dict) else {}
     intents = result.get('message_intents') or ['CHAT']
     intents_cn = analysis.get('intents_cn') or [SPOT_INTENT_LABELS_CN.get(it, it) for it in intents]
-    q_list = [q for q in (result.get('quote_results') or []) if isinstance(q, dict)]
+    lookup = (es_entities or {}).get('bond_lookup') or {}
+
+    def _display_record(record: dict) -> dict:
+        fields = record.get('fields') or record
+        hit = bound_bond_entity(fields, lookup)
+        if hit is None:
+            return record
+        # DSL 和独立解析服务共用页面，仅在展示副本中补缺，不覆盖原始结果或历史状态。
+        code, market = bond_code_parts(hit.get('code'))
+        return {**record, 'fields': {
+            **fields,
+            'bond_code': code,
+            'market': fields.get('market') or market,
+            'bond_name': fields.get('bond_name') or hit.get('short_name') or hit.get('full_name') or '',
+        }}
+
+    q_list = [_display_record(q) for q in (result.get('quote_results') or []) if isinstance(q, dict)]
     fz_list = [f for f in (result.get('fuzzy_inquiry_results') or []) if isinstance(f, dict)]
-    dl_list = [d for d in (result.get('deal_results') or []) if isinstance(d, dict)]
+    dl_list = [_display_record(d) for d in (result.get('deal_results') or []) if isinstance(d, dict)]
     all_inqs = merge_inquiry_results(result.get('current_results'), result.get('final_results'))
+    all_inqs = {key: _display_record(inq) for key, inq in all_inqs.items()}
 
     primary_intent_cn = analysis.get('primary_intent_cn') or (intents_cn[0] if intents_cn else '日常沟通')
     if q_list and (is_market_quote_intent(intents, analysis.get('target_inquiry_ids'), dl_list)
@@ -1984,6 +2008,8 @@ def build_spot_ui_view(message: dict, result: dict, elapsed_ms: float, *, es_ent
                 'discount_pct': qf.get('discount_pct'),
                 'eligibility': qf.get('eligibility') or '',
                 'broker_raw': qf.get('broker_raw') or '',
+                'broker_name': broker_name(qf, q.get('evidence_text'), message.get('raw_text')),
+                'risk_flags_text': bond_risk_text((es_entities or {}).get('risk_flags') or [], q.get('quote_id') or f'sq-{idx}'),
                 'settlement_raw': qf.get('settlement_raw') or '',
                 'clear_speed': qf.get('clear_speed') or '',
                 'settl_type': qf.get('settl_type') or '',
@@ -2023,6 +2049,8 @@ def build_spot_ui_view(message: dict, result: dict, elapsed_ms: float, *, es_ent
             'oco_flag': inf.get('oco_flag', '0'),
             'private_quote': inf.get('private_quote', 'N'),
             'on_behalf_of_comp_id': inf.get('on_behalf_of_comp_id', ''),
+            'broker_name': broker_name(inf, inq.get('evidence_text')),
+            'risk_flags_text': bond_risk_text((es_entities or {}).get('risk_flags') or [], inq.get('inquiry_id') or ''),
             'filled_volume_wan': inf.get('filled_volume_wan'),
             'remaining_volume_wan': inf.get('remaining_volume_wan'),
             'counterparty_account_raw': inf.get('counterparty_account_raw') or '',
@@ -2113,11 +2141,7 @@ def build_spot_ui_view(message: dict, result: dict, elapsed_ms: float, *, es_ent
         'batch_quotes': [
             {
                 **bq,
-                'es_entity': ((es_entities or {}).get('bond_lookup') or {}).get(
-                    f"{bq.get('bond_code')}.{bq.get('market')}" if bq.get('bond_code') and bq.get('market') else (bq.get('bond_code') or bq.get('bond_name') or '')
-                )
-                or ((es_entities or {}).get('bond_lookup') or {}).get(bq.get('bond_code') or '')
-                or ((es_entities or {}).get('bond_lookup') or {}).get(bq.get('bond_name') or ''),
+                'es_entity': bound_bond_entity(bq, lookup),
             }
             for bq in batch_quotes_view
         ],
@@ -2287,6 +2311,7 @@ def build_money_ui_view(message: dict, result: dict, elapsed_ms: float, *, es_en
         money_quotes_view.append({
             'item_no': idx,
             'quote_id': q.get('quote_id') or f'mq-{idx}',
+            'broker_name': broker_name(qf, q.get('evidence_text'), message.get('raw_text')),
             'funding_direction': q_dir,
             'direction_cn': f"本方可{q_dir}（对手{'出资' if q_dir == '借' else '借资'}）" if q_dir in ('借', '出') else (q_dir or '行情'),
             'tenor': qf.get('tenor') or q.get('tenor') or ', '.join(qf.get('tenor_options') or q.get('tenor_options') or []),
@@ -2310,20 +2335,18 @@ def build_money_ui_view(message: dict, result: dict, elapsed_ms: float, *, es_en
     for c_idx, c_rec in enumerate(collaterals or col_source, 1):
         kind_code = c_rec.get('kind') or 'COLLATERAL'
         bonds_out = []
-        for b in (c_rec.get('bond_items') or []):
-            b_es = b.get('es_entity')
-            b_code_val = b.get('bond_code') or ''
-            b_mkt_val = b.get('market') or ''
-            if not b_es and es_entities:
-                blook = es_entities.get('bond_lookup') or {}
-                comb_k = f'{b_code_val}.{b_mkt_val}' if (b_code_val and b_mkt_val and '.' not in b_code_val) else b_code_val
-                b_es = blook.get(comb_k) or blook.get(b_code_val) or blook.get(b.get('bond_name_raw') or '')
-            if b_es and not b_mkt_val and '.' in (b_es.get('code') or ''):
-                b_mkt_val = b_es['code'].rsplit('.', 1)[1]
+        for b_idx, b in enumerate(c_rec.get('bond_items') or [], 1):
+            b_es = bound_bond_entity(b, (es_entities or {}).get('bond_lookup') or {})
+            b_code_val, b_mkt_val = bond_code_parts(b.get('bond_code') or (b_es or {}).get('code'), b.get('market'))
+            if b_es and not b_mkt_val:
+                b_mkt_val = bond_code_parts(b_es.get('code'))[1]
             bonds_out.append({
                 'bond_code': b_code_val,
                 'market': b_mkt_val,
                 'bond_name_raw': b.get('bond_name_raw') or ((b_es or {}).get('short_name') or ''),
+                'risk_flags_text': bond_risk_text(
+                    (es_entities or {}).get('risk_flags') or [], f"{c_rec.get('record_id') or 'collateral-' + str(c_idx)}#{b_idx}",
+                ),
                 'eligibility': b.get('eligibility') or '待核验',
                 'discount_raw': b.get('discount_raw') or (f"{b['discount_ratio']*100:g}%" if isinstance(b.get('discount_ratio'), (int, float)) else ''),
                 'discount_ratio': b.get('discount_ratio'),
@@ -3309,7 +3332,7 @@ class SessionEngineHub:
         self.spot_parser_driver = spot_parser_driver
         if self.spot_engine_driver in ('msg_parser', 'bond_parser') and self.spot_parser_driver is None:
             from huaxia.bond_parser import build_bond_parser_driver
-            self.spot_parser_driver = build_bond_parser_driver()
+            self.spot_parser_driver = build_bond_parser_driver(fuzzy_service=self.es_service)
 
         raw_repo_drv = (
             repo_engine_driver
@@ -3324,7 +3347,7 @@ class SessionEngineHub:
         self.repo_parser_driver = repo_parser_driver
         if self.repo_engine_driver == 'repo_parser' and self.repo_parser_driver is None:
             from huaxia.repo_parser import build_repo_parser_driver
-            self.repo_parser_driver = build_repo_parser_driver()
+            self.repo_parser_driver = build_repo_parser_driver(fuzzy_service=self.es_service)
         if not self.llm_enabled:
             self._llm_policy = {k: 'off' for k in self._llm_policy}
 
@@ -4311,7 +4334,7 @@ class SessionEngineHub:
         if use_bond_parser:
             if sp_driver is None:
                 from huaxia.bond_parser import build_bond_parser_driver
-                sp_driver = build_bond_parser_driver()
+                sp_driver = build_bond_parser_driver(fuzzy_service=self.es_service)
                 self.spot_parser_driver = sp_driver
             opts = {} if eff_llm else {'llm_policy': {k: 'off' for k in ('residual_slots', 'speech_act', 'quote_residual', 'vision', 'review')}}
             msg_for_parser = dict(message)
@@ -4383,7 +4406,7 @@ class SessionEngineHub:
         if use_repo_parser:
             if rp_driver is None:
                 from huaxia.repo_parser import build_repo_parser_driver
-                rp_driver = build_repo_parser_driver()
+                rp_driver = build_repo_parser_driver(fuzzy_service=self.es_service)
                 self.repo_parser_driver = rp_driver
             opts = {'llm_enabled': bool(eff_llm)}
             rp_resp = rp_driver.parse(message, prev_state or {}, history[-16:], options=opts)
@@ -4722,6 +4745,9 @@ class SessionEngineHub:
 
                 p_trace = p_meta.get('parser_trace') if isinstance(p_meta, dict) else None
                 p_flags = p_meta.get('review_flags') if isinstance(p_meta, dict) else None
+                if es_resolved.get('risk_flags'):
+                    p_flags = list(p_flags or [])
+                    p_flags.extend(f for f in es_resolved['risk_flags'] if f not in p_flags)
                 p_rev_status = str(p_meta.get('review_status') or '') if isinstance(p_meta, dict) else ''
                 if isinstance(p_meta, dict):
                     fast_flag = bool(p_meta.get('fast_path', True))
