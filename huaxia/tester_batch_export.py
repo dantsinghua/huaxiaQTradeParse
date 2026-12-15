@@ -137,7 +137,11 @@ def export_batch(job):
     extra_columns = []
     if money:
         headers.append('风险标记')
-        for key, label in (('group', '会话'), ('reply_seq', '引用序号'), ('reply_slot', '引用档位')):
+        for key, label in (
+            ('group', '会话'), ('reply_seq', '引用序号'), ('reply_slot', '引用档位'),
+            ('sender_role', '发送方角色'), ('receiver_role', '接收方角色'),
+            ('sender_org', '发送方机构'), ('receiver_org', '接收方机构'),
+        ):
             if any(key in row for row in job.rows.values()):
                 extra_columns.append(key)
                 headers.append(label)

@@ -390,7 +390,9 @@ def _row(item, key, state='pending'):
     return {
         **{k: item[k] for k in ('sender', 'seq', 'time', 'text', 'sheet', 'row')},
         'receiver': item.get('receiver', ''),
-        **{k: item[k] for k in ('group', 'reply_seq', 'reply_slot') if k in item},
+        **{k: item[k] for k in (
+            'group', 'reply_seq', 'reply_slot', 'sender_role', 'receiver_role', 'sender_org', 'receiver_org',
+        ) if k in item},
         'key': key,
         'state': state,
         'verdict': 'unparsed' if state == 'missing' else '',

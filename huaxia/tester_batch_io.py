@@ -33,7 +33,12 @@ _GOLD = (*KEYS[4:], 'reason')
 _MONEY_NAMES = {h.casefold(): k for h, k in zip(MONEY_HEADERS, MONEY_KEYS, strict=True)} | {
     '行方标注复核': 'reason', '会话': 'group', '折扣（百分比）': 'discount', '折扣(%)': 'discount',
     '引用序号': 'reply_seq', '引用档位': 'reply_slot',
+    '发送方角色': 'sender_role', '接收方角色': 'receiver_role', '收发方向': 'direction',
+    '发送方机构': 'sender_org', '接收方机构': 'receiver_org', '本方身份': 'trader',
+    '身份来源': 'identity_source', '身份来源行': 'identity_row', '原件消息行': 'identity_row',
+    '身份核验': 'identity_note',
 }
+_MONEY_ROLES = ('我方', '对方')
 _MONEY_GOLD = (*MONEY_KEYS[len(MESSAGE_KEYS):], 'reason')
 _PERCENT_HEADERS = frozenset(h for h, key in _MONEY_NAMES.items() if key in MONEY_RATES)
 
@@ -56,8 +61,8 @@ def _location(tab, row, message):
 def _money_hints(mode):
     # 填表提示与可选列表不占用示例行，不阻止粘贴已支持的别名。
     entries = [
-        ('A', '发送方', '按消息的发出方填写。', '我方,对方'),
-        ('B', '接收方', '填与发送方相对的另一方。', '对方,我方'),
+        ('A', '发送方', '可填角色或原始姓名。用姓名时同时填写接收方，并在表尾补收发方向。', '我方,对方'),
+        ('B', '接收方', '与发送方角色相对。使用姓名时填原件中的接收人。', '对方,我方'),
         ('C', '序号', '留空自动递增。相同会话内序号重置时开启新案例。', ''),
         ('D', '消息时间', '可填日期和时分秒。留空时沿用同一会话上一条时间。', ''),
         ('E', '消息内容', '保留原文。同一消息有多档时，紧随其后的明细行留空 A 至 E 列。', ''),
@@ -516,16 +521,23 @@ def _header(values, mode, tab, row, *, money=False):
     return columns, actual
 
 
+def _explicit_direction(value, tab, row):
+    explicit = value.strip().lower()
+    if explicit in ('发', '发送', '发出', '本方发送', '我方发送', 'sent', 'send'):
+        return 'sent'
+    if explicit in ('收', '接收', '收到', '对方发送', 'received', 'receive'):
+        return 'received'
+    if explicit:
+        raise _location(tab, row, '收发方向请填写发送或接收')
+    return None
+
+
 def _role(fields, trader, tab, row, note_direction):
     sender = fields['sender'].strip()
     our = fields.get('trader', '').strip() or trader.strip()
-    explicit = fields.get('direction', '').strip().lower()
-    if explicit in ('发', '发送', '发出', '本方发送', '我方发送', 'sent', 'send'):
-        sent = True
-    elif explicit in ('收', '接收', '收到', '对方发送', 'received', 'receive'):
-        sent = False
-    elif explicit:
-        raise _location(tab, row, '收发方向请填写发送或接收')
+    explicit = _explicit_direction(fields.get('direction', ''), tab, row)
+    if explicit:
+        sent = explicit == 'sent'
     elif our:
         sent = sender == our
     elif note_direction:
@@ -536,6 +548,43 @@ def _role(fields, trader, tab, row, note_direction):
     if sent:
         return 'sent', sender, receiver or '对方'
     return 'received', receiver or (our if our and our != sender else '本方'), sender
+
+
+def _money_parties(fields, context, tab, row):
+    """保留原始用户显示名，方向由角色、明确的收发字段或已校验批注确定。"""
+    sender = fields['sender'].strip()
+    receiver = fields.get('receiver', '').strip()
+    directions = set()
+    if sender in _MONEY_ROLES:
+        expected = '对方' if sender == '我方' else '我方'
+        if receiver and receiver != expected:
+            raise _location(tab, row, '资金接收方应为发送方的另一方，请填写我方或对方')
+        receiver = expected
+        directions.add(sender == '我方')
+    elif not receiver or receiver in _MONEY_ROLES or sender == receiver:
+        raise _location(tab, row, '资金使用姓名时，请同时填写不同的发送方和接收方')
+    explicit = _explicit_direction(fields.get('direction', ''), tab, row)
+    if explicit:
+        directions.add(explicit == 'sent')
+    our = fields.get('trader', '').strip()
+    if our:
+        if our not in (sender, receiver):
+            raise _location(tab, row, '本方身份必须与收发一方一致')
+        directions.add(our == sender)
+    for key, sent_if in (('sender_role', '我方'), ('receiver_role', '对方')):
+        role = fields.get(key, '').strip()
+        if role:
+            if role not in _MONEY_ROLES:
+                raise _location(tab, row, '资金角色请填写我方或对方')
+            directions.add(role == sent_if)
+    if context:
+        directions.add(context[1] == 'sent')
+    if not directions:
+        raise _location(tab, row, '资金使用姓名时，请补充收发方向、角色或有效的序号批注')
+    if len(directions) != 1:
+        raise _location(tab, row, '收发方向与双方角色或序号批注冲突')
+    sent = directions.pop()
+    return sender, receiver, 'sent' if sent else 'received'
 
 
 def _read(filename, raw, mode, trader, *, money=False):
@@ -593,16 +642,22 @@ def _read(filename, raw, mode, trader, *, money=False):
                     if row in notes else None
                 )
                 # 手填会话与批注代码各自分组；只有校验通过且无手填会话时才跨序号重置。
-                if money and context:
-                    sent = fields['sender'].strip() == '我方'
-                    if sent != (context[1] == 'sent'):
-                        context = None
+                if money:
+                    sender, receiver, direction = _money_parties(fields, context, tab, row)
+                    fields['sender'] = sender
+                    our, peer = (sender, receiver) if direction == 'sent' else (receiver, sender)
+                else:
+                    receiver = fields.get('receiver', '').strip()
+                    direction, our, peer = _role(fields, trader, tab, row, context[1] if context else '')
                 restored = context is not None and not group
                 sessions_by_group = note_groups if restored else groups
                 key = context[0] if restored else group
-                receiver = fields.get('receiver', '').strip()
                 # 交错的两人会话以无序双方隔离，回复时交换收发方不会另开会话。
-                if receiver and not restored and not money:
+                if money and sender not in _MONEY_ROLES:
+                    a = fields.get('sender_org', '').strip()
+                    b = fields.get('receiver_org', '').strip()
+                    key = (key, our, peer, a if direction == 'sent' else b, b if direction == 'sent' else a)
+                elif receiver and not restored and not money:
                     key = (group, *sorted((fields['sender'].strip(), receiver)))
                 last_seq, session = sessions_by_group.get(key, (0, ''))
                 seq = int(serial.split('.')[0]) if serial else last_seq + 1
@@ -612,19 +667,6 @@ def _read(filename, raw, mode, trader, *, money=False):
                 sessions_by_group[key] = seq, session
                 if not money and restored and not trader and not fields.get('direction') and not fields.get('trader'):
                     restored_sessions.add(session)
-                if money:
-                    sender = fields['sender'].strip()
-                    if sender not in ('我方', '对方'):
-                        raise _location(tab, row, '资金发送方请填写我方或对方')
-                    fields['sender'] = sender
-                    our, peer = '我方', '对方'
-                    direction = 'sent' if sender == our else 'received'
-                    expected = peer if sender == our else our
-                    if receiver and receiver != expected:
-                        raise _location(tab, row, '资金接收方应为发送方的另一方，请填写我方或对方')
-                    receiver = expected
-                else:
-                    direction, our, peer = _role(fields, trader, tab, row, context[1] if context else '')
                 time_col = columns['time']
                 stamp = _timestamp(cells[time_col] if time_col < len(cells) else None, use_1904, tab, row)
                 prior = times.get(session, '')
@@ -652,6 +694,12 @@ def _read(filename, raw, mode, trader, *, money=False):
                 if group:
                     current['group'] = group
                 if money:
+                    if sender not in _MONEY_ROLES:
+                        current['sender_role'] = '我方' if direction == 'sent' else '对方'
+                        current['receiver_role'] = '对方' if direction == 'sent' else '我方'
+                        for name in ('sender_org', 'receiver_org'):
+                            if fields.get(name, '').strip():
+                                current[name] = fields[name].strip()
                     reference = fields.get('reply_seq', '').strip()
                     slot = fields.get('reply_slot', '').strip()
                     if slot and (not reference or not re.fullmatch(r'[1-9][0-9]{0,4}', slot)):
