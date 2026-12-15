@@ -1,4 +1,4 @@
-"""逐消息比较旧、新终端 17 列实测。严格核对可见字段，不引入标注集的等价判定。"""
+"""逐消息比较终端实测，允许旧版 17 列与新版 18 列对照。严格核对可见字段，不引入标注集的等价判定。"""
 
 from __future__ import annotations
 
@@ -8,11 +8,11 @@ from pathlib import Path
 
 import openpyxl
 
-from .fields import FIELDS, KEYS, filled
+from .fields import BATCH_FIELDS, BATCH_KEYS, FIELDS, MESSAGE_KEYS, filled
 from .project import assign, bond_match
 from .workbook import block_title, meta
 
-BUSINESS = KEYS[4:]
+BUSINESS = BATCH_KEYS[len(MESSAGE_KEYS):]
 
 
 def signature(row):
@@ -32,11 +32,17 @@ def read_export(path: Path, items):
         for title, messages in grouped.items():
             messages.sort(key=lambda m: (m['session'], m['seq']))
             rows = workbook[title].iter_rows(values_only=True)
-            if next(rows) != FIELDS:
+            headers = next(rows, None)
+            if headers not in (FIELDS, BATCH_FIELDS):
                 raise ValueError('terminal_headers')
-            groups = _blocks(rows)
+            groups = _blocks(rows, len(headers) - len(BUSINESS))
             for source, group in zip_longest(messages, groups):
-                if not source or not group or group['meta'] != meta(source) or source['mid'] in records:
+                if not source or not group or source['mid'] in records:
+                    raise ValueError('terminal_message_alignment')
+                expected = meta(source)
+                if headers == FIELDS:
+                    expected = expected[:1] + expected[2:]
+                if group['meta'] != expected:
                     raise ValueError('terminal_message_alignment')
                 records[source['mid']] = group
         return records
@@ -44,17 +50,17 @@ def read_export(path: Path, items):
         workbook.close()
 
 
-def _blocks(rows):
+def _blocks(rows, metadata):
     group = None
     for number, values in enumerate(rows, 2):
-        if filled(values[3]):
+        if filled(values[metadata - 1]):
             if group is not None:
                 yield group
-            group = {'meta': values[:4], 'start': number, 'records': []}
-        elif group is None or any(filled(v) for v in values[:4]):
+            group = {'meta': values[:metadata], 'start': number, 'records': []}
+        elif group is None or any(filled(v) for v in values[:metadata]):
             raise ValueError('terminal_orphan')
-        if any(filled(v) for v in values[4:]):
-            group['records'].append({**dict(zip(BUSINESS, values[4:], strict=True)), 'row': number})
+        if any(filled(v) for v in values[metadata:]):
+            group['records'].append({**dict(zip(BUSINESS, values[metadata:], strict=True)), 'row': number})
     if group is not None:
         yield group
 

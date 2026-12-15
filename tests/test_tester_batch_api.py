@@ -37,6 +37,10 @@ FIELDS = (
 )
 GOLD = RAW + FIELDS
 REVIEW = GOLD + ("行方标注复核",)
+# 保留旧版输入，下载模板和导出统一检查含接收方的新版。
+CURRENT_RAW = ("发送方", "接收方", "序号", "消息时间", "消息内容")
+CURRENT_GOLD = CURRENT_RAW + FIELDS
+CURRENT_REVIEW = CURRENT_GOLD + ("行方标注复核",)
 NAMES = (
     "intent",
     "code",
@@ -77,7 +81,7 @@ def workbook(rows, header=RAW, *, other=(), merge=False, template=None):
         if not template:
             sheet.append(header)
         for row in group:
-            sheet.append(row)
+            sheet.append((row[0], None, *row[1:]) if template else row)
             for cell in sheet[sheet.max_row]:
                 if isinstance(cell.value, str) and "\r" in cell.value:
                     preserve_cr = True
@@ -413,6 +417,7 @@ class BatchApiTest(unittest.TestCase):
             for key in (
                 "seq",
                 "sender",
+                "receiver",
                 "text",
                 "sheet",
                 "time",
@@ -512,7 +517,7 @@ class BatchApiTest(unittest.TestCase):
         return self.request(API + "template.xlsx?mode=" + mode, binary=True)
 
     def test_i02_blank_templates(self):
-        for mode, expected in (("raw", RAW), ("gold", GOLD)):
+        for mode, expected in (("raw", CURRENT_RAW), ("gold", CURRENT_GOLD)):
             with self.subTest(mode=mode):
                 book = load_workbook(BytesIO(self.template(mode)))
                 self.assertEqual(len(book.worksheets), 1)
@@ -524,6 +529,31 @@ class BatchApiTest(unittest.TestCase):
         self.metrics(task, total=2, completed=0, failed=0)
         self.assertEqual([r["text"] for r in task["rows"]], ["M1", "M2"])
         self.assertEqual(len(self.calls), 0)
+
+    def test_same_text_for_two_recipients_matches_reversed_labels_by_recipient(self):
+        source = [("我方", target, 1, None, "SYN-TWINS") for target in ("验收甲", "验收乙")]
+        task = self.execute(workbook(source, CURRENT_RAW), [[{"bid": 1}], [{"bid": 2}]])
+        self.assertEqual([p["counterparty_name"] for p in self.calls], ["验收甲", "验收乙"])
+        self.assertNotEqual(self.calls[0]["session_id"], self.calls[1]["session_id"])
+        reverse = [label(source[1], bid=2), label(source[0], bid=1)]
+        after = self.attach(task, workbook(reverse, CURRENT_GOLD))
+        self.metrics(after, matched=2, unparsed=0, unlabeled=0, graded=2, passed=2)
+        self.assertEqual([r["receiver"] for r in after["rows"]], ["验收甲", "验收乙"])
+        self.assertEqual([cell.value for cell in self.export(after).active["B"]], ["接收方", "验收甲", "验收乙"])
+
+        legacy = label(("我方", 1, None, "SYN-TWINS"), bid=1)
+        ambiguous = self.attach(after, workbook([legacy], GOLD))
+        self.metrics(ambiguous, matched=0, unparsed=1, unlabeled=2, graded=0)
+
+    def test_one_known_recipient_can_accept_legacy_labels_and_reverse_reply(self):
+        source = [("我方", "验收甲", 1, None, "SYN-SINGLE"), ("验收甲", "我方", 2, None, "SYN-REPLY")]
+        task = self.execute(workbook(source, CURRENT_RAW), [[{"bid": 1}], []])
+        self.assertEqual(self.calls[0]["session_id"], self.calls[1]["session_id"])
+        self.assertEqual([p["message_direction"] for p in self.calls], ["sent", "received"])
+        legacy = label(("我方", 1, None, "SYN-SINGLE"), bid=1)
+        after = self.attach(task, workbook([legacy], GOLD))
+        self.metrics(after, matched=1, unparsed=0, unlabeled=1, graded=1, passed=1)
+        self.assertEqual([r["receiver"] for r in after["rows"]], ["验收甲", "我方"])
 
     def test_i03_xlsx_preview_does_not_start(self):
         for mode in ("raw", "gold"):
@@ -653,8 +683,8 @@ class BatchApiTest(unittest.TestCase):
         self.assertEqual(self.details(task)[0]["actual"]["证券代码"], code)
         sheet = self.export(task).active
         self.assertEqual(sheet.max_row, 2)
-        self.assertEqual(sheet["D2"].value, text)
-        self.assertEqual(sheet["F2"].value, code)
+        self.assertEqual(sheet["E2"].value, text)
+        self.assertEqual(sheet["G2"].value, code)
 
     def test_r01_default_roles(self):
         senders = ["本方", "我方", "交易员", "甲"]
@@ -1236,8 +1266,8 @@ class BatchApiTest(unittest.TestCase):
         sheet = self.export(task).active
         headers, *rows = sheet.values
         self.assertEqual(len(rows), count)
-        self.assertEqual(headers[:18], REVIEW)
-        self.assertEqual(headers[18:31], tuple("实测" + h for h in FIELDS))
+        self.assertEqual(headers[:19], CURRENT_REVIEW)
+        self.assertEqual(headers[19:32], tuple("实测" + h for h in FIELDS))
         records = [dict(zip(headers, r, strict=True)) for r in rows]
         self.assertEqual([r["核对状态"] for r in records], verdicts)
         pos, merged = 0, set()
@@ -1245,10 +1275,11 @@ class BatchApiTest(unittest.TestCase):
             details = self.details(task, index)
             if len(details) > 1:
                 merged.update(
-                    f"{c}{pos + 2}:{c}{pos + 1 + len(details)}" for c in "ABCD"
+                    f"{c}{pos + 2}:{c}{pos + 1 + len(details)}" for c in "ABCDE"
                 )
             self.assertEqual(records[pos]["消息内容"], message["text"])
             self.assertEqual(records[pos]["发送方"], message["sender"])
+            self.assertEqual(records[pos]["接收方"] or "", message["receiver"])
             self.assertEqual(int(records[pos]["序号"]), int(message["seq"]))
             self.assertEqual(records[pos]["消息时间"], message["time"])
             for detail in details:

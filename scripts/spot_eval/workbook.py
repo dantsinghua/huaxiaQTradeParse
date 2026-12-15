@@ -1,4 +1,4 @@
-"""输出 17 列业务表或两个 17 列并排的逐消息核对表，字符串按文本写入。"""
+"""输出 18 列业务表或两个 18 列并排的逐消息核对表，字符串按文本写入。"""
 
 from __future__ import annotations
 
@@ -21,13 +21,16 @@ from openpyxl.worksheet.page import PageMargins
 from openpyxl.worksheet.properties import PageSetupProperties
 
 from . import report_failure
-from .fields import FIELDS, KEYS, filled, make_context_note
+from .fields import BATCH_FIELDS, BATCH_KEYS, MESSAGE_KEYS, filled, make_context_note, message_receiver
 from .project import load, project
 from .scoring import load_review, score_message, validate_review
 
 TABS = ('case1.0-0401', 'case2.0-0410', '全流程3.0case', '批量行情')
-WIDTHS = (18, 9, 23, 78, 10, 18, 25, 12, 13, 13, 13, 13, 13, 13, 13, 18, 25)
-DUAL = (15, 8, 21, 51, 10, 17, 21, 11, 11, 11, 11, 11, 11, 11, 11, 16, 20)
+N_META = len(MESSAGE_KEYS)
+N_COLS = len(BATCH_FIELDS)
+FIRST_CHECK = 2 * N_COLS + 1
+WIDTHS = (18, 18, 9, 23, 78, 10, 18, 25, 12, 13, 13, 13, 13, 13, 13, 13, 18, 25)
+DUAL = (15, 15, 8, 21, 51, 10, 17, 21, 11, 11, 11, 11, 11, 11, 11, 11, 16, 20)
 REVIEW_COLUMNS = (('行方标注复核', 56),)
 CHECK_COLUMNS = (('核对状态', 20), ('差异字段', 25), ('核对所取对手条件', 46), ('排除原因', 56))
 STATUS = {
@@ -44,9 +47,10 @@ CONDITION_NOTE = (
 )
 HEADERS = {
     'sender': '发送取本方交易员，接收取对方名称。独立批量原文按对方行情源录入。',
+    'receiver': '发送时取对方名称，接收时取本方交易员。原始批量行情没有接收方，留空。',
     'seq': '保留案例原有序号，缺号时按组内原始顺序补齐。批量按组号。终端按同一对话的发送先后编号。',
     'time': '本地时间。缺失则沿用上一条非空时间，仍无依据的留空。执行顺序依据案例和序号。',
-    'text': '正文为整条消息的实际输入。多行结果共用前四列。核对表的拆段补测只写批注。',
+    'text': '正文为整条消息的实际输入。多行结果共用前五列。核对表的拆段补测只写批注。',
     'intent': '用于结果归类，不核对意图。未给标注、未生成行情、询价或成交明细的消息保留原文。',
     'code': '证券代码与市场合一。缺市场且无依据时保留原码。代码、简称任一对上即可。',
     'name': '代码或简称有一项相符即可。标准两项都空时不作核验。',
@@ -99,7 +103,18 @@ def block_title(m):
 
 
 def meta(m):
-    return (m['sender'], m['seq'], stamp(m['time']), m['text'])
+    # 兼容调整列序前保存的 data.jsonl，始终根据原消息收发方向取值。
+    receiver = m.get('receiver')
+    if receiver is None and m.get('tab') != 3:
+        receiver = message_receiver(m.get('payload') or {})
+    return (m['sender'], receiver or None, m['seq'], stamp(m['time']), m['text'])
+
+
+def context_note(message, receiver):
+    return make_context_note(
+        message['session'], message['payload']['message_direction'], message['sender'],
+        message['seq'], message['text'], receiver=receiver or '',
+    )
 
 
 def comment(cell, value):
@@ -180,18 +195,18 @@ def grid(sheet, mode, extended=False):
     sheet.sheet_view.showGridLines = False
     sheet.sheet_view.zoomScale = 75 if dual else 80
     sheet.sheet_view.zoomScaleNormal = sheet.sheet_view.zoomScale
-    sheet.freeze_panes = 'C' + str(first + 1)
-    sheet.sheet_view.selection[-1].activeCell = 'C' + str(first + 1)
-    sheet.sheet_view.selection[-1].sqref = 'C' + str(first + 1)
+    sheet.freeze_panes = 'D' + str(first + 1)
+    sheet.sheet_view.selection[-1].activeCell = 'D' + str(first + 1)
+    sheet.sheet_view.selection[-1].sqref = 'D' + str(first + 1)
     sheet.oddFooter.left.text = '&A'
     sheet.oddFooter.right.text = '&P / &N'
     sheet.print_title_rows = '1:' + str(first)
     sheet.sheet_properties.tabColor = '236A8C' if mode == 'gold' else '147569'
-    for offset in [0, 17] if dual else [0]:
-        actual = mode != 'gold' and (not dual or offset == 17)
+    for offset in [0, N_COLS] if dual else [0]:
+        actual = mode != 'gold' and (not dual or offset == N_COLS)
         color = '115F5B' if actual else '214667'
         if dual:
-            sheet.merge_cells(start_row=1, start_column=offset + 1, end_row=1, end_column=offset + 17)
+            sheet.merge_cells(start_row=1, start_column=offset + 1, end_row=1, end_column=offset + N_COLS)
             title = (
                 '本次实测    /    浅橙色为未对上的标注项。拆段补测见右侧序号批注。'
                 if actual
@@ -199,7 +214,7 @@ def grid(sheet, mode, extended=False):
             )
             put(sheet, 1, offset + 1, title, color, 'FFFFFF', 12, True)
             sheet.row_dimensions[1].height = 30
-        for i, (field, key) in enumerate(zip(FIELDS, KEYS)):
+        for i, (field, key) in enumerate(zip(BATCH_FIELDS, BATCH_KEYS, strict=True)):
             j = offset + i + 1
             sheet.column_dimensions[col(j)].width = widths[i]
             cc = put(
@@ -207,7 +222,7 @@ def grid(sheet, mode, extended=False):
                 first,
                 j,
                 field,
-                color if i < 4 else ('17736B' if actual else '2E5B82'),
+                color if i < N_META else ('17736B' if actual else '2E5B82'),
                 'FFFFFF',
                 10.5,
                 True,
@@ -216,13 +231,14 @@ def grid(sheet, mode, extended=False):
             comment(cc, HEADERS.get(key))
     if dual:
         # 默认展开。可用 Excel 的分级显示按钮折叠原文及右侧重复信息。
-        for j in (4, 18, 19, 20, 21):
+        for j in (N_META, *range(N_COLS + 1, N_COLS + N_META + 1)):
             sheet.column_dimensions[col(j)].outlineLevel = 1
     if extended:
         if dual:
-            sheet.merge_cells('AI1:AL1')
-            put(sheet, 1, 35, '核对依据    /    灰色标注等待复核，不计入分数。', '454D6E', 'FFFFFF', 12, True)
-        for j, (label, width) in enumerate(CHECK_COLUMNS if dual else REVIEW_COLUMNS, 35 if dual else 18):
+            sheet.merge_cells(start_row=1, start_column=FIRST_CHECK, end_row=1,
+                              end_column=FIRST_CHECK + len(CHECK_COLUMNS) - 1)
+            put(sheet, 1, FIRST_CHECK, '核对依据    /    灰色标注等待复核，不计入分数。', '454D6E', 'FFFFFF', 12, True)
+        for j, (label, width) in enumerate(CHECK_COLUMNS if dual else REVIEW_COLUMNS, FIRST_CHECK if dual else N_COLS + 1):
             sheet.column_dimensions[col(j)].width = width
             cell = put(sheet, first, j, label, '454D6E', 'FFFFFF', 10.5, True, 'center')
             if label == '核对所取对手条件':
@@ -273,7 +289,7 @@ def note_source(m, event, parts=None):
 
 def brief(rec):
     return '　'.join(
-        label + ' ' + str(rec[key]) for key, label in zip(KEYS[4:], FIELDS[4:]) if filled(rec.get(key))
+        label + ' ' + str(rec[key]) for key, label in zip(BATCH_KEYS[N_META:], BATCH_FIELDS[N_META:]) if filled(rec.get(key))
     )
 
 
@@ -313,7 +329,7 @@ def cfill(key, actual, even, diff):
 
 def row_cells(sheet, r, offset, row, actual, even, top, bad, excluded=False):
     row = row or {}
-    for ix, key in enumerate(KEYS[4:], 4):
+    for ix, key in enumerate(BATCH_KEYS[N_META:], N_META):
         val = row.get(key)
         bg, fg = ('E2E5EA', '515965') if excluded else cfill(key, actual, even, key in bad)
         cc = put(
@@ -365,21 +381,21 @@ def check_values(detail):
         p = used.get(side) if filled(used.get(side)) else '—'
         v = used.get(qty) if filled(used.get(qty)) else '—'
         lines.append(f'{source}\n{label}价 {p}    {label}量 {v}')
-    labels = ['证券代码或简称' if k == 'code' else FIELDS[KEYS.index(k)] for k in detail['bad']]
+    labels = ['证券代码或简称' if k == 'code' else BATCH_FIELDS[BATCH_KEYS.index(k)] for k in detail['bad']]
     return STATUS[detail['status']], '、'.join(labels), '\n'.join(lines), detail['reason']
 
 
 def emit(sheet, r, m, d, pairs, mode, even, top, parts=None, review=None, details=None):
     count = len(pairs)
     widths = DUAL if mode == 'compare' else WIDTHS
-    offsets = [0, 17] if mode == 'compare' else [0]
+    offsets = [0, N_COLS] if mode == 'compare' else [0]
     name = 'Microsoft YaHei'
     hts = []
     annotations = []
     for i, (g, a) in enumerate(pairs):
         height = 27
         for rec in (g or {}, a or {}):
-            for j, k in enumerate(KEYS[4:], 4):
+            for j, k in enumerate(BATCH_KEYS[N_META:], N_META):
                 height = max(height, measure(rec.get(k), widths[j], 10) * 16 + 8)
         values = ()
         if review is not None:
@@ -394,20 +410,21 @@ def emit(sheet, r, m, d, pairs, mode, even, top, parts=None, review=None, detail
     font = 10.5
 
     def needed():
-        return measure(m['text'], widths[3], font) * (font * 1.55 + 1) + 15
+        return measure(m['text'], widths[N_META - 1], font) * (font * 1.55 + 1) + 15
 
     while needed() > count * 393 and font > 7:
         font -= 0.5
     if font < 9:
         name = 'SimSun'
-    message_h = max(needed(), measure(m['sender'], widths[0], 10) * 17 + 10, 39)
+    values_meta = meta(m)
+    message_h = max(needed(), 39, *(measure(values_meta[j], widths[j], 10) * 17 + 10 for j in (0, 1)))
     extra = max(0, math.ceil((message_h - sum(hts)) / count))
     hts = [min(407, math.ceil(v + extra)) for v in hts]
     for j, h in enumerate(hts):
         sheet.row_dimensions[r + j].height = h
     for offset in offsets:
-        is_result = mode == 'result' or offset == 17
-        for j, v in enumerate(meta(m), 1):
+        is_result = mode == 'result' or offset == N_COLS
+        for j, v in enumerate(values_meta, 1):
             pos = j + offset
             if count > 1:
                 sheet.merge_cells(start_row=r, end_row=r + count - 1, start_column=pos, end_column=pos)
@@ -419,15 +436,18 @@ def emit(sheet, r, m, d, pairs, mode, even, top, parts=None, review=None, detail
                 v,
                 bg,
                 '15394F',
-                font if j == 4 else 10,
-                j == 1,
-                'left' if j == 4 else 'center',
+                font if j == N_META else 10,
+                j <= 2,
+                'left' if j == N_META else 'center',
                 top,
-                name=name if j == 4 else 'Microsoft YaHei',
-                vert='top' if sum(hts) > 260 and j == 4 else 'center',
+                name=name if j == N_META else 'Microsoft YaHei',
+                vert='top' if sum(hts) > 260 and j == N_META else 'center',
             )
-            if j == 2:
-                comment(cc, note_source(m, d if is_result else None, parts if offset == 17 else None))
+            if j == 3:
+                note = note_source(m, d if is_result else None, parts if offset == N_COLS else None)
+                if mode == 'result':
+                    note = context_note(m, values_meta[1]) + '\n\n' + note
+                comment(cc, note)
     for i, (g, a) in enumerate(pairs):
         values = annotations[i]
         excluded = bool(values and values[-1])
@@ -448,7 +468,7 @@ def emit(sheet, r, m, d, pairs, mode, even, top, parts=None, review=None, detail
             )
             if auxiliary:
                 comment(
-                    sheet.cell(r + i, 22),
+                    sheet.cell(r + i, N_COLS + N_META + 1),
                     '整句没有单列此项。本行核对参考'
                     + a['split']
                     + '补测。\n'
@@ -456,17 +476,12 @@ def emit(sheet, r, m, d, pairs, mode, even, top, parts=None, review=None, detail
                     + '\n独立运行号 '
                     + a['exec'],
                 )
-        for j, value in enumerate(values, 35 if mode == 'compare' else 18):
-            bg, fg = ('E2E5EA', '515965') if excluded else cfill('', False, even, bool(bad and j in (35, 36)))
-            cc = put(sheet, r + i, j, value, bg, fg, 10, j == 35, 'left', top and i == 0)
-            if mode == 'gold' and j == 18 and i == 0:
-                comment(
-                    cc,
-                    make_context_note(
-                        m['session'], m['payload']['message_direction'], m['sender'], m['seq'], m['text']
-                    ),
-                )
-            if j == 37 and value:
+        for j, value in enumerate(values, FIRST_CHECK if mode == 'compare' else N_COLS + 1):
+            bg, fg = ('E2E5EA', '515965') if excluded else cfill('', False, even, bool(bad and j in (FIRST_CHECK, FIRST_CHECK + 1)))
+            cc = put(sheet, r + i, j, value, bg, fg, 10, j == FIRST_CHECK, 'left', top and i == 0)
+            if mode == 'gold' and j == N_COLS + 1 and i == 0:
+                comment(cc, context_note(m, values_meta[1]))
+            if j == FIRST_CHECK + 2 and value:
                 comment(cc, CONDITION_NOTE + '\n本行采用' + value)
     return r + count
 

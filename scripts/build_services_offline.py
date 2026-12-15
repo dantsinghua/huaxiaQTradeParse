@@ -33,6 +33,7 @@ ENTRIES = ('huaxia/msg_receiver_service.py', 'huaxia/msg_tester_web.py')
 ASSETS = (
     'huaxia/tester_ui.html',
     'huaxia/tester_live.js',
+    'huaxia/tester_money.js',
     'huaxia/tester_batch_ui.html',
     'dify/huaxia-spot-bond-context.yml',
     'dify/huaxia-context.yml',
@@ -131,6 +132,7 @@ def install_services(root: Path) -> None:
     copy_file(OPS / 'service-ctl.sh', root / 'service-ctl.sh', executable=True)
     copy_file(OPS / 'manager.py', root / 'ops/manager.py', executable=False)
     copy_file(OPS / 'README.md', root / 'README.md', executable=False)
+    copy_file(ROOT / 'docs/资金跑批测试页-表结构与验收.md', root / 'README-money-batch.md', executable=False)
     for action in ('init', 'verify', 'check-config', 'start', 'stop', 'restart', 'status', 'logs'):
         write_text_file(
             root / (action + '.sh'),

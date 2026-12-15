@@ -151,7 +151,7 @@ def legacy_link(cfg, *, preview=False):
 def validate(cfg, ports):
     """检查双服务及工作流，不创建业务数据库，不接入行方系统。"""
     from huaxia.msg_receiver_service import get_or_compile_dsl_executor
-    from huaxia.msg_tester_web import BATCH_UI_PATH, LIVE_JS_PATH, UI_HTML_PATH
+    from huaxia.msg_tester_web import BATCH_UI_PATH, LIVE_JS_PATH, MONEY_JS_PATH, UI_HTML_PATH
     from huaxia.tester_live_runtime import tester_paths
 
     for driver in ('pymysql', 'oracledb'):
@@ -166,7 +166,7 @@ def validate(cfg, ports):
         raise ServiceError('请核对两个配置文件的 MSG_TESTER_INTERNAL_PORT 和 MSG_TESTER_INTERNAL_KEY')
     if len({link_port, *ports.values()}) != 3:
         raise ServiceError('服务端口和内部端口不得重复')
-    if not all(p.is_file() for p in (UI_HTML_PATH, BATCH_UI_PATH, LIVE_JS_PATH)):
+    if not all(p.is_file() for p in (UI_HTML_PATH, BATCH_UI_PATH, LIVE_JS_PATH, MONEY_JS_PATH)):
         raise ServiceError('缺少测试台页面或脚本')
     tester_paths(rec, BASE)
     for dom, key, filename in (
@@ -182,6 +182,16 @@ def validate(cfg, ports):
         path = web.get('MSG_TESTER_BATCH_KEY_FILE', '').strip()
         if not path or not (BASE / path).is_file() or not web.get('MSG_TESTER_BATCH_DIFY_URL', '').strip():
             raise ServiceError('请配置跑批专用的 Dify 地址与密钥文件，或显式使用 dsl')
+    money = web.get('MSG_TESTER_MONEY_BATCH_MODE', '').strip().lower() or engine
+    if money not in ('dify', 'dsl'):
+        raise ServiceError('MSG_TESTER_MONEY_BATCH_MODE 只允许 dsl 或 dify')
+    if money == 'dify' and any(web.get(k, '').strip() for k in (
+        'MSG_TESTER_MONEY_BATCH_MODE', 'MSG_TESTER_MONEY_BATCH_DIFY_URL',
+        'MSG_TESTER_MONEY_BATCH_KEY_FILE', 'MSG_TESTER_MONEY_BATCH_WORKFLOW_ID',
+    )):
+        path = web.get('MSG_TESTER_MONEY_BATCH_KEY_FILE', '').strip()
+        if not path or not (BASE / path).is_file() or not web.get('MSG_TESTER_MONEY_BATCH_DIFY_URL', '').strip():
+            raise ServiceError('请配置资金跑批专用的 Dify 地址与密钥文件，或显式使用 dsl')
     backend = rec.get('DB_BACKEND', 'auto').lower()
     uses_mysql = backend == 'mysql' or (backend == 'auto' and rec.get('MYSQL_HOST'))
     if uses_mysql and rec.get('DB_AUTO_MIGRATE', '').lower() not in ('false', '0', 'no'):

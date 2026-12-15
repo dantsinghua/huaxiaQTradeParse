@@ -19,7 +19,9 @@ cd huaxia-services
 
 首次启动自动从模板创建 `msg_receiver.env`、`msg_tester_web.env` 并生成内部测试密钥。两端的 `MSG_TESTER_INTERNAL_PORT` 和 `MSG_TESTER_INTERNAL_KEY` 必须一致。若两份旧配置均缺少内部端口和密钥，管理器使用回环端口 18185 并将测试专用密钥保存在 run/tester-internal.key。原文件保留。想先调整配置可单独运行 `./init.sh`。配置文件按私有文件管理，禁止将真实密钥写入模板。启动使用包内 Python 3.12，独立于系统 Python，现场无需 pip、Docker、Node.js 或公网。
 
-打开 http://127.0.0.1:18182/ 进入本地测试。顶栏可以切换到联网测试。本地模式的「跑批测试」进入 http://127.0.0.1:18182/batch ，支持单个 xlsx 和 Excel 97–2003 xls。现券可运行，资金批量测试和模糊匹配跑批显示「待完善」。测试任务保存在进程内存中，请在关停前下载需要保留的结果。
+打开 http://127.0.0.1:18182/ 进入本地测试。顶栏可以切换到联网测试。通过「跑批测试」进入 http://127.0.0.1:18182/batch ，可上传单个 xlsx 或 Excel 97–2003 xls。现券和资金各有独立的模板和批次。模糊匹配跑批仍待完善。测试任务保存在进程内存中，请在关停前下载需要保留的结果。
+
+直接打开 http://127.0.0.1:18182/batch#money 即可进入资金批量测试。原始文件用 5 列，资金带标注文件用 23 列，现券带标注文件用 18 列。支持逐条解析和事后补标，详细字段、计分规则及检查步骤见随包的 `README-money-batch.md`。
 
 默认不接入真实 Kafka、银行业务库、外部模型或下游投递。两个业务服务默认只监听本机。由其他机器访问时，按现场网络和访问控制要求配置对外入口及允许访问的客户端，内部测试通道仍限同机。
 
@@ -47,10 +49,11 @@ cd huaxia-services
 
 ## 离线规则及 Dify
 
-- 包内 `dify/huaxia-spot-bond-context.yml` 对应现券多轮解析，`dify/huaxia-context.yml` 对应资金、验券及对券。两份均为完整主流程。断网启动后由本机执行工作流的规则节点，现券跑批以 `MSG_TESTER_BATCH_MODE=dsl` 运行。页面显示「本地规则」。无模型调用、无 Dify 运行号。
+- 包内 `dify/huaxia-spot-bond-context.yml` 对应现券多轮解析，`dify/huaxia-context.yml` 对应资金、验券及对券。两份均为完整主流程。双服务离线包默认以 `MSG_TESTER_BATCH_MODE=dsl` 运行现券和资金跑批。页面显示「本地规则」。无模型调用、无 Dify 运行号。
 - 使用行内 Dify 时在 Dify 1.18 控制台导入这两份 DSL，把文本及视觉节点绑定至行内模型后分别发布。Dify 平台、模型服务和行内账号由部署环境提供。应用地址使用包含 `/v1` 的服务基址。离线规则不能替代图片识别和大模型补充。
 - 18181 的两个工作流在 `msg_receiver.env` 配置 `DIFY_SPOT_BOND_*` 与 `DIFY_MONEY_*`。本地和联网测试使用独立的 `outputs/msg_tester_runtime/tester.env`，也可在测试台的工作流配置界面管理。生产配置不会自动继承到联测通道。
 - 独立跑批切换到专用测试 Dify 时，在 `msg_tester_web.env` 设置 `MSG_TESTER_BATCH_MODE=dify`、`MSG_TESTER_BATCH_DIFY_URL`、`MSG_TESTER_BATCH_KEY_FILE`，可用 `MSG_TESTER_BATCH_WORKFLOW_ID` 固定发布版本。密钥文件由服务账号独立读取。旧版未设置模式时，已有专用 Dify 配置则沿用，未配置时使用本地规则。显式配置的 Dify 失败不会伪装成本地成功。
+- 资金使用 `MSG_TESTER_MONEY_BATCH_MODE`，留空时仅继承现券运行方式。连接 Dify 需要独立的 `MSG_TESTER_MONEY_BATCH_DIFY_URL`、`MSG_TESTER_MONEY_BATCH_KEY_FILE`，可选 `MSG_TESTER_MONEY_BATCH_WORKFLOW_ID`。仅切换本地或联网测试的工作流不会改变跑批配置。
 - 联网测试按 `msg_receiver.env.example` 中说明单独登记采集源、允许的账号和对应凭据。未配置时不消费真实消息。操作、只读客户端地址分别配置在 `MSG_TESTER_LIVE_CONTROL_IPS` 与 `MSG_TESTER_LIVE_VIEW_IPS`。
 
 ## 证券资料与风险

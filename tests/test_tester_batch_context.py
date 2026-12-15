@@ -152,14 +152,14 @@ class BatchContextTest(unittest.TestCase):
         new = read(render(items, review={}))
         self.assertEqual(len(old.sheetnames), 2)
         self.assertEqual(old.sheetnames, new.sheetnames)
-        self.assertEqual(old.active["F2"].value, "000101.IB")
-        self.assertIsNotNone(old.active["B2"].comment)
-        self.assertNotEqual(old.active["C2"].number_format, "General")
-        self.assertEqual(len(old.active.merged_cells.ranges), 4)
+        self.assertEqual(old.active["G2"].value, "000101.IB")
+        self.assertIsNotNone(old.active["C2"].comment)
+        self.assertNotEqual(old.active["D2"].number_format, "General")
+        self.assertEqual(len(old.active.merged_cells.ranges), 5)
         for a, b in zip(old.worksheets, new.worksheets, strict=True):
-            self.assertEqual(a.max_column, 17)
-            self.assertEqual(b.max_column, 18)
-            self.assertEqual(tuple(c.value for c in b[1]), api.REVIEW)
+            self.assertEqual(a.max_column, 18)
+            self.assertEqual(b.max_column, 19)
+            self.assertEqual(tuple(c.value for c in b[1]), api.CURRENT_REVIEW)
             self.assertEqual(a.max_row, b.max_row)
             self.assertEqual(a.merged_cells.ranges, b.merged_cells.ranges)
             for row in a.iter_rows():
@@ -168,7 +168,7 @@ class BatchContextTest(unittest.TestCase):
                         cell_properties(cell) == cell_properties(b[cell.coordinate]),
                         cell.coordinate,
                     )
-        for mode, expected in (("raw", api.RAW), ("gold", api.GOLD)):
+        for mode, expected in (("raw", api.CURRENT_RAW), ("gold", api.CURRENT_GOLD)):
             template = read(self.http.template(mode))
             self.assertEqual(list(template.active.values), [expected])
 
@@ -180,7 +180,7 @@ class BatchContextTest(unittest.TestCase):
         for row, (item, role) in enumerate(
             zip(items, ("sent", "received", "received", "sent"), strict=True), 2
         ):
-            cell = sheet.cell(row, 18)
+            cell = sheet.cell(row, 19)
             self.assertFalse(cell.value)
             note = cell.comment.text
             for marker in (
@@ -195,26 +195,43 @@ class BatchContextTest(unittest.TestCase):
             self.assertIn("匿名会话", note)
             self.assertIn("消息校验", note)
             group, direction = fields.read_context_note(
-                note, item["sender"], item["seq"], item["text"]
+                note, item["sender"], item["seq"], item["text"], receiver=sheet.cell(row, 2).value or ""
             )
             self.assertEqual(direction, role)
             self.assertIn(group, note)
-            self.assertNotIn(group, sheet.cell(row, 2).comment.text)
+            self.assertNotIn(group, sheet.cell(row, 3).comment.text)
             codes.append(group)
         self.assertEqual(codes, [codes[0], codes[1], codes[0], codes[0]])
         self.assertNotEqual(codes[0], codes[1])
+
+    def test_context_restores_legacy_r_and_binds_new_s_to_recipient(self):
+        sender = "验收席位甲"
+        for header, target, col in ((api.REVIEW, None, "R"), (api.CURRENT_REVIEW, "验收席位乙", "S")):
+            with self.subTest(column=col):
+                metadata = (sender,) if target is None else (sender, target)
+                book = read(api.workbook([(*metadata, 1, None, "SYN-CONTEXT")], header))
+                note = fields.make_context_note("SYN-GROUP", "sent", sender, 1, "SYN-CONTEXT", receiver=target)
+                book.active[col + "2"].comment = Comment(note, "acceptance")
+                task = self.http.execute(save(book), [[]])
+                self.assertEqual(self.http.calls[-1]["message_direction"], "sent")
+                self.assertEqual(task["rows"][0]["receiver"], target or "")
+                if target is not None:
+                    book.active["B2"] = "验收席位丙"
+                    self.http.execute(save(book), [[]])
+                    self.assertEqual(self.http.calls[-1]["message_direction"], "received")
+                    self.assertEqual(self.http.calls[-1]["our_trader_name"], "验收席位丙")
 
     def test_x03_only_review_cell_text_excludes_the_second_detail(self):
         gold = [{"intent": "行情", "bid": 1}, {"intent": "行情", "bid": 2}]
         data = render([message(1, gold=gold)], review={"M1/2": REASON})
         book = read(data)
-        self.assertFalse(book.active["R2"].value)
-        self.assertIsNotNone(book.active["R2"].comment)
-        self.assertEqual(book.active["R3"].value, REASON)
-        book.active["R3"].value = None
+        self.assertFalse(book.active["S2"].value)
+        self.assertIsNotNone(book.active["S2"].comment)
+        self.assertEqual(book.active["S3"].value, REASON)
+        book.active["S3"].value = None
         for i, payload in enumerate((data, save(book))):
             with self.subTest(cleared=bool(i)):
-                self.assertIsNotNone(read(payload).active["R2"].comment)
+                self.assertIsNotNone(read(payload).active["S2"].comment)
                 task = self.http.execute(payload, [[{"bid": 1}, {"bid": 2}]])
                 self.http.metrics(
                     task, total=1, matched=1, graded=1 + i, passed=1 + i, excluded=1 - i
@@ -235,7 +252,7 @@ class BatchContextTest(unittest.TestCase):
         self.assertEqual(self.http.before, [None, None, 0, 2])
         self.assertEqual([int(r["seq"]) for r in task["rows"]], [1, 1, 2, 1])
         self.assertEqual(
-            [int(c.value) for c in self.http.export(task).active["B"][1:]], [1, 1, 2, 1]
+            [int(c.value) for c in self.http.export(task).active["C"][1:]], [1, 1, 2, 1]
         )
 
     def test_x05_same_code_isolated_per_sheet_and_per_batch(self):
@@ -254,10 +271,10 @@ class BatchContextTest(unittest.TestCase):
         legacy = api.legacy_xls(read(plain).active.values)
         manual = read(render([message(1), message(2), message(3, seq=1)], review={}))
         sheet = manual.active
-        sheet["S1"] = "会话"
+        sheet["T1"] = "会话"
         for i in range(2, 5):
-            self.assertIsNotNone(sheet.cell(i, 18).comment)
-            sheet.cell(i, 19, "手填甲")
+            self.assertIsNotNone(sheet.cell(i, 19).comment)
+            sheet.cell(i, 20, "手填甲")
         for i, (data, ext) in enumerate(
             ((plain, "xlsx"), (legacy, "xls"), (save(manual), "xlsx"))
         ):
@@ -278,7 +295,7 @@ class BatchContextTest(unittest.TestCase):
             with self.subTest(variant=i):
                 book = read(render([message(1, role=role)], review={}))
                 if title:
-                    book.active["S1"], book.active["S2"] = title, value
+                    book.active["T1"], book.active["T2"] = title, value
                 task = self.http.execute(save(book), [[]], trader=trader)
                 payload = self.http.calls[-1]
                 self.assertEqual(payload["message_direction"], expected)
@@ -295,13 +312,13 @@ class BatchContextTest(unittest.TestCase):
                 book = read(data)
                 sheet = book.active
                 if variant == "missing":
-                    sheet["R3"].comment = None
+                    sheet["S3"].comment = None
                 elif variant == "malformed":
-                    sheet["R3"].comment = Comment("invalid", "test")
+                    sheet["S3"].comment = Comment("invalid", "test")
                 elif variant == "moved":
-                    sheet["R3"].comment = copy(sheet["R2"].comment)
+                    sheet["S3"].comment = copy(sheet["S2"].comment)
                 else:
-                    sheet["D3"] = "M2-edited"
+                    sheet["E3"] = "M2-edited"
                 start = len(self.http.calls)
                 task = self.http.execute(save(book), [[], [{"bid": 2}], []])
                 self.assertEqual(self.http.before[start:], [None, None, start])
@@ -405,7 +422,7 @@ class BatchContextTest(unittest.TestCase):
             message(4, text="L4"),
         ]
         data = render(gold, review={})
-        self.assertIsNotNone(read(data).active["R3"].comment)
+        self.assertIsNotNone(read(data).active["S3"].comment)
         after = self.http.attach(task, data)
         self.http.metrics(
             after,
@@ -486,11 +503,11 @@ class BatchContextTest(unittest.TestCase):
         data = render([item], "compare", actual=actual, review={}, parts=extra)
         sheet = read(data).active
         self.assertEqual(sheet.max_row, 4)
-        self.assertEqual(sheet["D3"].value, item["text"])
+        self.assertEqual(sheet["E3"].value, item["text"])
         # 核对表右侧 R–AH 是整句实测，业务明细 V–AH 只能出现一档。
         values = [
             tuple(c.value for c in row)
-            for row in sheet.iter_rows(min_row=3, min_col=22, max_col=34)
+            for row in sheet.iter_rows(min_row=3, min_col=24, max_col=36)
         ]
         self.assertEqual(
             [r for r in values if any(v is not None for v in r)],
@@ -529,8 +546,8 @@ class BatchContextTest(unittest.TestCase):
                 task = self.paired(self.quote(), UPDATE | {"tail": True}, attach=attach)
                 self.check_prices(task, require_qty=False)
         sheet = self.offline_check(self.quote(), UPDATE | {"tail": True}, split=True)
-        self.assertEqual([sheet[f"AI{n}"].value for n in (3, 4)], ["计分 · 一致"] * 2)
-        self.assertTrue(all(not sheet[f"AJ{n}"].value for n in (3, 4)))
+        self.assertEqual([sheet[f"AK{n}"].value for n in (3, 4)], ["计分 · 一致"] * 2)
+        self.assertTrue(all(not sheet[f"AL{n}"].value for n in (3, 4)))
 
     def test_x12_unique_updated_side_identifies_tail_without_hidden_flag(self):
         with self.subTest(channel="http"):
@@ -539,9 +556,9 @@ class BatchContextTest(unittest.TestCase):
         with self.subTest(channel="offline"):
             sheet = self.offline_check(self.quote(), UPDATE, split=True)
             self.assertEqual(
-                [sheet[f"AI{n}"].value for n in (3, 4)], ["计分 · 一致"] * 2
+                [sheet[f"AK{n}"].value for n in (3, 4)], ["计分 · 一致"] * 2
             )
-            self.assertTrue(all(not sheet[f"AJ{n}"].value for n in (3, 4)))
+            self.assertTrue(all(not sheet[f"AL{n}"].value for n in (3, 4)))
 
     def test_x13_tail_price_cannot_borrow_original_size(self):
         item = self.quote(require_qty=True)
@@ -549,12 +566,12 @@ class BatchContextTest(unittest.TestCase):
         self.check_prices(task, require_qty=True)
         sheet = self.offline_check(item, UPDATE | {"tail": True}, split=True)
         self.assertEqual(
-            [sheet[f"AI{n}"].value for n in (3, 4)], ["计分 · 一致", "计分 · 差异"]
+            [sheet[f"AK{n}"].value for n in (3, 4)], ["计分 · 一致", "计分 · 差异"]
         )
-        self.assertFalse(sheet["AJ3"].value)
-        self.assertEqual(sheet["AJ4"].value, "市场ofr量")
-        self.assertIn("2000", sheet["AK3"].value)
-        self.assertNotIn("2000", sheet["AK4"].value)
+        self.assertFalse(sheet["AL3"].value)
+        self.assertEqual(sheet["AL4"].value, "市场ofr量")
+        self.assertIn("2000", sheet["AM3"].value)
+        self.assertNotIn("2000", sheet["AM4"].value)
 
     def test_x13_price_only_mirror_24_cases(self):
         # 买卖方向 × 发言角色 × 整句保留哪一档 × 是否要求核对量。
@@ -606,16 +623,16 @@ class BatchContextTest(unittest.TestCase):
                 sheet = self.offline_check(
                     item, result, split=True, tail_text=line, tail_record=update
                 )
-                self.assertEqual(sheet["AI3"].value, "计分 · 一致")
-                self.assertFalse(sheet["AJ3"].value)
+                self.assertEqual(sheet["AK3"].value, "计分 · 一致")
+                self.assertFalse(sheet["AL3"].value)
                 self.assertEqual(
-                    sheet["AI4"].value, "计分 · 差异" if require_qty else "计分 · 一致"
+                    sheet["AK4"].value, "计分 · 差异" if require_qty else "计分 · 一致"
                 )
                 self.assertEqual(
-                    sheet["AJ4"].value or "", field + "量" if require_qty else ""
+                    sheet["AL4"].value or "", field + "量" if require_qty else ""
                 )
-                self.assertIn(str(price), sheet["AK4"].comment.text)
-                self.assertNotIn(str(qty), sheet["AK4"].value)
+                self.assertIn(str(price), sheet["AM4"].comment.text)
+                self.assertNotIn(str(qty), sheet["AM4"].value)
 
     def test_x13_explicit_size_is_retained_even_when_equal_to_the_old_size(self):
         for side, price, old in (("bid", 1.22, 1000), ("ofr", 1.24, 2000)):
@@ -644,8 +661,8 @@ class BatchContextTest(unittest.TestCase):
                     sheet = self.offline_check(
                         item, ORIGINAL, split=True, tail_text=line, tail_record=update
                     )
-                    self.assertEqual(sheet["AI4"].value, "计分 · 一致")
-                    self.assertIn(str(qty), sheet["AK4"].value)
+                    self.assertEqual(sheet["AK4"].value, "计分 · 一致")
+                    self.assertIn(str(qty), sheet["AM4"].value)
 
     def test_x14_ambiguous_or_multi_bond_tail_never_yields_an_auxiliary_quote(self):
         variants = [
@@ -667,8 +684,8 @@ class BatchContextTest(unittest.TestCase):
                 for d in (first, second):
                     self.assertNotRegex(d["source"], r"原行情段|附带短句|末行|尾句")
                 sheet = self.offline_check(item, ORIGINAL, split=False)
-                self.assertEqual(sheet["AI4"].value, "计分 · 差异")
-                self.assertIn("市场ofr", sheet["AJ4"].value)
+                self.assertEqual(sheet["AK4"].value, "计分 · 差异")
+                self.assertIn("市场ofr", sheet["AL4"].value)
 
     def test_x15_splitting_never_changes_requests_or_downstream_context(self):
         items = [self.quote(), message(2)]
@@ -756,7 +773,7 @@ class BatchContextTest(unittest.TestCase):
                         self.assertEqual(
                             row["差异字段"] or "", "市场ofr量" if i and qty else ""
                         )
-                        cell = sheet.cell(i + 3, 37)
+                        cell = sheet.cell(i + 3, 39)
                         self.assertIsNotNone(cell.comment)
                         self.assertRegex(cell.value, kind)
                         self.assertIn(price, cell.value)

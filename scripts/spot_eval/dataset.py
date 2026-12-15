@@ -21,6 +21,7 @@ from .fields import (
     filled,
     marker_id,
     message,
+    message_receiver,
     norm,
     quote_parts,
 )
@@ -92,6 +93,8 @@ def wrap(payload, tab, row, group, notes=None):
         'group': group,
         'seq': int(payload['step_no']),
         'sender': payload['sender_name'],
+        # 批量行情不含双方身份，执行工作流使用的默认交易员不是真实接收方。
+        'receiver': message_receiver(payload) if tab != 3 else '',
         'time': payload['message_time'],
         'text': payload['raw_text'],
         'mid': payload['message_id'],
@@ -364,6 +367,8 @@ def terminal(path):
             x['peer_org'] or '',
         )
         m = wrap(msg, 4, x['row'], x['member'], [x['text_kind']])
+        if m['receiver'] != x['receiver']:
+            raise ValueError('terminal_receiver_mismatch')
         m['day_session'] = x['day_session']
         items.append(m)
     return items

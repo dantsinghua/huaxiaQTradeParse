@@ -324,7 +324,7 @@ def audit_zero_secrets_cdn_and_ascii_names(root_dir: Path) -> int:
                 doc = json.loads(p.read_text(encoding='utf-8'))
                 if doc.get('workflow_sha256') != money_expected_sha:
                     raise RuntimeError(f'WORKFLOW_SHA256_MISMATCH in {p}: {doc.get("workflow_sha256")} != {money_expected_sha}')
-        if p.name in {'tester_ui.html', 'tester_batch_ui.html', 'tester_live.js', 'index.html', 'aurora.css'} or (p.suffix == '.js' and 'frontend' in rel.parts):
+        if p.name in {'tester_ui.html', 'tester_batch_ui.html', 'tester_live.js', 'tester_money.js', 'index.html', 'aurora.css'} or (p.suffix == '.js' and 'frontend' in rel.parts):
             txt = p.read_text(encoding='utf-8')
             urls = [
                 u
@@ -399,7 +399,7 @@ def build_module_01_backend(bundle_root: Path, portable_py: Path) -> dict:
 
     huaxia_mods, script_mods = trace_ast_closure([ROOT / 'huaxia/msg_receiver_service.py'])
     for rel in huaxia_mods:
-        if Path(rel).name in {'msg_tester_web.py', 'tester_ui.html', 'tester_live.js'}:
+        if Path(rel).name in {'msg_tester_web.py', 'tester_ui.html', 'tester_live.js', 'tester_money.js', 'tester_batch_ui.html'}:
             raise RuntimeError('FRONTEND_MODULE_LEAKED_INTO_BACKEND_CLOSURE')
         copy_file(ROOT / rel, d / rel)
     for s_rel in script_mods:
@@ -664,6 +664,11 @@ def build_module_02_tester_web(bundle_root: Path, portable_py: Path) -> dict:
     copy_file(ROOT / 'huaxia/tester_live.js', d / 'huaxia/tester_live.js')
     copy_file(ROOT / 'huaxia/tester_ui.html', d / 'huaxia/tester_ui.html')
     copy_file(ROOT / 'huaxia/tester_batch_ui.html', d / 'huaxia/tester_batch_ui.html')
+    copy_file(ROOT / 'huaxia/tester_money.js', d / 'huaxia/tester_money.js')
+    copy_file(ROOT / 'docs/资金跑批测试页-表结构与验收.md', d / 'README-money-batch.md')
+    # 两个跑批页直接运行各自工作流，独立 02 包及跨平台 ZIP 都需带齐。
+    for name in ('huaxia-context.yml', 'huaxia-spot-bond-context.yml'):
+        copy_file(ROOT / 'dify' / name, d / 'dify' / name)
     for rel in script_mods:
         if (ROOT / rel).is_file():
             copy_file(ROOT / rel, d / rel)
@@ -887,6 +892,7 @@ esac
   2. **资金语料解析**：多轮回购询价要素归约、验券/对券清单与自动 ES 实体（理财产品/资管计划/质押债券/对手机构）识别；
   3. **ES 模糊匹配测试**：支持四类 `.txt`/`.ok`/`.zip` 文件导入同步与实时分词识别（`机构 / 债券 / 资管计划 / 产品` 全称、简称、代码）。
 - **在线灵活切换工作流**：支持通过 `msg_tester_web.env` 与页面顶部「⚙️ 工作流配置」在线切换并持久化现券/资金 Dify 工作流。
+- **独立跑批测试**。现券使用 `/batch`，资金使用 `/batch#money`。资金原始表 5 列、标注表 23 列。支持解析后追加标注、差异核对和结果导出。详见 `README-money-batch.md`。断网时请将 `MSG_TESTER_BATCH_MODE` 改为 `dsl`，资金可单独指定 `MSG_TESTER_MONEY_BATCH_MODE`。
 
 ## 2. 内网离线部署与启动
 
@@ -1223,6 +1229,8 @@ cp -n msg_tester_web.env.example msg_tester_web.env
 同机联测时，两份 env 对应的 `MSG_TESTER_INTERNAL_PORT` 填相同的非零端口（建议 18185），`MSG_TESTER_INTERNAL_KEY` 填相同的测试专用密钥。只把指定测试来源加入 01 的 `MSG_TESTER_LIVE_COLLECTORS`。两个包内均有 README-live-tester.md。
 
 浏览器打开 `http://<server_ip>:18182` 即可使用【现券语料解析】【资金语料解析】【ES 模糊匹配测试】三大工作台，以及 `chat_corpus_import_template.xlsx` / `.csv` 批量语料回放。
+
+在「跑批测试」选择「资金批量测试」，或直接打开 `/batch#money`。专用 Excel 表头、计分逻辑和工作流配置见 02 模块的 `README-money-batch.md`。原聊天回放模板与两个跑批模板各自独立。
 
 ---
 

@@ -477,21 +477,30 @@ def assign(g, a, *, unscored=()):
         for i in range(len(g)):
             if i not in unscored:
                 cost[i] = [value * scale for value in cost[i]]
+    mapping = minimum_cost_pairs(n, n, cost.__getitem__)
+    return [(g[i] if i < len(g) else None, a[mapping[i]] if mapping[i] < len(a) else None) for i in range(n)]
+
+
+def minimum_cost_pairs(row_count, n, cost_row):
+    """矩形最小费用一对一配对。短边为行，允许调用方按需计算代价行。"""
+    if row_count > n:
+        raise ValueError('more rows than columns')
     u, v, p, way = ([0] * (n + 1) for _ in range(4))
-    for i in range(1, n + 1):
+    for i in range(1, row_count + 1):
         p[0] = i
         j0 = 0
-        mins = [10**12] * (n + 1)
+        mins = [float('inf')] * (n + 1)
         used = [False] * (n + 1)
         while True:
             used[j0] = True
             i0 = p[j0]
-            delta = 10**12
+            values = cost_row(i0 - 1)
+            delta = float('inf')
             j1 = 0
             for j in range(1, n + 1):
                 if used[j]:
                     continue
-                cur = cost[i0 - 1][j - 1] - u[i0] - v[j]
+                cur = values[j - 1] - u[i0] - v[j]
                 if cur < mins[j]:
                     mins[j] = cur
                     way[j] = j0
@@ -511,5 +520,4 @@ def assign(g, a, *, unscored=()):
             nxt = way[j0]
             p[j0] = p[nxt]
             j0 = nxt
-    mapping = {p[j] - 1: j - 1 for j in range(1, n + 1)}
-    return [(g[i] if i < len(g) else None, a[mapping[i]] if mapping[i] < len(a) else None) for i in range(n)]
+    return {p[j] - 1: j - 1 for j in range(1, n + 1) if p[j]}

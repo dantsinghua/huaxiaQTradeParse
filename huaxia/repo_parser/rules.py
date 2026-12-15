@@ -225,7 +225,9 @@ def sync_repo_deals(
     state['deals'] = deals
     withdrawn_map: dict[str, int] = state.setdefault('withdrawn_deal_inquiries', {})
 
-    if result.get('processing_status') in ('security_blocked', 'duplicate'):
+    analysis = result.get('message_analysis') or {}
+    if (result.get('processing_status') in ('security_blocked', 'duplicate')
+            or result.get('privacy_filtered') or analysis.get('target_warning')):
         result.setdefault('deal_results', [])
         return []
 
@@ -326,6 +328,19 @@ def sync_repo_deals(
     ack_deal_iid = str(ack_res.get('inquiry_id') or '') if ack_res.get('effect') == 'deal_confirmed' else ''
     if ack_deal_iid:
         is_oral_deal = True
+    oral_iid = ack_deal_iid
+    if analysis.get('target_resolution') == 'anchored':
+        targets = analysis.get('target_inquiry_ids') or []
+        oral_iid = targets[0] if len(targets) == 1 else ''
+        if not _REPO_DEAL_NEG_GUARD_RE.search(raw_text) and re.search(
+            r'(?:成交(?:了)?|done)[!！。\s]*$', raw_text, re.I
+        ):
+            is_oral_deal = bool(oral_iid)
+    elif is_oral_deal and not ack_deal_iid and (ref_mid or message.get('target_quote_id')):
+        # 引用不唯一或引用的报价尚无对应询价时，不能被下方的唯一完整询价兜底。
+        resolution = analysis.get('target_resolution') or ''
+        if resolution.startswith(('REFERENCE_', 'TARGET_')):
+            is_oral_deal = False
     explicit_speed = _extract_explicit_settlement_speed(raw_text)
     default_speed = explicit_speed or 'T+0'
 
@@ -482,7 +497,7 @@ def sync_repo_deals(
                 'collateral_summary': col_sum,
             }
             changed = any(not _num_same(old_f.get(k), new_fields.get(k)) for k in _DEAL_COMPARE_KEYS)
-            promoted_oral = bool(is_oral_deal and existing_deal.get('confirmation_stage') != 'oral_done' and (not ack_deal_iid or iid == ack_deal_iid))
+            promoted_oral = bool(is_oral_deal and existing_deal.get('confirmation_stage') != 'oral_done' and (not oral_iid or iid == oral_iid))
             if changed or promoted_oral:
                 if changed:
                     existing_deal['fields'] = new_fields
@@ -539,8 +554,8 @@ def sync_repo_deals(
 
     # 3. 唯一活跃询价（或被引用唯一锁定的一笔）四要素齐备且明确口头成交确认（如“好，成交 / done”）
     selected_oral_inq: dict[str, Any] | None = None
-    if ack_deal_iid:
-        live_oral_candidates = [c for c in live_oral_candidates if str(c.get('inquiry_id') or '') == ack_deal_iid]
+    if oral_iid:
+        live_oral_candidates = [c for c in live_oral_candidates if str(c.get('inquiry_id') or '') == oral_iid]
     if is_oral_deal and live_oral_candidates:
         if len(live_oral_candidates) == 1:
             selected_oral_inq = live_oral_candidates[0]
