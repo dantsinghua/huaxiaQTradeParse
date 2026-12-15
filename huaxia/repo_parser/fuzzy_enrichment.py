@@ -12,10 +12,12 @@ import copy
 import re
 from typing import Any
 
-from huaxia.bond_identity import bond_code_parts, bond_span_matches, resolve_bond_identity
+from huaxia.bond_identity import bond_code_parts, bond_span_matches, bound_bond_entity, resolve_bond_identity
 from huaxia.context_engine import CORE_FIELDS
 from huaxia.es_sync_fuzzy import EsFuzzyService
+from huaxia.guard import discount_to_ratio
 from huaxia.money_brokers import mask_broker_mentions
+from huaxia.repo_parser.collateral_binding import bind_verified_bonds, guard_short_reply
 from huaxia.repo_parser.rules import sync_repo_deals
 
 _NEGATED_PREFIX_RE = re.compile(r'(?:不给|不出给|不借给|不发给|不发|不用|不是|取消|撤回)\s*(?:[\u4e00-\u9fffA-Za-z0-9\-]{0,12}的)?\s*$')
@@ -28,7 +30,20 @@ _ACTION_FOLLOW_RE = re.compile(r'^\s*[，,]?\s*(?:借|出|融入|融出|正回�
 _COLLATERAL_PREFIX_RE = re.compile(r'(?:押券|质押券|券清单|债券清单|押|质押|担保券|[对兑验]券)\s*[:：]?\s*[^，,。；;\n]{0,24}$')
 _COLLATERAL_DOC_HEADER_RE = re.compile(r'(?:押券|质押券|券清单|债券清单|[对兑验]券|质押|担保券)')
 _COLLATERAL_CODE = re.compile(r'(?<![0-9A-Za-z.])[0-9]{6,12}(?:\.[A-Za-z]{2,4})?(?![0-9A-Za-z.]|万|亿|元|张|手)')
-_COLLATERAL_SUFFIX_RE = re.compile(r'^\s*(?:可押|不可押|可以押|不能押|可质押|不可质押|通过|不通过|合格|不合格|待核验|待查|\d{2}(?:\.\d+)?\s*折)')
+_COLLATERAL_SUFFIX_RE = re.compile(
+    r'^[ \t]*(?:可押|不可押|可以押|不能押|可质押|不可质押|通过|不通过|合格|不合格|待核验|待查|折扣|打折'
+    r'|\d{1,3}(?:[.．]\d+)?\s*折)'
+)
+_NON_BOND_NUMBER = re.compile(r'(?:编号|单号|数量|金额|本金|面额|面值|日期|时间|账号|账户|电话|流水号)\s*[:：]?\s*$')
+_NUMBER = r'\d+(?:[.．]\d+)?'
+_DISCOUNT = re.compile(
+    rf'(?P<delta>(?:打折|折扣)\s*-\s*{_NUMBER})(?![\d.．%％折])'
+    rf'|(?:折扣[率价]?|质押率|折算率)\s*[:：]?\s*(?P<value>{_NUMBER}(?:\s*[%％折])?)(?![\d.．])'
+    rf'|(?<![\d.．+-])(?P<bare>{_NUMBER}\s*[%％折])'
+)
+_RATE_LABEL = r'(?:利率|收益率|票息|年化|报价|价格|贴现率|回购|RATE|YTM)'
+_RATE_BEFORE = re.compile(rf'{_RATE_LABEL}\s*[:：为是约=]?\s*$', re.I)
+_RATE_AFTER = re.compile(rf'^\s*{_RATE_LABEL}(?!\s*[:：为是约=]?\s*\d)', re.I)
 _APPROVAL_OR_CHANNEL_PASS_NOISE_RE = re.compile(
     r'(?:经理|领导|行长|总|风控|信评|法务|合规|后台|内部|流程|审批|审核|签字|上会|申请|权限|授信|额度)[^，,。；;\n]{0,8}(?:不)?通过'
     r'|通过\s*(?:微信|企微|企业微信|邮件|邮箱|系统|平台|线下|电话|QTrade|群|截图|图片|表格|附件)'
@@ -47,6 +62,31 @@ _POST_BOND_BARE_PASS_RE = re.compile(
 _POST_BOND_BARE_FAIL_RE = re.compile(
     r'^\s*[:：\-—]?\s*(?:全部|都|均|也)?\s*(?:不通过|不合格)',
 )
+
+
+def _bond_discount(after_bond: str) -> tuple[str, float] | None:
+    """仅认本券后的明确折扣。数值换算与标准表格、验券工作流一致。"""
+    values = {}
+    for match in _DISCOUNT.finditer(after_bond):
+        raw = match['delta'] or match['value'] or match['bare']
+        following = after_bond[match.end():]
+        if re.match(r'^\s*(?:万|亿|元|张|手)', following):
+            continue
+        if match['bare']:
+            before = after_bond[:match.start()].rstrip()
+            if before.endswith(('-', '+', '−', '－', '＋')):
+                continue
+            if not raw.endswith('折') and (_RATE_BEFORE.search(before) or _RATE_AFTER.match(following)):
+                continue
+        try:
+            ratio = discount_to_ratio(raw)
+        except ValueError:
+            continue
+        values[ratio] = raw
+    if len(values) == 1:
+        ratio, raw = next(iter(values.items()))
+        return raw, ratio
+    return None
 
 
 def _classify_repo_entity_role(raw_text: str, match: dict[str, Any], *, message_direction: str) -> str:
@@ -98,7 +138,11 @@ def _collateral_mentions(text: str, hits: list[dict], service: EsFuzzyService) -
     """相邻券码与简称作为一条。显式码未入库或市场冲突时，不能只用旁边的简称另起一条。"""
     spans = {(hit['start'], hit['end']) for hit in hits}
     for token in _COLLATERAL_CODE.finditer(text):
-        if not _NEGATED_PREFIX_RE.search(text[:token.start()]) and _COLLATERAL_DOC_HEADER_RE.search(text[:token.start()]):
+        before, after = text[:token.start()], text[token.end():]
+        if (_NEGATED_PREFIX_RE.search(before) or _NON_BOND_NUMBER.search(before)
+                or re.match(r'^[ \t]*(?:万|亿|元|张|手)', after)):
+            continue
+        if _COLLATERAL_DOC_HEADER_RE.search(before) or _COLLATERAL_SUFFIX_RE.search(after):
             spans.add(token.span())
     ordered = sorted(spans)
     result = []
@@ -109,18 +153,27 @@ def _collateral_mentions(text: str, hits: list[dict], service: EsFuzzyService) -
         token = text[start:end]
         is_code = bool(_COLLATERAL_CODE.fullmatch(token))
         code, name = (token, '') if is_code else ('', token)
+        split_at = None
         if i < len(ordered):
             other_start, other_end = ordered[i]
             other = text[other_start:other_end]
             if (end <= other_start and re.fullmatch(r'[ \t、/]*', text[end:other_start])
                     and is_code != bool(_COLLATERAL_CODE.fullmatch(other))):
+                if text[end:other_start].strip():
+                    split_at = end
                 code, name = (token, other) if is_code else (other, token)
                 i += 1
                 end = other_end
         hit, risk = resolve_bond_identity(service, code, '', name)
-        if risk:
+        if split_at is not None and not hit:
+            # 通过顿号或斜线列举的券码、简称只有核实为同一只时才合并。
+            end, i = split_at, i - 1
+            code, name = (token, '') if is_code else ('', token)
+            hit, risk = resolve_bond_identity(service, code, '', name)
+        if risk or (not hit and code):
             # 保留冲突或多候选时的原始输入，让逐券主数据检查和报文共用同一选择。
-            result.append({'code': code, 'short_name': name, 'start': start, 'end': end})
+            result.append({'code': code, 'short_name': name, 'start': start, 'end': end,
+                           'unresolved': not hit and not risk})
         elif hit:
             result.append({**hit, 'start': start, 'end': end})
     return result
@@ -133,6 +186,7 @@ def enrich_repo_result_with_fuzzy_entities(
     fuzzy_service: EsFuzzyService,
     prev_deals: list[dict[str, Any]] | None = None,
     prev_deal_seq: int = 0,
+    previous_collaterals: list[dict] | None = None,
 ) -> tuple[dict[str, Any], dict[str, Any]]:
     """在 `repo_parser` 解析动作内运行加固后的模糊匹配接口，识别产品户、资管计划、机构、债券并同步结果。"""
     res = copy.deepcopy(engine_result)
@@ -296,6 +350,9 @@ def enrich_repo_result_with_fuzzy_entities(
     # 若文本识别到质押券（含无市场后缀的纯数字券码列表或逐券验券回复），而规则层未提取到具体 bond_items，补充结构化押券识别项
     # 严格遵循《Kafka与数据同步改造说明及计划》第 263 行：每只券按其所属子句独立提取结论，未给出可押结论时绝不伪造 eligibility
     col_bonds = [b for b in bonds if b.get('repo_role') == 'collateral_bond']
+    can_update = not res.get('privacy_filtered') and res.get('processing_status') != 'duplicate'
+    if can_update and state:
+        guard_short_reply(res, message, previous_collaterals)
     existing_cols = [c for c in (res.get('collateral_results') or []) if isinstance(c, dict)]
     touched_cols = [
         c for c in existing_cols
@@ -337,10 +394,9 @@ def enrich_repo_result_with_fuzzy_entities(
                     b_elig = '不通过'
                 elif _EXPLICIT_VERIFY_PASS_RE.search(cleaned_clause) or _POST_BOND_BARE_PASS_RE.search(cleaned_after):
                     b_elig = '通过'
-            disc_m = re.search(r'(?<!\d)(\d{2}(?:\.\d+)?)\s*折', local_clause)
-            disc_raw = disc_m.group(1) if disc_m else None
+            discount = _bond_discount(after_bond_in_clause)
 
-            c_clean, mkt = bond_code_parts(cb.get('code'))
+            c_clean, mkt = bond_code_parts(cb.get('code'), cb.get('market'))
             b_item: dict[str, Any] = {
                 'bond_code': c_clean or str(cb.get('code') or ''),
                 'market': mkt or '',
@@ -349,9 +405,20 @@ def enrich_repo_result_with_fuzzy_entities(
             if b_elig is not None:
                 b_item['eligibility'] = b_elig
                 any_conclusion = True
-            if disc_raw is not None:
-                b_item['discount_raw'] = disc_raw
+            if discount is not None:
+                b_item['discount_raw'], b_item['discount_ratio'] = discount
                 any_conclusion = True
+            if b_elig and re.match(r'^\s*[:：]?\s*(?:都|均|全部)(?:已)?\s*(?:不?通过|不?合格)', cleaned_after):
+                # 明示共同结论只沿相邻的纯列举向前，不能越过单券结论、其他条件或换行。
+                for previous in range(idx - 1, -1, -1):
+                    gap = raw_text[col_bonds[previous]['end']:col_bonds[previous + 1]['start']]
+                    old = bond_items[previous]
+                    if (not re.fullmatch(r'[ \t、/，,及和与]+', gap)
+                            or old.get('eligibility') or old.get('discount_raw')):
+                        break
+                    old['eligibility'] = b_elig
+                    if discount is not None:
+                        old['discount_raw'], old['discount_ratio'] = discount
             bond_items.append(b_item)
 
         inferred_kind = 'COLLATERAL_RESULT' if any_conclusion else 'COLLATERAL_REQUEST'
@@ -360,7 +427,9 @@ def enrich_repo_result_with_fuzzy_entities(
             target_col['bond_items'] = bond_items
             if any_conclusion:
                 target_col['kind'] = 'COLLATERAL_RESULT'
-        else:
+            collateral_enriched = True
+        elif any_conclusion or any(not cb.get('unresolved') for cb in col_bonds):
+            # 仅有陌生数字且没有原券单、可核标的或结论时，不能据此创设券单。
             existing_cols.append({
                 'kind': inferred_kind,
                 'source_message_id': mid,
@@ -368,7 +437,7 @@ def enrich_repo_result_with_fuzzy_entities(
                 'bond_items': bond_items,
             })
             res['collateral_results'] = existing_cols
-        collateral_enriched = True
+            collateral_enriched = True
 
     if slot_backfilled or collateral_enriched:
         res['current_results'] = copy.deepcopy(state.get('inquiries') or [])
@@ -389,6 +458,20 @@ def enrich_repo_result_with_fuzzy_entities(
         res,
         precomputed_fuzzy=fuzzy_resp,
     )
+    if collateral_enriched:
+        # 未命中的显式券码也保留在原位置；不能把部分命中的清单作为完整清单留给下轮。
+        current = touched_cols[-1] if touched_cols else existing_cols[-1]
+        prefix = current.get('record_id') or f'collateral-{existing_cols.index(current) + 1}'
+        risks = es_resolved.setdefault('risk_flags', [])
+        flagged = {flag.get('target_ref') for flag in risks}
+        for n, bond in enumerate(current.get('bond_items') or [], 1):
+            ref = f'{prefix}#{n}'
+            if ref not in flagged and not bound_bond_entity(bond, es_resolved.get('bond_lookup') or {}):
+                risks.append({'source': 'bond_identity', 'severity': 'high',
+                              'code': 'BOND_IDENTITY_UNRESOLVED', 'field': 'bond_code',
+                              'target_ref': ref, 'reason': '债券标的未能匹配，保留原值待核对'})
+        if can_update and len(touched_cols) <= 1:
+            bind_verified_bonds(res, message, current, es_resolved)
     slots = es_resolved.setdefault('slots', {})
 
     # 若槽位级 lookup 因缺失前缀/同音字未命中，优先采用本轮句法消歧后的精准匹配实体补齐

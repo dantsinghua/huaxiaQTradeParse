@@ -160,6 +160,7 @@
     .tag.good { color: var(--mint); border-color: #34d39947; background: #10b9811a; }
     .tag.live { color: var(--cyan); border-color: #22d3ee55; background: #0891b223; }
     .tag.warn { color: var(--amber); border-color: #fbbf2440; background: #f59e0b19; }
+    .tag.row-warning { max-width: 100%; white-space: normal; overflow-wrap: anywhere; }
     .tag.bad { color: var(--rose); border-color: #f43f5e55; background: #f43f5e19; }
     .tag.live::before { content: ""; width: 6px; height: 6px; border-radius: 50%; background: currentColor; margin-right: 6px; box-shadow: 0 0 8px #22d3ee77; }
     .metrics { display: flex; padding: 12px 18px; gap: clamp(10px,2vw,28px); align-items: center; }
@@ -343,7 +344,7 @@
       <section id="setup" hidden>
         <div class="intro between">
           <div>
-            <h2>导入现券语料</h2>
+            <h2 id="import-title">导入现券语料</h2>
             <p>先预览对话，再按文件顺序逐条解析。已有标注可一同导入，也可跑完后再核对。</p>
           </div>
           <button class="btn" id="backToJob" hidden>返回当前批次</button>
@@ -360,26 +361,26 @@
               <label>导入格式
                 <select id="mode"><option value="auto">自动识别</option><option value="raw">原始语料</option><option value="gold">带标注语料</option></select>
               </label>
-              <label>本方发言人
+              <label id="trader-label">本方发言人
                 <input id="trader" type="text" autocomplete="off" placeholder="选填，与发送方名称一致">
               </label>
             </div>
-            <p class="tip"><svg aria-hidden="true"><use href="#info"/></svg>依次按收发方向、本方身份、本方发言人、有效批注判断角色。均未指定时，「本方」「我方」「交易员」视作本方，其余视作对方。</p>
+            <p class="tip"><svg aria-hidden="true"><use href="#info"/></svg><span id="role-hint">依次按收发方向、本方身份、本方发言人、有效批注判断角色。均未指定时，「本方」「我方」「交易员」视作本方，其余视作对方。</span></p>
           </section>
           <section class="panel guide">
             <h3>下载空白模板</h3>
             <a class="template row" href="/api/batch/template.xlsx?mode=raw" download>
               <span class="icon"><svg aria-hidden="true"><use href="#sheet"/></svg></span>
-              <p><strong>原始语料 · 4 列</strong><small>填写发送方、序号、消息时间、消息内容。完成后可下载解析结果。</small></p>
+              <p><strong>原始语料 · 5 列</strong><small>填写发送方、接收方、序号、消息时间、消息内容。完成后可下载解析结果。</small></p>
               <svg aria-hidden="true"><use href="#download"/></svg>
             </a>
             <a class="template row" href="/api/batch/template.xlsx?mode=gold" download>
               <span class="icon purple"><svg aria-hidden="true"><use href="#compare"/></svg></span>
-              <p><strong>带标注语料 · 17 列</strong><small>追加 13 个业务字段，逐档对照标注与实测，查看差异和准确率。</small></p>
+              <p><strong id="gold-title">带标注语料 · 18 列</strong><small id="gold-hint">追加 13 个业务字段。发送方和接收方可填真实姓名，支持旧版 4 列和 17 列文件。</small></p>
               <svg aria-hidden="true"><use href="#download"/></svg>
             </a>
-            <p class="tip"><svg aria-hidden="true"><use href="#info"/></svg>普通模板和手填会话在序号重置时开始新案例。新版 01 文件可按有效批注延续原会话。R 列仅有批注不影响计分，填写复核文字才排除该档。</p>
-            <p class="muted">同一消息有多档标注时，续行留空前四列。所有工作表合计最多 50,000 个非空数据行，最多 128 列。</p>
+            <p class="tip"><svg aria-hidden="true"><use href="#info"/></svg><span id="columns-hint">普通模板和手填会话在序号重置时开始新案例。新版 01 文件可按有效批注延续原会话。「行方标注复核」仅有批注不影响计分，填写复核文字才排除该档。</span></p>
+            <p class="muted">同一消息有多档标注时，续行留空前五列，旧版留空前四列。所有工作表合计最多 50,000 个非空数据行，最多 128 列。</p>
           </section>
         </div>
       </section>
@@ -446,11 +447,99 @@
       </div>
     </main>
   </div>
+  <script src="/tester_money.js"></script>
   <script>
-    'use strict';
-    const $ = id => document.getElementById(id);
-    const API = '/api/batch';
-    const storageKey = 'huaxia.spot.batch.id';
+  'use strict';
+  const $ = id => document.getElementById(id);
+  const tabs = Array.from($('batch-tabs').children);
+  const spotPanel = $('batch-workspace');
+  const moneyPanel = spotPanel.cloneNode(true);
+  // 资金工作区由脚本创建，创建后再将页签从静态占位区关联到工作区。
+  $('batch-money').setAttribute('aria-controls', moneyPanel.id);
+  const panels = new Map();
+  const tabForHash = () => ({'#money':$('batch-money'), '#es':$('batch-es')})[location.hash] || $('batch-spot');
+  let visible = null;
+
+  // 各业务持有自己的工作区。切页只暂停查询，既不终止执行也不重发请求。
+  function openBatchTab(tab) {
+    if (visible?.tab === tab && $('batch-pending').hidden) return;
+    visible?.leave();
+    for (const button of tabs) {
+      button.setAttribute('aria-selected',button === tab);
+      button.tabIndex = button === tab ? 0 : -1;
+    }
+    const money = tab === $('batch-money');
+    const pending = tab === $('batch-es');
+    const target = new URL(location.href);
+    target.hash = money ? 'money' : pending ? 'es' : '';
+    if (target.href !== location.href) history.replaceState(history.state,'',target);
+    $('batch-tools').hidden = pending;
+    $('batch-pending').hidden = !pending;
+    if (pending) {
+      $('batch-pending').setAttribute('aria-labelledby',tab.id);
+      $('batch-workspace').hidden = true;
+      return;
+    }
+    if (money && !window.TesterMoney) {
+      // 离线升级漏装脚本时不允许把资金语料误发到现券接口。
+      $('batch-tools').hidden = true;
+      $('batch-workspace').replaceWith(moneyPanel);
+      moneyPanel.setAttribute('aria-labelledby',tab.id);
+      moneyPanel.hidden = false;
+      $('setup').hidden = $('desk').hidden = true;
+      $('notice').classList.add('error');
+      $('notice').textContent = '资金展示组件未加载，请刷新或核对测试台离线包中的 tester_money.js。';
+      visible = null;
+      return;
+    }
+    if (!panels.has(tab)) panels.set(tab, createBatchPanel(tab, money ? moneyPanel : spotPanel, money));
+    visible = panels.get(tab);
+    const previous = $('batch-workspace');
+    if (previous !== visible.panel) previous.replaceWith(visible.panel);
+    visible.panel.hidden = false;
+    visible.panel.setAttribute('aria-labelledby',tab.id);
+    updateTemplates($('batch-tools'),visible.api);
+    visible.open();
+  }
+
+  function updateTemplates(container,api) {
+    for (const link of container.querySelectorAll('a[download][href*="template.xlsx"]')) {
+      link.href = api + '/template.xlsx' + link.search;
+    }
+  }
+
+  for (const tab of tabs) tab.onclick = () => openBatchTab(tab);
+  $('batch-tabs').onkeydown = event => {
+    const i = tabs.indexOf(event.target);
+    const next = {ArrowLeft:i-1, ArrowRight:i+1, Home:0, End:tabs.length-1}[event.key];
+    if (next == null) return;
+    event.preventDefault();
+    const tab = tabs[(next + tabs.length) % tabs.length];
+    openBatchTab(tab);
+    tab.focus();
+  };
+  document.querySelector('.batch-link').onclick = event => {
+    event.preventDefault();
+    openBatchTab($('batch-spot'));
+  };
+  window.addEventListener('hashchange', () => openBatchTab(tabForHash()));
+  openBatchTab(tabForHash());
+
+  function createBatchPanel(tab, panel, money) {
+    const $ = id => panel.querySelector('#' + id);
+    const API = money ? '/api/batch/money' : '/api/batch';
+    const storageKey = money ? 'huaxia.money.batch.id' : 'huaxia.spot.batch.id';
+    if (money) {
+      updateTemplates(panel, API);
+      $('file').setAttribute('aria-label','选择资金语料');
+      $('import-title').textContent = '导入资金语料';
+      $('trader-label').hidden = true;
+      $('mode').parentElement.style.gridColumn = '1 / -1';
+      $('role-hint').textContent = '发送方、接收方分别填「我方」和「对方」，收发相反时互换。序号重置时开始新案例，工作表与会话各自独立。';
+      $('gold-title').textContent = '带标注语料 · 23 列';
+      $('gold-hint').textContent = '追加 18 个业务字段，支持询价、成交、验券、对券。行情并入询价，多笔分行。兼容旧版 4 列和 22 列文件。';
+      $('columns-hint').textContent = '只核对已填字段，意图用于配对。数量填万元，利率、折扣按百分数填。可在末尾加「会话」「引用序号」「引用档位」和标注用的「行方标注复核」。';
+    }
     const pageSize = 100;
     const rows = new Map();
     const phases = {ready:['待开始',''], running:['解析中','live'], completed:['已完成','good'], failed:['批次失败','bad']};
@@ -460,45 +549,14 @@
       passed:verdicts.pass, failed:verdicts.fail, excluded:['复核排除','warn'], empty:['无核验字段',''],
       extra:['多出实测','warn'], raw:['实测',''], unparsed:verdicts.unparsed
     };
-    const fields = ['意图','证券代码','证券简称','本方方向','本方价格','本方数量','市场bid','市场bid量','市场ofr','市场ofr量','成交价','清算日期','对手方'];
+    const fields = money ? window.TesterMoney.fields : ['意图','证券代码','证券简称','本方方向','本方价格','本方数量','市场bid','市场bid量','市场ofr','市场ofr量','成交价','清算日期','对手方'];
     let task = null, filter = 'all', following = true, current = null;
     let keys = [], pageKeys = [], page = 0, activeKey = null;
     let busy = false, timer = 0, detailId = 0, detailRequest;
     let deferredPoll = null, deferredDetails = false;
 
-    // 待完善页只切换视图。保留现券任务、选中项和轮询进度。
-    const tabs = Array.from($('batch-tabs').children);
-    function openBatchTab(tab) {
-      if (tab.getAttribute('aria-selected') === 'true') return;
-      for (const button of tabs) {
-        button.setAttribute('aria-selected', button === tab);
-        button.tabIndex = button === tab ? 0 : -1;
-      }
-      const spot = tab === $('batch-spot');
-      $('batch-workspace').hidden = $('batch-tools').hidden = !spot;
-      $('batch-pending').hidden = spot;
-      if (!spot) {
-        $('batch-pending').setAttribute('aria-labelledby',tab.id);
-        clearTimeout(timer);
-        return;
-      }
-      if (deferredDetails) showDetails();
-      if (deferredPoll) schedule(deferredPoll,0);
-    }
-    for (const tab of tabs) tab.onclick = () => openBatchTab(tab);
-    $('batch-tabs').onkeydown = event => {
-      const i = tabs.indexOf(event.target);
-      const next = {ArrowLeft:i-1, ArrowRight:i+1, Home:0, End:tabs.length-1}[event.key];
-      if (next == null) return;
-      event.preventDefault();
-      const tab = tabs[(next + tabs.length) % tabs.length];
-      openBatchTab(tab);
-      tab.focus();
-    };
-    document.querySelector('.batch-link').onclick = event => {
-      event.preventDefault();
-      openBatchTab($('batch-spot'));
-    };
+    let active = false, initialized = false, pollId = 0, pollRequest;
+    let listTop = 0, detailTop = 0;
 
     // Excel 和服务返回的所有文本都经 textContent 插入。
     function node(tag, cls, value) {
@@ -600,8 +658,12 @@
     }
     function rowMeta(row) {
       const meta = node('span', 'row meta');
-      meta.append(node('span', 'number', '#' + valueOf(row.seq)), node('strong','',valueOf(row.sender)),
-                  node('span','',valueOf(row.time)));
+      const receiver = money ? window.TesterMoney.recipient(row.sender,row.receiver) : row.receiver;
+      const from = node('strong','sender',valueOf(row.sender));
+      const to = node('strong','receiver',valueOf(receiver));
+      from.title = '发送方';
+      to.title = '接收方';
+      meta.append(node('span','number','#' + valueOf(row.seq)),from,node('span','','→'),to,node('span','',valueOf(row.time)));
       if (row.seconds != null) meta.append(node('span','duration',duration(row.seconds * 1000)));
       return meta;
     }
@@ -609,6 +671,8 @@
       const status = node('span', 'row status');
       status.append(tag(states[row.state]));
       if (row.verdict && row.state !== 'missing') status.append(tag(verdicts[row.verdict]));
+      if (money && present(row.warning)) status.append(tag([row.warning,'warn row-warning']));
+      if (money && present(row.label_warning)) status.append(tag([row.label_warning,'warn row-warning']));
       return status;
     }
     function message(row) {
@@ -775,10 +839,11 @@
       title.append(node('h3','',task.mode === 'gold' ? '标注与实测' : '解析明细'));
       panel.append(title);
       const noFields = !loading && row.verdict === 'excluded' &&
-        details.every(detail => !hasFields(detail.gold) && !present(detail.reason));
+        details.every(detail => !fields.some(f => !(money && f === '意图') && present(detail.gold[f]))
+                                && !present(detail.reason));
       if (noFields) {
         panel.append(node('p','note','已关联 · 不计分 · 无核验字段'));
-        details = details.filter(detail => hasFields(detail.actual));
+        details = details.filter(detail => hasFields(detail.actual) || (money && present(detail.gold['意图'])));
       }
       if (!details.length) {
         const hint = {pending:'等待开始解析', running:'正在解析这条消息…', failed:'本条解析失败', missing:'未找到对应的原始消息'};
@@ -788,6 +853,22 @@
       const references = details.filter(isReference).length;
       const actuals = details.filter(detail => hasFields(detail.actual)).length;
       title.append(node('span','','实测 ' + actuals + ' 档' + (references ? ' · 核对参考 ' + references + ' 档' : '')));
+      if (money) {
+        const result = node('section');
+        panel.append(result);
+        // 消息级警告已在原文处显示，只去掉明细中相同的风险项，保留其他风险和实测原值。
+        if (present(row.warning)) {
+          details = details.map(detail => {
+            const risk = detail.actual?._risk;
+            if (!risk) return detail;
+            const remaining = risk.split(' / ').filter(item => item !== row.warning &&
+              !row.warning.startsWith(item + '，')).join(' / ');
+            return {...detail, actual:{...detail.actual, _risk:remaining}};
+          });
+        }
+        window.TesterMoney.render(result,details,{message:row,compare:task.mode==='gold'});
+        return;
+      }
       let offset = 0;
       const more = node('button','btn more');
       function appendDetails() {
@@ -806,10 +887,11 @@
       appendDetails();
     }
     async function showDetails() {
-      deferredDetails = $('batch-workspace').hidden;
+      deferredDetails = !active;
       if (deferredDetails) return;
       const ticket = ++detailId;
       detailRequest?.abort();
+      detailRequest = null;
       const panel = $('details');
       const row = rows.get(current);
       panel.setAttribute('aria-busy','false');
@@ -835,7 +917,10 @@
         note.append(retry);
         panel.append(note);
       } finally {
-        if (ticket === detailId) panel.setAttribute('aria-busy','false');
+        if (ticket === detailId) {
+          detailRequest = null;
+          panel.setAttribute('aria-busy','false');
+        }
       }
     }
 
@@ -867,6 +952,12 @@
       }
     }
     function apply(snapshot, action, filename) {
+      // 资金与现券可在同一浏览器中并行。旧版现券快照无 domain，按原入口兼容。
+      if (money ? snapshot.domain !== 'money_market' : snapshot.domain === 'money_market') {
+        const error = new Error('批次业务不匹配，请重新导入。');
+        error.status = 409;
+        throw error;
+      }
       const fresh = action === 'import' || action === 'restore';
       const reset = snapshot.reset || fresh || action === 'labels';
       if (!fresh && (task.id !== snapshot.id || snapshot.version < task.version)) return;
@@ -877,7 +968,9 @@
       for (const row of changes) rows.set(row.key,row);
       task = metadata;
       if (fresh) {
-        $('filename').textContent = filename || '现券解析批次';
+        deferredPoll = null;
+        clearTimeout(timer);
+        $('filename').textContent = filename || (money ? '资金解析批次' : '现券解析批次');
         $('filename').title = filename || '';
         filter = 'all';
         current = null;
@@ -901,30 +994,37 @@
     function schedule(id,delay = 800) {
       clearTimeout(timer);
       deferredPoll = id;
-      if (!$('batch-workspace').hidden) timer = setTimeout(() => refresh(id),delay);
+      if (active) timer = setTimeout(() => refresh(id),delay);
     }
     async function refresh(id) {
-      deferredPoll = null;
+      if (!active || (task && task.id !== id)) return;
+      deferredPoll = id;
+      const ticket = ++pollId;
       const restore = !task;
-      if (!restore && task.id !== id) return;
       const query = restore ? '' : '?since=' + task.version;
+      pollRequest = new AbortController();
       try {
-        const snapshot = await request(pathFor(id) + query);
-        if (task && task.id !== id) return;
+        const snapshot = await request(pathFor(id) + query,{},pollRequest);
+        if (ticket !== pollId || (task && task.id !== id)) return;
+        deferredPoll = null;
         notice();
         apply(snapshot,restore ? 'restore' : 'poll');
         if (task.phase === 'running') schedule(id);
       } catch (err) {
-        if (err.status === 404 || err.status === 410) {
+        if (ticket !== pollId || (task && task.id !== id)) return;
+        if (err.status === 404 || err.status === 410 || err.status === 409) {
+          deferredPoll = null;
           remember(null);
           task = null;
           rows.clear();
           showSetup(true);
-          notice('当前批次不存在或已失效，请重新上传文件。',true);
+          notice(err.status===409 ? err.message : '当前批次不存在或已失效，请重新上传文件。',true);
         } else {
           notice(err.message + ' 正在自动重连…', true);
           schedule(id,3000);
         }
+      } finally {
+        if (ticket === pollId) pollRequest = null;
       }
     }
     async function submit(action,file) {
@@ -944,7 +1044,7 @@
         if (creating) {
           query.set('mode',$('mode').value);
           const trader = $('trader').value.trim();
-          if (trader) query.set('trader',trader);
+          if (!money && trader) query.set('trader',trader);
         }
       }
       busy = true;
@@ -988,12 +1088,41 @@
       submit('import',e.dataTransfer.files[0]);
     };
 
-    let saved = null;
-    try { saved = sessionStorage.getItem(storageKey); } catch {}
-    if (saved) {
-      notice('正在恢复当前批次…');
-      refresh(saved);
-    } else showSetup(true);
+    function open() {
+      active = true;
+      if (!initialized) {
+        initialized = true;
+        let saved = null;
+        try { saved = sessionStorage.getItem(storageKey); } catch {}
+        if (saved) {
+          notice('正在恢复当前批次…');
+          refresh(saved);
+        } else showSetup(true);
+        return;
+      }
+      $('rows').scrollTop = listTop;
+      $('details').scrollTop = detailTop;
+      if (deferredDetails) showDetails();
+      if (deferredPoll) schedule(deferredPoll,0);
+    }
+    function leave() {
+      if (!active) return;
+      active = false;
+      listTop = $('rows').scrollTop;
+      detailTop = $('details').scrollTop;
+      clearTimeout(timer);
+      ++pollId;
+      pollRequest?.abort();
+      pollRequest = null;
+      if (detailRequest) {
+        ++detailId;
+        detailRequest.abort();
+        detailRequest = null;
+        deferredDetails = true;
+      }
+    }
+    return {tab,panel,api:API,open,leave};
+  }
   </script>
 </body>
 </html>

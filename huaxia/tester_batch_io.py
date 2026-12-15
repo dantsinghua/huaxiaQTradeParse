@@ -1,4 +1,4 @@
-"""现券跑批专用的工作簿导入、空模板与消息关联，不调用解析器。"""
+"""现券与资金跑批的工作簿导入、空模板与消息关联，不调用解析器。"""
 
 from __future__ import annotations
 
@@ -9,12 +9,16 @@ from collections import defaultdict, deque
 from datetime import datetime, time, timedelta, timezone
 from decimal import Decimal, InvalidOperation
 from io import BytesIO
+from itertools import chain
 from zipfile import ZIP_DEFLATED, BadZipFile, ZipFile
 from zlib import error as ZlibError
 
+from huaxia.money_fields import MONEY_AMOUNTS, MONEY_DOMAIN, MONEY_HEADERS, MONEY_KEYS, MONEY_RATES
+from huaxia.tester_xls import is_percent_format
+from scripts.export_excel_results import Workbook
 from scripts.spot_eval.continuation import reoffer_references
 from scripts.spot_eval.fields import FIELDS as HEADERS
-from scripts.spot_eval.fields import KEYS, read_context_note
+from scripts.spot_eval.fields import BATCH_FIELDS, BATCH_KEYS, KEYS, MESSAGE_KEYS, read_context_note
 
 MAX_BYTES = 16 * 1024 * 1024
 MAX_ROWS = 50_000
@@ -24,8 +28,14 @@ _MAX_CHARS = 64 * 1024 * 1024
 _LOCAL = timezone(timedelta(hours=8))
 
 _OPTIONAL = {'行方标注复核': 'reason', '会话': 'group', '本方身份': 'trader', '收发方向': 'direction'}
-_NAMES = {h.casefold(): k for h, k in zip(HEADERS, KEYS)} | _OPTIONAL
+_NAMES = {h.casefold(): k for h, k in zip(BATCH_FIELDS, BATCH_KEYS, strict=True)} | _OPTIONAL
 _GOLD = (*KEYS[4:], 'reason')
+_MONEY_NAMES = {h.casefold(): k for h, k in zip(MONEY_HEADERS, MONEY_KEYS, strict=True)} | {
+    '行方标注复核': 'reason', '会话': 'group', '折扣（百分比）': 'discount', '折扣(%)': 'discount',
+    '引用序号': 'reply_seq', '引用档位': 'reply_slot',
+}
+_MONEY_GOLD = (*MONEY_KEYS[len(MESSAGE_KEYS):], 'reason')
+_PERCENT_HEADERS = frozenset(h for h, key in _MONEY_NAMES.items() if key in MONEY_RATES)
 
 _MAIN = 'http://schemas.openxmlformats.org/spreadsheetml/2006/main'
 _DOC = 'http://schemas.openxmlformats.org/officeDocument/2006/relationships'
@@ -43,18 +53,65 @@ def _location(tab, row, message):
     return _Invalid(f'第 {tab + 1} 个工作表第 {row} 行：{message}')
 
 
-def template_bytes(mode: str) -> bytes:
+def _money_hints(mode):
+    # 填表提示与可选列表不占用示例行，不阻止粘贴已支持的别名。
+    entries = [
+        ('A', '发送方', '按消息的发出方填写。', '我方,对方'),
+        ('B', '接收方', '填与发送方相对的另一方。', '对方,我方'),
+        ('C', '序号', '留空自动递增。相同会话内序号重置时开启新案例。', ''),
+        ('D', '消息时间', '可填日期和时分秒。留空时沿用同一会话上一条时间。', ''),
+        ('E', '消息内容', '保留原文。同一消息有多档时，紧随其后的明细行留空 A 至 E 列。', ''),
+    ]
+    if mode == 'gold':
+        entries += [
+            ('F', '意图', '行情并入询价。用于展示和配对，仅填意图不计分。', '行情,询价,成交,验券,对券'),
+            ('G', '交易方向', '按我方视角填写。', '借,出'),
+            ('H', '回购方向', '按我方视角填写。', '正回购,逆回购'),
+            ('JLN', '利率', '例如 1.65 表示 1.65%。也可使用 Excel 百分比格式。', ''),
+            ('KMO', '数量', '单位为万元。', ''),
+            ('T', '债券代码', '保留前导零和交易场所，例如 2120072.IB。', ''),
+            ('V', '是否可质押', '也可填合格、不合格等同义值。', '通过,不通过'),
+            ('W', '折扣', '例如 95 表示 95%。也可使用 Excel 百分比格式。', ''),
+        ]
+    out = [f'<dataValidations count="{len(entries)}">']
+    for columns, title, prompt, options in entries:
+        cells = ' '.join(f'{c}2:{c}1048576' for c in columns)
+        kind = 'list' if options else 'none'
+        out.append(f'<dataValidation type="{kind}" allowBlank="1" showInputMessage="1" '
+                   f'showErrorMessage="0" promptTitle="{title}" prompt="{prompt}" sqref="{cells}">')
+        if options:
+            out.append(f'<formula1>"{options}"</formula1>')
+        out.append('</dataValidation>')
+    return ''.join(out) + '</dataValidations>'
+
+
+def template_bytes(mode: str, *, domain: str = 'spot_bond') -> bytes:
     if mode not in ('raw', 'gold'):
         raise ValueError('请选择原始或带标注模板')
-    headers = HEADERS if mode == 'gold' else HEADERS[:4]
+    if domain == MONEY_DOMAIN:
+        sheet_name, headers = '资金跑批', MONEY_HEADERS
+        widths = (14, 14, 10, 26, 58, 13, 14, 14, 12, 14, 14, 14, 14, 14, 14, 24, 24, 16, 26, 21, 24, 16, 15)
+        text_cols = (1, 2, 5, 9, 16, 17, 18, 19, 20, 21)
+    elif domain == 'spot_bond':
+        sheet_name, headers = '现券跑批', BATCH_FIELDS
+        widths = (19, 19, 9, 24, 52, 15, 18, 22, 14, 14, 14, 14, 14, 14, 14, 14, 18, 22)
+        text_cols = (1, 2, 5, 7, 17)
+    else:
+        raise ValueError('跑批类型无效')
+    if mode == 'raw':
+        headers = headers[:len(MESSAGE_KEYS)]
+    money = domain == MONEY_DOMAIN
+    heading = ' s="4"' if money else ''
+    text_style = 13 if money else 1
+    height = ' ht="28" customHeight="1"' if money else ''
+    hints = _money_hints(mode) if money else ''
     cells = ''.join(
-        f'<c r="{chr(65 + i)}1" t="inlineStr"><is><t>{header}</t></is></c>' for i, header in enumerate(headers)
+        f'<c r="{chr(65 + i)}1"{heading} t="inlineStr"><is><t>{header}</t></is></c>'
+        for i, header in enumerate(headers)
     )
     columns = ''.join(
-        f'<col min="{i}" max="{i}" width="{width}" customWidth="1" style="{int(i in (1, 4, 6, 16))}"/>'
-        for i, width in enumerate(
-            (19, 9, 24, 52, 15, 18, 22, 14, 14, 14, 14, 14, 14, 14, 14, 18, 22)[: len(headers)], 1
-        )
+        f'<col min="{i}" max="{i}" width="{width}" customWidth="1" style="{text_style if i in text_cols else 0}"/>'
+        for i, width in enumerate(widths[:len(headers)], 1)
     )
     content = BytesIO()
     with ZipFile(content, 'w', compression=ZIP_DEFLATED) as archive:
@@ -77,7 +134,7 @@ def template_bytes(mode: str) -> bytes:
         archive.writestr(
             'xl/workbook.xml',
             f'''<workbook xmlns="{_MAIN}" xmlns:r="{_DOC}">
-            <sheets><sheet name="现券跑批" sheetId="1" r:id="rId1"/></sheets></workbook>''',
+            <sheets><sheet name="{sheet_name}" sheetId="1" r:id="rId1"/></sheets></workbook>''',
         )
         archive.writestr(
             'xl/_rels/workbook.xml.rels',
@@ -88,7 +145,7 @@ def template_bytes(mode: str) -> bytes:
         )
         archive.writestr(
             'xl/styles.xml',
-            f'''<styleSheet xmlns="{_MAIN}">
+            Workbook(sheet_name)._styles() if money else f'''<styleSheet xmlns="{_MAIN}">
             <fonts count="1"><font><sz val="11"/><name val="Calibri"/></font></fonts>
             <fills count="2"><fill><patternFill patternType="none"/></fill><fill><patternFill patternType="gray125"/></fill></fills>
             <borders count="1"><border/></borders>
@@ -100,7 +157,8 @@ def template_bytes(mode: str) -> bytes:
         archive.writestr(
             'xl/worksheets/sheet1.xml',
             f'''<worksheet xmlns="{_MAIN}">
-            <cols>{columns}</cols><sheetData><row r="1">{cells}</row></sheetData></worksheet>''',
+            <sheetViews><sheetView workbookViewId="0"><pane xSplit="2" ySplit="1" topLeftCell="C2" state="frozen"/></sheetView></sheetViews>
+            <cols>{columns}</cols><sheetData><row r="1"{height}>{cells}</row></sheetData>{hints}</worksheet>''',
         )
     return content.getvalue()
 
@@ -228,13 +286,14 @@ def _rich_text(element):
     return re.sub(r'_x(005F|000D|000A)_', lambda m: chr(int(m[1], 16)), text, flags=re.IGNORECASE)
 
 
-def _context_notes(comments):
-    # 仅保留 R 列的批注文本。重复指向同一格的批注存在歧义，按无批注处理。
+def _context_notes(comments, column):
+    # 标注表取复核列，含接收方的实测表取序号批注的签名段。重复批注按无效处理。
+    pattern = re.compile(r'\$?' + column + r'\$?([1-9][0-9]{0,6})', re.IGNORECASE)
     notes = {}
     size = 0
     try:
         for comment in comments:
-            ref = re.fullmatch(r'\$?R\$?([1-9][0-9]{0,6})', comment.get('ref', ''), re.IGNORECASE)
+            ref = pattern.fullmatch(comment.get('ref', ''))
             if not ref or int(ref[1]) > 1_048_576:
                 continue
             row = int(ref[1])
@@ -243,7 +302,7 @@ def _context_notes(comments):
             size += len(note)
             if size > _MAX_CHARS:
                 raise _Invalid(_SIZE_ERROR)
-            notes[row] = note
+            notes[row] = note.split('\n\n', 1)[0] if column == 'C' else note
     except ET.ParseError:
         return {}
     return notes
@@ -262,20 +321,22 @@ def _strings(archive):
     return strings
 
 
-def _zero_formats(archive):
+def _number_formats(archive):
     if 'xl/styles.xml' not in archive.namelist():
-        return {}
+        return {}, set()
     styles = _xml(archive, 'xl/styles.xml')
     widths = {
         fmt.get('numFmtId'): len(fmt.get('formatCode'))
         for fmt in styles.findall(f'{{{_MAIN}}}numFmts/{{{_MAIN}}}numFmt')
         if re.fullmatch('0{2,32}', fmt.get('formatCode', ''))
     }
-    return {
-        str(i): widths[xf.get('numFmtId')]
-        for i, xf in enumerate(styles.findall(f'{{{_MAIN}}}cellXfs/{{{_MAIN}}}xf'))
-        if xf.get('numFmtId') in widths
-    }
+    percentages = {'9', '10'}
+    for fmt in styles.findall(f'{{{_MAIN}}}numFmts/{{{_MAIN}}}numFmt'):
+        if is_percent_format(fmt.get('formatCode', '')):
+            percentages.add(fmt.get('numFmtId'))
+    xfs = [xf.get('numFmtId') for xf in styles.findall(f'{{{_MAIN}}}cellXfs/{{{_MAIN}}}xf')]
+    return ({str(i): widths[k] for i, k in enumerate(xfs) if k in widths},
+            {str(i) for i, k in enumerate(xfs) if k in percentages})
 
 
 def _cell(cell, strings, widths, tab, row):
@@ -321,8 +382,9 @@ def _column(ref, tab, row):
     return index
 
 
-def _rows(archive, path, strings, widths, tab):
+def _rows(archive, path, strings, widths, tab, percent_styles, percent_headers):
     previous = 0
+    rate_columns = None
     for entry in _records(archive, path, 'row'):
         row = int(entry.get('r', previous + 1))
         if not previous < row <= 1_048_576:
@@ -336,18 +398,23 @@ def _rows(archive, path, strings, widths, tab):
             if index <= len(values):
                 raise _location(tab, row, '单元格顺序错误或列重复')
             values.extend([None] * (index - len(values) - 1))
-            values.append(_cell(cell, strings, widths, tab, row))
+            value = _cell(cell, strings, widths, tab, row)
+            if rate_columns and index - 1 in rate_columns and cell.get('s') in percent_styles and isinstance(value, Decimal):
+                value *= 100
+            values.append(value)
+        if percent_headers and rate_columns is None and any(str(v or '').strip() for v in values):
+            rate_columns = {i for i, h in enumerate(values) if str(h).strip().casefold() in percent_headers}
         yield row, values
 
 
-def _sheets(filename, raw):
+def _sheets(filename, raw, *, percent_headers=()):
     if filename.lower().endswith('.xls'):
         if not raw.startswith(bytes.fromhex('D0CF11E0A1B11AE1')):
             raise _Invalid('请上传与扩展名一致的 .xls 工作簿')
         from .tester_xls import iter_xls_sheets
 
         try:
-            for title, rows in iter_xls_sheets(raw):
+            for title, rows in iter_xls_sheets(raw, percent_headers=percent_headers):
                 yield title, enumerate(rows, 1), False, ()
         except ValueError as exc:
             # BIFF 读取器的公开错误仅含固定提示和位置。
@@ -364,10 +431,11 @@ def _sheets(filename, raw):
         raise _Invalid('请上传一份与扩展名一致的完整 .xlsx 工作簿')
     with ZipFile(BytesIO(raw)) as archive:
         use_1904, sheets = _workbook(archive)
-        strings, widths = _strings(archive), _zero_formats(archive)
+        strings = _strings(archive)
+        widths, percent_styles = _number_formats(archive)
         for tab, (title, path, part) in enumerate(sheets):
             comments = _records(archive, part, 'comment') if part else ()
-            yield title, _rows(archive, path, strings, widths, tab), use_1904, comments
+            yield title, _rows(archive, path, strings, widths, tab, percent_styles, percent_headers), use_1904, comments
 
 
 def _text(value):
@@ -403,10 +471,13 @@ def _timestamp(value, use_1904, tab, row):
             instant = epoch + timedelta(milliseconds=round(days * 86_400_000))
             if days < 1:
                 return instant.time().replace(tzinfo=_LOCAL).isoformat()
-        elif re.fullmatch(r'\d{1,2}:\d{2}(:\d{2}(?:\.\d+)?)?', text):
+        elif re.fullmatch(r'\d{1,2}:\d{2}(:\d{2}(?:\.\d+)?)?(?:[+-]\d{2}:\d{2}|Z)?', text):
             if text[1] == ':':
                 text = '0' + text
-            return time.fromisoformat(text).replace(tzinfo=_LOCAL).isoformat()
+            clock = time.fromisoformat(text.replace('Z', '+00:00'))
+            if clock.tzinfo is not None:
+                return datetime.combine(datetime(2000, 1, 1), clock).astimezone(_LOCAL).timetz().isoformat()
+            return clock.replace(tzinfo=_LOCAL).isoformat()
         else:
             parts = re.fullmatch(r'(\d{4})[-/.](\d{1,2})[-/.](\d{1,2})(?:[ T](\d{1,2})(:.*))?', text)
             if parts:
@@ -421,18 +492,24 @@ def _timestamp(value, use_1904, tab, row):
         raise _location(tab, row, '消息时间格式无效') from None
 
 
-def _header(values, mode, tab, row):
+def _header(values, mode, tab, row, *, money=False):
+    names, keys, business = (_MONEY_NAMES, MONEY_KEYS, _MONEY_GOLD) if money else (_NAMES, BATCH_KEYS, _GOLD)
     columns = {}
     for i, value in enumerate(values):
-        key = _NAMES.get(value.strip().casefold())
+        key = names.get(value.strip().casefold())
         if key:
             if key in columns:
                 raise _location(tab, row, '表头存在重复字段')
             columns[key] = i
-    is_gold = any(key in columns for key in _GOLD)
-    expected = KEYS if is_gold else KEYS[:4]
+        elif money and value.strip() and i < len(keys):
+            raise _location(tab, row, '表头与资金跑批模板不符，请下载资金原始或带标注模板')
+    is_gold = any(key in columns for key in business)
+    expected = keys if is_gold else MESSAGE_KEYS
+    if 'receiver' not in columns:
+        expected = tuple(k for k in expected if k != 'receiver')
     if any(columns.get(key) != index for index, key in enumerate(expected)):
-        raise _location(tab, row, '表头名称或顺序不符合现券跑批模板，请使用原始或带标注模板')
+        kind = '资金' if money else '现券'
+        raise _location(tab, row, f'表头名称或顺序不符合{kind}跑批模板，请使用原始或带标注模板')
     actual = 'gold' if is_gold else 'raw'
     if mode not in ('auto', actual):
         raise _location(tab, row, '表头与导入模式不符，请检查工作簿')
@@ -455,21 +532,26 @@ def _role(fields, trader, tab, row, note_direction):
         sent = note_direction == 'sent'
     else:
         sent = bool(re.fullmatch(r'(?:本方|我方|交易员)[A-Za-z0-9]*', sender))
+    receiver = fields.get('receiver', '').strip()
     if sent:
-        return 'sent', sender, '对方'
-    return 'received', our if our and our != sender else '本方', sender
+        return 'sent', sender, receiver or '对方'
+    return 'received', receiver or (our if our and our != sender else '本方'), sender
 
 
-def _read(filename, raw, mode, trader):
+def _read(filename, raw, mode, trader, *, money=False):
     items = []
     restored_sessions = set()
     count = chars = sessions = 0
-    for tab, (title, rows, use_1904, comments) in enumerate(_sheets(filename, raw)):
+    sheets = _sheets(filename, raw, percent_headers=_PERCENT_HEADERS if money else ())
+    gold = _MONEY_GOLD if money else _GOLD
+    for tab, (title, rows, use_1904, comments) in enumerate(sheets):
         groups = {}
+        indexed = {}
         note_groups = {}
         notes = {}
         times = {}
         columns = current = None
+        current_group = ''
         previous = 0
         for row, cells in rows:
             if len(cells) > MAX_COLS:
@@ -481,44 +563,68 @@ def _read(filename, raw, mode, trader):
             if not any(value.strip() for value in values):
                 continue
             if columns is None:
-                columns, mode = _header(values, mode, tab, row)
-                if columns.get('reason') == 17:
-                    notes = _context_notes(comments)
+                columns, mode = _header(values, mode, tab, row, money=money)
+                review_index = len(BATCH_KEYS) if 'receiver' in columns else len(HEADERS)
+                if not money and columns.get('reason') == review_index:
+                    notes = _context_notes(comments, chr(65 + review_index))
+                elif 'receiver' in columns and (money or 'reason' not in columns):
+                    notes = _context_notes(comments, 'C')
                 continue
             count += 1
             if count > MAX_ROWS:
                 raise _location(tab, row, 'Excel 非空数据行不能超过 50000 行')
             fields = {key: values[i] if i < len(values) else '' for key, i in columns.items()}
             group = fields.get('group', '').strip()
-            detail = {key: fields.get(key, '') for key in _GOLD} if mode == 'gold' else {}
+            detail = {key: fields.get(key, '') for key in gold} if mode == 'gold' else {}
             if mode == 'gold':
-                for key in KEYS[8:15]:
+                for key in (MONEY_AMOUNTS | MONEY_RATES if money else KEYS[8:15]):
                     col = columns[key]
                     if col < len(cells) and isinstance(cells[col], Decimal):
                         detail[key] = _price_or_quantity(cells[col])
             has_detail = any(value.strip() for value in detail.values())
-            if any(fields[key].strip() for key in KEYS[:4]):
+            if any(fields.get(key, '').strip() for key in MESSAGE_KEYS):
                 if not fields['sender'].strip() or not fields['text'].strip():
                     raise _location(tab, row, '发送方和消息内容不能为空')
                 serial = fields['seq'].strip()
                 if serial and not re.fullmatch(r'[0-9]{1,15}(?:\.0+)?', serial):
                     raise _location(tab, row, '序号应为非负整数')
                 context = (
-                    read_context_note(notes[row], fields['sender'], serial, fields['text']) if row in notes else None
+                    read_context_note(notes[row], fields['sender'], serial, fields['text'], fields.get('receiver'))
+                    if row in notes else None
                 )
                 # 手填会话与批注代码各自分组；只有校验通过且无手填会话时才跨序号重置。
+                if money and context:
+                    sent = fields['sender'].strip() == '我方'
+                    if sent != (context[1] == 'sent'):
+                        context = None
                 restored = context is not None and not group
                 sessions_by_group = note_groups if restored else groups
                 key = context[0] if restored else group
+                receiver = fields.get('receiver', '').strip()
+                # 交错的两人会话以无序双方隔离，回复时交换收发方不会另开会话。
+                if receiver and not restored and not money:
+                    key = (group, *sorted((fields['sender'].strip(), receiver)))
                 last_seq, session = sessions_by_group.get(key, (0, ''))
                 seq = int(serial.split('.')[0]) if serial else last_seq + 1
                 if not session or (not restored and seq <= last_seq):
                     sessions += 1
                     session = f's{sessions}'
                 sessions_by_group[key] = seq, session
-                if restored and not trader and not fields.get('direction') and not fields.get('trader'):
+                if not money and restored and not trader and not fields.get('direction') and not fields.get('trader'):
                     restored_sessions.add(session)
-                direction, our, peer = _role(fields, trader, tab, row, context[1] if context else '')
+                if money:
+                    sender = fields['sender'].strip()
+                    if sender not in ('我方', '对方'):
+                        raise _location(tab, row, '资金发送方请填写我方或对方')
+                    fields['sender'] = sender
+                    our, peer = '我方', '对方'
+                    direction = 'sent' if sender == our else 'received'
+                    expected = peer if sender == our else our
+                    if receiver and receiver != expected:
+                        raise _location(tab, row, '资金接收方应为发送方的另一方，请填写我方或对方')
+                    receiver = expected
+                else:
+                    direction, our, peer = _role(fields, trader, tab, row, context[1] if context else '')
                 time_col = columns['time']
                 stamp = _timestamp(cells[time_col] if time_col < len(cells) else None, use_1904, tab, row)
                 prior = times.get(session, '')
@@ -526,6 +632,7 @@ def _read(filename, raw, mode, trader):
                     stamp = prior.split('T', 1)[0] + 'T' + stamp
                 stamp = stamp or prior
                 times[session] = stamp
+                current_group = group
                 current = {
                     'mid': f'm{len(items) + 1}',
                     'session': session,
@@ -533,6 +640,7 @@ def _read(filename, raw, mode, trader):
                     'time': stamp,
                     'text': fields['text'],
                     'sender': fields['sender'],
+                    'receiver': receiver,
                     'our': our,
                     'peer': peer,
                     'direction': direction,
@@ -541,12 +649,28 @@ def _read(filename, raw, mode, trader):
                     'tab': tab,
                     'gold': [],
                 }
+                if group:
+                    current['group'] = group
+                if money:
+                    reference = fields.get('reply_seq', '').strip()
+                    slot = fields.get('reply_slot', '').strip()
+                    if slot and (not reference or not re.fullmatch(r'[1-9][0-9]{0,4}', slot)):
+                        raise _location(tab, row, '引用档位须为从 1 起的整数，并填写引用序号')
+                    if reference:
+                        if not re.fullmatch(r'[0-9]{1,15}', reference) or (session, int(reference)) not in indexed:
+                            raise _location(tab, row, '引用序号须指向同一案例内已出现的消息')
+                        current['reply_seq'] = int(reference)
+                        current['reply_mid'] = indexed[session, int(reference)]
+                        if slot:
+                            current['reply_slot'] = int(slot)
+                    indexed[session, seq] = current['mid']
                 items.append(current)
             elif has_detail:
                 if (
                     current is None
                     or row != previous + 1
-                    or (group and groups.get(group, (0, ''))[1] != current['session'])
+                    or (group and group != current_group)
+                    or fields.get('reply_seq', '').strip() or fields.get('reply_slot', '').strip()
                 ):
                     raise _location(tab, row, '标注明细没有可连续归属的同会话消息')
             else:
@@ -555,7 +679,8 @@ def _read(filename, raw, mode, trader):
             if has_detail:
                 settle = columns['settle']
                 if (
-                    settle < len(cells)
+                    not money
+                    and settle < len(cells)
                     and isinstance(cells[settle], (Decimal, int, float))
                     and 10_000 <= cells[settle] < 2_958_466
                 ):
@@ -572,8 +697,11 @@ def _read(filename, raw, mode, trader):
     return mode, items
 
 
-def import_workbook(filename: str, raw: bytes, mode: str = 'auto', trader: str = '') -> tuple[str, list[dict]]:
+def import_workbook(filename: str, raw: bytes, mode: str = 'auto', trader: str = '', *,
+                    domain: str = 'spot_bond') -> tuple[str, list[dict]]:
     """整份验证完成后才返回消息，拒绝部分成功及在错误里泄露单元格内容。"""
+    if domain not in ('spot_bond', MONEY_DOMAIN):
+        raise ValueError('跑批类型无效')
     if mode not in ('auto', 'raw', 'gold'):
         raise ValueError('导入模式无效')
     if not raw:
@@ -581,7 +709,7 @@ def import_workbook(filename: str, raw: bytes, mode: str = 'auto', trader: str =
     if len(raw) > MAX_BYTES:
         raise ValueError('Excel 文件不能超过 16 MiB')
     try:
-        return _read(filename, raw, mode, trader)
+        return _read(filename, raw, mode, trader, money=domain == MONEY_DOMAIN)
     except _Invalid:
         raise
     except (
@@ -602,16 +730,35 @@ def _key(item):
     return tuple(item[field].replace('\r\n', '\n').replace('\r', '\n').strip() for field in ('sender', 'text'))
 
 
-def associate(items: list[dict], labels: list[dict]) -> tuple[dict, list[dict]]:
+def associate(items: list[dict], labels: list[dict], *, partial_repeats=None) -> tuple[dict, list[dict]]:
     """按各自出现顺序一对一消费，保持两边所有原值及未匹配标注顺序。"""
+    # 同文发给多人不能互相占档。旧表缺少接收方时，只有双方文件合起来至多
+    # 一个明确收件人才能沿用原来的二元键。收件人有歧义的空白记录只对空白。
+    recipients = defaultdict(set)
+    for item in chain(items, labels):
+        target = (item.get('receiver') or '').strip()
+        if target:
+            recipients[_key(item)].add(target)
+
+    def identity(item):
+        key = _key(item)
+        target = (item.get('receiver') or '').strip()
+        if not target and len(recipients[key]) == 1:
+            target = next(iter(recipients[key]))
+        return (*key, target)
+
     remaining = defaultdict(deque)
     for item in items:
-        remaining[_key(item)].append(item['mid'])
+        remaining[identity(item)].append(item['mid'])
     links, unmatched = {}, []
     for label in labels:
-        matches = remaining.get(_key(label))
+        matches = remaining.get(identity(label))
         if matches:
             links[matches.popleft()] = label
         else:
             unmatched.append(label)
+    if partial_repeats is not None:
+        for item in items:
+            if item['mid'] in links and remaining[identity(item)]:
+                partial_repeats.add(item['mid'])
     return links, unmatched

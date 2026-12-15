@@ -2151,7 +2151,7 @@
 
             <div class="meta-grid">
               <div class="meta-box">
-                <div class="meta-box-label">询价 / 行情单号</div>
+                <div class="meta-box-label">询价 / 报价单号</div>
                 <div class="meta-box-value mono" id="mm-inquiry-id">—</div>
               </div>
               <div class="meta-box">
@@ -2354,10 +2354,10 @@
             </div>
           </div>
 
-          <!-- B4. 资金回购市场行情池 -->
+          <!-- B4. 资金询价逐笔报价 -->
           <div class="inspector-card glass-panel" id="mm-quotes-card" style="display:none;">
             <div class="card-header" style="margin-bottom:8px;">
-              <div class="card-title"><span class="spark"></span><span>资金回购市场行情池 (Repo Quotes)</span></div>
+              <div class="card-title"><span class="spark"></span><span>资金询价 · 逐笔报价</span></div>
               <span style="font-size:11.5px;color:var(--text-secondary);" id="mm-quotes-count"></span>
             </div>
             <div class="table-scroll">
@@ -2365,7 +2365,7 @@
                 <thead>
                   <tr>
                     <th>#</th>
-                    <th>行情ID</th>
+                    <th>报价ID</th>
                     <th>本方承接方向</th>
                     <th>期限</th>
                     <th>利率(%)</th>
@@ -2767,6 +2767,7 @@
     </div>
   </div>
 
+  <script src="tester_money.js"></script>
   <script>
     let currentDomain = 'spot_bond';
     let composerRole = 'sent';
@@ -2923,7 +2924,7 @@
 
       document.getElementById('msg-input').placeholder = isSpot
         ? '输入现券对话、非标数字报价（如 985 / 2575 / 57给我吧）、批量私域行情或成交回执单...'
-        : '输入资金回购询价、市场行情、改利率改量、押券清单或逐券折扣验券回复（如：青禾稳健19号借7D 6200万 1.57%）...';
+        : '输入资金回购询价、批量报价、改利率改量、押券清单或逐券折扣验券回复（如：青禾稳健19号借7D 6200万 1.57%）...';
 
       document.getElementById('import-paste-text').value = isSpot ? SPOT_PASTE_SAMPLE : MONEY_PASTE_SAMPLE;
       renderPresetStrip();
@@ -3631,6 +3632,11 @@
       }).join('');
     }
 
+    // 历史快照中的行情按询价展示，原始业务字段和 JSON 不变。
+    function moneyLabel(value) {
+      return window.TesterMoney?.intentLabel(value) ?? value;
+    }
+
     function renderRepoDealsAndBusinessCard(turn, root = document) {
       const dealCard = root.getElementById('mm-deal-card');
       const deals = (turn.engine_result && Array.isArray(turn.engine_result.deal_results)) ? turn.engine_result.deal_results : [];
@@ -3682,7 +3688,7 @@
           : '<span style="color:var(--text-muted);">无冲突</span>';
         return `
           <tr>
-            <td><strong>${escapeHtml(r.intent_category)}</strong><br><span style="font-size:10.5px;color:#6EE7B7;">${escapeHtml(r.sub_intent || '')}</span></td>
+            <td><strong>${escapeHtml(moneyLabel(r.intent_category))}</strong><br><span style="font-size:10.5px;color:#6EE7B7;">${escapeHtml(moneyLabel(r.sub_intent || ''))}</span></td>
             <td class="mono">${escapeHtml(r.repo_direction || r.our_direction || '—')} · ${escapeHtml(r.tenor || '—')}</td>
             <td class="mono">${r.our_rate_pct != null ? escapeHtml(r.our_rate_pct) + '%' : '--'} / ${r.our_amount_wan != null ? escapeHtml(r.our_amount_wan) : '--'}</td>
             <td class="mono">${r.counter_rate_pct != null ? escapeHtml(r.counter_rate_pct) + '%' : '--'} / ${r.counter_amount_wan != null ? escapeHtml(r.counter_amount_wan) : '--'}</td>
@@ -3741,7 +3747,8 @@
         ? `<span class="mini-badge risk" title="查看风险标记和复核依据">${riskFlags.some(f => f.severity === 'high') ? '高风险' : '风险标记'}(${riskFlags.length})</span>`
         : '';
 
-      const summaryText = turn.domain === 'spot_bond' ? (v.bond_name || '') : (v.summary_badge || '');
+      const summaryText = turn.domain === 'spot_bond' ? (v.bond_name || '') : moneyLabel(v.summary_badge || '');
+      const intent = v.primary_intent_cn || v.intent_cn;
       row.innerHTML = `
         <div class="msg-header">
           <span class="role-badge">${isSent ? '我方发送' : '对手接收'}</span>
@@ -3750,7 +3757,7 @@
         </div>
         <div class="msg-bubble">${escapeHtml(v.raw_text)}</div>
         <div class="msg-foot">
-          <span class="mini-badge">${escapeHtml(v.primary_intent_cn || v.intent_cn)}</span>
+          <span class="mini-badge">${escapeHtml(turn.domain === 'money_market' ? moneyLabel(intent) : intent)}</span>
           ${v.inquiry_id ? `<span class="mini-badge mono inquiry-number">${escapeHtml(v.inquiry_id)}</span>` : ''}
           ${summaryText ? `<span class="mini-badge">${escapeHtml(summaryText.slice(0, 22))}</span>` : ''}
           ${statusTag}
@@ -3797,6 +3804,7 @@
     }
 
     function clearResultPane() {
+      window.TesterMoney?.showTurn(document, null);
       highlightInquiryTurns();
       for (const prefix of ['spot', 'mm']) setInquiryHeading(prefix);
       document.getElementById('mm-inquiries-tbody').replaceChildren();
@@ -4100,11 +4108,11 @@
 
     function renderMoneyInquiryDetail(v, selected, root = document) {
       const stBadge = root.getElementById('mm-status-badge');
-      stBadge.textContent = selected ? inquiryStatus(v) : v.inquiry_status_cn || '已解析';
+      stBadge.textContent = selected ? inquiryStatus(v) : moneyLabel(v.inquiry_status_cn || '已解析');
       stBadge.className = ('status-badge ' + inquiryStatusClass(v)).trim();
 
       root.getElementById('mm-inquiry-id').textContent = v.inquiry_id || '—';
-      root.getElementById('mm-intent-cn').textContent = selected ? inquiryVersion(v) : v.intent_cn || '日常沟通';
+      root.getElementById('mm-intent-cn').textContent = selected ? inquiryVersion(v) : moneyLabel(v.intent_cn || '日常沟通');
 
       if (v.huaxia_repo_direction === '正回购' || v.funding_direction === '借') {
         root.getElementById('mm-repo-dir').innerHTML = `<span class="dir-pill-bid">${escapeHtml(v.repo_direction_cn || '正回购（本方融入资金 / 借）')}</span>`;
@@ -4152,7 +4160,7 @@
       root.getElementById('mm-rate').textContent = v.rate_pct !== null && v.rate_pct !== undefined ? `${v.rate_pct}%` : '—';
       root.getElementById('mm-rate-sub').textContent = (v.pricing_conditions && v.pricing_conditions.length)
         ? `含 ${v.pricing_conditions.length} 档分级定价条件`
-        : '协商 / 行情利率';
+        : '协商 / 询价利率';
 
       if (v.amount_wan !== null && v.amount_wan !== undefined) {
         const yiNote = v.amount_wan >= 10000 ? `（约 ${(v.amount_wan / 10000).toFixed(4).replace(/\.?0+$/, '')} 亿）` : '';
@@ -4181,6 +4189,7 @@
 
     function renderMoneyTurnResult(turn, root = document) {
       const v = turn.ui_view;
+      window.TesterMoney?.showTurn(root, turn);
       root.getElementById('mm-turn-indicator').textContent = `#${turn.turn_no} · ${v.role_label} · ${turn.execution_engine}`;
       root.getElementById('mm-engine-tag').textContent = `${turn.execution_engine} · ${v.elapsed_ms}ms`;
 
@@ -4257,12 +4266,12 @@
       const mQuotes = v.money_quotes || [];
       if (mQuotes.length) {
         qCard.style.display = 'flex';
-        root.getElementById('mm-quotes-count').textContent = `共 ${mQuotes.length} 条回购市场报价`;
+        root.getElementById('mm-quotes-count').textContent = `共 ${mQuotes.length} 笔询价报价`;
         root.getElementById('mm-quotes-tbody').innerHTML = mQuotes.map(q => `
           <tr>
             <td class="mono">${escapeHtml(q.item_no)}</td>
             <td class="mono">${escapeHtml(String(q.quote_id).slice(0, 14))}</td>
-            <td>${escapeHtml(q.direction_cn)}${brokerSource(q)}</td>
+            <td>${escapeHtml(moneyLabel(q.direction_cn))}${brokerSource(q)}</td>
             <td class="mono">${escapeHtml(q.tenor || '—')}</td>
             <td class="mono" style="color:#FCD34D;">${q.rate_pct != null ? escapeHtml(q.rate_pct) + '%' : '未明示'}</td>
             <td class="mono">${q.amount_wan != null ? escapeHtml(q.amount_wan) + '万' : '--'}${q.min_ticket_wan != null ? ' (单笔' + escapeHtml(q.min_ticket_wan) + '万起)' : ''}</td>

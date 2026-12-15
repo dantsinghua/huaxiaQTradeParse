@@ -376,6 +376,7 @@ HEADER_FIRST_COL_KEYWORDS: set[str] = {
 
 MAX_QUERY_TEXT_LEN = 4000
 MAX_CANDIDATE_SPANS = 240
+_LOCAL_FULL_SCAN_LIMIT = 300
 MAX_SYNC_ZIP_ENTRIES = 64
 MAX_SYNC_ZIP_SINGLE_BYTES = 128 * 1024 * 1024
 MAX_SYNC_ZIP_TOTAL_BYTES = 256 * 1024 * 1024
@@ -1766,6 +1767,39 @@ def _typo_distance(left: str, right: str) -> int | None:
     return best
 
 
+def _local_typo_distance(left: str, right: str) -> int | None:
+    """仅用于本地索引。整串中缺少的每个字符至少要替换或删除一次，子串也不能例外。"""
+    budget = 1 if len(left) <= 5 else 2
+    if len(left) > len(right) + budget:
+        return None
+    for char in left:
+        if char not in right:
+            budget -= 1
+            if budget < 0:
+                return None
+    return _typo_distance(left, right)
+
+
+@functools.lru_cache(maxsize=8192)
+def _local_name(text: str) -> str:
+    return normalize_entity_name(text)
+
+
+def _local_name_chars(text: str, entity_type: str, *, query: bool = False) -> frozenset[str]:
+    """覆盖标准名、剥离词缀后的核心串和机构谱系词根。"""
+    chars = set(text)
+    chars.update(_local_name(text))
+    cores = extract_canonical_cores(text, entity_type)
+    for value in cores.values():
+        chars.update(value)
+    if query and entity_type in ('plan', 'product') and any(char.isdigit() for char in chars):
+        # 编号变体会补号、期。
+        chars.update('号期')
+    if entity_type == 'institution':
+        chars.update(decompose_institution_name(text)['stem'])
+    return frozenset(chars)
+
+
 def _compatible_entity_tokens(span_text: str, label_text: str, entity_type: str) -> bool:
     """结构化金融要素一致性门控：
     1. 机构牌照一致性：查询显式指定证券/资管/基金/银行/理财/信托/期货/保险时，严禁跨牌照误配（如“海通证券”绝不配“海通期货/海通资管”）；
@@ -1890,7 +1924,8 @@ def _single_stray_char_subsequence_score(q_core: str, qf: dict, targets: tuple[s
 
 
 @functools.lru_cache(maxsize=65536)
-def align_span_to_field(span_text: str, field_value: str, field_kind: str, entity_type: str) -> float | None:
+def align_span_to_field(span_text: str, field_value: str, field_kind: str, entity_type: str,
+                        *, local_index: bool = False) -> float | None:
     """计算分词片段与实体单个字段（全称/简称/代码）的 6 层结构化匹配得分：
     - Tier 1 (1.00): 归一化全称/简称/代码精确一致
     - Tier 2 (0.93~0.975): 核心标识/机构词根+牌照/行业谱系简称精确一致（含省略“号”、多形态破折号、英文期限）
@@ -1912,8 +1947,9 @@ def align_span_to_field(span_text: str, field_value: str, field_kind: str, entit
             return None
         return round(len(left) / len(right), 6)
 
-    left = normalize_entity_name(span_text)
-    right = normalize_entity_name(field_value)
+    normalize = _local_name if local_index else normalize_entity_name
+    left = normalize(span_text)
+    right = normalize(field_value)
     if not left or not right:
         return None
     if left == right:
@@ -2148,9 +2184,10 @@ def align_span_to_field(span_text: str, field_value: str, field_kind: str, entit
     # Tier 6: OCR / 编辑距离模糊容错（禁止无编号片段跨期次错字匹配编号产品/资管计划；封顶 0.83 严禁反超零错字命中）
     if numberless_vs_numbered_series:
         return None
-    dist = _typo_distance(left, right)
+    distance = _local_typo_distance if local_index else _typo_distance
+    dist = distance(left, right)
     if dist is None and len(q_core) >= 4 and len(d_core) >= 4:
-        dist = _typo_distance(q_core, d_core)
+        dist = distance(q_core, d_core)
     if dist is None and entity_type in ('plan', 'product') and qf['serials'] and len(q_core) >= 4:
         for tgt in (d_abbr, d_brand):
             if tgt and len(tgt) >= 4:
@@ -2755,7 +2792,12 @@ class EsFuzzyService:
         for idx, doc in enumerate(doc_list):
             _, _, code = extract_entity_triplet(doc, etype)
             grams_seen: set[str] = set()
-            for kind, val in self._iter_doc_name_alias_pairs(doc, etype):
+            pairs = self._iter_doc_name_alias_pairs(doc, etype)
+            if len(doc_list) <= _LOCAL_FULL_SCAN_LIMIT and not self.es_base_url:
+                inv.setdefault('local_fields', []).append(tuple(
+                    (kind, val, _local_name_chars(val, etype)) for kind, val in pairs
+                ))
+            for kind, val in pairs:
                 n_val = normalize_entity_name(val)
                 if not n_val:
                     continue
@@ -3935,7 +3977,11 @@ class EsFuzzyService:
                     qf_sp = extract_financial_features(stext, etype)
                     if not qf_sp['serials'] and not qf_sp['tenors']:
                         continue
-                if len(docs) <= 300:
+                local_fields = inv.get('local_fields')
+                if len(docs) <= _LOCAL_FULL_SCAN_LIMIT:
+                    # 前五层都需要原文、规范化名称或机构词根至少有一个公共字符；
+                    # 第六层只允许一次或两次编辑，单字词可能全替换，必须走原评分。
+                    query_chars = _local_name_chars(stext, etype, query=True) if local_fields and len(n_name) > 1 else None
                     cand_doc_indices = range(len(docs))
                 else:
                     gram_map = inv['char_gram']
@@ -3970,8 +4016,13 @@ class EsFuzzyService:
                 for doc_idx in cand_doc_indices:
                     doc = docs[doc_idx]
                     best_fz = None
-                    for kind, val in self._iter_doc_name_alias_pairs(doc, etype):
-                        sc = align_span_to_field(stext, val, kind, etype)
+                    if local_fields:
+                        pairs = ((k, v) for k, v, chars in local_fields[doc_idx]
+                                 if not query_chars or not chars.isdisjoint(query_chars))
+                    else:
+                        pairs = self._iter_doc_name_alias_pairs(doc, etype)
+                    for kind, val in pairs:
+                        sc = align_span_to_field(stext, val, kind, etype, local_index=True)
                         if sc is not None and sc < 1.0:
                             if best_fz is None or sc > best_fz[0]:
                                 best_fz = (sc, kind, val)

@@ -224,7 +224,10 @@ from huaxia.persistence import (
 )
 from huaxia.repo_parser import RepoPipeline
 from huaxia.repo_parser.business_view import build_repo_business_rows
+from huaxia.money_fields import money_view_rows
+from huaxia.repo_parser.money_rows import project_money_rows
 from huaxia.repo_parser.fuzzy_enrichment import enrich_repo_result_with_fuzzy_entities
+from huaxia.repo_parser.targets import reconcile_money_target
 from huaxia.repo_parser.mq_format import build_repo_mq_messages, build_repo_raw_message_mq_item
 from huaxia.session_dispatcher import SessionParallelDispatcher, build_session_pair_id
 from huaxia.spot_bond_context import SPOT_INTENT_LABELS_CN, is_market_quote_intent
@@ -1283,6 +1286,14 @@ class DifyDslNodeExecutor:
         images_present: bool | None = None,
         ocr_output: str = '',
     ) -> tuple[dict, str]:
+        result, tag = self._execute_money_nodes(
+            message, prev_state, history, master_data_json, images_present=images_present, ocr_output=ocr_output,
+        )
+        return reconcile_money_target(message, prev_state, result), tag
+
+    def _execute_money_nodes(
+        self, message, prev_state, history, master_data_json, *, images_present, ocr_output,
+    ):
         msg_json = json.dumps(message, ensure_ascii=False)
         st_json = json.dumps(prev_state or {}, ensure_ascii=False)
         hist_json = json.dumps(history[-16:], ensure_ascii=False)
@@ -2168,7 +2179,34 @@ def _money_direction(fields: dict) -> tuple[str, str, str]:
     return direction, repo, f'{repo}（{label}）' if repo and label else label
 
 
-def build_money_ui_view(message: dict, result: dict, elapsed_ms: float, *, es_entities: dict | None = None) -> dict:
+def _restore_money_prices(state: dict, turns: list[dict]) -> dict:
+    """会话首次从库加载时，仅使用同一业务日已保存的询价版本和来源恢复显示值。"""
+    memory = {}
+    seen = set(state.get('seen_message_ids') or [])
+    if not seen or not state.get('inquiries'):
+        return memory
+    sources = dict(state.get('sources') or {})
+    scope = {key: state.get(key) for key in ('business_date', 'conversation_id', 'source_account_id', 'quotes')}
+    for turn in turns:
+        msg = turn.get('message') or {}
+        mid = msg.get('message_id')
+        if mid not in seen or msg.get('conversation_id') != state.get('conversation_id'):
+            continue
+        sources.setdefault(mid, msg)
+        result = turn.get('engine_result') or {}
+        if not (result.get('current_results') or result.get('final_results')):
+            continue
+        saved = {key: result.get(key) for key in (
+            'current_results', 'final_results', 'deal_results', 'message_intents', 'changes',
+            'amendment_results', 'processing_status', 'privacy_filtered',
+        )}
+        saved['state'] = {**scope, 'sources': sources}
+        project_money_rows(msg, saved, price_memory=memory)
+    return memory
+
+
+def build_money_ui_view(message: dict, result: dict, elapsed_ms: float, *, es_entities: dict | None = None,
+                        sequence=None, business_rows=None, price_memory=None, original_text=None) -> dict:
     """构建资金（Money Market）专属原生结构化展示视图（严格对齐 `dify/huaxia-context.yml` 输出契约，不含现券三路接口字段）。"""
     analysis = result.get('message_analysis') or {}
     changes = result.get('changes') or []
@@ -2484,6 +2522,12 @@ def build_money_ui_view(message: dict, result: dict, elapsed_ms: float, *, es_en
 
     return {
         'domain': 'money_market',
+        'money_rows': money_view_rows(
+            {**message, 'raw_text': original_text} if original_text is not None else message,
+            project_money_rows(message, result, es_resolved=es_entities, business_rows=business_rows,
+                               price_memory=price_memory),
+            sequence if sequence is not None else message.get('step_no', ''),
+        ),
         'message_id': message.get('message_id') or '',
         'message_time': message.get('message_time') or '',
         'send_time_ms': send_time_ms,
@@ -4245,6 +4289,16 @@ class SessionEngineHub:
             msg['reply_to_message_id'] = str(payload.get('reply_to_message_id') or payload.get('replyToMessageId')).strip()
         if payload.get('reply_reference') is not None:
             msg['reply_reference'] = payload['reply_reference']
+        if domain == 'money_market':
+            for name in ('target_quote_id', 'reference_conversation_id', 'reference_source_account_id'):
+                if name in payload:
+                    if not isinstance(payload[name], str) or not payload[name].strip():
+                        raise ValueError('MONEY_REFERENCE_INVALID')
+                    msg[name] = payload[name].strip()
+            if 'target_ordinal' in payload:
+                if type(payload['target_ordinal']) is not int or payload['target_ordinal'] < 1:
+                    raise ValueError('MONEY_TARGET_ORDINAL_INVALID')
+                msg['target_ordinal'] = payload['target_ordinal']
         snap = payload.get('reply_snapshot')
         if snap is not None:
             if not isinstance(snap, dict):
@@ -4439,6 +4493,7 @@ class SessionEngineHub:
                 self.tester_jobs.phase('dify')
                 parsed, proof = client.parse(message, prev_state or {}, history[-16:], image_paths=image_paths)
                 self.tester_jobs.phase('engine')
+                parsed = reconcile_money_target(message, prev_state, parsed)
                 if isinstance(parsed.get('state'), dict):
                     from huaxia.repo_parser.rules import sync_repo_deals
                     sync_repo_deals(parsed['state'], parsed, message, prev_deals=prev_deals, prev_deal_seq=prev_deal_seq)
@@ -4661,6 +4716,7 @@ class SessionEngineHub:
                             engine_out,
                             message=message,
                             fuzzy_service=self.es_service,
+                            previous_collaterals=(prev_state or {}).get('collateral_records'),
                             prev_deals=prev_deals_snap,
                             prev_deal_seq=prev_deal_seq_snap,
                         )
@@ -4698,7 +4754,19 @@ class SessionEngineHub:
                         es_resolved = self.es_service.resolve_corpus_entities('money_market', message, engine_out)
                         engine_out['es_entity_recognitions'] = {k: v for k, v in es_resolved.items() if k != 'bond_lookup'}
                     elapsed_ms = (time.perf_counter() - t0) * 1000.0
-                    ui_view = build_money_ui_view(message, engine_out, elapsed_ms, es_entities=es_resolved)
+                    original_text = payload.get('raw_text')
+                    if original_text is None:
+                        original_text = payload.get('content')
+                    if not isinstance(original_text, str) or original_text.strip() != message.get('raw_text'):
+                        original_text = None
+                    memories = sess.setdefault('money_prices_by_date', {})
+                    price_memory = (copy.deepcopy(memories[target_bdate]) if target_bdate in memories
+                                    else _restore_money_prices(prev_state or {}, sess['turns']))
+                    ui_view = build_money_ui_view(
+                        message, engine_out, elapsed_ms, es_entities=es_resolved,
+                        sequence=int(sess.get('total_turns', 0)) + 1, business_rows=b_rows_pre,
+                        price_memory=price_memory, original_text=original_text,
+                    )
 
                 self.tester_jobs.phase('business')
                 is_security_blocked = engine_out.get('processing_status') == 'security_blocked'
@@ -4722,6 +4790,7 @@ class SessionEngineHub:
                         states_by_date = sess['states_by_date']
                         histories_by_date = sess['histories_by_date']
                         if new_state is not None:
+                            memories[target_bdate] = price_memory
                             states_by_date[target_bdate] = new_state
                             states_by_date.move_to_end(target_bdate)
                         b_hist = histories_by_date.setdefault(target_bdate, [])
@@ -4732,6 +4801,7 @@ class SessionEngineHub:
                         while len(states_by_date) > 7:
                             old_d, _ = states_by_date.popitem(last=False)
                             histories_by_date.pop(old_d, None)
+                            memories.pop(old_d, None)
                         while len(histories_by_date) > 7:
                             histories_by_date.popitem(last=False)
                         sess['state'] = new_state
@@ -5299,6 +5369,7 @@ class SessionEngineHub:
                 sess['history'] = []
                 sess['states_by_date'].clear()
                 sess['histories_by_date'].clear()
+                sess.pop('money_prices_by_date', None)
                 sess['turns'] = []
                 sess['total_turns'] = 0
                 sess['session_epoch'] = new_epoch

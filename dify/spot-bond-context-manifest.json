@@ -1,8 +1,8 @@
 {
-  "dify/huaxia-spot-bond-context.yml": "2457f369895aaa1c13b533bfcc5a1e6b33d56b5e8aa1abd9a852d1ed14056750",
-  "examples/dify/huaxia-spot-bond-context-dify-1.18.yml": "7b5c26967323eea291d2397d8ab5227a7eb8fffb7e946ac5a1b9a1134a5a4e0f",
+  "dify/huaxia-spot-bond-context.yml": "5eba19690d883abb97f87bccd8d9786d32c688759bf7a417118df2f33553a971",
+  "examples/dify/huaxia-spot-bond-context-dify-1.18.yml": "e04f386cc20f44e471aa565221eeaca26896b4e22bc7d5029ec5152e164976fe",
   "huaxia/prompt_injection.py": "486b82ce5eb5578e69b21f813780a86e2bdffaffe7dd0106fd403076e63f973c",
-  "huaxia/spot_bond_parser.py": "5aef07896ed3bb0054e3d3af14816fe2bf328f23bc751fb22bfbb2c65b0d6271",
+  "huaxia/spot_bond_parser.py": "158fd5feb2c6ef05e8ca3bd657b0a6dc3d26a9683a736dc9458aa94a72c84f4f",
   "huaxia/spot_bond_context.py": "cd47608c2e2bcb3040ab38f5b630846ed010c999d7342a73ef4de6c6c1919f8e",
   "huaxia/spot_bond_workflow.py": "abf503181588ffd9c5aa42351efade2588d29d5fd4ae646fd85d7537713d01c1",
   "huaxia/ocr_normalize.py": "5c30e4878e6bac76d8f2ecb9993edaa6ab183e702fe7891aafe6453f625f84e4",

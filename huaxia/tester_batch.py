@@ -1,4 +1,4 @@
-"""现券批次仅调用解析工作流，不接入接收、交易投递或实时会话。"""
+"""现券、资金各自持有独立批次。只运行解析和只读匹配，不接入交易投递或实时会话。"""
 
 from __future__ import annotations
 
@@ -9,10 +9,19 @@ import threading
 import time
 from collections import Counter, OrderedDict, deque
 from copy import deepcopy
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 from huaxia.bond_parser.business_sheets import SpotBusinessSheetBuilder
 from huaxia.context_client import DifyContextClient, DifyRunError
+from huaxia.context_engine import _scope_date
+from huaxia.es_sync_fuzzy import EsFuzzyService
+from huaxia.money_fields import MONEY_DOMAIN, money_detail
+from huaxia.money_scoring import money_compare
+from huaxia.repo_parser.fuzzy_enrichment import enrich_repo_result_with_fuzzy_entities
+from huaxia.repo_parser.money_rows import project_money_rows
+from huaxia.repo_parser.rules import sync_repo_deals
+from huaxia.repo_parser.targets import reconcile_money_target
 from huaxia.spot_reference import add_reference_risk, prepare_reference
 from huaxia.tester_batch_io import HEADERS, KEYS, associate, import_workbook
 from scripts.spot_eval.fields import filled, message, quote_parts
@@ -133,23 +142,123 @@ def local_parts(item, fuzzy_service=None):
 
 
 class _LocalDslClient:
-    """按工作流客户端约定执行包内现券文本节点。本地执行没有 Dify 运行号。"""
+    """按工作流客户端约定执行包内文本节点。本地执行没有 Dify 运行号。"""
 
-    def __init__(self):
+    def __init__(self, domain='spot_bond'):
         from huaxia.msg_receiver_service import get_or_compile_dsl_executor
 
+        self.domain = domain
+        path = 'dify/huaxia-context.yml' if domain == MONEY_DOMAIN else 'dify/huaxia-spot-bond-context.yml'
         try:
-            self.executor = get_or_compile_dsl_executor('dify/huaxia-spot-bond-context.yml', domain='spot_bond')
+            self.executor = get_or_compile_dsl_executor(path, domain=domain)
         except (OSError, ValueError, SyntaxError, ImportError):
-            raise BatchError(503, '本地现券工作流加载失败，请检查离线包中的 dify/huaxia-spot-bond-context.yml。') from None
+            kind = '资金' if domain == MONEY_DOMAIN else '现券'
+            raise BatchError(503, f'本地{kind}工作流加载失败，请检查离线包中的 {path}。') from None
 
     def parse(self, payload, *, state, history):
+        if self.domain == MONEY_DOMAIN:
+            result, _ = self.executor.execute_money_market(payload, state, history)
+            return result, {}
         result, _ = self.executor.execute_spot_bond(payload, state, history)
         return result, {}
 
 
-def _batch_mode():
-    return os.environ.get('MSG_TESTER_BATCH_MODE', '').strip().lower() or 'dify'
+def _batch_mode(domain='spot_bond'):
+    common = os.environ.get('MSG_TESTER_BATCH_MODE', '').strip().lower() or 'dify'
+    if domain == MONEY_DOMAIN:
+        return os.environ.get('MSG_TESTER_MONEY_BATCH_MODE', '').strip().lower() or common
+    return common
+
+
+class _MoneyLookup(EsFuzzyService):
+    """复用与测试台相同的实体消歧，仅经配置的私有端口检索，缓存限本批。"""
+
+    def __init__(self, gateway):
+        super().__init__(use_env_credentials=False, preserve_existing=True)
+        self.gateway = gateway
+        self.cache = OrderedDict()
+        self.bonds = OrderedDict()
+        self.bond_hits = 0
+        self.unavailable = False
+
+    def fuzzy_match(self, payload):
+        key = (payload['text'], tuple(payload.get('entity_types') or ()), payload.get('size'))
+        # 历史券单会在每轮重新校验，不能让几百只同批证券与对话全文争用 128 个位置。
+        # 命中数和键数分别设限，查询失败不缓存，缓存不跨批次。
+        bond = key[1] == ('bond',) and len(key[0]) <= 128
+        cache = self.bonds if bond else self.cache
+        if key in cache:
+            cache.move_to_end(key)
+            return cache[key]
+        try:
+            status, result = self.gateway.call('POST', '/v1/entities/fuzzy-match', payload)
+            if status != 200 or not isinstance(result, dict) or not isinstance(result.get('matches'), list):
+                raise ValueError('MATCH_UNAVAILABLE')
+        except (OSError, ValueError, http.client.HTTPException):
+            self.unavailable = True
+            return {'matches': []}
+        if bond:
+            cache[key] = {'matches': result['matches']}
+            self.bond_hits += len(result['matches'])
+            while len(cache) > 2048 or self.bond_hits > 4096:
+                _, expired = cache.popitem(last=False)
+                self.bond_hits -= len(expired['matches'])
+        else:
+            cache[key] = result
+            if len(cache) > 128:
+                cache.popitem(last=False)
+        return result
+
+
+class MoneyWorkflowParser:
+    """按案例和业务日隔离资金状态。解析、校验与投影均成功后才推进上下文。"""
+
+    def __init__(self, client, workflow_id='', fuzzy_service=None):
+        self.client = client
+        self.workflow_id = workflow_id
+        self.sessions = {}
+        self.fuzzy_service = fuzzy_service
+        self.day = datetime.now(timezone(timedelta(hours=8))).date().isoformat()
+        self.price_memory = {}
+        self.message_days = {}
+
+    def __call__(self, payload):
+        if isinstance(self.fuzzy_service, _MoneyLookup):
+            self.fuzzy_service.unavailable = False
+        # 资金引擎需要完整时间。仅在请求副本补足批次日期，预览和导出不引入虚构时间。
+        stamp = payload['message_time']
+        if 'T' not in stamp:
+            stamp = self.day + 'T' + (stamp or '00:00:00+08:00')
+        msg = {**payload, 'message_time': stamp}
+        sid = msg['conversation_id']
+        day = self.message_days.get((sid, msg.get('reply_to_message_id')), _scope_date(msg))
+        key = (sid, day)
+        before, history = self.sessions.get(key, ({}, deque(maxlen=16)))
+        result, evidence = self.client.parse(msg, state=deepcopy(before), history=deepcopy(list(history)))
+        if self.workflow_id and evidence.get('workflow_id') != self.workflow_id:
+            raise BatchError(409, '资金工作流版本已变化，本批已停止，请核对配置后重新导入。')
+        if (not isinstance(result, dict) or result.get('message_id') != msg['message_id']
+                or not isinstance(result.get('state'), dict)
+                or result['state'].get('conversation_id', sid) != sid
+                or result.get('processing_status') == 'security_blocked'):
+            raise ValueError('MONEY_WORKFLOW_RESULT_INVALID')
+        if not isinstance(self.client, _LocalDslClient):
+            result = reconcile_money_target(msg, before, result)
+        prior = dict(prev_deals=deepcopy(before.get('deals') or []), prev_deal_seq=before.get('deal_seq') or 0)
+        sync_repo_deals(result['state'], result, msg, **prior)
+        resolved = None
+        if self.fuzzy_service is not None:
+            result, resolved = enrich_repo_result_with_fuzzy_entities(
+                result, message=msg, fuzzy_service=self.fuzzy_service,
+                previous_collaterals=before.get('collateral_records'), **prior)
+        memory = deepcopy(self.price_memory.get(key, {}))
+        rows = project_money_rows(msg, result, es_resolved=resolved, fuzzy_service=self.fuzzy_service,
+                                  price_memory=memory)
+        self.price_memory[key] = memory
+        self.message_days[sid, msg['message_id']] = day
+        history.append(msg)
+        self.sessions[key] = result['state'], history
+        return rows, evidence.get('workflow_run_id', '')
 
 
 class _TesterBondLookup:
@@ -176,7 +285,32 @@ class _TesterBondLookup:
         return result
 
 
-def configured_parser(*, tester_gateway=None):
+def configured_parser(*, tester_gateway=None, domain='spot_bond'):
+    if domain == MONEY_DOMAIN:
+        mode = _batch_mode(domain)
+        workflow_id = ''
+        if mode == 'dsl':
+            client = _LocalDslClient(domain)
+        elif mode == 'dify':
+            url = os.environ.get('MSG_TESTER_MONEY_BATCH_DIFY_URL', '').strip()
+            key_file = os.environ.get('MSG_TESTER_MONEY_BATCH_KEY_FILE', '').strip()
+            workflow_id = os.environ.get('MSG_TESTER_MONEY_BATCH_WORKFLOW_ID', '').strip()
+            if not url or not key_file or not Path(key_file).is_file():
+                raise BatchError(503, '请配置资金跑批专用的 Dify 地址和密钥文件。')
+            try:
+                client = DifyContextClient(url, key_file, timeout=210)
+            except (OSError, ValueError):
+                raise BatchError(503, '资金跑批密钥文件不可读或为空。') from None
+        else:
+            raise BatchError(503, 'MSG_TESTER_MONEY_BATCH_MODE 仅支持 dify 或 dsl。')
+        entities = _MoneyLookup(tester_gateway) if tester_gateway else EsFuzzyService(
+            sync_dir=Path(__file__).resolve().parents[1] / 'datasets' / 'es_sync_samples',
+            use_env_credentials=False, preserve_existing=True,
+        )
+        return MoneyWorkflowParser(client, workflow_id, entities)
+    if domain != 'spot_bond':
+        raise BatchError(400, '跑批类型无效。')
+
     def securities():
         return _TesterBondLookup(tester_gateway) if tester_gateway else local_fuzzy_service()
 
@@ -225,12 +359,12 @@ def _compare(item, gold, records, fuzzy_service=None):
     ]
 
 
-def _plain(records, *, missing=False):
+def _plain(records, *, missing=False, fields=_fields):
     return [
         {
             'status': 'unparsed' if missing else 'raw',
-            'gold': _fields(record) if missing else {},
-            'actual': {} if missing else _fields(record),
+            'gold': fields(record) if missing else {},
+            'actual': {} if missing else fields(record),
             'used': {},
             'bad': [],
             'source': '',
@@ -255,6 +389,8 @@ def _mark(row, details, totals):
 def _row(item, key, state='pending'):
     return {
         **{k: item[k] for k in ('sender', 'seq', 'time', 'text', 'sheet', 'row')},
+        'receiver': item.get('receiver', ''),
+        **{k: item[k] for k in ('group', 'reply_seq', 'reply_slot') if k in item},
         'key': key,
         'state': state,
         'verdict': 'unparsed' if state == 'missing' else '',
@@ -266,13 +402,21 @@ def _row(item, key, state='pending'):
 class BatchJob:
     """一个串行写入者。预览、状态轮询和后补核对使用稳定的消息键。"""
 
-    def __init__(self, mode, items):
+    def __init__(self, mode, items, *, domain='spot_bond'):
         self.id = secrets.token_hex(16)
         self.phase, self.mode, self.error = 'ready', mode, ''
-        self.local_dsl = _batch_mode() == 'dsl'
+        self.domain = domain
+        self.fields = money_detail if domain == MONEY_DOMAIN else _fields
+        self.local_dsl = _batch_mode(domain) == 'dsl'
         self.items = items
         self.rows = {item['mid']: _row(item, item['mid']) for item in items}
         self.details = {}
+        if domain == MONEY_DOMAIN and mode == 'gold':
+            for item in items:
+                pending = _plain(item['gold'], missing=True, fields=self.fields)
+                for detail in pending:
+                    detail['status'] = 'pending'
+                self.details[item['mid']] = pending
         self.results = {}
         self.run_ids = {}
         self.fuzzy_service = None
@@ -287,6 +431,11 @@ class BatchJob:
     def _update(self, key):
         self.version += 1
         self.log.append((self.version, key))
+
+    def _grade(self, item, gold, records):
+        if self.domain == MONEY_DOMAIN:
+            return money_compare(gold, records)
+        return _compare(item, gold, records, self.fuzzy_service)
 
     def _metrics(self):
         n = self.finished + self.failed
@@ -327,6 +476,7 @@ class BatchJob:
                 'id': self.id,
                 'phase': self.phase,
                 'mode': self.mode,
+                **({'domain': self.domain} if self.domain == MONEY_DOMAIN else {}),
                 **({'engine': 'dsl'} if self.local_dsl else {}),
                 'version': self.version,
                 'reset': reset,
@@ -353,10 +503,10 @@ class BatchJob:
             parser = factory()
             self.fuzzy_service = getattr(parser, 'fuzzy_service', None)
             # 预览按配置提示，启动后将实际执行方式保留到补标和恢复批次时。
-            self.local_dsl = isinstance(parser, WorkflowParser) and isinstance(parser.client, _LocalDslClient)
+            self.local_dsl = isinstance(getattr(parser, 'client', None), _LocalDslClient)
             self.phase = 'running'
             self._update(None)
-            threading.Thread(target=self._run, args=(parser, serial), name='spot-test-batch', daemon=True).start()
+            threading.Thread(target=self._run, args=(parser, serial), name=self.domain + '-batch', daemon=True).start()
             return self.snapshot()
 
     def _run(self, parser, serial):
@@ -380,25 +530,38 @@ class BatchJob:
                         item['text'],
                         item['seq'],
                     )
+                    if self.domain == MONEY_DOMAIN and 'reply_mid' in item:
+                        msg['reply_to_message_id'] = self.id + '-' + item['reply_mid']
+                        if 'reply_slot' in item:
+                            msg['target_ordinal'] = item['reply_slot']
                     then = time.monotonic()
                     error = ''
+                    fatal = None
                     try:
                         if isinstance(parser, WorkflowParser) and item.get('prior_ticket'):
                             records, rid = parser(msg, prior_ticket=item['prior_ticket'])
                         else:
                             records, rid = parser(msg)
+                    except BatchError as exc:
+                        if self.domain != MONEY_DOMAIN:
+                            raise
+                        # 资金跑批结算已发起消息的耗时和缺失标注，之后终止整个批次。
+                        fatal, error = exc, str(exc)
+                        records, rid = [], ''
                     except (OSError, http.client.HTTPException, DifyRunError, ValueError, KeyError, TypeError):
                         error = '本条解析失败，后续消息沿用上一条成功状态。'
                         records, rid = [], ''
                     seconds = time.monotonic() - then
                     details = (
-                        _compare(item, item['gold'], records, self.fuzzy_service)
-                        if self.mode == 'gold' else _plain(records)
+                        self._grade(item, item['gold'], records)
+                        if self.mode == 'gold' else _plain(records, fields=self.fields)
                     )
                     with self.lock:
                         row = self.rows[key]
                         self.results[key], self.run_ids[key], self.details[key] = records, rid, details
                         row.update(state='failed' if error else 'done', seconds=seconds, error=error)
+                        if self.domain == MONEY_DOMAIN and getattr(self.fuzzy_service, 'unavailable', False):
+                            row['warning'] = '模糊匹配服务不可用，主数据未核实'
                         self.failed += int(bool(error))
                         self.finished += int(not error)
                         self.duration += seconds
@@ -406,6 +569,8 @@ class BatchJob:
                         if self.mode == 'gold':
                             _mark(row, details, self.totals)
                         self._update(key)
+                    if fatal is not None:
+                        raise fatal
             with self.lock:
                 self.phase = 'completed'
                 self._update(None)
@@ -426,7 +591,8 @@ class BatchJob:
         with self.lock:
             if self.phase != 'completed':
                 raise BatchError(409, '请等待本批解析完成后再核对。')
-            links, missing = associate(self.items, labels)
+            partial = set() if self.domain == MONEY_DOMAIN else None
+            links, missing = associate(self.items, labels, partial_repeats=partial)
             # 先完整构造，后替换。失败时旧视图和原实测保持不变。
             rows, details = {}, {}
             totals = Counter(matched=len(links), unparsed=len(missing), unlabeled=len(self.items) - len(links))
@@ -434,17 +600,21 @@ class BatchJob:
                 key = item['mid']
                 if key in links:
                     rows[key] = dict(self.rows[key])
-                    details[key] = _compare(item, links[key]['gold'], self.results[key], self.fuzzy_service)
+                    rows[key].pop('label_warning', None)
+                    if partial and key in partial:
+                        rows[key]['label_warning'] = '同文重复且仅部分标注，按出现顺序关联，请核对'
+                    details[key] = self._grade(item, links[key]['gold'], self.results[key])
                     _mark(rows[key], details[key], totals)
             for item in self.items:
                 key = item['mid']
                 if key not in links:
                     rows[key] = dict(self.rows[key], verdict='unlabeled')
-                    details[key] = _plain(self.results[key])
+                    rows[key].pop('label_warning', None)
+                    details[key] = _plain(self.results[key], fields=self.fields)
             for i, item in enumerate(missing):
                 key = f'u{i + 1}'
                 rows[key] = _row(item, key, 'missing')
-                details[key] = _plain(item['gold'], missing=True)
+                details[key] = _plain(item['gold'], missing=True, fields=self.fields)
             self.rows, self.details, self.totals = rows, details, totals
             self.mode = 'gold'
             self.version += 1
@@ -454,15 +624,17 @@ class BatchJob:
 
 
 class BatchService:
-    def __init__(self, parser_factory=configured_parser, limit=8):
-        self.factory = parser_factory
+    def __init__(self, parser_factory=None, limit=8, *, domain='spot_bond'):
+        self.domain = domain
+        self.factory = parser_factory or (lambda: configured_parser(domain=domain))
         self.limit = limit
         self.jobs = OrderedDict()
         self.lock = threading.Lock()
         self.serial = threading.Lock()
 
     def load(self, filename, data, mode='auto', trader=''):
-        job = BatchJob(*import_workbook(filename, data, mode=mode, trader=trader))
+        job = BatchJob(*import_workbook(filename, data, mode=mode, trader=trader, domain=self.domain),
+                       domain=self.domain)
         with self.lock:
             while len(self.jobs) >= self.limit:
                 key = next((k for k, prior in self.jobs.items() if prior.phase != 'running'), None)

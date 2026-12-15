@@ -122,6 +122,7 @@ def _sheet_rows(raw, member):
                     'peer_remark': remark,
                     'chat_type': 'group' if group else 'direct',
                     'sender': our if sent else (None if group else peer),
+                    'receiver': peer if sent else our,
                     'role_basis': 'group_sender_unknown' if group and not sent else 'direction_columns',
                     'text': text,
                     'text_kind': kind,

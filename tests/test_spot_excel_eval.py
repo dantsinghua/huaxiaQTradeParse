@@ -13,7 +13,7 @@ import openpyxl
 from scripts.spot_eval import dataset, project, workbook
 
 COLUMNS = (
-    '发送方', '序号', '消息时间', '消息内容', '意图', '证券代码', '证券简称', '本方方向',
+    '发送方', '接收方', '序号', '消息时间', '消息内容', '意图', '证券代码', '证券简称', '本方方向',
     '本方价格', '本方数量', '市场bid', '市场bid量', '市场ofr', '市场ofr量', '成交价', '清算日期', '对手方',
 )
 WHEN = datetime.fromisoformat('2026-11-12T09:30:00+08:00').replace(tzinfo=None)
@@ -50,25 +50,25 @@ class WorkbookTest(unittest.TestCase):
         parts = (event('prefix-run', QUOTE), event('suffix-run', TAIL))
         sheet = self.render('compare', item, measured, parts)
         self.assertEqual(sheet.max_row, 4)
-        self.assertEqual([sheet.cell(r, 22).value for r in (3, 4)], [None, '询价'])
-        self.assertEqual([sheet.cell(r, 13).value for r in (3, 4)], [2.32, 2.25])
-        self.assertEqual([sheet.cell(4, c).value for c in (25, 26, 27)], ['bid', 2.25, 1700])
-        self.assertTrue(all(sheet.cell(r, c).value is None for r in (3, 4) for c in range(28, 32)))
+        self.assertEqual([sheet.cell(r, 24).value for r in (3, 4)], [None, '询价'])
+        self.assertEqual([sheet.cell(r, 14).value for r in (3, 4)], [2.32, 2.25])
+        self.assertEqual([sheet.cell(4, c).value for c in (27, 28, 29)], ['bid', 2.25, 1700])
+        self.assertTrue(all(sheet.cell(r, c).value is None for r in (3, 4) for c in range(30, 34)))
 
     def test_split_tail_cannot_fill_a_missing_formal_detail(self):
         item = message(QUOTE, dict(QUOTE, ofr=2.25, ofr_qty=1700))
         parts = (event('prefix-run', QUOTE), event('suffix-run', TAIL))
         sheet = self.render('compare', item, event('whole', QUOTE), parts)
         self.assertEqual(sheet.max_row, 4)
-        self.assertEqual([sheet.cell(r, 22).value for r in (3, 4)], ['行情', None])
-        self.assertEqual([sheet.cell(3, c).value for c in range(28, 32)], [2.39, 5400, 2.32, 3500])
-        self.assertTrue(all(sheet.cell(4, c).value is None for c in range(22, 35)))
+        self.assertEqual([sheet.cell(r, 24).value for r in (3, 4)], ['行情', None])
+        self.assertEqual([sheet.cell(3, c).value for c in range(30, 34)], [2.39, 5400, 2.32, 3500])
+        self.assertTrue(all(sheet.cell(4, c).value is None for c in range(24, 37)))
 
     def test_split_executions_are_traceable_in_comments_when_the_whole_message_has_no_result(self):
         parts = (event('prefix-run', QUOTE), event('suffix-run', TAIL))
         sheet = self.render('compare', message(QUOTE), event('whole'), parts)
         self.assertEqual(sheet.max_row, 3)
-        self.assertTrue(all(sheet.cell(3, c).value is None for c in range(22, 35)))
+        self.assertTrue(all(sheet.cell(3, c).value is None for c in range(24, 37)))
         notes = '\n'.join(cell.comment.text for row in sheet.iter_rows(min_row=3) for cell in row if cell.comment)
         self.assertIn('prefix-run', notes)
         self.assertIn('suffix-run', notes)
@@ -83,14 +83,14 @@ class WorkbookTest(unittest.TestCase):
         self.assertEqual(tuple(c.value for c in sheet[2]), COLUMNS * 2)
         self.assertEqual(sheet.max_row, 5)
         self.assertEqual({str(area) for area in sheet.merged_cells.ranges if area.min_row > 2},
-                         {f'{col}3:{col}5' for col in 'ABCDRSTU'})
-        self.assertEqual([sheet.cell(3, col).value for col in range(1, 5)], ['乙', 1, WHEN, item['text']])
-        self.assertEqual([sheet.cell(3, col).value for col in range(18, 22)], ['乙', 1, WHEN, item['text']])
-        self.assertEqual([(sheet.cell(r, 6).value, sheet.cell(r, 11).value) for r in (3, 4, 5)],
+                         {f'{col}3:{col}5' for col in 'ABCDESTUVW'})
+        self.assertEqual([sheet.cell(3, col).value for col in range(1, 6)], ['乙', item['payload']['our_trader_name'], 1, WHEN, item['text']])
+        self.assertEqual([sheet.cell(3, col).value for col in range(19, 24)], ['乙', item['payload']['our_trader_name'], 1, WHEN, item['text']])
+        self.assertEqual([(sheet.cell(r, 7).value, sheet.cell(r, 12).value) for r in (3, 4, 5)],
                          [('968201.IB', 2.39), ('968202.SH', 2.17), (None, None)])
-        self.assertEqual([(sheet.cell(r, 22).value, sheet.cell(r, 28).value) for r in (3, 4, 5)],
+        self.assertEqual([(sheet.cell(r, 24).value, sheet.cell(r, 30).value) for r in (3, 4, 5)],
                          [('行情', 2.39), ('行情', 2.18), ('询价', None)])
-        self.assertEqual(sheet.cell(5, 26).value, 2.25)
+        self.assertEqual(sheet.cell(5, 28).value, 2.25)
 
     def test_single_tables_have_17_columns_and_keep_empty_business_rows(self):
         item = message(text='无业务内容')
@@ -99,14 +99,14 @@ class WorkbookTest(unittest.TestCase):
                 sheet = self.render(mode, item, event('whole'))
                 self.assertEqual(tuple(c.value for c in sheet[1]), COLUMNS)
                 self.assertEqual(sheet.max_row, 2)
-                self.assertEqual(sheet['D2'].value, item['text'])
-                self.assertTrue(all(cell.value is None for cell in sheet[2][4:]))
+                self.assertEqual(sheet['E2'].value, item['text'])
+                self.assertTrue(all(cell.value is None for cell in sheet[2][5:]))
 
     def test_formula_looking_text_is_preserved_as_text_on_both_sides(self):
         record = {'intent': '成交', 'name': '=1+2', 'counter': '@匿名对手'}
         sheet = self.render('compare', message(record, text='=2+3'), event('whole', record))
-        for col, value in ((4, '=2+3'), (7, '=1+2'), (17, '@匿名对手')):
-            for offset in (0, 17):
+        for col, value in ((5, '=2+3'), (8, '=1+2'), (18, '@匿名对手')):
+            for offset in (0, 18):
                 cell = sheet.cell(3, col + offset)
                 self.assertEqual(cell.value, value)
                 self.assertEqual(cell.data_type, 's')
@@ -117,7 +117,7 @@ class WorkbookTest(unittest.TestCase):
         measured = event('whole', dict(TAIL, tail=True))
         sheet = self.render('compare', message(QUOTE), measured, parts)
         self.assertEqual(sheet.max_row, 3)
-        self.assertEqual([sheet.cell(3, c).value for c in (22, 25, 26, 27)], ['询价', 'bid', 2.25, 1700])
+        self.assertEqual([sheet.cell(3, c).value for c in (24, 27, 28, 29)], ['询价', 'bid', 2.25, 1700])
 
     def test_auxiliary_quote_cannot_displace_a_different_measured_price(self):
         item = message(QUOTE, dict(QUOTE, ofr=2.25, ofr_qty=1700))
@@ -125,9 +125,9 @@ class WorkbookTest(unittest.TestCase):
         measured = event('whole', dict(QUOTE, bid=2.46), dict(TAIL, tail=True))
         sheet = self.render('compare', item, measured, parts)
         self.assertEqual(sheet.max_row, 4)
-        self.assertEqual([sheet.cell(r, 22).value for r in (3, 4)], ['行情', '询价'])
-        self.assertEqual(sheet.cell(3, 28).value, 2.46)
-        self.assertEqual(sheet.cell(4, 26).value, 2.25)
+        self.assertEqual([sheet.cell(r, 24).value for r in (3, 4)], ['行情', '询价'])
+        self.assertEqual(sheet.cell(3, 30).value, 2.46)
+        self.assertEqual(sheet.cell(4, 28).value, 2.25)
 
 
 class StandardSourceTest(unittest.TestCase):

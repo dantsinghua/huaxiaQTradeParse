@@ -1,14 +1,26 @@
-"""导出测试批次的原始 17 列或标注与实测并列表。文本按内联字符串保存。"""
+"""导出现券或资金的原始业务列、标注与实测并列表。文本按内联字符串保存。"""
 
 from __future__ import annotations
 
+import re
+import xml.etree.ElementTree as ET
+from copy import deepcopy
 from io import BytesIO
 from zipfile import ZIP_DEFLATED, ZipFile
 
-from huaxia.tester_batch_io import HEADERS, template_bytes
+from huaxia.money_fields import MONEY_DOMAIN, MONEY_HEADERS, MONEY_LABELS, MONEY_RATES
+from huaxia.tester_batch_io import template_bytes
 from scripts.export_excel_results import NS, Workbook, colname
+from scripts.spot_eval.fields import BATCH_FIELDS, MESSAGE_KEYS, make_context_note
+
+_REL = 'http://schemas.openxmlformats.org/officeDocument/2006/relationships'
+_COMMENT_TYPES = (
+    '<Default Extension="vml" ContentType="application/vnd.openxmlformats-officedocument.vmlDrawing"/>'
+    '<Override PartName="/xl/comments1.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.comments+xml"/>'
+)
 
 _STATES = {'pending': '未开始', 'running': '解析中', 'done': '已完成', 'failed': '失败', 'missing': '未解析'}
+_RATES = {MONEY_LABELS[key] for key in MONEY_RATES}
 _LABELS = {
     'pass': '一致',
     'fail': '不一致',
@@ -22,9 +34,29 @@ _LABELS = {
 }
 
 
-def _values(row, detail, gold):
+def _money_styles(xml):
+    """沿用现券交替底色和差异色。百分号只作后缀，百分数回读时不会放大百倍。"""
+    sheet = ET.fromstring(xml)
+    formats = sheet.find('{*}numFmts')
+    xfs = sheet.find('{*}cellXfs')
+    styles = {}
+    next_id = max(int(node.get('numFmtId')) for node in formats) + 1
+    for fractional, code in enumerate(('0"%"', '0.0#########"%"')):
+        fmt_id = str(next_id + fractional)
+        ET.SubElement(formats, f'{{{NS}}}numFmt', numFmtId=fmt_id, formatCode=code)
+        for base in (5, 6, 17):
+            style = deepcopy(xfs[base])
+            style.set('numFmtId', fmt_id)
+            styles[base, fractional] = len(xfs)
+            xfs.append(style)
+    for group in (formats, xfs):
+        group.set('count', str(len(group)))
+    return ET.tostring(sheet, encoding='utf-8', xml_declaration=True), styles
+
+
+def _values(row, detail, gold, fields):
     if not gold:
-        return [detail.get('actual', {}).get(h) for h in HEADERS[4:]]
+        return [detail.get('actual', {}).get(h) for h in fields]
     check = detail.get('used', {})
     changed = detail.get('bad', [])
     verdict = (
@@ -32,11 +64,11 @@ def _values(row, detail, gold):
     )
     if row['verdict'] == 'excluded' and not detail.get('gold') and not detail.get('reason'):
         verdict = 'empty'
-    used = '  '.join(f'{h} {check[h]}' for h in HEADERS[4:] if check.get(h) not in (None, ''))
+    used = '  '.join(f'{h} {check[h]}' for h in fields if check.get(h) not in (None, ''))
     return [
-        *(detail.get('gold', {}).get(h) for h in HEADERS[4:]),
+        *(detail.get('gold', {}).get(h) for h in fields),
         detail.get('reason', ''),
-        *(detail.get('actual', {}).get(h) for h in HEADERS[4:]),
+        *(detail.get('actual', {}).get(h) for h in fields),
         _LABELS.get(verdict, '不计分'),
         '、'.join(changed),
         used,
@@ -44,23 +76,75 @@ def _values(row, detail, gold):
     ]
 
 
+def _ordered_rows(job, money):
+    if money and hasattr(job, 'items'):
+        # 页面按已关联、未标注、未解析分组，工作簿按源次序，避免回读时序号倒退误开会话。
+        for item in job.items:
+            yield item['mid'], job.rows[item['mid']]
+        for key, row in job.rows.items():
+            if row['state'] == 'missing':
+                yield key, row
+    else:
+        yield from job.rows.items()
+
+
+def _write_notes(book, column, notes):
+    """标准 Excel 批注，用于回读会话、方向和校验。内容只含匿名编号、角色和摘要。"""
+    book.writestr('xl/worksheets/_rels/sheet1.xml.rels',
+                  '<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">'
+                  f'<Relationship Id="rId1" Type="{_REL}/comments" Target="../comments1.xml"/>'
+                  f'<Relationship Id="rId2" Type="{_REL}/vmlDrawing" Target="../drawings/comments.vml"/>'
+                  '</Relationships>')
+    with book.open('xl/comments1.xml', 'w') as comments:
+        comments.write((f'<comments xmlns="{NS}"><authors><author>跑批测试</author></authors><commentList>').encode())
+        for row, note in notes:
+            comments.write((f'<comment ref="{colname(column)}{row}" authorId="0">'
+                            f'<text><t xml:space="preserve">{note}</t></text></comment>').encode())
+        comments.write(b'</commentList></comments>')
+    # Excel 2016 及以后仍通过 VML 指定传统单元格批注的锚点和大小。
+    with book.open('xl/drawings/comments.vml', 'w') as shapes:
+        shapes.write(b'<xml xmlns:v="urn:schemas-microsoft-com:vml" xmlns:o="urn:schemas-microsoft-com:office:office"'
+                     b' xmlns:x="urn:schemas-microsoft-com:office:excel">'
+                     b'<v:shapetype id="_x0000_t202" coordsize="21600,21600" o:spt="202" path="m,l,21600r21600,l21600,xe">'
+                     b'<v:stroke joinstyle="miter"/><v:path gradientshapeok="t" o:connecttype="rect"/></v:shapetype>')
+        for index, (row, _) in enumerate(notes, 1025):
+            shapes.write((f'<v:shape id="_x0000_s{index}" type="#_x0000_t202" fillcolor="#ffffe1"'
+                          ' style="position:absolute;width:254pt;height:78pt;visibility:hidden">'
+                          '<v:textbox><div style="text-align:left"/></v:textbox>'
+                          '<x:ClientData ObjectType="Note"><x:MoveWithCells/><x:SizeWithCells/>'
+                          f'<x:Row>{row - 1}</x:Row><x:Column>{column - 1}</x:Column>'
+                          '</x:ClientData></v:shape>').encode())
+        shapes.write(b'</xml>')
+
+
 def export_batch(job):
-    """保留明细次序、重复次数和两侧未匹配行。按原始消息合并前四列。"""
+    """保留明细次序、重复次数和两侧未匹配行。按原始消息合并收发双方等元数据。"""
     gold = job.mode == 'gold'
-    headers = list(HEADERS)
+    domain = getattr(job, 'domain', 'spot_bond')
+    money = domain == MONEY_DOMAIN
+    headers = list(MONEY_HEADERS if money else BATCH_FIELDS)
+    fields = headers[len(MESSAGE_KEYS):]
     if gold:
         headers += [
             '行方标注复核',
-            *('实测' + h for h in HEADERS[4:]),
+            *('实测' + h for h in fields),
             '核对状态',
             '差异字段',
             '核对取值',
             '核对来源',
         ]
     headers += ['解析状态', '耗时（毫秒）', '失败原因', '来源工作表', '来源行']
-    writer = Workbook('现券测试')
+    extra_columns = []
+    if money:
+        headers.append('风险标记')
+        for key, label in (('group', '会话'), ('reply_seq', '引用序号'), ('reply_slot', '引用档位')):
+            if any(key in row for row in job.rows.values()):
+                extra_columns.append(key)
+                headers.append(label)
+    writer = Workbook('资金测试' if money else '现券测试')
     widths = {
         '发送方': 20,
+        '接收方': 20,
         '序号': 10,
         '消息时间': 32,
         '消息内容': 75,
@@ -71,12 +155,23 @@ def export_batch(job):
         '差异字段': 25,
         '证券简称': 24,
         '实测证券简称': 24,
+        '债券简称': 24,
+        '实测债券简称': 24,
+        '押券要求': 32,
+        '实测押券要求': 32,
+        '风险标记': 48,
     }
     sink = BytesIO()
-    with ZipFile(sink, 'w', compression=ZIP_DEFLATED) as book, ZipFile(BytesIO(template_bytes('gold'))) as shell:
+    inputs = {m['mid']: m for m in getattr(job, 'items', ()) if m.get('session') and m.get('direction')}
+    note_column = len(BATCH_FIELDS) + 1 if gold and not money else 3
+    notes = []
+    styles, percent = _money_styles(writer._styles()) if money else (writer._styles(), {})
+    with ZipFile(sink, 'w', compression=ZIP_DEFLATED) as book, ZipFile(BytesIO(template_bytes('gold', domain=domain))) as shell:
         for path in shell.namelist():
             if path == 'xl/styles.xml':
-                book.writestr(path, writer._styles())
+                book.writestr(path, styles)
+            elif path == '[Content_Types].xml' and inputs:
+                book.writestr(path, shell.read(path).replace(b'</Types>', _COMMENT_TYPES.encode() + b'</Types>'))
             elif path != 'xl/worksheets/sheet1.xml':
                 book.writestr(path, shell.read(path))
         with book.open('xl/worksheets/sheet1.xml', 'w') as sheet:
@@ -97,13 +192,17 @@ def export_batch(job):
             output('</row>')
             merges = []
             r = 2
-            for index, (key, row) in enumerate(job.rows.items()):
+            for index, (key, row) in enumerate(_ordered_rows(job, money)):
                 records = job.details.get(key) or [{}]
+                if key in inputs:
+                    src = inputs[key]
+                    notes.append((r, make_context_note(src['session'], src['direction'], row['sender'],
+                                                       row['seq'], row['text'], receiver=row.get('receiver') or '')))
                 if len(records) > 1:
-                    merges.extend(f'<mergeCell ref="{c}{r}:{c}{r + len(records) - 1}"/>' for c in 'ABCD')
+                    merges.extend(f'<mergeCell ref="{c}{r}:{c}{r + len(records) - 1}"/>' for c in 'ABCDE')
                 for offset, detail in enumerate(records):
-                    cells = [row[k] for k in ('sender', 'seq', 'time', 'text')] if not offset else [None] * 4
-                    cells.extend(_values(row, detail, gold))
+                    cells = [row.get(k) for k in MESSAGE_KEYS] if not offset else [None] * len(MESSAGE_KEYS)
+                    cells.extend(_values(row, detail, gold, fields))
                     cells.extend(
                         [
                             _STATES[row['state']],
@@ -113,6 +212,11 @@ def export_batch(job):
                             row['row'],
                         ]
                     )
+                    if money:
+                        cells.append(' / '.join(filter(None, (
+                            row.get('warning'), row.get('label_warning'), detail.get('actual', {}).get('_risk')
+                        ))))
+                        cells.extend(None if offset else row.get(key) for key in extra_columns)
                     height = min(
                         405,
                         max(60, 21 * (1 + row['text'].count('\n') + len(row['text']) // 40) // len(records) + 22),
@@ -121,13 +225,25 @@ def export_batch(job):
                     for j, (h, value) in enumerate(zip(headers, cells, strict=True), 1):
                         name = h.removeprefix('实测')
                         bad = detail.get('bad', [])
-                        diff = name in bad or (name in ('证券简称', '证券代码') and '证券代码或简称' in bad)
+                        diff = (name in bad or (name in ('证券简称', '证券代码') and '证券代码或简称' in bad)
+                                or (name in ('债券简称', '债券代码') and '债券代码或简称' in bad))
                         style = 17 if diff or value == '不一致' else 15 if value == '一致' else 5 + index % 2
+                        if money and name in _RATES:
+                            if isinstance(value, str) and len(value) <= 15 and re.fullmatch(
+                                r'[+-]?(?:\d+(?:\.\d*)?|\.\d+)', value.strip()
+                            ):
+                                value = float(value)
+                            if type(value) in (int, float):
+                                style = percent[style, value % 1 != 0]
                         output(writer._cell(f'{colname(j)}{r}', value, style))
                     output('</row>')
                     r += 1
             output('</sheetData>')
             if merges:
                 output(f'<mergeCells count="{len(merges)}">' + ''.join(merges) + '</mergeCells>')
+            if notes:
+                output(f'<legacyDrawing xmlns:r="{_REL}" r:id="rId2"/>')
             output('</worksheet>')
+        if notes:
+            _write_notes(book, note_column, notes)
     return sink.getvalue()

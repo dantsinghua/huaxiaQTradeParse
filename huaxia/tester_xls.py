@@ -2,7 +2,9 @@
 from __future__ import annotations
 
 import math
+import re
 import struct
+from decimal import Decimal
 from collections.abc import Iterator
 from dataclasses import dataclass
 
@@ -202,10 +204,16 @@ class _Budget:
     text_chars: int = 0
 
 
+def is_percent_format(code: str) -> bool:
+    """识别 Excel 的百分比数值格式。引号内和反斜杠转义的百分号仅为显示后缀。"""
+    return '%' in re.sub(r'"[^"]*"|\\.|_.|\*.', '', code)
+
+
 def _rows(records: Iterator[tuple[int, bytes]], strings: list[str], widths: dict[int, int],
-          budget: _Budget) -> list[list[object]]:
+          budget: _Budget, percent_headers=(), percent_styles=()) -> list[list[object]]:
     rows: list[list[object]] = []
     nonempty = 0
+    rates = []
 
     def location(row: int, message: str) -> ValueError:
         return ValueError(f'第 {budget.sheet} 个工作表第 {row + 1} 行：{message}')
@@ -214,6 +222,8 @@ def _rows(records: Iterator[tuple[int, bytes]], strings: list[str], widths: dict
         nonlocal nonempty
         if isinstance(value, float):
             _check(math.isfinite(value))
+        if percent_headers and xf in percent_styles and type(value) in (int, float):
+            rates.append((r, c))
         if xf is not None and xf in widths and isinstance(value, (int, float)) and value == int(value):
             value = str(int(value)).zfill(widths[xf])
         if isinstance(value, str):
@@ -273,6 +283,11 @@ def _rows(records: Iterator[tuple[int, bytes]], strings: list[str], widths: dict
             put(r, c, bool(data[6]))
         else:  # LABEL / RSTRING
             put(r, c, _Strings(data[6:], records).string())
+    if rates:
+        header = next(row for row in rows if row)
+        for r, c in rates:
+            if c < len(header) and str(header[c]).strip().casefold() in percent_headers:
+                rows[r][c] = Decimal(str(rows[r][c])) * 100
     return rows
 
 
@@ -287,7 +302,7 @@ def _normalize_dates(rows: list[list[object]]) -> None:
                     row[col] = value + 1462
 
 
-def iter_xls_sheets(raw: bytes) -> Iterator[tuple[str, list[list[object]]]]:
+def iter_xls_sheets(raw: bytes, *, percent_headers=()) -> Iterator[tuple[str, list[list[object]]]]:
     """按标签顺序返回实际数据。保留空行和单元格坐标，裁掉纯样式的空尾。"""
     try:
         book = _workbook(raw)
@@ -295,6 +310,7 @@ def iter_xls_sheets(raw: bytes) -> Iterator[tuple[str, list[list[object]]]]:
         sheets = []
         strings: list[str] = []
         formats = {}
+        percentages = {9, 10}
         xfs = []
         date1904 = False
         for op, data in records:
@@ -319,8 +335,10 @@ def iter_xls_sheets(raw: bytes) -> Iterator[tuple[str, list[list[object]]]]:
             elif op == 0x0022:  # Date1904
                 _check(data in (b'\0\0', b'\1\0'))
                 date1904 = bool(data[0])
-            elif op == 0x041E:  # FORMAT，仅恢复纯补零格式，不执行格式表达式。
+            elif op == 0x041E:  # FORMAT，仅恢复纯补零和百分数，不执行格式表达式。
                 code = _Strings(data[2:], records).string()
+                if is_percent_format(code):
+                    percentages.add(struct.unpack_from('<H', data)[0])
                 if 2 <= len(code) <= 32 and not code.strip('0'):
                     formats[struct.unpack_from('<H', data)[0]] = len(code)
             elif op == 0x00E0:  # XF
@@ -331,12 +349,14 @@ def iter_xls_sheets(raw: bytes) -> Iterator[tuple[str, list[list[object]]]]:
         _check(len(set(offsets)) == len(sheets) and any(s[2] for s in sheets))
         ends = dict(zip(offsets, offsets[1:] + [len(book)]))
         widths = {i: formats[fmt] for i, fmt in enumerate(xfs) if fmt in formats}
+        percent_styles = {i for i, fmt in enumerate(xfs) if fmt in percentages}
         budget = _Budget()
         for offset, name, visible in sheets:
             if not visible:
                 continue
             budget.sheet += 1
-            rows = _rows(_records(book, offset, ends[offset], 0x10), strings, widths, budget)
+            rows = _rows(_records(book, offset, ends[offset], 0x10), strings, widths, budget,
+                         percent_headers, percent_styles)
             if date1904 and rows:
                 _normalize_dates(rows)
             yield name, rows

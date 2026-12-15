@@ -51,6 +51,9 @@ from huaxia.corpus_io import (
     rows_to_batch_messages as _rows_to_batch_messages,
 )
 from huaxia.msg_receiver_service import load_env_file
+from huaxia.bond_identity import bond_lookup_key
+from huaxia.money_fields import MONEY_DOMAIN, money_view_rows
+from huaxia.repo_parser.money_rows import project_money_rows
 from huaxia.tester_batch import BatchError, BatchService, configured_parser
 from huaxia.tester_batch_export import export_batch
 from huaxia.tester_batch_io import MAX_BYTES as BATCH_MAX_BYTES
@@ -64,8 +67,38 @@ from huaxia.ws_hub import (
 )
 
 LIVE_JS_PATH = Path(__file__).with_name('tester_live.js')
+MONEY_JS_PATH = Path(__file__).with_name('tester_money.js')
 UI_HTML_PATH = Path(__file__).with_name('tester_ui.html')
 BATCH_UI_PATH = Path(__file__).with_name('tester_batch_ui.html')
+
+
+def restore_money_display(turn):
+    """旧快照仅在网页响应中补齐展示列，不请求工作流、主数据或修改历史存储。"""
+    if not isinstance(turn, dict) or turn.get('domain') != MONEY_DOMAIN:
+        return
+    view = turn.get('ui_view')
+    if not isinstance(view, dict) or 'money_rows' in view:
+        return
+    msg = {**view, **(turn.get('message') or {})}
+    result = turn.get('engine_result') or {}
+    lookup = {}
+    for group in view.get('money_collaterals') or []:
+        for bond in group.get('bond_items') or []:
+            entity = bond.get('es_entity')
+            if not isinstance(entity, dict):
+                continue
+            code, market = bond.get('bond_code') or '', bond.get('market') or ''
+            name = bond.get('bond_name_raw') or ''
+            for key in (bond_lookup_key(code, market, name), code, name):
+                if key:
+                    # 同名多标的不得从别行移用实体。
+                    if key in lookup and lookup[key] != entity:
+                        lookup[key] = None
+                    else:
+                        lookup[key] = entity
+    es = {**(result.get('es_entity_recognitions') or {}), 'bond_lookup': lookup}
+    records = project_money_rows(msg, result, es_resolved=es, business_rows=turn.get('business_rows'))
+    view['money_rows'] = money_view_rows(msg, records, turn.get('turn_no') or msg.get('step_no', ''))
 
 
 class MockDownstreamStore:
@@ -202,8 +235,10 @@ def make_tester_handler(
     preset_catalog: list[dict] | None = None,
     web_config: dict | None = None,
     batch_service: BatchService | None = None,
+    money_batch_service: BatchService | None = None,
 ):
-    batches = batch_service if batch_service is not None else BatchService()
+    spot_batches = batch_service if batch_service is not None else BatchService()
+    money_batches = money_batch_service if money_batch_service is not None else BatchService(domain=MONEY_DOMAIN)
     catalog = preset_catalog if preset_catalog is not None else build_preset_catalog()
     ui_cfg = dict(web_config or {})
     ui_cfg.setdefault('default_domain', 'spot_bond')
@@ -278,6 +313,8 @@ def make_tester_handler(
             state = result.get('state', result)
             if isinstance(state, dict) and 'can_switch' in state:
                 state['can_switch'] = writer and bool(state['can_switch'])
+            for event in result.get('events') or []:
+                restore_money_display(event.get('turn'))
             return self._send_json(code, result, {'Cache-Control': 'no-store'})
 
         def _read_bytes(self) -> bytes:
@@ -290,6 +327,13 @@ def make_tester_handler(
             return self.rfile.read(length)
 
         def _batch(self, path, qs):
+            money = path.startswith('/api/batch/money/')
+            domain = MONEY_DOMAIN if money else 'spot_bond'
+            batches = money_batches if money else spot_batches
+            prefix = 'money' if money else 'spot'
+            if money:
+                path = '/api/batch/' + path[len('/api/batch/money/'):]
+
             def param(name, default=''):
                 values = qs.get(name, [default])
                 if len(values) != 1:
@@ -313,7 +357,7 @@ def make_tester_handler(
                     mode = param('mode', 'raw')
                     if mode not in ('raw', 'gold'):
                         raise BatchError(400, '请选择原始或带标注模板。')
-                    return workbook(template_bytes(mode), 'spot-' + mode)
+                    return workbook(template_bytes(mode, domain=domain), prefix + '-' + mode)
                 if not is_get and (path == '/api/batch/import' or path.endswith('/labels')):
                     if self.headers.get_content_type() != 'application/octet-stream':
                         raise BatchError(400, '请一次上传一个 Excel 文件。')
@@ -339,7 +383,7 @@ def make_tester_handler(
                             if not match:
                                 raise BatchError(404, '找不到批次，请重新上传。')
                             job = batches.get(match[1])
-                            _, labels = import_workbook(name, raw, 'gold')
+                            _, labels = import_workbook(name, raw, 'gold', domain=domain)
                             obj = job.attach(labels)
                     except ValueError as exc:
                         raise BatchError(400, str(exc)) from None
@@ -359,7 +403,7 @@ def make_tester_handler(
                         if job.phase != 'completed':
                             raise BatchError(409, '本批尚未完成。')
                         data = export_batch(job)
-                    return workbook(data, 'spot-batch-' + job.id[:8])
+                    return workbook(data, prefix + '-batch-' + job.id[:8])
                 if not is_get and action == 'start':
                     return reply(200, batches.start(ident))
                 raise BatchError(405, '此操作不适用于本批次。')
@@ -399,6 +443,8 @@ def make_tester_handler(
                 )
             if path == '/tester_live.js':
                 return self._send_bytes(200, 'application/javascript; charset=utf-8', LIVE_JS_PATH.read_bytes())
+            if path == '/tester_money.js':
+                return self._send_bytes(200, 'application/javascript; charset=utf-8', MONEY_JS_PATH.read_bytes())
             if path in ('/api/live/state', '/api/live/events'):
                 return self._live(path, qs)
             if path == '/api/meta':
@@ -421,6 +467,7 @@ def make_tester_handler(
                 except (OSError, ValueError, http.client.HTTPException):
                     code, result = 503, {'status': 'unknown', 'error': 'PARSE_STATUS_UNAVAILABLE'}
                 if code == 200:
+                    restore_money_display(result.get('turn') or result)
                     mock_ds.observe_dry_run(result)
                 return self._send_bytes(code, 'application/json; charset=utf-8',
                                         json.dumps(result, ensure_ascii=False).encode(), {'Cache-Control': 'no-store'})
@@ -506,6 +553,9 @@ def make_tester_handler(
                     code, res = gateway.call('GET', '/v1' + suffix)
                 except (OSError, ValueError, http.client.HTTPException):
                     code, res = 503, {'error': 'RECEIVER_UNAVAILABLE'}
+                if code == 200:
+                    for turn in res.get('turns') or []:
+                        restore_money_display(turn)
                 return self._send_json(code, res)
             return self._send_json(404, {'error': 'NOT_FOUND'})
 
@@ -541,6 +591,7 @@ def make_tester_handler(
                     except (OSError, ValueError, http.client.HTTPException):
                         code, res = 504, {'status': 'unknown', 'error': 'RECEIVER_OUTCOME_UNKNOWN'}
                     if code == 200:
+                        restore_money_display(res.get('turn') or res)
                         mock_ds.observe_dry_run(res)
                     return self._send_json(code, res)
 
@@ -811,10 +862,12 @@ def main(argv: list[str] | None = None) -> int:
     # 只有上方明确选择的同机私有测试端口可以为跑批提供证券补全。
     tester_gateway = gateway if private_port and args.receiver_url is None else None
     batches = BatchService(lambda: configured_parser(tester_gateway=tester_gateway))
+    money_batches = BatchService(lambda: configured_parser(tester_gateway=tester_gateway, domain=MONEY_DOMAIN),
+                                 domain=MONEY_DOMAIN)
     server = TesterWebHTTPServer(
         (host, port),
         make_tester_handler(gateway, mock_ds, presets, preset_catalog=catalog, web_config=web_cfg,
-                            batch_service=batches),
+                            batch_service=batches, money_batch_service=money_batches),
     )
     actual_host, actual_port = server.server_address
     def _on_signal(signum, _frame):

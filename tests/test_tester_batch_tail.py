@@ -183,12 +183,12 @@ class TwoRowTailTest(unittest.TestCase):
         ).active
         observed = [
             values(c.value for c in row)
-            for row in sheet.iter_rows(min_row=3, min_col=22, max_col=34)
+            for row in sheet.iter_rows(min_row=3, min_col=24, max_col=36)
         ]
         self.assertEqual(observed, expected)
         self.assertEqual(sheet.max_row, 2 + len(records))
         if self.has_head:
-            self.assertEqual(sheet["AI3"].value, "计分 · 一致")
+            self.assertEqual(sheet["AK3"].value, "计分 · 一致")
         return task, details[-1], exported[-1], sheet[sheet.max_row]
 
     def check_market(
@@ -219,17 +219,17 @@ class TwoRowTailTest(unittest.TestCase):
             passed=2 - int(missing),
             failed_details=int(missing),
         )
-        self.assertEqual(sheet[34].value, "计分 · 差异" if missing else "计分 · 一致")
-        self.assertEqual(sheet[35].value or "", field + "量" if missing else "")
+        self.assertEqual(sheet[36].value, "计分 · 差异" if missing else "计分 · 一致")
+        self.assertEqual(sheet[37].value or "", field + "量" if missing else "")
         self.assertEqual(row["差异字段"] or "", field + "量" if missing else "")
         self.assertIn(f"{field} {price}", row["核对取值"])
         self.assertEqual(f"{field}量 {old}" in row["核对取值"], explicit)
-        for source in (detail["source"], row["核对来源"], sheet[36].comment.text):
+        for source in (detail["source"], row["核对来源"], sheet[38].comment.text):
             self.assertIn("本方", source)
             self.assertIn("同侧", source)
             self.assertRegex(source, "末行|尾句|附带短句")
-        self.assertIn(str(price), sheet[36].value)
-        self.assertEqual(str(old) in sheet[36].value, explicit)
+        self.assertIn(str(price), sheet[38].value)
+        self.assertEqual(str(old) in sheet[38].value, explicit)
 
     def test_x13_price_only_checks_same_side_without_rewriting_either_row(self):
         for side, price, old in SIDES:
@@ -284,8 +284,8 @@ class TwoRowTailTest(unittest.TestCase):
                     self.assertEqual(detail["bad"], ["市场" + side])
                     self.assertNotEqual(detail["used"]["市场" + side], price)
                     self.assertNotIn("本方询价同侧", row["核对来源"])
-                    self.assertEqual(sheet[34].value, "计分 · 差异")
-                    self.assertEqual(sheet[35].value, "市场" + side)
+                    self.assertEqual(sheet[36].value, "计分 · 差异")
+                    self.assertEqual(sheet[37].value, "市场" + side)
 
     def test_x13_counter_price_wins_and_does_not_borrow_market_size(self):
         for side, price, _ in SIDES:
@@ -306,8 +306,8 @@ class TwoRowTailTest(unittest.TestCase):
                 self.assertNotEqual(detail["used"]["市场" + side], price)
                 self.assertEqual(detail["bad"], [field + "量"])
                 self.assertIn("对手", row["核对来源"])
-                self.assertEqual(sheet[35].value, field + "量")
-                self.assertIn("对手", sheet[36].comment.text)
+                self.assertEqual(sheet[37].value, field + "量")
+                self.assertIn("对手", sheet[38].comment.text)
 
     def test_x13_counter_size_alone_cannot_reuse_the_old_market_price(self):
         for side, price, _ in SIDES:
@@ -328,5 +328,5 @@ class TwoRowTailTest(unittest.TestCase):
                 self.assertNotEqual(detail["used"]["市场" + side], price)
                 self.assertEqual(detail["bad"], [field])
                 self.assertIn("对手", row["核对来源"])
-                self.assertEqual(sheet[35].value, field)
-                self.assertIn("对手", sheet[36].comment.text)
+                self.assertEqual(sheet[37].value, field)
+                self.assertIn("对手", sheet[38].comment.text)

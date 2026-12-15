@@ -143,11 +143,11 @@ def expected_checks(hit, changed):
 def normalized(row):
     """Excel 空单元格统一为空串，时间按本地显示精确到秒。"""
     values = ["" if x is None else x for x in row]
-    if values[2]:
-        t = values[2]
+    if values[3]:
+        t = values[3]
         if isinstance(t, str):
             t = datetime.fromisoformat(t)
-        values[2] = t.replace(tzinfo=None).isoformat()
+        values[3] = t.replace(tzinfo=None).isoformat()
     return tuple(values)
 
 
@@ -222,7 +222,7 @@ class BatchProjectionTest(unittest.TestCase):
         wanted = expected_values(hit)
         checks = expected_checks(hit, changed)
         expected = [
-            ("甲", i, f"2026-12-15T09:00:{i:02d}", f"M{i}") + detail
+            ("甲", "", i, f"2026-12-15T09:00:{i:02d}", f"M{i}") + detail
             for i, detail in zip((1, 2, 3, 3), wanted, strict=True)
         ]
         # 每条路径在取值前都使用同一份固定返回。网页使用默认配置的解析器工厂。
@@ -244,7 +244,7 @@ class BatchProjectionTest(unittest.TestCase):
         details = [d for group in groups for d in group]
         web_rows = [
             normalized(
-                tuple(row[k] for k in ("sender", "seq", "time", "text"))
+                tuple(row[k] for k in ("sender", "receiver", "seq", "time", "text"))
                 + tuple(d["actual"][k] for k in api.FIELDS)
             )
             for row, group in zip(task["rows"], groups, strict=True)
@@ -254,7 +254,7 @@ class BatchProjectionTest(unittest.TestCase):
         self.assertEqual([len(frozen[m["mid"]]["records"]) for m in items], [1, 1, 2])
         offline_rows = [
             normalized(
-                tuple(m[k] for k in ("sender", "seq", "time", "text"))
+                (m["sender"], m.get("receiver", ""), m["seq"], m["time"], m["text"])
                 + tuple(rec.get(k) for k in api.NAMES[:13])
             )
             for m in items
@@ -265,14 +265,14 @@ class BatchProjectionTest(unittest.TestCase):
         self.assertEqual(web_rows, offline_rows)
         # 两种导出均保留多档消息的合并行；网页导出的实测列以「实测」为前缀。
         headers, *exported = books.read(export_batch(job)).active.values
-        self.assertEqual(headers[18:31], tuple("实测" + h for h in api.FIELDS))
+        self.assertEqual(headers[19:32], tuple("实测" + h for h in api.FIELDS))
         columns, *result = books.read(
             books.render(items, "result", actual=frozen)
         ).active.values
-        self.assertEqual(columns, api.GOLD)
-        display = [*expected[:3], ("",) * 4 + wanted[-1]]
+        self.assertEqual(columns, api.CURRENT_GOLD)
+        display = [*expected[:3], ("",) * 5 + wanted[-1]]
         self.assertEqual(
-            [normalized(row[:4] + row[18:31]) for row in exported], display
+            [normalized(row[:5] + row[19:32]) for row in exported], display
         )
         self.assertEqual([normalized(row) for row in result], display)
 

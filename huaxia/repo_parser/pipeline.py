@@ -21,6 +21,7 @@ from huaxia.repo_parser.contracts import (
     parse_repo_request,
 )
 from huaxia.repo_parser.fuzzy_enrichment import enrich_repo_result_with_fuzzy_entities
+from huaxia.repo_parser.targets import reconcile_money_target
 from huaxia.repo_parser.mq_format import build_repo_mq_messages
 from huaxia.repo_parser.rules import RepoRuleEngine, RepoRuleOutcome, _num_same, sync_repo_deals
 
@@ -388,7 +389,7 @@ class RepoPipeline:
                     parsed, proof = client.parse(req.message, req.state or {}, req.history[-16:], image_paths=image_paths)
                     llm_ms = (time.perf_counter() - t_llm0) * 1000.0
                     exec_tag = f"dify-http:{(proof or {}).get('workflow_run_id', '')}"
-                    final_res = copy.deepcopy(parsed)
+                    final_res = reconcile_money_target(req.message, req.state, copy.deepcopy(parsed))
                     final_state = final_res.get('state') if isinstance(final_res.get('state'), dict) else {}
                     sync_repo_deals(final_state, final_res, req.message, prev_deals=prev_deals, prev_deal_seq=prev_deal_seq)
                     final_res['state'] = final_state
@@ -472,6 +473,7 @@ class RepoPipeline:
                 final_res,
                 message=req.message,
                 fuzzy_service=eff_fuzzy,
+                previous_collaterals=(req.state or {}).get('collateral_records'),
                 prev_deals=prev_deals,
                 prev_deal_seq=prev_deal_seq,
             )
