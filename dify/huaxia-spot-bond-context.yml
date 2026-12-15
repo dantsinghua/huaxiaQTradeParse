@@ -884,21 +884,38 @@ workflow:
           \        meta['rating_raw'] = rm.group(0).replace(' ', '')\n        work = RATING_TOKEN_RE.sub(blank, work)\n\n\
           \    return work, meta\n\n\n_TIMED_QUOTE_RE = re.compile(\n    r'\\d{1,2}:\\d{2}:\\d{2}\\s+(\\d{1,2}\\.\\d+)\\*?%?\\\
           s*(ofr|offer|bid)'\n    rf'(?:\\s*({_MARKET_AMOUNT}))?\\s*$', re.I,\n)\n_ONLY_AMOUNT_RE = re.compile(\n    rf'(?<![a-z])(?:ofr|offer|bid|卖出|买入)\\\
-          s*({_MARKET_AMOUNT})\\s*$', re.I,\n)\n\n\ndef _independent_market_lines(text: str) -> tuple[list[str], str | None]\
-          \ | None:\n    \"\"\"多条独立报价优先按券行切分。纯券头、折行元数据及口语保留原来的分段路径。\"\"\"\n    if '\\n' not in text:\n        return None\n\
-          \    lines = [ln.strip() for ln in text.splitlines() if ln.strip()]\n    if len(lines) < 2:\n        return None\n\
-          \    first = strip_broker_decor(lines[0]).strip()\n    heading = _header_side(first) if not re.search(r'\\d|[?？]|不要|不出|取消|撤单',\
-          \ first) else None\n    body = lines[1:] if heading else lines\n    if not body:\n        return None\n    timed_book\
-          \ = any(_TIMED_QUOTE_RE.search(line) for line in body)\n    marked = 0\n    for line in body:\n        code = BOND_CODE_FULL_RE.search(line)\n\
-          \        decorated = re.search(r'\\(\\d{6,9}\\)\\s*[,;:、]?\\s*(?:卖出|买入)\\s*\\d', line)\n        if not (code or\
-          \ decorated or (heading and BOND_NAME_QUOTE_RE.search(line))):\n            continue\n        if not re.search(r'\\\
-          d', line[(code.end() if code else 0):]):\n            continue\n        if heading or decorated or (code and (\n\
-          \            (TENOR_TOKEN_RE.search(line) and re.search(r'(?:卖出|买入)\\s*\\d', line))\n            or (_ONLY_AMOUNT_RE.search(line)\
-          \ and re.search(r'发行规模|票面利率|债券余额', line))\n            or (timed_book and TENOR_TOKEN_RE.search(line) and '/' in\
-          \ line)\n        )):\n            marked += 1\n    if marked < (1 if heading else 2) or marked < len(body) - 1:\n\
-          \        return None\n    return body, heading\n\n\ndef _parse_single_quote_segment(segment: str, inherited_side:\
-          \ str | None = None, *, assume_market: bool = False) -> tuple[dict | None, str]:\n    \"\"\"解析单个债券行情片段，返回 (quote_dict,\
-          \ 尾部附加口语文本)。\"\"\"\n    broker_disp = _extract_broker(segment or '')\n    # 中介名与编号前缀是装饰：先剥掉再做任何判断（方向词、尾句、是否有行情结构），展示字段\
+          s*({_MARKET_AMOUNT})\\s*$', re.I,\n)\n\n\ndef _size_first_quote(line: str, code: re.Match | None) -> bool:\n   \
+          \ \"\"\"先报数量的一整行。完整券码、简称、价格和独立方向词缺一不可。\"\"\"\n    if not code or not BOND_CODE_FULL_RE.fullmatch(code[0]):\n   \
+          \     return False\n    prefix = strip_broker_decor(line[:code.start()])\n    if not re.fullmatch(rf'\\s*\\d+(?:\\\
+          .\\d+)?\\s*{_BOOK_UNIT}\\s+', prefix, re.I):\n        return False\n    rest = line[code.end():].strip()\n    quote\
+          \ = re.search(\n        r'(?:\\s+\\d+\\.\\d+[%*]*\\s*(?:ofr|offer|bid)|\\s+(?:ofr|offer|bid)\\s*\\d+\\.\\d+[%*]*)\\\
+          s*$',\n        rest, re.I,\n    )\n    return bool(quote and BOND_NAME_QUOTE_RE.fullmatch(rest[:quote.start()].strip()))\n\
+          \n\ndef _independent_market_lines(text: str) -> tuple[list[str], str | None] | None:\n    \"\"\"多条独立报价优先按券行切分。纯券头、折行元数据及口语保留原来的分段路径。\"\
+          \"\"\n    if '\\n' not in text:\n        return None\n    lines = [ln.strip() for ln in text.splitlines() if ln.strip()]\n\
+          \    if len(lines) < 2:\n        return None\n    first = strip_broker_decor(lines[0]).strip()\n    heading = _header_side(first)\
+          \ if not re.search(r'\\d|[?？]|不要|不出|取消|撤单', first) else None\n    body = lines[1:] if heading else lines\n    if\
+          \ not body:\n        return None\n    timed_book = any(_TIMED_QUOTE_RE.search(line) for line in body)\n    marked\
+          \ = 0\n    for line in body:\n        code = BOND_CODE_FULL_RE.search(line)\n        decorated = re.search(r'\\\
+          (\\d{6,9}\\)\\s*[,;:、]?\\s*(?:卖出|买入)\\s*\\d', line)\n        if not (code or decorated or (heading and BOND_NAME_QUOTE_RE.search(line))):\n\
+          \            continue\n        if not re.search(r'\\d', line[(code.end() if code else 0):]):\n            continue\n\
+          \        if heading or decorated or (code and (\n            (TENOR_TOKEN_RE.search(line) and re.search(r'(?:卖出|买入)\\\
+          s*\\d', line))\n            or _size_first_quote(line, code)\n            or (_ONLY_AMOUNT_RE.search(line) and re.search(r'发行规模|票面利率|债券余额',\
+          \ line))\n            or (timed_book and TENOR_TOKEN_RE.search(line) and '/' in line)\n        )):\n           \
+          \ marked += 1\n    if marked < (1 if heading else 2) or marked < len(body) - 1:\n        return None\n    return\
+          \ body, heading\n\n\ndef _quote_bond_name(text: str, core: str, code: re.Match | None, *, assume_market: bool) ->\
+          \ str | None:\n    \"\"\"只在已分段行情内扩展简称边界，避免改变对话、询价和成交的标的锚点。\"\"\"\n    if assume_market and code and core[:code.start()].endswith('('):\n\
+          \        # 无年份的资产支持证券有“简称+期号+分层字母(代码)”写法。方向与报量必须紧随该代码。\n        if re.match(r'\\)\\s*[,;:、]?\\s*(?:卖出|买入)\\s*\\\
+          d', core[code.end():]):\n            tranche = re.search(r'(?<!\\w)([\\u4e00-\\u9fff]{2,8}\\d{1,4}[A-Z]\\d{0,2})\\\
+          s*\\($', core[:code.start()])\n            if tranche:\n                return tranche[1]\n    for match in BOND_NAME_QUOTE_RE.finditer(text):\n\
+          \        name = match[0]\n        if (re.fullmatch(r'[0-9a-f]{6,}|\\d+(?:Y|D|M|亿|万|BP)', name, re.I)\n         \
+          \       or any(k in name for k in ('中债', '中证', '票面', '发行', '到期', '余额', '明天', '今天'))):\n            continue\n  \
+          \      # 长品种名可以超过通用八字括注上限，限紧贴、以债或债券结尾的完整中文括注。\n        product = re.match(r'\\([\\u4e00-\\u9fff]{7,30}债券?\\)', text[match.end():])\n\
+          \        if product:\n            return name + product[0]\n        # 数量在前、完整券码在中、末尾明示报价方向时，交易注记不属于简称。\n       \
+          \ # 保留分层、税务和品种标记及原文证据。\n        note = re.search(r'\\(([\\u4e00-\\u9fff]{1,8})\\)$', name)\n        if (note and\
+          \ _size_first_quote(core, code)\n                and not re.search(r'债|券|免|税|级|优|次|续|绿|蓝|创|乡村|碳|私募|公募|永|资本|转型|金融|扶贫|普惠|科技|支持',\
+          \ note[1])):\n            return name[:note.start()]\n        return name\n    return None\n\n\ndef _parse_single_quote_segment(segment:\
+          \ str, inherited_side: str | None = None, *, assume_market: bool = False) -> tuple[dict | None, str]:\n    \"\"\"\
+          解析单个债券行情片段，返回 (quote_dict, 尾部附加口语文本)。\"\"\"\n    broker_disp = _extract_broker(segment or '')\n    # 中介名与编号前缀是装饰：先剥掉再做任何判断（方向词、尾句、是否有行情结构），展示字段\
           \ broker_raw 仍从原文取\n    seg = strip_broker_decor(segment or '').strip()\n    seg = '\\n'.join(ln.strip() for ln\
           \ in seg.splitlines())\n    if not seg:\n        return None, ''\n\n    # 检查片段末尾是否跟了独立口语报价/询价行（如 \"\\n27有出吗\", \"\
           \\n2.01成交价出2k\", \"\\n给你 2k\", \"\\n26点1000\"）\n    lines = [ln.strip() for ln in seg.splitlines() if ln.strip()]\n\
@@ -916,10 +933,7 @@ workflow:
           \   if tenor_m:\n        work = work.replace(tenor_m.group(0), ' ', 1)\n    if code_m:\n        work = work.replace(code_m.group(0),\
           \ ' ', 1)\n\n    # 提取债券简称（含可转债/科创债后缀括号如 25顺德农商二级资本债01(免)、26中建一局SCP001(科创债)、共建02优、GC厦轨01；剔除纯16进制哈希串）\n    name_search\
           \ = work\n    for a, b, _ in reversed(_price_candidates(work)):\n        name_search = name_search[:a] + ' ' * (b\
-          \ - a) + name_search[b:]\n    name_candidates = [\n        nc for nc in BOND_NAME_QUOTE_RE.findall(name_search)\
-          \ if not re.fullmatch(r'[0-9a-f]{6,}', nc, re.I)\n    ]\n    name_candidates = [\n        n for n in name_candidates\n\
-          \        if not re.fullmatch(r'\\d+(?:Y|D|M|亿|万|BP)', n, re.I)\n        and not any(k in n for k in ('中债', '中证',\
-          \ '票面', '发行', '到期', '余额', '明天', '今天'))\n    ]\n    bond_name = name_candidates[0] if name_candidates else None\n\
+          \ - a) + name_search[b:]\n    bond_name = _quote_bond_name(name_search, core_seg, code_m, assume_market=assume_market)\n\
           \    if bond_name:\n        work = work.replace(bond_name, ' ', 1)\n\n    if not bond_code and not bond_name:\n\
           \        return None, '\\n'.join(trailing_utterances)\n\n    # R5: 段内呼喊（如 S16 \"私募 ofr 亳建~\"）在段内吸收，不下放口语层\n    work\
           \ = re.sub(r'(?<![A-Za-z])(?:ofr|offer|bid)\\s+[\\u4e00-\\u9fff]{2,6}\\s*[*~～!！]+\\s*$', ' ', work, flags=re.I)\n\
@@ -5973,21 +5987,38 @@ workflow:
           \        meta['rating_raw'] = rm.group(0).replace(' ', '')\n        work = RATING_TOKEN_RE.sub(blank, work)\n\n\
           \    return work, meta\n\n\n_TIMED_QUOTE_RE = re.compile(\n    r'\\d{1,2}:\\d{2}:\\d{2}\\s+(\\d{1,2}\\.\\d+)\\*?%?\\\
           s*(ofr|offer|bid)'\n    rf'(?:\\s*({_MARKET_AMOUNT}))?\\s*$', re.I,\n)\n_ONLY_AMOUNT_RE = re.compile(\n    rf'(?<![a-z])(?:ofr|offer|bid|卖出|买入)\\\
-          s*({_MARKET_AMOUNT})\\s*$', re.I,\n)\n\n\ndef _independent_market_lines(text: str) -> tuple[list[str], str | None]\
-          \ | None:\n    \"\"\"多条独立报价优先按券行切分。纯券头、折行元数据及口语保留原来的分段路径。\"\"\"\n    if '\\n' not in text:\n        return None\n\
-          \    lines = [ln.strip() for ln in text.splitlines() if ln.strip()]\n    if len(lines) < 2:\n        return None\n\
-          \    first = strip_broker_decor(lines[0]).strip()\n    heading = _header_side(first) if not re.search(r'\\d|[?？]|不要|不出|取消|撤单',\
-          \ first) else None\n    body = lines[1:] if heading else lines\n    if not body:\n        return None\n    timed_book\
-          \ = any(_TIMED_QUOTE_RE.search(line) for line in body)\n    marked = 0\n    for line in body:\n        code = BOND_CODE_FULL_RE.search(line)\n\
-          \        decorated = re.search(r'\\(\\d{6,9}\\)\\s*[,;:、]?\\s*(?:卖出|买入)\\s*\\d', line)\n        if not (code or\
-          \ decorated or (heading and BOND_NAME_QUOTE_RE.search(line))):\n            continue\n        if not re.search(r'\\\
-          d', line[(code.end() if code else 0):]):\n            continue\n        if heading or decorated or (code and (\n\
-          \            (TENOR_TOKEN_RE.search(line) and re.search(r'(?:卖出|买入)\\s*\\d', line))\n            or (_ONLY_AMOUNT_RE.search(line)\
-          \ and re.search(r'发行规模|票面利率|债券余额', line))\n            or (timed_book and TENOR_TOKEN_RE.search(line) and '/' in\
-          \ line)\n        )):\n            marked += 1\n    if marked < (1 if heading else 2) or marked < len(body) - 1:\n\
-          \        return None\n    return body, heading\n\n\ndef _parse_single_quote_segment(segment: str, inherited_side:\
-          \ str | None = None, *, assume_market: bool = False) -> tuple[dict | None, str]:\n    \"\"\"解析单个债券行情片段，返回 (quote_dict,\
-          \ 尾部附加口语文本)。\"\"\"\n    broker_disp = _extract_broker(segment or '')\n    # 中介名与编号前缀是装饰：先剥掉再做任何判断（方向词、尾句、是否有行情结构），展示字段\
+          s*({_MARKET_AMOUNT})\\s*$', re.I,\n)\n\n\ndef _size_first_quote(line: str, code: re.Match | None) -> bool:\n   \
+          \ \"\"\"先报数量的一整行。完整券码、简称、价格和独立方向词缺一不可。\"\"\"\n    if not code or not BOND_CODE_FULL_RE.fullmatch(code[0]):\n   \
+          \     return False\n    prefix = strip_broker_decor(line[:code.start()])\n    if not re.fullmatch(rf'\\s*\\d+(?:\\\
+          .\\d+)?\\s*{_BOOK_UNIT}\\s+', prefix, re.I):\n        return False\n    rest = line[code.end():].strip()\n    quote\
+          \ = re.search(\n        r'(?:\\s+\\d+\\.\\d+[%*]*\\s*(?:ofr|offer|bid)|\\s+(?:ofr|offer|bid)\\s*\\d+\\.\\d+[%*]*)\\\
+          s*$',\n        rest, re.I,\n    )\n    return bool(quote and BOND_NAME_QUOTE_RE.fullmatch(rest[:quote.start()].strip()))\n\
+          \n\ndef _independent_market_lines(text: str) -> tuple[list[str], str | None] | None:\n    \"\"\"多条独立报价优先按券行切分。纯券头、折行元数据及口语保留原来的分段路径。\"\
+          \"\"\n    if '\\n' not in text:\n        return None\n    lines = [ln.strip() for ln in text.splitlines() if ln.strip()]\n\
+          \    if len(lines) < 2:\n        return None\n    first = strip_broker_decor(lines[0]).strip()\n    heading = _header_side(first)\
+          \ if not re.search(r'\\d|[?？]|不要|不出|取消|撤单', first) else None\n    body = lines[1:] if heading else lines\n    if\
+          \ not body:\n        return None\n    timed_book = any(_TIMED_QUOTE_RE.search(line) for line in body)\n    marked\
+          \ = 0\n    for line in body:\n        code = BOND_CODE_FULL_RE.search(line)\n        decorated = re.search(r'\\\
+          (\\d{6,9}\\)\\s*[,;:、]?\\s*(?:卖出|买入)\\s*\\d', line)\n        if not (code or decorated or (heading and BOND_NAME_QUOTE_RE.search(line))):\n\
+          \            continue\n        if not re.search(r'\\d', line[(code.end() if code else 0):]):\n            continue\n\
+          \        if heading or decorated or (code and (\n            (TENOR_TOKEN_RE.search(line) and re.search(r'(?:卖出|买入)\\\
+          s*\\d', line))\n            or _size_first_quote(line, code)\n            or (_ONLY_AMOUNT_RE.search(line) and re.search(r'发行规模|票面利率|债券余额',\
+          \ line))\n            or (timed_book and TENOR_TOKEN_RE.search(line) and '/' in line)\n        )):\n           \
+          \ marked += 1\n    if marked < (1 if heading else 2) or marked < len(body) - 1:\n        return None\n    return\
+          \ body, heading\n\n\ndef _quote_bond_name(text: str, core: str, code: re.Match | None, *, assume_market: bool) ->\
+          \ str | None:\n    \"\"\"只在已分段行情内扩展简称边界，避免改变对话、询价和成交的标的锚点。\"\"\"\n    if assume_market and code and core[:code.start()].endswith('('):\n\
+          \        # 无年份的资产支持证券有“简称+期号+分层字母(代码)”写法。方向与报量必须紧随该代码。\n        if re.match(r'\\)\\s*[,;:、]?\\s*(?:卖出|买入)\\s*\\\
+          d', core[code.end():]):\n            tranche = re.search(r'(?<!\\w)([\\u4e00-\\u9fff]{2,8}\\d{1,4}[A-Z]\\d{0,2})\\\
+          s*\\($', core[:code.start()])\n            if tranche:\n                return tranche[1]\n    for match in BOND_NAME_QUOTE_RE.finditer(text):\n\
+          \        name = match[0]\n        if (re.fullmatch(r'[0-9a-f]{6,}|\\d+(?:Y|D|M|亿|万|BP)', name, re.I)\n         \
+          \       or any(k in name for k in ('中债', '中证', '票面', '发行', '到期', '余额', '明天', '今天'))):\n            continue\n  \
+          \      # 长品种名可以超过通用八字括注上限，限紧贴、以债或债券结尾的完整中文括注。\n        product = re.match(r'\\([\\u4e00-\\u9fff]{7,30}债券?\\)', text[match.end():])\n\
+          \        if product:\n            return name + product[0]\n        # 数量在前、完整券码在中、末尾明示报价方向时，交易注记不属于简称。\n       \
+          \ # 保留分层、税务和品种标记及原文证据。\n        note = re.search(r'\\(([\\u4e00-\\u9fff]{1,8})\\)$', name)\n        if (note and\
+          \ _size_first_quote(core, code)\n                and not re.search(r'债|券|免|税|级|优|次|续|绿|蓝|创|乡村|碳|私募|公募|永|资本|转型|金融|扶贫|普惠|科技|支持',\
+          \ note[1])):\n            return name[:note.start()]\n        return name\n    return None\n\n\ndef _parse_single_quote_segment(segment:\
+          \ str, inherited_side: str | None = None, *, assume_market: bool = False) -> tuple[dict | None, str]:\n    \"\"\"\
+          解析单个债券行情片段，返回 (quote_dict, 尾部附加口语文本)。\"\"\"\n    broker_disp = _extract_broker(segment or '')\n    # 中介名与编号前缀是装饰：先剥掉再做任何判断（方向词、尾句、是否有行情结构），展示字段\
           \ broker_raw 仍从原文取\n    seg = strip_broker_decor(segment or '').strip()\n    seg = '\\n'.join(ln.strip() for ln\
           \ in seg.splitlines())\n    if not seg:\n        return None, ''\n\n    # 检查片段末尾是否跟了独立口语报价/询价行（如 \"\\n27有出吗\", \"\
           \\n2.01成交价出2k\", \"\\n给你 2k\", \"\\n26点1000\"）\n    lines = [ln.strip() for ln in seg.splitlines() if ln.strip()]\n\
@@ -6005,10 +6036,7 @@ workflow:
           \   if tenor_m:\n        work = work.replace(tenor_m.group(0), ' ', 1)\n    if code_m:\n        work = work.replace(code_m.group(0),\
           \ ' ', 1)\n\n    # 提取债券简称（含可转债/科创债后缀括号如 25顺德农商二级资本债01(免)、26中建一局SCP001(科创债)、共建02优、GC厦轨01；剔除纯16进制哈希串）\n    name_search\
           \ = work\n    for a, b, _ in reversed(_price_candidates(work)):\n        name_search = name_search[:a] + ' ' * (b\
-          \ - a) + name_search[b:]\n    name_candidates = [\n        nc for nc in BOND_NAME_QUOTE_RE.findall(name_search)\
-          \ if not re.fullmatch(r'[0-9a-f]{6,}', nc, re.I)\n    ]\n    name_candidates = [\n        n for n in name_candidates\n\
-          \        if not re.fullmatch(r'\\d+(?:Y|D|M|亿|万|BP)', n, re.I)\n        and not any(k in n for k in ('中债', '中证',\
-          \ '票面', '发行', '到期', '余额', '明天', '今天'))\n    ]\n    bond_name = name_candidates[0] if name_candidates else None\n\
+          \ - a) + name_search[b:]\n    bond_name = _quote_bond_name(name_search, core_seg, code_m, assume_market=assume_market)\n\
           \    if bond_name:\n        work = work.replace(bond_name, ' ', 1)\n\n    if not bond_code and not bond_name:\n\
           \        return None, '\\n'.join(trailing_utterances)\n\n    # R5: 段内呼喊（如 S16 \"私募 ofr 亳建~\"）在段内吸收，不下放口语层\n    work\
           \ = re.sub(r'(?<![A-Za-z])(?:ofr|offer|bid)\\s+[\\u4e00-\\u9fff]{2,6}\\s*[*~～!！]+\\s*$', ' ', work, flags=re.I)\n\
@@ -11074,21 +11102,38 @@ workflow:
           \        meta['rating_raw'] = rm.group(0).replace(' ', '')\n        work = RATING_TOKEN_RE.sub(blank, work)\n\n\
           \    return work, meta\n\n\n_TIMED_QUOTE_RE = re.compile(\n    r'\\d{1,2}:\\d{2}:\\d{2}\\s+(\\d{1,2}\\.\\d+)\\*?%?\\\
           s*(ofr|offer|bid)'\n    rf'(?:\\s*({_MARKET_AMOUNT}))?\\s*$', re.I,\n)\n_ONLY_AMOUNT_RE = re.compile(\n    rf'(?<![a-z])(?:ofr|offer|bid|卖出|买入)\\\
-          s*({_MARKET_AMOUNT})\\s*$', re.I,\n)\n\n\ndef _independent_market_lines(text: str) -> tuple[list[str], str | None]\
-          \ | None:\n    \"\"\"多条独立报价优先按券行切分。纯券头、折行元数据及口语保留原来的分段路径。\"\"\"\n    if '\\n' not in text:\n        return None\n\
-          \    lines = [ln.strip() for ln in text.splitlines() if ln.strip()]\n    if len(lines) < 2:\n        return None\n\
-          \    first = strip_broker_decor(lines[0]).strip()\n    heading = _header_side(first) if not re.search(r'\\d|[?？]|不要|不出|取消|撤单',\
-          \ first) else None\n    body = lines[1:] if heading else lines\n    if not body:\n        return None\n    timed_book\
-          \ = any(_TIMED_QUOTE_RE.search(line) for line in body)\n    marked = 0\n    for line in body:\n        code = BOND_CODE_FULL_RE.search(line)\n\
-          \        decorated = re.search(r'\\(\\d{6,9}\\)\\s*[,;:、]?\\s*(?:卖出|买入)\\s*\\d', line)\n        if not (code or\
-          \ decorated or (heading and BOND_NAME_QUOTE_RE.search(line))):\n            continue\n        if not re.search(r'\\\
-          d', line[(code.end() if code else 0):]):\n            continue\n        if heading or decorated or (code and (\n\
-          \            (TENOR_TOKEN_RE.search(line) and re.search(r'(?:卖出|买入)\\s*\\d', line))\n            or (_ONLY_AMOUNT_RE.search(line)\
-          \ and re.search(r'发行规模|票面利率|债券余额', line))\n            or (timed_book and TENOR_TOKEN_RE.search(line) and '/' in\
-          \ line)\n        )):\n            marked += 1\n    if marked < (1 if heading else 2) or marked < len(body) - 1:\n\
-          \        return None\n    return body, heading\n\n\ndef _parse_single_quote_segment(segment: str, inherited_side:\
-          \ str | None = None, *, assume_market: bool = False) -> tuple[dict | None, str]:\n    \"\"\"解析单个债券行情片段，返回 (quote_dict,\
-          \ 尾部附加口语文本)。\"\"\"\n    broker_disp = _extract_broker(segment or '')\n    # 中介名与编号前缀是装饰：先剥掉再做任何判断（方向词、尾句、是否有行情结构），展示字段\
+          s*({_MARKET_AMOUNT})\\s*$', re.I,\n)\n\n\ndef _size_first_quote(line: str, code: re.Match | None) -> bool:\n   \
+          \ \"\"\"先报数量的一整行。完整券码、简称、价格和独立方向词缺一不可。\"\"\"\n    if not code or not BOND_CODE_FULL_RE.fullmatch(code[0]):\n   \
+          \     return False\n    prefix = strip_broker_decor(line[:code.start()])\n    if not re.fullmatch(rf'\\s*\\d+(?:\\\
+          .\\d+)?\\s*{_BOOK_UNIT}\\s+', prefix, re.I):\n        return False\n    rest = line[code.end():].strip()\n    quote\
+          \ = re.search(\n        r'(?:\\s+\\d+\\.\\d+[%*]*\\s*(?:ofr|offer|bid)|\\s+(?:ofr|offer|bid)\\s*\\d+\\.\\d+[%*]*)\\\
+          s*$',\n        rest, re.I,\n    )\n    return bool(quote and BOND_NAME_QUOTE_RE.fullmatch(rest[:quote.start()].strip()))\n\
+          \n\ndef _independent_market_lines(text: str) -> tuple[list[str], str | None] | None:\n    \"\"\"多条独立报价优先按券行切分。纯券头、折行元数据及口语保留原来的分段路径。\"\
+          \"\"\n    if '\\n' not in text:\n        return None\n    lines = [ln.strip() for ln in text.splitlines() if ln.strip()]\n\
+          \    if len(lines) < 2:\n        return None\n    first = strip_broker_decor(lines[0]).strip()\n    heading = _header_side(first)\
+          \ if not re.search(r'\\d|[?？]|不要|不出|取消|撤单', first) else None\n    body = lines[1:] if heading else lines\n    if\
+          \ not body:\n        return None\n    timed_book = any(_TIMED_QUOTE_RE.search(line) for line in body)\n    marked\
+          \ = 0\n    for line in body:\n        code = BOND_CODE_FULL_RE.search(line)\n        decorated = re.search(r'\\\
+          (\\d{6,9}\\)\\s*[,;:、]?\\s*(?:卖出|买入)\\s*\\d', line)\n        if not (code or decorated or (heading and BOND_NAME_QUOTE_RE.search(line))):\n\
+          \            continue\n        if not re.search(r'\\d', line[(code.end() if code else 0):]):\n            continue\n\
+          \        if heading or decorated or (code and (\n            (TENOR_TOKEN_RE.search(line) and re.search(r'(?:卖出|买入)\\\
+          s*\\d', line))\n            or _size_first_quote(line, code)\n            or (_ONLY_AMOUNT_RE.search(line) and re.search(r'发行规模|票面利率|债券余额',\
+          \ line))\n            or (timed_book and TENOR_TOKEN_RE.search(line) and '/' in line)\n        )):\n           \
+          \ marked += 1\n    if marked < (1 if heading else 2) or marked < len(body) - 1:\n        return None\n    return\
+          \ body, heading\n\n\ndef _quote_bond_name(text: str, core: str, code: re.Match | None, *, assume_market: bool) ->\
+          \ str | None:\n    \"\"\"只在已分段行情内扩展简称边界，避免改变对话、询价和成交的标的锚点。\"\"\"\n    if assume_market and code and core[:code.start()].endswith('('):\n\
+          \        # 无年份的资产支持证券有“简称+期号+分层字母(代码)”写法。方向与报量必须紧随该代码。\n        if re.match(r'\\)\\s*[,;:、]?\\s*(?:卖出|买入)\\s*\\\
+          d', core[code.end():]):\n            tranche = re.search(r'(?<!\\w)([\\u4e00-\\u9fff]{2,8}\\d{1,4}[A-Z]\\d{0,2})\\\
+          s*\\($', core[:code.start()])\n            if tranche:\n                return tranche[1]\n    for match in BOND_NAME_QUOTE_RE.finditer(text):\n\
+          \        name = match[0]\n        if (re.fullmatch(r'[0-9a-f]{6,}|\\d+(?:Y|D|M|亿|万|BP)', name, re.I)\n         \
+          \       or any(k in name for k in ('中债', '中证', '票面', '发行', '到期', '余额', '明天', '今天'))):\n            continue\n  \
+          \      # 长品种名可以超过通用八字括注上限，限紧贴、以债或债券结尾的完整中文括注。\n        product = re.match(r'\\([\\u4e00-\\u9fff]{7,30}债券?\\)', text[match.end():])\n\
+          \        if product:\n            return name + product[0]\n        # 数量在前、完整券码在中、末尾明示报价方向时，交易注记不属于简称。\n       \
+          \ # 保留分层、税务和品种标记及原文证据。\n        note = re.search(r'\\(([\\u4e00-\\u9fff]{1,8})\\)$', name)\n        if (note and\
+          \ _size_first_quote(core, code)\n                and not re.search(r'债|券|免|税|级|优|次|续|绿|蓝|创|乡村|碳|私募|公募|永|资本|转型|金融|扶贫|普惠|科技|支持',\
+          \ note[1])):\n            return name[:note.start()]\n        return name\n    return None\n\n\ndef _parse_single_quote_segment(segment:\
+          \ str, inherited_side: str | None = None, *, assume_market: bool = False) -> tuple[dict | None, str]:\n    \"\"\"\
+          解析单个债券行情片段，返回 (quote_dict, 尾部附加口语文本)。\"\"\"\n    broker_disp = _extract_broker(segment or '')\n    # 中介名与编号前缀是装饰：先剥掉再做任何判断（方向词、尾句、是否有行情结构），展示字段\
           \ broker_raw 仍从原文取\n    seg = strip_broker_decor(segment or '').strip()\n    seg = '\\n'.join(ln.strip() for ln\
           \ in seg.splitlines())\n    if not seg:\n        return None, ''\n\n    # 检查片段末尾是否跟了独立口语报价/询价行（如 \"\\n27有出吗\", \"\
           \\n2.01成交价出2k\", \"\\n给你 2k\", \"\\n26点1000\"）\n    lines = [ln.strip() for ln in seg.splitlines() if ln.strip()]\n\
@@ -11106,10 +11151,7 @@ workflow:
           \   if tenor_m:\n        work = work.replace(tenor_m.group(0), ' ', 1)\n    if code_m:\n        work = work.replace(code_m.group(0),\
           \ ' ', 1)\n\n    # 提取债券简称（含可转债/科创债后缀括号如 25顺德农商二级资本债01(免)、26中建一局SCP001(科创债)、共建02优、GC厦轨01；剔除纯16进制哈希串）\n    name_search\
           \ = work\n    for a, b, _ in reversed(_price_candidates(work)):\n        name_search = name_search[:a] + ' ' * (b\
-          \ - a) + name_search[b:]\n    name_candidates = [\n        nc for nc in BOND_NAME_QUOTE_RE.findall(name_search)\
-          \ if not re.fullmatch(r'[0-9a-f]{6,}', nc, re.I)\n    ]\n    name_candidates = [\n        n for n in name_candidates\n\
-          \        if not re.fullmatch(r'\\d+(?:Y|D|M|亿|万|BP)', n, re.I)\n        and not any(k in n for k in ('中债', '中证',\
-          \ '票面', '发行', '到期', '余额', '明天', '今天'))\n    ]\n    bond_name = name_candidates[0] if name_candidates else None\n\
+          \ - a) + name_search[b:]\n    bond_name = _quote_bond_name(name_search, core_seg, code_m, assume_market=assume_market)\n\
           \    if bond_name:\n        work = work.replace(bond_name, ' ', 1)\n\n    if not bond_code and not bond_name:\n\
           \        return None, '\\n'.join(trailing_utterances)\n\n    # R5: 段内呼喊（如 S16 \"私募 ofr 亳建~\"）在段内吸收，不下放口语层\n    work\
           \ = re.sub(r'(?<![A-Za-z])(?:ofr|offer|bid)\\s+[\\u4e00-\\u9fff]{2,6}\\s*[*~～!！]+\\s*$', ' ', work, flags=re.I)\n\
@@ -16045,21 +16087,38 @@ workflow:
           \        meta['rating_raw'] = rm.group(0).replace(' ', '')\n        work = RATING_TOKEN_RE.sub(blank, work)\n\n\
           \    return work, meta\n\n\n_TIMED_QUOTE_RE = re.compile(\n    r'\\d{1,2}:\\d{2}:\\d{2}\\s+(\\d{1,2}\\.\\d+)\\*?%?\\\
           s*(ofr|offer|bid)'\n    rf'(?:\\s*({_MARKET_AMOUNT}))?\\s*$', re.I,\n)\n_ONLY_AMOUNT_RE = re.compile(\n    rf'(?<![a-z])(?:ofr|offer|bid|卖出|买入)\\\
-          s*({_MARKET_AMOUNT})\\s*$', re.I,\n)\n\n\ndef _independent_market_lines(text: str) -> tuple[list[str], str | None]\
-          \ | None:\n    \"\"\"多条独立报价优先按券行切分。纯券头、折行元数据及口语保留原来的分段路径。\"\"\"\n    if '\\n' not in text:\n        return None\n\
-          \    lines = [ln.strip() for ln in text.splitlines() if ln.strip()]\n    if len(lines) < 2:\n        return None\n\
-          \    first = strip_broker_decor(lines[0]).strip()\n    heading = _header_side(first) if not re.search(r'\\d|[?？]|不要|不出|取消|撤单',\
-          \ first) else None\n    body = lines[1:] if heading else lines\n    if not body:\n        return None\n    timed_book\
-          \ = any(_TIMED_QUOTE_RE.search(line) for line in body)\n    marked = 0\n    for line in body:\n        code = BOND_CODE_FULL_RE.search(line)\n\
-          \        decorated = re.search(r'\\(\\d{6,9}\\)\\s*[,;:、]?\\s*(?:卖出|买入)\\s*\\d', line)\n        if not (code or\
-          \ decorated or (heading and BOND_NAME_QUOTE_RE.search(line))):\n            continue\n        if not re.search(r'\\\
-          d', line[(code.end() if code else 0):]):\n            continue\n        if heading or decorated or (code and (\n\
-          \            (TENOR_TOKEN_RE.search(line) and re.search(r'(?:卖出|买入)\\s*\\d', line))\n            or (_ONLY_AMOUNT_RE.search(line)\
-          \ and re.search(r'发行规模|票面利率|债券余额', line))\n            or (timed_book and TENOR_TOKEN_RE.search(line) and '/' in\
-          \ line)\n        )):\n            marked += 1\n    if marked < (1 if heading else 2) or marked < len(body) - 1:\n\
-          \        return None\n    return body, heading\n\n\ndef _parse_single_quote_segment(segment: str, inherited_side:\
-          \ str | None = None, *, assume_market: bool = False) -> tuple[dict | None, str]:\n    \"\"\"解析单个债券行情片段，返回 (quote_dict,\
-          \ 尾部附加口语文本)。\"\"\"\n    broker_disp = _extract_broker(segment or '')\n    # 中介名与编号前缀是装饰：先剥掉再做任何判断（方向词、尾句、是否有行情结构），展示字段\
+          s*({_MARKET_AMOUNT})\\s*$', re.I,\n)\n\n\ndef _size_first_quote(line: str, code: re.Match | None) -> bool:\n   \
+          \ \"\"\"先报数量的一整行。完整券码、简称、价格和独立方向词缺一不可。\"\"\"\n    if not code or not BOND_CODE_FULL_RE.fullmatch(code[0]):\n   \
+          \     return False\n    prefix = strip_broker_decor(line[:code.start()])\n    if not re.fullmatch(rf'\\s*\\d+(?:\\\
+          .\\d+)?\\s*{_BOOK_UNIT}\\s+', prefix, re.I):\n        return False\n    rest = line[code.end():].strip()\n    quote\
+          \ = re.search(\n        r'(?:\\s+\\d+\\.\\d+[%*]*\\s*(?:ofr|offer|bid)|\\s+(?:ofr|offer|bid)\\s*\\d+\\.\\d+[%*]*)\\\
+          s*$',\n        rest, re.I,\n    )\n    return bool(quote and BOND_NAME_QUOTE_RE.fullmatch(rest[:quote.start()].strip()))\n\
+          \n\ndef _independent_market_lines(text: str) -> tuple[list[str], str | None] | None:\n    \"\"\"多条独立报价优先按券行切分。纯券头、折行元数据及口语保留原来的分段路径。\"\
+          \"\"\n    if '\\n' not in text:\n        return None\n    lines = [ln.strip() for ln in text.splitlines() if ln.strip()]\n\
+          \    if len(lines) < 2:\n        return None\n    first = strip_broker_decor(lines[0]).strip()\n    heading = _header_side(first)\
+          \ if not re.search(r'\\d|[?？]|不要|不出|取消|撤单', first) else None\n    body = lines[1:] if heading else lines\n    if\
+          \ not body:\n        return None\n    timed_book = any(_TIMED_QUOTE_RE.search(line) for line in body)\n    marked\
+          \ = 0\n    for line in body:\n        code = BOND_CODE_FULL_RE.search(line)\n        decorated = re.search(r'\\\
+          (\\d{6,9}\\)\\s*[,;:、]?\\s*(?:卖出|买入)\\s*\\d', line)\n        if not (code or decorated or (heading and BOND_NAME_QUOTE_RE.search(line))):\n\
+          \            continue\n        if not re.search(r'\\d', line[(code.end() if code else 0):]):\n            continue\n\
+          \        if heading or decorated or (code and (\n            (TENOR_TOKEN_RE.search(line) and re.search(r'(?:卖出|买入)\\\
+          s*\\d', line))\n            or _size_first_quote(line, code)\n            or (_ONLY_AMOUNT_RE.search(line) and re.search(r'发行规模|票面利率|债券余额',\
+          \ line))\n            or (timed_book and TENOR_TOKEN_RE.search(line) and '/' in line)\n        )):\n           \
+          \ marked += 1\n    if marked < (1 if heading else 2) or marked < len(body) - 1:\n        return None\n    return\
+          \ body, heading\n\n\ndef _quote_bond_name(text: str, core: str, code: re.Match | None, *, assume_market: bool) ->\
+          \ str | None:\n    \"\"\"只在已分段行情内扩展简称边界，避免改变对话、询价和成交的标的锚点。\"\"\"\n    if assume_market and code and core[:code.start()].endswith('('):\n\
+          \        # 无年份的资产支持证券有“简称+期号+分层字母(代码)”写法。方向与报量必须紧随该代码。\n        if re.match(r'\\)\\s*[,;:、]?\\s*(?:卖出|买入)\\s*\\\
+          d', core[code.end():]):\n            tranche = re.search(r'(?<!\\w)([\\u4e00-\\u9fff]{2,8}\\d{1,4}[A-Z]\\d{0,2})\\\
+          s*\\($', core[:code.start()])\n            if tranche:\n                return tranche[1]\n    for match in BOND_NAME_QUOTE_RE.finditer(text):\n\
+          \        name = match[0]\n        if (re.fullmatch(r'[0-9a-f]{6,}|\\d+(?:Y|D|M|亿|万|BP)', name, re.I)\n         \
+          \       or any(k in name for k in ('中债', '中证', '票面', '发行', '到期', '余额', '明天', '今天'))):\n            continue\n  \
+          \      # 长品种名可以超过通用八字括注上限，限紧贴、以债或债券结尾的完整中文括注。\n        product = re.match(r'\\([\\u4e00-\\u9fff]{7,30}债券?\\)', text[match.end():])\n\
+          \        if product:\n            return name + product[0]\n        # 数量在前、完整券码在中、末尾明示报价方向时，交易注记不属于简称。\n       \
+          \ # 保留分层、税务和品种标记及原文证据。\n        note = re.search(r'\\(([\\u4e00-\\u9fff]{1,8})\\)$', name)\n        if (note and\
+          \ _size_first_quote(core, code)\n                and not re.search(r'债|券|免|税|级|优|次|续|绿|蓝|创|乡村|碳|私募|公募|永|资本|转型|金融|扶贫|普惠|科技|支持',\
+          \ note[1])):\n            return name[:note.start()]\n        return name\n    return None\n\n\ndef _parse_single_quote_segment(segment:\
+          \ str, inherited_side: str | None = None, *, assume_market: bool = False) -> tuple[dict | None, str]:\n    \"\"\"\
+          解析单个债券行情片段，返回 (quote_dict, 尾部附加口语文本)。\"\"\"\n    broker_disp = _extract_broker(segment or '')\n    # 中介名与编号前缀是装饰：先剥掉再做任何判断（方向词、尾句、是否有行情结构），展示字段\
           \ broker_raw 仍从原文取\n    seg = strip_broker_decor(segment or '').strip()\n    seg = '\\n'.join(ln.strip() for ln\
           \ in seg.splitlines())\n    if not seg:\n        return None, ''\n\n    # 检查片段末尾是否跟了独立口语报价/询价行（如 \"\\n27有出吗\", \"\
           \\n2.01成交价出2k\", \"\\n给你 2k\", \"\\n26点1000\"）\n    lines = [ln.strip() for ln in seg.splitlines() if ln.strip()]\n\
@@ -16077,10 +16136,7 @@ workflow:
           \   if tenor_m:\n        work = work.replace(tenor_m.group(0), ' ', 1)\n    if code_m:\n        work = work.replace(code_m.group(0),\
           \ ' ', 1)\n\n    # 提取债券简称（含可转债/科创债后缀括号如 25顺德农商二级资本债01(免)、26中建一局SCP001(科创债)、共建02优、GC厦轨01；剔除纯16进制哈希串）\n    name_search\
           \ = work\n    for a, b, _ in reversed(_price_candidates(work)):\n        name_search = name_search[:a] + ' ' * (b\
-          \ - a) + name_search[b:]\n    name_candidates = [\n        nc for nc in BOND_NAME_QUOTE_RE.findall(name_search)\
-          \ if not re.fullmatch(r'[0-9a-f]{6,}', nc, re.I)\n    ]\n    name_candidates = [\n        n for n in name_candidates\n\
-          \        if not re.fullmatch(r'\\d+(?:Y|D|M|亿|万|BP)', n, re.I)\n        and not any(k in n for k in ('中债', '中证',\
-          \ '票面', '发行', '到期', '余额', '明天', '今天'))\n    ]\n    bond_name = name_candidates[0] if name_candidates else None\n\
+          \ - a) + name_search[b:]\n    bond_name = _quote_bond_name(name_search, core_seg, code_m, assume_market=assume_market)\n\
           \    if bond_name:\n        work = work.replace(bond_name, ' ', 1)\n\n    if not bond_code and not bond_name:\n\
           \        return None, '\\n'.join(trailing_utterances)\n\n    # R5: 段内呼喊（如 S16 \"私募 ofr 亳建~\"）在段内吸收，不下放口语层\n    work\
           \ = re.sub(r'(?<![A-Za-z])(?:ofr|offer|bid)\\s+[\\u4e00-\\u9fff]{2,6}\\s*[*~～!！]+\\s*$', ' ', work, flags=re.I)\n\
@@ -21047,21 +21103,38 @@ workflow:
           \        meta['rating_raw'] = rm.group(0).replace(' ', '')\n        work = RATING_TOKEN_RE.sub(blank, work)\n\n\
           \    return work, meta\n\n\n_TIMED_QUOTE_RE = re.compile(\n    r'\\d{1,2}:\\d{2}:\\d{2}\\s+(\\d{1,2}\\.\\d+)\\*?%?\\\
           s*(ofr|offer|bid)'\n    rf'(?:\\s*({_MARKET_AMOUNT}))?\\s*$', re.I,\n)\n_ONLY_AMOUNT_RE = re.compile(\n    rf'(?<![a-z])(?:ofr|offer|bid|卖出|买入)\\\
-          s*({_MARKET_AMOUNT})\\s*$', re.I,\n)\n\n\ndef _independent_market_lines(text: str) -> tuple[list[str], str | None]\
-          \ | None:\n    \"\"\"多条独立报价优先按券行切分。纯券头、折行元数据及口语保留原来的分段路径。\"\"\"\n    if '\\n' not in text:\n        return None\n\
-          \    lines = [ln.strip() for ln in text.splitlines() if ln.strip()]\n    if len(lines) < 2:\n        return None\n\
-          \    first = strip_broker_decor(lines[0]).strip()\n    heading = _header_side(first) if not re.search(r'\\d|[?？]|不要|不出|取消|撤单',\
-          \ first) else None\n    body = lines[1:] if heading else lines\n    if not body:\n        return None\n    timed_book\
-          \ = any(_TIMED_QUOTE_RE.search(line) for line in body)\n    marked = 0\n    for line in body:\n        code = BOND_CODE_FULL_RE.search(line)\n\
-          \        decorated = re.search(r'\\(\\d{6,9}\\)\\s*[,;:、]?\\s*(?:卖出|买入)\\s*\\d', line)\n        if not (code or\
-          \ decorated or (heading and BOND_NAME_QUOTE_RE.search(line))):\n            continue\n        if not re.search(r'\\\
-          d', line[(code.end() if code else 0):]):\n            continue\n        if heading or decorated or (code and (\n\
-          \            (TENOR_TOKEN_RE.search(line) and re.search(r'(?:卖出|买入)\\s*\\d', line))\n            or (_ONLY_AMOUNT_RE.search(line)\
-          \ and re.search(r'发行规模|票面利率|债券余额', line))\n            or (timed_book and TENOR_TOKEN_RE.search(line) and '/' in\
-          \ line)\n        )):\n            marked += 1\n    if marked < (1 if heading else 2) or marked < len(body) - 1:\n\
-          \        return None\n    return body, heading\n\n\ndef _parse_single_quote_segment(segment: str, inherited_side:\
-          \ str | None = None, *, assume_market: bool = False) -> tuple[dict | None, str]:\n    \"\"\"解析单个债券行情片段，返回 (quote_dict,\
-          \ 尾部附加口语文本)。\"\"\"\n    broker_disp = _extract_broker(segment or '')\n    # 中介名与编号前缀是装饰：先剥掉再做任何判断（方向词、尾句、是否有行情结构），展示字段\
+          s*({_MARKET_AMOUNT})\\s*$', re.I,\n)\n\n\ndef _size_first_quote(line: str, code: re.Match | None) -> bool:\n   \
+          \ \"\"\"先报数量的一整行。完整券码、简称、价格和独立方向词缺一不可。\"\"\"\n    if not code or not BOND_CODE_FULL_RE.fullmatch(code[0]):\n   \
+          \     return False\n    prefix = strip_broker_decor(line[:code.start()])\n    if not re.fullmatch(rf'\\s*\\d+(?:\\\
+          .\\d+)?\\s*{_BOOK_UNIT}\\s+', prefix, re.I):\n        return False\n    rest = line[code.end():].strip()\n    quote\
+          \ = re.search(\n        r'(?:\\s+\\d+\\.\\d+[%*]*\\s*(?:ofr|offer|bid)|\\s+(?:ofr|offer|bid)\\s*\\d+\\.\\d+[%*]*)\\\
+          s*$',\n        rest, re.I,\n    )\n    return bool(quote and BOND_NAME_QUOTE_RE.fullmatch(rest[:quote.start()].strip()))\n\
+          \n\ndef _independent_market_lines(text: str) -> tuple[list[str], str | None] | None:\n    \"\"\"多条独立报价优先按券行切分。纯券头、折行元数据及口语保留原来的分段路径。\"\
+          \"\"\n    if '\\n' not in text:\n        return None\n    lines = [ln.strip() for ln in text.splitlines() if ln.strip()]\n\
+          \    if len(lines) < 2:\n        return None\n    first = strip_broker_decor(lines[0]).strip()\n    heading = _header_side(first)\
+          \ if not re.search(r'\\d|[?？]|不要|不出|取消|撤单', first) else None\n    body = lines[1:] if heading else lines\n    if\
+          \ not body:\n        return None\n    timed_book = any(_TIMED_QUOTE_RE.search(line) for line in body)\n    marked\
+          \ = 0\n    for line in body:\n        code = BOND_CODE_FULL_RE.search(line)\n        decorated = re.search(r'\\\
+          (\\d{6,9}\\)\\s*[,;:、]?\\s*(?:卖出|买入)\\s*\\d', line)\n        if not (code or decorated or (heading and BOND_NAME_QUOTE_RE.search(line))):\n\
+          \            continue\n        if not re.search(r'\\d', line[(code.end() if code else 0):]):\n            continue\n\
+          \        if heading or decorated or (code and (\n            (TENOR_TOKEN_RE.search(line) and re.search(r'(?:卖出|买入)\\\
+          s*\\d', line))\n            or _size_first_quote(line, code)\n            or (_ONLY_AMOUNT_RE.search(line) and re.search(r'发行规模|票面利率|债券余额',\
+          \ line))\n            or (timed_book and TENOR_TOKEN_RE.search(line) and '/' in line)\n        )):\n           \
+          \ marked += 1\n    if marked < (1 if heading else 2) or marked < len(body) - 1:\n        return None\n    return\
+          \ body, heading\n\n\ndef _quote_bond_name(text: str, core: str, code: re.Match | None, *, assume_market: bool) ->\
+          \ str | None:\n    \"\"\"只在已分段行情内扩展简称边界，避免改变对话、询价和成交的标的锚点。\"\"\"\n    if assume_market and code and core[:code.start()].endswith('('):\n\
+          \        # 无年份的资产支持证券有“简称+期号+分层字母(代码)”写法。方向与报量必须紧随该代码。\n        if re.match(r'\\)\\s*[,;:、]?\\s*(?:卖出|买入)\\s*\\\
+          d', core[code.end():]):\n            tranche = re.search(r'(?<!\\w)([\\u4e00-\\u9fff]{2,8}\\d{1,4}[A-Z]\\d{0,2})\\\
+          s*\\($', core[:code.start()])\n            if tranche:\n                return tranche[1]\n    for match in BOND_NAME_QUOTE_RE.finditer(text):\n\
+          \        name = match[0]\n        if (re.fullmatch(r'[0-9a-f]{6,}|\\d+(?:Y|D|M|亿|万|BP)', name, re.I)\n         \
+          \       or any(k in name for k in ('中债', '中证', '票面', '发行', '到期', '余额', '明天', '今天'))):\n            continue\n  \
+          \      # 长品种名可以超过通用八字括注上限，限紧贴、以债或债券结尾的完整中文括注。\n        product = re.match(r'\\([\\u4e00-\\u9fff]{7,30}债券?\\)', text[match.end():])\n\
+          \        if product:\n            return name + product[0]\n        # 数量在前、完整券码在中、末尾明示报价方向时，交易注记不属于简称。\n       \
+          \ # 保留分层、税务和品种标记及原文证据。\n        note = re.search(r'\\(([\\u4e00-\\u9fff]{1,8})\\)$', name)\n        if (note and\
+          \ _size_first_quote(core, code)\n                and not re.search(r'债|券|免|税|级|优|次|续|绿|蓝|创|乡村|碳|私募|公募|永|资本|转型|金融|扶贫|普惠|科技|支持',\
+          \ note[1])):\n            return name[:note.start()]\n        return name\n    return None\n\n\ndef _parse_single_quote_segment(segment:\
+          \ str, inherited_side: str | None = None, *, assume_market: bool = False) -> tuple[dict | None, str]:\n    \"\"\"\
+          解析单个债券行情片段，返回 (quote_dict, 尾部附加口语文本)。\"\"\"\n    broker_disp = _extract_broker(segment or '')\n    # 中介名与编号前缀是装饰：先剥掉再做任何判断（方向词、尾句、是否有行情结构），展示字段\
           \ broker_raw 仍从原文取\n    seg = strip_broker_decor(segment or '').strip()\n    seg = '\\n'.join(ln.strip() for ln\
           \ in seg.splitlines())\n    if not seg:\n        return None, ''\n\n    # 检查片段末尾是否跟了独立口语报价/询价行（如 \"\\n27有出吗\", \"\
           \\n2.01成交价出2k\", \"\\n给你 2k\", \"\\n26点1000\"）\n    lines = [ln.strip() for ln in seg.splitlines() if ln.strip()]\n\
@@ -21079,10 +21152,7 @@ workflow:
           \   if tenor_m:\n        work = work.replace(tenor_m.group(0), ' ', 1)\n    if code_m:\n        work = work.replace(code_m.group(0),\
           \ ' ', 1)\n\n    # 提取债券简称（含可转债/科创债后缀括号如 25顺德农商二级资本债01(免)、26中建一局SCP001(科创债)、共建02优、GC厦轨01；剔除纯16进制哈希串）\n    name_search\
           \ = work\n    for a, b, _ in reversed(_price_candidates(work)):\n        name_search = name_search[:a] + ' ' * (b\
-          \ - a) + name_search[b:]\n    name_candidates = [\n        nc for nc in BOND_NAME_QUOTE_RE.findall(name_search)\
-          \ if not re.fullmatch(r'[0-9a-f]{6,}', nc, re.I)\n    ]\n    name_candidates = [\n        n for n in name_candidates\n\
-          \        if not re.fullmatch(r'\\d+(?:Y|D|M|亿|万|BP)', n, re.I)\n        and not any(k in n for k in ('中债', '中证',\
-          \ '票面', '发行', '到期', '余额', '明天', '今天'))\n    ]\n    bond_name = name_candidates[0] if name_candidates else None\n\
+          \ - a) + name_search[b:]\n    bond_name = _quote_bond_name(name_search, core_seg, code_m, assume_market=assume_market)\n\
           \    if bond_name:\n        work = work.replace(bond_name, ' ', 1)\n\n    if not bond_code and not bond_name:\n\
           \        return None, '\\n'.join(trailing_utterances)\n\n    # R5: 段内呼喊（如 S16 \"私募 ofr 亳建~\"）在段内吸收，不下放口语层\n    work\
           \ = re.sub(r'(?<![A-Za-z])(?:ofr|offer|bid)\\s+[\\u4e00-\\u9fff]{2,6}\\s*[*~～!！]+\\s*$', ' ', work, flags=re.I)\n\
