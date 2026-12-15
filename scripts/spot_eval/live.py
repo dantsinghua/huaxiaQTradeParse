@@ -20,8 +20,11 @@ from pathlib import Path
 from urllib.parse import urlparse
 
 from huaxia.context_client import _model_output_invalid
+from huaxia.spot_reference import add_reference_risk, prepare_reference
 
 from . import report_failure
+from .continuation import standard_references
+from .project import local_fuzzy_service
 
 
 def encode(obj):
@@ -183,6 +186,7 @@ def run(args):
     raw = args.input.read_bytes()
     groups = defaultdict(list)
     seen = set()
+    ordered = []
     for line in raw.splitlines():
         row = json.loads(line)
         if set(row) & {'gold', 'reference_test_text', 'qa_note', 'raw_cell_text'}:
@@ -191,6 +195,9 @@ def run(args):
             raise ValueError('invalid_message')
         seen.add(row['message_id'])
         groups[row['session_id']].append(row)
+        ordered.append(row)
+    references = standard_references(ordered)
+    securities = local_fuzzy_service()
     key = args.key_file.read_text(encoding='utf-8').strip()
     store = RunStore(args.output, hashlib.sha256(raw).hexdigest())
     blocked = threading.Event()
@@ -205,10 +212,13 @@ def run(args):
                 return
             msg = ms[seq]
             mid = msg['message_id']
+            before, risk = prepare_reference(
+                msg, state, securities, ms[max(0, seq - 16) : seq], prior_ticket=references.get(mid)
+            )
             payload = {
                 'inputs': {
                     'message_json': encode(msg),
-                    'state_json': encode(state),
+                    'state_json': encode(before),
                     'history_json': encode(ms[max(0, seq - 16) : seq]),
                     'images': [],
                 },
@@ -243,6 +253,7 @@ def run(args):
                         why = category(info)
                     else:
                         result = json.loads(data['outputs']['result_json'])
+                        add_reference_risk(result, risk)
                         if result.get('message_id') != mid or not re.fullmatch(r'[a-z0-9-]{36}', rid):
                             why = 'identity'
                         elif attempt == 0 and _model_output_invalid(data['outputs']):

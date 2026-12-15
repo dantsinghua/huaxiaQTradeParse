@@ -12,6 +12,7 @@ from io import BytesIO
 from zipfile import ZIP_DEFLATED, BadZipFile, ZipFile
 from zlib import error as ZlibError
 
+from scripts.spot_eval.continuation import reoffer_references
 from scripts.spot_eval.fields import FIELDS as HEADERS
 from scripts.spot_eval.fields import KEYS, read_context_note
 
@@ -378,6 +379,16 @@ def _text(value):
     return str(value)
 
 
+def _price_or_quantity(value):
+    # Excel 的数字 XML 可带有二进制浮点回写尾差。只有还原前后是完全相同的
+    # binary64 才缩短表示；文本、证券代码、可区分的真实价格差不做近似比较。
+    if isinstance(value, Decimal) and -307 <= value.adjusted() <= 307 and len(value.as_tuple().digits) > 15:
+        short = Decimal(format(value, '.15g'))
+        if float(short) == float(value):
+            return _text(short)
+    return _text(value)
+
+
 def _timestamp(value, use_1904, tab, row):
     text = _text(value).strip()
     if not text:
@@ -451,6 +462,7 @@ def _role(fields, trader, tab, row, note_direction):
 
 def _read(filename, raw, mode, trader):
     items = []
+    restored_sessions = set()
     count = chars = sessions = 0
     for tab, (title, rows, use_1904, comments) in enumerate(_sheets(filename, raw)):
         groups = {}
@@ -479,6 +491,11 @@ def _read(filename, raw, mode, trader):
             fields = {key: values[i] if i < len(values) else '' for key, i in columns.items()}
             group = fields.get('group', '').strip()
             detail = {key: fields.get(key, '') for key in _GOLD} if mode == 'gold' else {}
+            if mode == 'gold':
+                for key in KEYS[8:15]:
+                    col = columns[key]
+                    if col < len(cells) and isinstance(cells[col], Decimal):
+                        detail[key] = _price_or_quantity(cells[col])
             has_detail = any(value.strip() for value in detail.values())
             if any(fields[key].strip() for key in KEYS[:4]):
                 if not fields['sender'].strip() or not fields['text'].strip():
@@ -499,6 +516,8 @@ def _read(filename, raw, mode, trader):
                     sessions += 1
                     session = f's{sessions}'
                 sessions_by_group[key] = seq, session
+                if restored and not trader and not fields.get('direction') and not fields.get('trader'):
+                    restored_sessions.add(session)
                 direction, our, peer = _role(fields, trader, tab, row, context[1] if context else '')
                 time_col = columns['time']
                 stamp = _timestamp(cells[time_col] if time_col < len(cells) else None, use_1904, tab, row)
@@ -545,6 +564,11 @@ def _read(filename, raw, mode, trader):
             previous = row
     if not items:
         raise _Invalid('工作簿中没有有效消息，请填写发送方和消息内容')
+    if restored_sessions:
+        references = reoffer_references(items, restored_sessions)
+        for item in items:
+            if item['mid'] in references:
+                item['prior_ticket'] = references[item['mid']]
     return mode, items
 
 

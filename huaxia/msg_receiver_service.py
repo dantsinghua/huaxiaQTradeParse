@@ -202,6 +202,7 @@ from huaxia.integrations import (
 )
 from huaxia.master_db_source import MasterDataDbSource
 from huaxia.money_brokers import broker_label_id, broker_name
+from huaxia.spot_reference import add_reference_risk, prepare_reference
 from huaxia.mq_publisher import MqQueuePublisher
 from huaxia.parser_router import (
     DOMAIN_TO_PARSER,
@@ -4560,14 +4561,18 @@ class SessionEngineHub:
                     reply_ctx = self._build_reply_context(domain, session_id, sess, message)
                     if reply_ctx is not None:
                         message['reply_context'] = reply_ctx
+                    effective_state, reference_risk = prepare_reference(
+                        message, prev_state, self.es_service, active_history
+                    )
                     engine_out, exec_tag = self._run_spot_engine(
                         message,
-                        prev_state,
+                        effective_state,
                         active_history,
                         image_paths=avail_images,
                         verified_files=verified_files,
                         llm_enabled_override=req_llm_override,
                     )
+                    add_reference_risk(engine_out, reference_risk)
                     self._annotate_im_message(sess, message, engine_out)
                     self.tester_jobs.phase('es')
                     p_meta_spot = getattr(self._tls, 'last_parser_meta', None)
@@ -4620,6 +4625,10 @@ class SessionEngineHub:
                                     session_epoch=sess_epoch,
                                 )
                     elapsed_ms = (time.perf_counter() - t0) * 1000.0
+                    if reference_risk:
+                        for flag in engine_out.get('issues') or []:
+                            if flag.get('source') == 'bond_identity' and flag not in es_resolved.setdefault('risk_flags', []):
+                                es_resolved['risk_flags'].append(flag)
                     ui_view = build_spot_ui_view(message, engine_out, elapsed_ms, es_entities=es_resolved)
                 else:
                     prev_deals_snap = copy.deepcopy((prev_state or {}).get('deals') or []) if isinstance(prev_state, dict) else []

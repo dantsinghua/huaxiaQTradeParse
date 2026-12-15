@@ -1,0 +1,196 @@
+"""现券短称指代。只向解析前态提供本券的身份和参考收益率，不改变原消息和成交单。"""
+
+from __future__ import annotations
+
+import re
+
+from huaxia import spot_bond_context as spot
+from huaxia.bond_identity import _search, _select, bond_code_parts, bond_name_key
+from huaxia.spot_bond_parser import (
+    norm_spot_text,
+    parse_deal_tickets,
+    strip_broker_decor,
+)
+
+# 识别报价动作前的发券人短称。完整代码、多券列表、普通应答仍交原规则。
+_SHORT = re.compile(
+    r'^(?P<name>[\u4e00-\u9fff]{2,14}?)(?:\s*[,，:：]?\s*)'
+    r'(?=(?:(?:退|让|改)到?|改成|到|报|加|减|再出|再收|再要|继续出|继续收|继续要|出|收|要|bid|ofr|offer)\s*\d'
+    r'|\d+(?:\.\d+)?%?\s*(?:bid|ofr|offer|再出|再收|再要|出|收|要|给你|给我))',
+    re.IGNORECASE,
+)
+_PRODUCT = re.compile(r'(?:永续债?|二级(?:资本)?债?|资本补充债|超短融|中票|短融|存单)$')
+_GENERIC = re.compile(
+    r'^(?:我|你|他|这|那|再|继续|还有|都|全部|两个|目前|今天|明天|先|对方|刚才|上面|前面|'
+    r'买|卖|能|可以|不|帮|请|有|没有|还是|价格|量|金额|数量|估值|市场|净价|全价|收益率|'
+    r'改|换|成交|给|票面|清算|交割|到期|行权|剩|最后|客户|账户|对手|利率|期限|报价)'
+)
+
+
+def short_reference(text):
+    line = strip_broker_decor(norm_spot_text(text)).strip()
+    if not line or '\n' in line or re.search(r'(?<!\d)\d{6,12}\.(?:IB|SH|SZ|BJ)\b', line, re.IGNORECASE):
+        return ''
+    match = _SHORT.match(line)
+    if match:
+        term = match['name']
+    else:
+        # 带明确品种时，方向也可能在数量之后。
+        spaced = re.match(r'^([\u4e00-\u9fff]{3,16})\s+\d+\.\d+%?\s+\d', line)
+        if not spaced or not _PRODUCT.search(spaced[1]):
+            return ''
+        term = spaced[1]
+    if term in spot.GENERIC_BOND_STEMS or _GENERIC.match(term):
+        return ''
+    return term
+
+
+def _stem(value):
+    name = re.sub(r'^(?:19|20)?\d{2}', '', bond_name_key(value))
+    name = re.sub(r'永续债', '永续', name)
+    name = re.sub(r'二级(?:资本)?债', '二级', name)
+    for short, full in spot.BANK_SHORT_ALIASES.items():
+        if name.startswith(full) and len(full) > len(short):
+            return short + name[len(full) :]
+        if name.startswith('中国' + full) and len(full) > len(short):
+            return short + name[len(full) + 2 :]
+    return name
+
+
+def _similarity(term, name):
+    if not name:
+        return 0
+    key, body = _stem(term), _stem(name)
+    if key == body:
+        return 3
+    if key and body.startswith(key):
+        return 2
+    if term in spot._build_bond_aliases(name, None):
+        return 1
+    return 0
+
+
+def _history_fields(state):
+    yield from (state.get('bond_anchors') or {}).values()
+    for collection in ('deals', 'inquiries', 'quotes', 'market_quotes'):
+        for rec in reversed(state.get(collection) or []):
+            yield rec.get('fields') or rec
+
+
+def _local_matches(term, fields):
+    ranked = {}
+    for row in fields:
+        name = row.get('bond_name') or row.get('symbol')
+        score = _similarity(term, name)
+        if not score:
+            continue
+        code, market = bond_code_parts(row.get('bond_code') or row.get('security_id'), row.get('market'))
+        key = (code, market, bond_name_key(name))
+        if key not in ranked:
+            ranked[key] = (score, {'bond_code': code, 'market': market, 'bond_name': name})
+        data = ranked[key][1]
+        for k in ('last_yield_pct', 'yield_pct', 'ofr_yield_pct', 'bid_yield_pct', 'counter_yield_pct'):
+            if row.get(k) is not None and data.get('last_yield_pct') is None:
+                data['last_yield_pct'] = row[k]
+    best = max((v[0] for v in ranked.values()), default=0)
+    rows = [v for rank, v in ranked.values() if rank == best]
+    # 同券只有简称的历史片段与已有完整身份合并。不同期次仍留给原有多券归属规则。
+    names = {bond_name_key(r['bond_name']) for r in rows if r['bond_code']}
+    return [r for r in rows if r['bond_code'] or bond_name_key(r['bond_name']) not in names]
+
+
+def _master_match(term, service):
+    if service is None:
+        return None, None
+    candidates = []
+    for hit in _search(service, term):
+        code, market = bond_code_parts(hit.get('code') or hit.get('bond_code'), hit.get('market'))
+        name = hit.get('short_name') or hit.get('bond_name') or hit.get('name')
+        if not re.fullmatch(r'\d{6,12}', code) or hit.get('entity_type', 'bond') != 'bond' or not name:
+            continue
+        if not any(
+            _similarity(term, value) for value in (name, hit.get('full_name'), *(hit.get('aliases') or []))
+        ):
+            continue
+        candidates.append({**hit, 'short_name': name, 'code': code + ('.' + market if market else '')})
+    choice, flag = _select(candidates, '', term, '')
+    if not choice:
+        return None, None
+    code, market = bond_code_parts(choice['code'])
+    return {'bond_code': code, 'market': market, 'bond_name': choice['short_name']}, flag
+
+
+def ticket_reference(term, messages, *, consecutive=False):
+    """从已到达的正式成交单恢复参考价，不把其他订单或对手价量带入。"""
+    deals = []
+    for message in reversed(messages):
+        text = message.get('raw_text') or ''
+        found = parse_deal_tickets(text)[0] if text and not message.get('withdrawn') else []
+        if consecutive and not found:
+            break
+        deals.extend(found)
+    rows = _local_matches(term, deals)
+    return rows[0] if len(rows) == 1 else None
+
+
+def prepare_reference(message, previous, service=None, history=(), *, prior_ticket=None):
+    """在现券引擎启动前解析短称。前态及解析器收到的原文都保持不变。"""
+    term = short_reference(message.get('raw_text') or '')
+    if (
+        not term
+        or message.get('target_quote_id')
+        or message.get('reply_to_message_id')
+        or message.get('reply_reference')
+    ):
+        return previous, None
+    sid = message.get('conversation_id')
+    state = previous or {}
+    if state.get('conversation_id') not in (None, sid) or message.get('message_id') in state.get(
+        'seen_message_ids', ()
+    ):
+        return previous, None
+    rows = _local_matches(term, _history_fields(state))
+    if not rows and history:
+        older = [m for m in history if m.get('conversation_id') == sid]
+        prior_ticket = ticket_reference(term, older) or prior_ticket
+    if not rows and prior_ticket and _similarity(term, prior_ticket.get('bond_name')):
+        rows = [prior_ticket]
+    risk = None
+    if not rows:
+        # 只有足够具体的报价表达才能触发外部查券，避免把普通交易用语当作证券简称。
+        if not _PRODUCT.search(term) and not re.search(
+            r'退\s*\d|再[出要收]|继续[出收要]|bid|ofr|offer', message['raw_text'], re.IGNORECASE
+        ):
+            return previous, None
+        hit, risk = _master_match(term, service)
+        if not hit:
+            # 全量库查不到点名的券，不能把再报价转挂到上一笔无关成交上。
+            if not _PRODUCT.search(term) and not re.search(r'(?:再|继续)[出收要拿]', message['raw_text']):
+                return previous, None
+            hit = {'bond_code': None, 'market': None, 'bond_name': term}
+        rows = [hit]
+    result = spot.load_spot_state(state, message)
+    for row in rows:
+        key = spot._find_anchor_key(result, row.get('bond_code'), row.get('bond_name'))
+        if key is not None:
+            anchor = result['bond_anchors'][key]
+            if anchor.get('last_yield_pct') is None and row.get('last_yield_pct') is not None:
+                anchor['last_yield_pct'] = row['last_yield_pct']
+        else:
+            anchor = spot._upsert_bond_anchor(result, **row)
+        if term not in anchor['aliases']:
+            anchor['aliases'].append(term)
+    return result, risk
+
+
+def add_reference_risk(result, risk):
+    """仅把多候选提示附到本轮命中的明细，不影响后续对话。"""
+    if not risk or result.get('processing_status') == 'security_blocked':
+        return
+    code = bond_code_parts(risk.get('selected_code'))[0]
+    for key, field in (('current_results', 'inquiry_id'), ('quote_results', 'quote_id')):
+        for item in result.get(key) or []:
+            if item.get(field) and bond_code_parts((item.get('fields') or {}).get('bond_code'))[0] == code:
+                entry = {**risk, 'target_ref': item[field]}
+                if entry not in (result.get('issues') or []):
+                    result.setdefault('issues', []).append(entry)

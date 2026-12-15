@@ -13,6 +13,7 @@ from pathlib import Path
 
 from huaxia.bond_parser.business_sheets import SpotBusinessSheetBuilder
 from huaxia.context_client import DifyContextClient, DifyRunError
+from huaxia.spot_reference import add_reference_risk, prepare_reference
 from huaxia.tester_batch_io import HEADERS, KEYS, associate, import_workbook
 from scripts.spot_eval.fields import filled, message, quote_parts
 from scripts.spot_eval.project import (
@@ -44,12 +45,13 @@ class WorkflowParser:
         self.sessions = {}
         self.fuzzy_service = fuzzy_service
 
-    def __call__(self, payload):
+    def __call__(self, payload, *, prior_ticket=None):
         sid = payload['conversation_id']
         if sid not in self.sessions:
             self.sessions[sid] = ({}, deque(maxlen=16), SpotBusinessSheetBuilder(fuzzy_service=self.fuzzy_service))
         state, history, builder = self.sessions[sid]
-        result, evidence = self.client.parse(payload, state=deepcopy(state), history=list(history))
+        before, risk = prepare_reference(payload, state, self.fuzzy_service, history, prior_ticket=prior_ticket)
+        result, evidence = self.client.parse(payload, state=deepcopy(before), history=list(history))
         if self.workflow_id and evidence.get('workflow_id') != self.workflow_id:
             raise BatchError(409, '解析工作流版本已变化，本批已停止，请核对配置后重新导入。')
         after = result.pop('state')
@@ -57,6 +59,7 @@ class WorkflowParser:
             raise ValueError('workflow_identity')
         if result.get('processing_status') == 'security_blocked':
             raise ValueError('workflow_blocked')
+        add_reference_risk(result, risk)
         records = _project(builder, payload, result, after)
         history.append(payload)
         self.sessions[sid] = after, history, builder
@@ -80,6 +83,11 @@ def _project(builder, payload, result, after):
     ):
         for row in rows:
             rec = convert(row, kind)
+            for issue in result.get('issues') or []:
+                if issue.get('source') == 'bond_identity' and issue.get('target_ref') in (
+                    rec.get('inq_id'), rec.get('quote_id'), rec.get('deal_id')
+                ):
+                    rec['risk'] = ' / '.join(filter(None, [issue.get('reason'), rec.get('risk')]))
             if row.get('broker_name'):
                 rec['broker_name'] = row['broker_name']
             if kind == '询价':
@@ -375,7 +383,10 @@ class BatchJob:
                     then = time.monotonic()
                     error = ''
                     try:
-                        records, rid = parser(msg)
+                        if isinstance(parser, WorkflowParser) and item.get('prior_ticket'):
+                            records, rid = parser(msg, prior_ticket=item['prior_ticket'])
+                        else:
+                            records, rid = parser(msg)
                     except (OSError, http.client.HTTPException, DifyRunError, ValueError, KeyError, TypeError):
                         error = '本条解析失败，后续消息沿用上一条成功状态。'
                         records, rid = [], ''

@@ -328,13 +328,14 @@ def build_bond_business_rows(
             code = code or fields.get('security_id')
             name = name or fields.get('symbol')
             market = market or bond_code_parts(fields.get('security_id'))[1]
-            saved = bond_risk_text([f for f in all_flags if isinstance(f, dict)], ref)
-            if saved:
-                flags.append(saved)
+        # 指代阶段已经选中具体代码，随后用完整代码查询只会得到一项，不能丢掉原多候选风险。
+        saved = bond_risk_text([f for f in all_flags if isinstance(f, dict)], ref)
+        if saved:
+            flags.append(saved)
         full, short = complete_bond_identity(
             code, name, market=market, state=state, fuzzy_service=fuzzy_service, risks=flags,
         )
-        return full, short, [*flags, *seen_fcodes]
+        return full, short, list(dict.fromkeys([*flags, *seen_fcodes]))
 
     raw_msg_text = str(msg.get('raw_text') or engine_result.get('raw_text') or '')
     if raw_msg_text.lstrip().lower().startswith('[withdraw msg]'):

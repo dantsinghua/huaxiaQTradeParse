@@ -24,6 +24,7 @@ from huaxia.msg_parser.pipeline import SpotPipeline
 from huaxia.msg_parser.policy import PolicyStore
 from huaxia.msg_parser.review import ReviewQueue
 from huaxia.msg_parser.rules.engine import RuleEngine
+from huaxia.spot_reference import add_reference_risk, prepare_reference
 
 ROOT = Path(__file__).resolve().parents[2]
 BOND_PARSER_SCHEMA_VERSION = 'bond-parser-2.0-quebee'
@@ -327,6 +328,11 @@ class BondPipeline(SpotPipeline):
         t0 = time.perf_counter()
         prepared, msg, prev_state, history, opts = self._prepare_payload(req_or_payload)
         eff_fuzzy = fuzzy_service or self._get_fuzzy_service()
+        enriched_state, reference_risk = prepare_reference(msg, prev_state, eff_fuzzy, history)
+        if enriched_state is not prev_state:
+            prev_state = enriched_state
+            prepared = (dataclasses.replace(prepared, state=prev_state) if isinstance(prepared, ParseRequest)
+                        else {**prepared, 'state': prev_state})
         driver = driver_override or self.driver_mode
         eff_mode = str(spot_mode_override or self.spot_mode or 'auto').strip().lower()
         client = dify_client_override if dify_client_override is not None else self.dify_client
@@ -372,6 +378,7 @@ class BondPipeline(SpotPipeline):
                 raw_out = spot_resp.result
                 exec_tag = spot_resp.execution_engine
         eng_ms = (time.perf_counter() - t_eng0) * 1000.0
+        add_reference_risk(raw_out, reference_risk)
 
         # 1. 在 bond_parser 解析动作内完成森浦 Quebee 全部正则/关键字字段提取与债券身份补全
         t_qb0 = time.perf_counter()
