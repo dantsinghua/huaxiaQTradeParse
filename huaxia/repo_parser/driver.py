@@ -107,6 +107,9 @@ class HttpRepoParserDriver(RepoParserDriver):
         }
         if options:
             payload['options'] = dict(options)
+        if image_paths:
+            from huaxia.parser_images import encode_images
+            payload['original_images'] = encode_images(image_paths)
         raw = json.dumps(payload, ensure_ascii=False).encode('utf-8')
         headers = {'Content-Type': 'application/json; charset=utf-8'}
         if self.api_key:

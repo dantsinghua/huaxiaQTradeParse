@@ -377,6 +377,25 @@ def _quote_price_form(qf: dict[str, Any]) -> str:
     return ''
 
 
+def _market_leg_form(fields: dict, side: str, value, *, counter=False) -> str:
+    """按每个盘口各自的价型取值。未知元价不可默认成收益率或净价。"""
+    if value is None:
+        return ''
+    prefix = 'counter_market_' if counter else ''
+    prices = fields.get(prefix + 'market_prices') or {}
+    if side in prices:
+        return {'N': '净价', 'F': '全价', 'Y': '收益率'}.get(prices[side].get('kind'), '')
+    if fields.get(prefix + side + '_yield_pct') is not None:
+        return '收益率'
+    if not counter:
+        form = _quote_price_form(fields)
+        if form.startswith('收益率'):
+            return '收益率'
+        if form in ('净价', '全价'):
+            return form
+    return ''
+
+
 def _bond_key(code: str | None, name: str | None) -> tuple[str, str]:
     return (str(code or '').split('.')[0], _norm_short_name(name))
 
@@ -513,7 +532,7 @@ class SpotBusinessSheetBuilder:
                 self._quote_hist[skey].append({'message_id': mid, 'message_time': msg_time, 'quote': q})
 
         # ---------------- 成交 ----------------
-        legacy_deals = [r for r in legacy if r.get('intent_category') == '成交']
+        legacy_deals = [r for r in legacy if r.get('intent_category') == '成交' and r.get('counts_as_deal') is not False]
         n_deal = 0
         deal_amends: dict[str, list[dict[str, Any]]] = defaultdict(list)
         for am in res.get('amendment_results') or []:
@@ -559,7 +578,10 @@ class SpotBusinessSheetBuilder:
             self.mismatches.append({'message_id': mid, 'issue': f'deal_rows legacy={len(legacy_deals)} engine={len(deals)}'})
 
         # ---------------- 询价 ----------------
-        legacy_inqs = [r for r in legacy if r.get('intent_category') == '询价']
+        # 无独立询价编号的成交价报卖由原报价行承载，不重复输出同一笔价量。
+        sale_id = (res.get('message_analysis') or {}).get('sale_quote_id')
+        legacy_inqs = [r for r in legacy if r.get('intent_category') == '询价'
+                       and not (sale_id and r.get('quote_id') == sale_id and not r.get('inquiry_id'))]
         for lr in legacy_inqs:
             self.inquiry_rows.append(self._inquiry_row(base, lr, skey=skey, inq_pool=inq_pool))
 
@@ -567,7 +589,8 @@ class SpotBusinessSheetBuilder:
         step12_keys = [
             _bond_key(r.get('bond_code'), r.get('bond_name'))
             for r in legacy
-            if r.get('intent_category') == '成交' or (r.get('intent_category') == '询价' and r.get('inquiry_id'))
+            if (r.get('intent_category') == '成交' and r.get('counts_as_deal') is not False)
+            or (r.get('intent_category') == '询价' and r.get('inquiry_id'))
         ]
         market_cnt = 0
         for idx, q in enumerate(quotes, 1):
@@ -577,8 +600,9 @@ class SpotBusinessSheetBuilder:
             if qrow['intent_category'] == '行情':
                 market_cnt += 1
             self.quote_rows.append(qrow)
-        legacy_market = sum(1 for r in legacy if r.get('intent_category') == '行情')
-        legacy_q_inq = sum(1 for r in legacy if r.get('intent_category') == '询价' and not r.get('inquiry_id'))
+        legacy_market = sum(1 for r in legacy if r.get('intent_category') == '行情'
+                            or (sale_id and r.get('quote_id') == sale_id and not r.get('inquiry_id')))
+        legacy_q_inq = sum(1 for r in legacy_inqs if not r.get('inquiry_id'))
         routed_q_inq = sum(1 for r in self.quote_rows[len(self.quote_rows) - len(quotes):] if r['business_route'] == '对方补方向转询价')
         if legacy and (legacy_market != market_cnt or legacy_q_inq != routed_q_inq):
             self.mismatches.append({'message_id': mid, 'issue': f'quote_route legacy_market={legacy_market} new={market_cnt} legacy_side_inq={legacy_q_inq} new={routed_q_inq}'})
@@ -586,7 +610,11 @@ class SpotBusinessSheetBuilder:
         # ---------------- 覆盖核对 ----------------
         intents = list(res.get('message_intents') or [])
         n_inq = len(legacy_inqs)
-        if quotes or n_inq or n_deal:
+        if (res.get('message_analysis') or {}).get('pending_account'):
+            note = '本轮本方户名归属待核，未回填询价或成交'
+        elif any(r.get('counts_as_deal') is False for r in legacy):
+            note = '有明示成交价，标的或其他要素待核，未计入成交单'
+        elif quotes or n_inq or n_deal:
             note = ''
         elif supplements:
             note = '成交账户分配补充：已回填成交表本方户名/分配明细（' + '、'.join(str(d.get('deal_id')) for d in supplements) + '）'
@@ -689,6 +717,7 @@ class SpotBusinessSheetBuilder:
             'intent_category': intent,
             'item_no': idx,
             'quote_id': q.get('quote_id') or '',
+            'book_before_tail': q.get('book_before_tail'),
             'quote_status': QUOTE_STATUS_CN.get(str(q.get('status') or 'active'), str(q.get('status') or '')),
             'side_heading': _side_heading(raw_text, str(q.get('evidence_text') or '')),
             'quote_side': QUOTE_SIDE_CN.get(side, side),
@@ -699,6 +728,8 @@ class SpotBusinessSheetBuilder:
             'bond_name': bname or '',
             'rating_raw': qf.get('rating_raw') or '',
             'price_form': form,
+            'bid_price_form': _market_leg_form(qf, 'bid', bid_p),
+            'ofr_price_form': _market_leg_form(qf, 'ofr', ofr_p),
             'bid_price': bid_p,
             'bid_volume_wan': bid_v,
             'ofr_price': ofr_p,
@@ -729,7 +760,8 @@ class SpotBusinessSheetBuilder:
         }
 
     # ------------------------------------------------------------------
-    def _counter_market(self, skey: str, inq_fields: dict[str, Any], bond_key: tuple[str, str]) -> dict[str, Any]:
+    def _counter_market(self, skey: str, inq_fields: dict[str, Any], bond_key: tuple[str, str],
+                        *, quote_id: str = '') -> dict[str, Any]:
         engine_present = any(k in inq_fields for k in COUNTER_MARKET_PRESENCE_KEYS)
         eng = {k: _first_present(inq_fields, names) for k, names in COUNTER_MARKET_ENGINE_FIELDS.items()}
         if engine_present:
@@ -753,6 +785,8 @@ class SpotBusinessSheetBuilder:
             }
         if bond_key[0] or bond_key[1]:
             for h in reversed(self._quote_hist.get(skey) or []):
+                if quote_id and h['quote'].get('quote_id') != quote_id:
+                    continue
                 qf = h['quote'].get('fields') or {}
                 if str(h['quote'].get('status') or 'active') == 'cancelled':
                     continue
@@ -781,8 +815,10 @@ class SpotBusinessSheetBuilder:
                 return {
                     'counter_market_bid_price': format_business_price(bid_y, price_notation=notation),
                     'counter_market_bid_volume_wan': bid_v,
+                    'counter_market_bid_type': _market_leg_form(qf, 'bid', bid_y),
                     'counter_market_ofr_price': format_business_price(ofr_y, price_notation=notation),
                     'counter_market_ofr_volume_wan': ofr_v,
+                    'counter_market_ofr_type': _market_leg_form(qf, 'ofr', ofr_y),
                     'counter_market_quote_side': QUOTE_SIDE_CN.get(str(side or ''), str(side or '')),
                     'counter_market_quote_id': h['quote'].get('quote_id') or '',
                     'counter_market_source_message_id': h['message_id'],
@@ -832,11 +868,17 @@ class SpotBusinessSheetBuilder:
             'filled_volume_wan': inf.get('filled_volume_wan'),
             'remaining_volume_wan': inf.get('remaining_volume_wan'),
             'our_account_raw': inf.get('our_account_raw') or '',
+            'counterparty_account_raw': inf.get('counterparty_account_raw') or '',
             'account_allocations_text': _fmt_allocations(inf.get('account_allocations')),
             'fast_path_label': lr.get('fast_path_label') or '',
             'risk_flags_text': lr.get('risk_flags_text') or '',
         }
-        row.update(self._counter_market(skey, inf, _bond_key(lr.get('bond_code'), lr.get('bond_name'))))
+        row.update(self._counter_market(skey, inf, _bond_key(lr.get('bond_code'), lr.get('bond_name')),
+                                        quote_id=lr.get('quote_id') or ''))
+        for side in ('bid', 'ofr'):
+            row.setdefault(f'counter_market_{side}_type', _market_leg_form(
+                inf, side, row.get(f'counter_market_{side}_price'), counter=True,
+            ))
         return row
 
     # ------------------------------------------------------------------
@@ -968,6 +1010,7 @@ class SpotBusinessSheetBuilder:
             'settlement_form': df.get('settlement_form') or '',
             'trade_date': df.get('trade_date') or (str(msg_time)[:10] if msg_time else ''),
             'our_account_raw': acct,
+            'counterparty_account_raw': df.get('counterparty_account_raw') or '',
             'account_allocations_text': allocs,
             'account_source': acct_src,
             'evidence_text': _clip(d.get('evidence_text')),

@@ -11,6 +11,7 @@ from zipfile import ZIP_DEFLATED, ZipFile
 from huaxia.money_fields import MONEY_DOMAIN, MONEY_HEADERS, MONEY_LABELS, MONEY_RATES
 from huaxia.tester_batch_io import template_bytes
 from scripts.export_excel_results import NS, Workbook, colname
+from scripts.spot_eval.bank_review import FEEDBACK_COLUMN
 from scripts.spot_eval.fields import BATCH_FIELDS, MESSAGE_KEYS, make_context_note
 
 _REL = 'http://schemas.openxmlformats.org/officeDocument/2006/relationships'
@@ -76,8 +77,8 @@ def _values(row, detail, gold, fields):
     ]
 
 
-def _ordered_rows(job, money):
-    if money and hasattr(job, 'items'):
+def _ordered_rows(job):
+    if hasattr(job, 'items'):
         # 页面按已关联、未标注、未解析分组，工作簿按源次序，避免回读时序号倒退误开会话。
         for item in job.items:
             yield item['mid'], job.rows[item['mid']]
@@ -140,11 +141,23 @@ def export_batch(job):
         for key, label in (
             ('group', '会话'), ('reply_seq', '引用序号'), ('reply_slot', '引用档位'),
             ('sender_role', '发送方角色'), ('receiver_role', '接收方角色'),
-            ('sender_org', '发送方机构'), ('receiver_org', '接收方机构'),
         ):
             if any(key in row for row in job.rows.values()):
                 extra_columns.append(key)
                 headers.append(label)
+    for key, label in (('sender_org', '发送方机构'), ('receiver_org', '接收方机构')):
+        if any(key in row for row in job.rows.values()):
+            extra_columns.append(key)
+            headers.append(label)
+    bank = gold and not money and any(row.get('bank_review') for row in job.rows.values())
+    feedback = bank and any(row.get('bank_input') for row in job.rows.values())
+    mixed = feedback and any(not row.get('bank_input') for row in job.rows.values())
+    if feedback:
+        headers.append(FEEDBACK_COLUMN)
+        if mixed:
+            headers.append('行方核对范围')
+    if bank:
+        headers.extend(('行方判定', '行方分类', '复跑结论', '复跑差异字段', '行方核对依据'))
     writer = Workbook('资金测试' if money else '现券测试')
     widths = {
         '发送方': 20,
@@ -155,6 +168,10 @@ def export_batch(job):
         '核对取值': 60,
         '失败原因': 40,
         '行方标注复核': 50,
+        FEEDBACK_COLUMN: 48,
+        '行方分类': 23,
+        '复跑差异字段': 26,
+        '行方核对依据': 46,
         '核对来源': 34,
         '差异字段': 25,
         '证券简称': 24,
@@ -196,7 +213,7 @@ def export_batch(job):
             output('</row>')
             merges = []
             r = 2
-            for index, (key, row) in enumerate(_ordered_rows(job, money)):
+            for index, (key, row) in enumerate(_ordered_rows(job)):
                 records = job.details.get(key) or [{}]
                 if key in inputs:
                     src = inputs[key]
@@ -211,7 +228,8 @@ def export_batch(job):
                         [
                             _STATES[row['state']],
                             None if row['seconds'] is None else round(1000 * row['seconds'], 3),
-                            row['error'],
+                            row['error'] if money or not row.get('warning') else
+                            ' / '.join(filter(None, (row['error'], '匹配提示 · ' + row['warning']))),
                             row['sheet'],
                             row['row'],
                         ]
@@ -220,7 +238,20 @@ def export_batch(job):
                         cells.append(' / '.join(filter(None, (
                             row.get('warning'), row.get('label_warning'), detail.get('actual', {}).get('_risk')
                         ))))
-                        cells.extend(None if offset else row.get(key) for key in extra_columns)
+                    cells.extend(None if offset else row.get(key) for key in extra_columns)
+                    if feedback:
+                        cells.append(detail.get('bank_feedback'))
+                        if mixed:
+                            cells.append(None if offset else ('三类' if row.get('bank_input') else '普通'))
+                    if bank:
+                        review = row.get('bank_review')
+                        # 按原消息核验，续档只保留原始反馈，不重复计入结论。
+                        if review and not offset:
+                            verdict = {'passed': '计正确', 'failed': '计错', 'unparsed': '未解析'}[review['status']]
+                            cells.extend((verdict, review['category'], review['replay'],
+                                          '、'.join(review['observed_bad']), review['basis']))
+                        else:
+                            cells.extend([None] * 5)
                     height = min(
                         405,
                         max(60, 21 * (1 + row['text'].count('\n') + len(row['text']) // 40) // len(records) + 22),
@@ -232,6 +263,10 @@ def export_batch(job):
                         diff = (name in bad or (name in ('证券简称', '证券代码') and '证券代码或简称' in bad)
                                 or (name in ('债券简称', '债券代码') and '债券代码或简称' in bad))
                         style = 17 if diff or value == '不一致' else 15 if value == '一致' else 5 + index % 2
+                        if h == '行方判定' and value in ('计错', '计正确'):
+                            style = 17 if value == '计错' else 15
+                        if h == '复跑结论' and value in ('已符合', '仍有差异', '解析失败'):
+                            style = 15 if value == '已符合' else 17
                         if money and name in _RATES:
                             if isinstance(value, str) and len(value) <= 15 and re.fullmatch(
                                 r'[+-]?(?:\d+(?:\.\d*)?|\.\d+)', value.strip()

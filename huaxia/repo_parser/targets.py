@@ -5,20 +5,94 @@ from copy import deepcopy
 import re
 
 from huaxia import context_engine as engine
-from huaxia.context_amendments import am_finalize, am_intent, am_reference, am_special
-from huaxia.context_guards import cg_deal_intent, cg_is_ack, cg_strip_broker
+from huaxia.context_amendments import (
+    am_finalize, am_instruction_issue, am_intent, am_new_inquiry_accounts, am_reference, am_special,
+)
+from huaxia.context_guards import (
+    CG_ORDINAL as _ORD, cg_account_shape_ok, cg_action_clauses, cg_deal_intent, cg_is_ack, cg_nonassertive_instruction,
+    cg_ordinal as _ordinal, cg_strip_broker, cg_target_selector as _selector,
+)
+from huaxia.funding_blocks import FB_ACCOUNT
 
-_ORD = re.compile(r'第\s*([1-9]\d{0,2}|[一二两三四五六七八九十]{1,3})\s*[笔档条]|前者|后者|前一[笔档]|后一[笔档]|最后一[笔档]')
 _TENOR = re.compile(r'隔夜|O/N|(?<![A-Z])ON(?![A-Z])|[1-9]\d*\s*(?:个月|[DM天日月])', re.I)
 _TAKE = re.compile(r'(?:我(?:方|们)?)?(?:要|来|借|拿|给我|收|接|融入|融出|出)\s*\d+(?:\.\d+)?\s*(?:kw|k|w|e|亿元|万元|亿|万|元)', re.I)
 _REFUSED = re.compile(r'(?:不|别|取消|作废|撤回|没法|没要|未成交|待定|[?？]|吗|能否|如果|多少|再来|再借|再出|另开)')
 _ACCOUNT = ('our_account_raw', 'counterparty_account_raw')
 _PENDING = '引用或询价档位无法唯一确定，请核对'
 _CONFLICT = '引用和消息中指定的询价档位不一致，请核对'
+_REJECTED = {'LATE_MESSAGE_REPLAY_REQUIRED', 'MESSAGE_ID_CONTENT_CONFLICT'}
+
+
+def money_effect_blocked(result):
+    """未被上下文接纳的消息，后续补全和发报均不得将其作为新指令。"""
+    analysis = result.get('message_analysis') or {}
+    return bool(result.get('processing_status') in ('duplicate', 'security_blocked')
+                or result.get('privacy_filtered') or analysis.get('target_warning') or analysis.get('observation_only')
+                or analysis.get('target_resolution') in _REJECTED
+                or any(issue.get('message_id') == result.get('message_id') and issue.get('code') in _REJECTED
+                       for issue in result.get('issues') or []))
+
+
+def pending_amendment(item, state):
+    record = (state.get('business_quotes') or {}).get(item.get('business_quote_id') or item.get('quote_id')) or {}
+    return (item.get('review_status') == 'needs_clarification'
+            or record.get('review_status') == 'needs_clarification'
+            or 'AMENDMENT_REVIEW_REQUIRED' in (item.get('issues') or []))
+
+
+def inquiry_targets(message, state, result):
+    """仅返回有依据的询价编号。引用、指名、档位及本轮实际修改范围须相交。"""
+    analysis = result.get('message_analysis') or {}
+    resolution = str(analysis.get('target_resolution') or '')
+    if resolution.startswith(('REFERENCE_', 'TARGET_')) or money_effect_blocked(result):
+        return set()
+    live = {i['inquiry_id']: i for i in state.get('inquiries') or []
+            if i.get('inquiry_id') and i.get('status') != 'cancelled'}
+    targets = set(live)
+    text = _action_clause(cg_strip_broker(message.get('raw_text') or ''))
+    ref, supplied, error = am_reference(message)
+    if error:
+        return set()
+    anchored = analysis.get('target_inquiry_ids') or []
+    qid = analysis.get('target_quote_id') or message.get('target_quote_id')
+    if anchored:
+        targets.intersection_update(anchored)
+    elif qid:
+        targets.intersection_update(i for i, item in live.items()
+                                    if qid in (item.get('business_quote_id'), source_quote_id(item)))
+    elif supplied:
+        linked = set((state.get('message_quote_links') or {}).get(ref) or [])
+        targets.intersection_update(i for i, item in live.items()
+                                    if item.get('business_quote_id') in linked or source_quote_id(item) in linked
+                                    or ref in (item.get('created_message_id'), item.get('updated_message_id')))
+    if not (supplied or anchored or qid):
+        touched = {c['inquiry_id'] for c in result.get('changes') or [] if c.get('inquiry_id')
+                   and c.get('event_type') in ('open', 'update')}
+        if touched:
+            targets.intersection_update(touched)
+        else:
+            selector = _selector(text)
+            ordinals = {_ordinal(m[1] or m[0], len(live)) for m in _ORD.finditer(selector)}
+            if ordinals:
+                targets.intersection_update(i for n, i in enumerate(live, 1) if n in ordinals)
+            named = {i for i, item in live.items()
+                     if any((item.get('fields') or {}).get(k) and item['fields'][k] in selector for k in _ACCOUNT)}
+            if named:
+                targets.intersection_update(named)
+            tenors = engine._source_tenors(selector)
+            if tenors:
+                targets.intersection_update(i for i, item in live.items() if (item.get('fields') or {}).get('tenor') in tenors)
+    if message.get('conversation_type') == 'group' and message.get('message_direction') == 'received':
+        targets = {i for i in targets if live[i].get('counterparty_sender_id') == message.get('sender_id')}
+    if len(targets) > 1 and resolution != 'explicit_all' and not re.search(r'(?:全部|所有|全都|都|均|一起)(?:的|这|这几|两|[一二三四五六七八九十\d]+)?(?:笔|档)?\s*(?:成交|改|清算|押|发前台|done)', text, re.I):
+        return set()
+    return targets
 
 
 def source_quote_id(item):
     """按解析器的显式来源回溯报价。多档同一消息不能仅凭消息编号配对。"""
+    if item.get('inherited_price_invalid') or 'QUOTE_CONDITIONS_UNMET' in (item.get('issues') or []):
+        return None
     if item.get('source_quote_id'):
         return item['source_quote_id']
     for version in (item, *reversed(item.get('history') or [])):
@@ -28,30 +102,8 @@ def source_quote_id(item):
     return None
 
 
-def _ordinal(token, size):
-    if token.isascii():
-        return int(token)
-    if token in ('前者', '前一笔', '前一档', '后者', '后一笔', '后一档'):
-        return (1 if token.startswith('前') else 2) if size == 2 else 0
-    if token.startswith('最后'):
-        return size
-    chars = '零一二三四五六七八九'
-    token = token.replace('两', '二')
-    if '十' in token:
-        a, _, b = token.partition('十')
-        if len(a) <= 1 and len(b) <= 1 and '十' not in b:
-            return (chars.index(a) if a else 1) * 10 + (chars.index(b) if b else 0)
-    return chars.index(token) if len(token) == 1 and token in chars else 0
-
-
 def _action_clause(text):
-    clauses = re.split('[，,；;。\n]', text)
-    return ' '.join(s for s in clauses if not re.search(r'保持|不变|不改|别改|不要改|原价|沿用', s))
-
-
-def _selector(text):
-    # 更改后的期限、数量、价格不能反过来用于挑选被改的那一笔。
-    return re.split(r'改|更正|调整|减至|降至|加到|变为|增加|减少|合计|总计', text, 1)[0]
+    return ' '.join(cg_action_clauses(text))
 
 
 def _reference_ids(message, before):
@@ -110,8 +162,18 @@ def _select(message, before, text, *, modifying, taking):
         # 引用一条多档报价时直接按消息原始报价顺序编号。
         if len(candidates) > 1:
             candidates = next((group for group in multi if set(group) == set(candidates)), candidates)
+        elif len(candidates) == 1 and ordinals and registry.get(candidates[0], {}).get('entity_type') == 'inquiry':
+            # 单笔原消息上的“第 N 笔”仍须与会话中的实际询价次序一致。
+            ordered = [i.get('business_quote_id') for i in inquiries.values() if i.get('status') != 'cancelled']
+            if any(not 1 <= (n := _ordinal(m[1] or m[0], len(ordered))) <= len(ordered)
+                   or ordered[n - 1] != candidates[0] for m in ordinals):
+                return None, 'REFERENCE_TARGET_CONFLICT'
+            ordinals = []
     elif named:
-        candidates = next((g for g in groups.values() if named in g), [named])
+        if (ordinals or slot is not None) and registry[named].get('entity_type') == 'inquiry':
+            candidates = [i.get('business_quote_id') for i in inquiries.values() if i.get('status') != 'cancelled']
+        else:
+            candidates = next((g for g in groups.values() if named in g), [named])
     elif (slot or ordinals) and multi:
         candidates = multi[-1]
     elif ordinals or slot:
@@ -155,8 +217,8 @@ def _select(message, before, text, *, modifying, taking):
         return None, 'REFERENCE_TARGET_CONFLICT' if named else 'TARGET_NOT_FOUND'
     if len(tenors) > 1:
         return None, 'TARGET_AMBIGUOUS'
-    names = {value for qid in candidates for field in _ACCOUNT
-             if (value := (registry.get(qid, {}).get('fields') or {}).get(field)) and value in sources}
+    names = {value for record in registry.values() if record.get('active') for field in _ACCOUNT
+             if (value := (record.get('fields') or {}).get(field)) and value in sources}
     if re.search(r'(?:那|这|的)(?:笔|档)', sources):
         prices, amounts = engine._rates(sources), engine._amounts(sources)
     else:
@@ -171,7 +233,8 @@ def _select(message, before, text, *, modifying, taking):
         fields = record.get('fields') or {}
         if tenors and fields.get('tenor') not in tenors:
             continue
-        if names and not any(fields.get(k) in names for k in _ACCOUNT):
+        unassigned_offer = taking and record['entity_type'] == 'quote' and not any(fields.get(k) for k in _ACCOUNT)
+        if names and not unassigned_offer and not any(fields.get(k) in names for k in _ACCOUNT):
             continue
         if len(prices) == 1 and fields.get('rate_pct') != prices[0]:
             continue
@@ -201,6 +264,45 @@ def _select(message, before, text, *, modifying, taking):
 
 
 
+def _unlinked_amount(message, before, result):
+    """仅补户或利率不能把一笔无关的旧报量当成本笔新金额。"""
+    changes = result.get('changes') or []
+    if len(changes) != 1 or changes[0].get('event_type') != 'update':
+        return False
+    change = changes[0]
+    revision = change.get('revision') or {}
+    touched = revision.get('changed_fields') or {}
+    sources = revision.get('field_sources') or {}
+    amount = sources.get('amount_wan') or {}
+    if (revision.get('status') != 'confirmed' or 'amount_wan' not in touched
+            or amount.get('kind') != 'same_inquiry_context'):
+        return False
+    value = (revision.get('fields') or {}).get('amount_wan')
+    if value in engine._amounts(message.get('raw_text') or ''):
+        return False
+    prior = next((q for q in before.get('inquiries') or [] if q.get('inquiry_id') == change.get('inquiry_id')), None)
+    if not prior or (prior.get('fields') or {}).get('amount_wan') is not None:
+        return False
+    linked = {prior.get('created_message_id'), prior.get('updated_message_id')}
+    ref, supplied, _ = am_reference(message)
+    if supplied or message.get('reply_snapshot') is not None:
+        _, invalid = _reference_ids(message, before)
+        if invalid:
+            return True
+        linked.add(ref or (message.get('reply_snapshot') or {}).get('message_id'))
+    for proof in (prior.get('field_sources') or {}).values():
+        linked.update(proof.get('message_ids') or [])
+    quotes = {prior.get('business_quote_id'), source_quote_id(prior)} - {None}
+    for mid in amount.get('message_ids') or []:
+        # 同时列出两条来源时，必须由与本笔有关的那条消息本身给出金额。
+        source = (before.get('sources') or {}).get(mid) or {}
+        if source.get('source_text_complete') is False or value not in engine._amounts(source.get('raw_text') or ''):
+            continue
+        if mid in linked or quotes.intersection((before.get('message_quote_links') or {}).get(mid) or []):
+            return False
+    return True
+
+
 def _held(message, before, reason):
     """保留输入事实。歧义不能变更任何已有价格、数量、待确认对象或交易。"""
     out = engine.apply_events(message, before, [{'event_type': 'noop'}])
@@ -217,6 +319,8 @@ def _held(message, before, reason):
         'reply_to_message_id': am_reference(message)[0], 'candidate_quote_ids': [],
         'target_warning': _CONFLICT if reason == 'REFERENCE_TARGET_CONFLICT' else _PENDING,
     }
+    if reason == 'UNLINKED_AMOUNT_SOURCE':
+        out['message_analysis']['target_warning'] = '历史报量未关联到当前询价，请核实金额和对方户'
     out['message_intents'] = []
     return out
 
@@ -226,25 +330,41 @@ def _take_quote(message, before, target):
     quote = next((q for q in before['quotes'] if q['quote_id'] == target['entity_id']), None)
     if not quote or message['message_direction'] == quote.get('message_direction'):
         return None
-    raw = message['raw_text']
-    amounts = engine._amounts(raw)
-    prices = engine._rates(raw)
+    raw = cg_strip_broker(message['raw_text'])
     terms = quote.get('fields') or {}
-    if (len(amounts) != 1 or len(prices) > 1 or not terms.get('tenor')
-            or terms.get('funding_direction') not in ('借', '出')
-            or quote.get('source_text_complete') is False or quote.get('review_status') == 'needs_clarification'
-            or not engine._quote_amount_eligible(quote, amounts[0])):
-        return _held(message, before, 'QUOTE_CONDITIONS_UNMET')
     explicit = engine._direction_from_source(message, 'sender')
-    if explicit and explicit != terms['funding_direction']:
+    if explicit and explicit != terms.get('funding_direction'):
         return _held(message, before, 'REFERENCE_TARGET_CONFLICT')
+    accounts = {}
+    if explicit:
+        accounts = {k: v for k, v in am_new_inquiry_accounts(message, explicit).items()
+                    if cg_account_shape_ok(v, before)}
+        sender = FB_ACCOUNT.match(raw)
+        if sender and cg_account_shape_ok(sender[1], before):
+            slot = 'our_account_raw' if message['message_direction'] == 'sent' else 'counterparty_account_raw'
+            accounts[slot] = sender[1]
+    body = raw
+    for name in accounts.values():
+        body = body.replace(name, ' ', 1)
+    amounts, prices = engine._amounts(body), engine._rates(body)
+    amount = amounts[0] if len(amounts) == 1 else None
+    if (len(amounts) > 1 or len(prices) > 1 or not terms.get('tenor')
+            or terms.get('funding_direction') not in ('借', '出')
+            or quote.get('status') in ('withdrawn', 'cancelled') or quote.get('superseded_by_quote_id')
+            or quote.get('source_text_complete') is False or quote.get('review_status') == 'needs_clarification'
+            or not engine._exact_money_terms(body, amounts, prices)
+            or (amount is not None and not engine._quote_amount_eligible(quote, amount))):
+        return _held(message, before, 'QUOTE_CONDITIONS_UNMET')
     fields = {k: terms[k] for k in ('funding_direction', 'tenor')}
     evidence = {k: [quote['source_message_id']] for k in fields}
     if explicit:
         evidence['funding_direction'] = [message['message_id']]
-    fields['amount_wan'] = amounts[0]
-    evidence['amount_wan'] = [message['message_id']]
-    if prices or terms.get('rate_pct') is not None:
+    fields.update(accounts)
+    evidence.update({k: [message['message_id']] for k in accounts})
+    if amount is not None:
+        fields['amount_wan'] = amount
+        evidence['amount_wan'] = [message['message_id']]
+    if prices or (terms.get('rate_pct') is not None and engine._quote_amount_eligible(quote, amount)):
         fields['rate_pct'] = prices[0] if prices else terms['rate_pct']
         evidence['rate_pct'] = [message['message_id'] if prices else quote['source_message_id']]
     event = {'event_type': 'open', 'fields': fields, 'field_sources': evidence}
@@ -269,10 +389,12 @@ def _resolve_modify(result, message, before, target):
     if analysis.get('target_quote_id') == qid and analysis.get('intent') == 'MODIFY':
         return result
     # 引用已在原会话、原组中验证。沿用 Dify 的金额、利率和复核规则，仅修正目标选择。
+    # 档位已在原报价组中核实，不能再将同一个序号按承接后的询价创建次序解析。
     selected = {**message, 'target_quote_id': qid}
     selected.pop('reply_to_message_id', None)
     selected.pop('reply_reference', None)
-    out = am_special(selected, before, vars(engine))
+    ordinal_target = target['entity_id'] if target['entity_type'] == 'inquiry' else None
+    out = am_special(selected, before, vars(engine), ordinal_target=ordinal_target)
     if not out or out.get('message_analysis', {}).get('target_quote_id') != qid:
         return _held(message, before, 'TARGET_NOT_FOUND')
     mid = message['message_id']
@@ -316,7 +438,7 @@ def _bind_content(result, message, before, target):
 
 
 def reconcile_money_target(message, before, result):
-    """本地和远端工作流共用。仅处理已应用文本中的多档选择和显式引用，不改独立报价。"""
+    """本地和远端工作流共用。核对多档选择、显式引用和历史报量归属，不改独立报价。"""
     if (not before or not before.get('business_quotes') or not isinstance(result, dict)
             or result.get('processing_status') in ('duplicate', 'security_blocked')
             or result.get('privacy_filtered') or result.get('message_id') != message.get('message_id')
@@ -326,14 +448,53 @@ def reconcile_money_target(message, before, result):
             or (before.get('last_message_time') and engine._instant(message) < engine._instant(
                 {'message_time': before['last_message_time']}))):
         return result
-    text = _action_clause(cg_strip_broker(message.get('raw_text') or ''))
+    analysis = result.get('message_analysis') or {}
+    if (analysis.get('observation_only') or analysis.get('collateral_only')
+            or (result.get('independent_market') and result.get('quote_results'))):
+        return result
+    raw = cg_strip_broker(message.get('raw_text') or '')
+    text = _action_clause(raw)
     ref = bool(message.get('reply_to_message_id') or message.get('reply_reference')
                or message.get('target_quote_id') or message.get('target_ordinal') is not None
                or message.get('reply_snapshot') is not None)
-    if not text or _REFUSED.search(text) or re.match(r'^\s*\[withdraw msg\]', text, re.I):
+    if re.match(r'^\s*\[withdraw msg\]', raw, re.I):
         return result
+    if _unlinked_amount(message, before, result):
+        return _held(message, before, 'UNLINKED_AMOUNT_SOURCE')
+    issue = am_instruction_issue(message, before, vars(engine))
+    if issue:
+        return _held(message, before, issue)
+    if (result.get('message_analysis') or {}).get('target_resolution') == 'explicit_all':
+        return result
+    if cg_nonassertive_instruction(raw):
+        if result.get('changes') or result.get('amendment_results'):
+            return am_finalize(engine.apply_events(message, before, [{'event_type': 'noop'}]), message)
+        return result
+    if not text:
+        return result
+    if re.search(r'(?:撤销|作废|取消)\s*成交|成交\s*(?:撤销|作废|取消)', text) and (ref or _ORD.search(text)):
+        target, failure = _select(message, before, text, modifying=False, taking=False)
+        if failure or not target or target['entity_type'] != 'inquiry':
+            return _held(message, before, failure or 'TARGET_NOT_FOUND')
+        analysis = result.setdefault('message_analysis', {})
+        analysis.update(target_inquiry_ids=[target['entity_id']], target_quote_id=target['quote_id'], target_resolution='anchored')
+        return result
+    if _REFUSED.search(text):
+        return result
+    if (not ref and re.fullmatch(r'(?:好[的滴嘞]?\s*)?(?:成交(?:了|哈|吧)?|done|已成交|敲定)[!！~～。\s]*', text, re.I)
+            and len([i for i in before.get('inquiries') or [] if i.get('status') != 'cancelled']) > 1):
+        return _held(message, before, 'TARGET_AMBIGUOUS')
     if cg_is_ack(text):
         if not ref:
+            return result
+        # 提议消息本身没有新增业务编号。只有引擎已核实参与人及同一目标才接纳这条引用。
+        previous = before.get('last_content') or {}
+        ack = (result.get('message_analysis') or {}).get('ack_resolution') or {}
+        if (previous.get('kind') in ('proposal', 'deal_intent')
+                and am_reference(message)[0] == previous.get('message_id')
+                and not (message.get('target_quote_id') or message.get('target_ordinal') is not None)
+                and ack.get('effect') in ('proposal_applied', 'deal_confirmed', 'already_applied')
+                and ack.get('inquiry_id') and ack['inquiry_id'] == previous.get('inquiry_id')):
             return result
         target, failure = _select(message, before, text, modifying=False, taking=False)
         if failure or not target:
@@ -348,9 +509,27 @@ def reconcile_money_target(message, before, result):
     action = _TENOR.sub('', _ORD.sub('', text))
     action = re.sub(r'(?:那|这)(?:笔|档)|[\s，,：:]', '', action)
     taking = not modifying and bool(_TAKE.fullmatch(action))
+    if (ref and not taking and not intent and message.get('message_direction') == 'sent'
+            and analysis.get('intent') == 'OTHER' and not result.get('changes')
+            and not result.get('message_items') and not analysis.get('pending_proposal')
+            and not re.search(r'[\n；;]|[验对兑]券|另起|成交|改|撤|提醒|通知', raw)
+            and engine._direction_from_source(message, 'sender') and len(engine._source_tenors(raw)) <= 1):
+        # 明确引用行情后带产品、方向或期限的回复也属于承接。先选中原档，再核验账户与量价。
+        taking = bool(engine._amounts(raw) or engine._source_tenors(raw) or FB_ACCOUNT.match(raw))
     deal = not (modifying or taking) and cg_deal_intent(action)
-    if not (modifying or deal or taking) or (not ref and not before.get('quotes')):
+    if not (modifying or deal or taking) or (not ref and not before.get('quotes') and not _ORD.search(text)):
         return result
+    # 没有指定报价档位时，工作流已唯一定位的询价修改不能再与历史行情竞争。
+    # 用修改前的询价独立核对目标和群聊发送人，保留工作流原有的生效或待复核结论。
+    analysis = result.get('message_analysis') or {}
+    if (modifying and not ref and analysis.get('intent') == 'MODIFY'
+            and analysis.get('target_resolution') == 'unique_context'
+            and not (_ORD.search(text) or _TENOR.search(_selector(text)) or re.search(r'报价|行情|档', text))):
+        live = [i for i in before.get('inquiries') or [] if i.get('status') != 'cancelled']
+        if (len(live) == 1 and live[0].get('business_quote_id')
+                and live[0]['business_quote_id'] == analysis.get('target_quote_id')
+                and inquiry_targets(message, before, {}) == {live[0]['inquiry_id']}):
+            return result
     target, failure = _select(message, before, text, modifying=modifying, taking=taking)
     if failure:
         return _held(message, before, failure)

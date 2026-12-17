@@ -20,6 +20,18 @@ _TRANSIENT_RUN_MARKERS = ('upstream connection failed', '502 bad gateway', '503 
                           'remote end closed', 'operation not permitted', 'workflow_not_succeeded')
 
 
+def workflow_used_model(result, evidence):
+    """工作流可在规则节点直接结束。优先使用明确的模型调用标记和 Dify 用量。"""
+    invoked = (result.get('message_analysis') or {}).get('llm_invoked')
+    tokens = (evidence or {}).get('total_tokens')
+    if invoked is True:
+        return True
+    if isinstance(tokens, int) and not isinstance(tokens, bool) and tokens >= 0:
+        return tokens > 0
+    # 旧服务缺少用量数据时保留原兼容行为，不把未知用量当作零。
+    return invoked is not False
+
+
 def _retry_delay(attempt):
     return min(DIFY_RETRY_MAX_SECONDS, DIFY_RETRY_BASE_SECONDS * (2 ** attempt))
 
@@ -115,6 +127,8 @@ class DifyContextClient:
         evidence={'workflow_run_id':body.get('workflow_run_id') or data.get('id'),'workflow_id':data.get('workflow_id'),
                   'workflow_status':data['status'],'dify_elapsed_seconds':data.get('elapsed_time'),'elapsed_seconds':time.monotonic()-started,
                   'created_at':data.get('created_at'),'finished_at':data.get('finished_at'),'images':evidence,'attempts':attempts}
+        if 'total_tokens' in data:
+            evidence['total_tokens'] = data['total_tokens']
         return result,evidence
 
 class DifyRunError(RuntimeError):

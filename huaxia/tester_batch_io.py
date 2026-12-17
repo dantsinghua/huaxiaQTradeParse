@@ -16,6 +16,7 @@ from zlib import error as ZlibError
 from huaxia.money_fields import MONEY_AMOUNTS, MONEY_DOMAIN, MONEY_HEADERS, MONEY_KEYS, MONEY_RATES
 from huaxia.tester_xls import is_percent_format
 from scripts.export_excel_results import Workbook
+from scripts.spot_eval.bank_review import FEEDBACK_COLUMN, FEEDBACK_SHEET
 from scripts.spot_eval.continuation import reoffer_references
 from scripts.spot_eval.fields import FIELDS as HEADERS
 from scripts.spot_eval.fields import BATCH_FIELDS, BATCH_KEYS, KEYS, MESSAGE_KEYS, read_context_note
@@ -27,8 +28,11 @@ _MAX_INFLATED = 192 * 1024 * 1024
 _MAX_CHARS = 64 * 1024 * 1024
 _LOCAL = timezone(timedelta(hours=8))
 
-_OPTIONAL = {'行方标注复核': 'reason', '会话': 'group', '本方身份': 'trader', '收发方向': 'direction'}
-_NAMES = {h.casefold(): k for h, k in zip(BATCH_FIELDS, BATCH_KEYS, strict=True)} | _OPTIONAL
+_OPTIONAL = {'行方标注复核': 'reason', '会话': 'group', '本方身份': 'trader', '收发方向': 'direction',
+             '发送方机构': 'sender_org', '接收方机构': 'receiver_org'}
+_NAMES = {h.casefold(): k for h, k in zip(BATCH_FIELDS, BATCH_KEYS, strict=True)} | _OPTIONAL | {
+    FEEDBACK_COLUMN: 'bank_feedback', '行方核对范围': 'bank_scope',
+}
 _GOLD = (*KEYS[4:], 'reason')
 _MONEY_NAMES = {h.casefold(): k for h, k in zip(MONEY_HEADERS, MONEY_KEYS, strict=True)} | {
     '行方标注复核': 'reason', '会话': 'group', '折扣（百分比）': 'discount', '折扣(%)': 'discount',
@@ -69,7 +73,7 @@ def _money_hints(mode):
     ]
     if mode == 'gold':
         entries += [
-            ('F', '意图', '行情并入询价。用于展示和配对，仅填意图不计分。', '行情,询价,成交,验券,对券'),
+            ('F', '意图', '独立发布显示为行情，针对具体询价的回复显示为询价。只填意图不计分。', '行情,询价,成交,验券,对券'),
             ('G', '交易方向', '按我方视角填写。', '借,出'),
             ('H', '回购方向', '按我方视角填写。', '正回购,逆回购'),
             ('JLN', '利率', '例如 1.65 表示 1.65%。也可使用 Excel 百分比格式。', ''),
@@ -412,14 +416,39 @@ def _rows(archive, path, strings, widths, tab, percent_styles, percent_headers):
         yield row, values
 
 
-def _sheets(filename, raw, *, percent_headers=()):
+def _input_sheets(sheets, rows):
+    """仅在专页名称和表头同时匹配时，跳过同一报告的其他展示页。"""
+    if len(sheets) < 2:
+        return sheets
+    tabs = [i for i, sheet in enumerate(sheets) if sheet[0] == FEEDBACK_SHEET]
+    if len(tabs) > 1:
+        raise _Invalid('行方跑批输入页重复，请核对工作簿')
+    if tabs:
+        tab = tabs[0]
+        for number, cells in rows(tab, sheets[tab]):
+            values = [_text(cell).strip() for cell in cells]
+            if not any(values):
+                continue
+            if FEEDBACK_COLUMN not in values:
+                return sheets
+            columns, _ = _header(values, 'gold', tab, number)
+            if 'receiver' not in columns:
+                raise _location(tab, number, f'{FEEDBACK_SHEET}须使用含接收方的现券 18 列模板')
+            return [sheets[tab]]
+    return sheets
+
+
+def _sheets(filename, raw, *, percent_headers=(), spot=False):
     if filename.lower().endswith('.xls'):
         if not raw.startswith(bytes.fromhex('D0CF11E0A1B11AE1')):
             raise _Invalid('请上传与扩展名一致的 .xls 工作簿')
         from .tester_xls import iter_xls_sheets
 
         try:
-            for title, rows in iter_xls_sheets(raw, percent_headers=percent_headers):
+            sheets = iter_xls_sheets(raw, percent_headers=percent_headers)
+            if spot:
+                sheets = _input_sheets(list(sheets), lambda _, entry: enumerate(entry[1], 1))
+            for title, rows in sheets:
                 yield title, enumerate(rows, 1), False, ()
         except ValueError as exc:
             # BIFF 读取器的公开错误仅含固定提示和位置。
@@ -438,9 +467,16 @@ def _sheets(filename, raw, *, percent_headers=()):
         use_1904, sheets = _workbook(archive)
         strings = _strings(archive)
         widths, percent_styles = _number_formats(archive)
-        for tab, (title, path, part) in enumerate(sheets):
+
+        def rows(tab, sheet):
+            return _rows(archive, sheet[1], strings, widths, tab, percent_styles, percent_headers)
+
+        if spot:
+            sheets = _input_sheets(sheets, rows)
+        for tab, sheet in enumerate(sheets):
+            title, _, part = sheet
             comments = _records(archive, part, 'comment') if part else ()
-            yield title, _rows(archive, path, strings, widths, tab, percent_styles, percent_headers), use_1904, comments
+            yield title, rows(tab, sheet), use_1904, comments
 
 
 def _text(value):
@@ -508,7 +544,7 @@ def _header(values, mode, tab, row, *, money=False):
             columns[key] = i
         elif money and value.strip() and i < len(keys):
             raise _location(tab, row, '表头与资金跑批模板不符，请下载资金原始或带标注模板')
-    is_gold = any(key in columns for key in business)
+    is_gold = 'bank_feedback' in columns or any(key in columns for key in business)
     expected = keys if is_gold else MESSAGE_KEYS
     if 'receiver' not in columns:
         expected = tuple(k for k in expected if k != 'receiver')
@@ -548,6 +584,21 @@ def _role(fields, trader, tab, row, note_direction):
     if sent:
         return 'sent', sender, receiver or '对方'
     return 'received', receiver or (our if our and our != sender else '本方'), sender
+
+
+def _complete_spot_parties(items):
+    """旧模板没有接收人时，仅从同一会话唯一的另一方补角色元数据。保留原收发列。"""
+    speakers = {}
+    for item in items:
+        role = 'our' if item['direction'] == 'sent' else 'peer'
+        speakers.setdefault((item['session'], role), set()).add(item['sender'].strip())
+    for item in items:
+        if item['receiver']:
+            continue
+        role, placeholder = ('peer', '对方') if item['direction'] == 'sent' else ('our', '本方')
+        candidates = speakers.get((item['session'], role), set())
+        if item[role] == placeholder and len(candidates) == 1:
+            item[role] = next(iter(candidates))
 
 
 def _money_parties(fields, context, tab, row):
@@ -591,7 +642,7 @@ def _read(filename, raw, mode, trader, *, money=False):
     items = []
     restored_sessions = set()
     count = chars = sessions = 0
-    sheets = _sheets(filename, raw, percent_headers=_PERCENT_HEADERS if money else ())
+    sheets = _sheets(filename, raw, percent_headers=_PERCENT_HEADERS if money else (), spot=not money)
     gold = _MONEY_GOLD if money else _GOLD
     for tab, (title, rows, use_1904, comments) in enumerate(sheets):
         groups = {}
@@ -625,6 +676,14 @@ def _read(filename, raw, mode, trader, *, money=False):
             fields = {key: values[i] if i < len(values) else '' for key, i in columns.items()}
             group = fields.get('group', '').strip()
             detail = {key: fields.get(key, '') for key in gold} if mode == 'gold' else {}
+            # 混合批次导出后重新导入，不能把未关联的原消息误作明确核对且无扣分的消息。
+            scope = fields.get('bank_scope', '').strip() if 'bank_feedback' in fields else ''
+            if scope and scope not in ('普通', '三类'):
+                raise _location(tab, row, '行方核对范围应填普通或三类')
+            if scope == '普通' and fields['bank_feedback'].strip():
+                raise _location(tab, row, '普通范围不能填写三类反馈')
+            if 'bank_feedback' in fields and scope != '普通':
+                detail['bank_feedback'] = fields['bank_feedback']
             if mode == 'gold':
                 for key in (MONEY_AMOUNTS | MONEY_RATES if money else KEYS[8:15]):
                     col = columns[key]
@@ -653,10 +712,12 @@ def _read(filename, raw, mode, trader, *, money=False):
                 sessions_by_group = note_groups if restored else groups
                 key = context[0] if restored else group
                 # 交错的两人会话以无序双方隔离，回复时交换收发方不会另开会话。
-                if money and sender not in _MONEY_ROLES:
-                    a = fields.get('sender_org', '').strip()
-                    b = fields.get('receiver_org', '').strip()
+                a = fields.get('sender_org', '').strip()
+                b = fields.get('receiver_org', '').strip()
+                if money and (sender not in _MONEY_ROLES or a or b):
                     key = (key, our, peer, a if direction == 'sent' else b, b if direction == 'sent' else a)
+                elif a or b:
+                    key = (key, *sorted(((fields['sender'].strip(), a), (receiver, b))))
                 elif receiver and not restored and not money:
                     key = (group, *sorted((fields['sender'].strip(), receiver)))
                 last_seq, session = sessions_by_group.get(key, (0, ''))
@@ -693,13 +754,16 @@ def _read(filename, raw, mode, trader, *, money=False):
                 }
                 if group:
                     current['group'] = group
+                if 'bank_feedback' in detail:
+                    # 整条消息没有标注时仍需计入行方分母，不能为此伪造业务档位。
+                    current['bank_input'] = True
+                for name in ('sender_org', 'receiver_org'):
+                    if fields.get(name, '').strip():
+                        current[name] = fields[name].strip()
                 if money:
                     if sender not in _MONEY_ROLES:
                         current['sender_role'] = '我方' if direction == 'sent' else '对方'
                         current['receiver_role'] = '对方' if direction == 'sent' else '我方'
-                        for name in ('sender_org', 'receiver_org'):
-                            if fields.get(name, '').strip():
-                                current[name] = fields[name].strip()
                     reference = fields.get('reply_seq', '').strip()
                     slot = fields.get('reply_slot', '').strip()
                     if slot and (not reference or not re.fullmatch(r'[1-9][0-9]{0,4}', slot)):
@@ -721,6 +785,12 @@ def _read(filename, raw, mode, trader, *, money=False):
                     or fields.get('reply_seq', '').strip() or fields.get('reply_slot', '').strip()
                 ):
                     raise _location(tab, row, '标注明细没有可连续归属的同会话消息')
+                if scope and (scope == '三类') != bool(current.get('bank_input')):
+                    raise _location(tab, row, '同一消息各档的行方核对范围应一致')
+                if not current.get('bank_input') and 'bank_feedback' in detail:
+                    if detail['bank_feedback'].strip():
+                        raise _location(tab, row, '同一消息各档的行方核对范围应一致')
+                    del detail['bank_feedback']
             else:
                 current = None
                 continue
@@ -737,6 +807,8 @@ def _read(filename, raw, mode, trader, *, money=False):
             previous = row
     if not items:
         raise _Invalid('工作簿中没有有效消息，请填写发送方和消息内容')
+    if not money:
+        _complete_spot_parties(items)
     if restored_sessions:
         references = reoffer_references(items, restored_sessions)
         for item in items:
@@ -788,12 +860,33 @@ def associate(items: list[dict], labels: list[dict], *, partial_repeats=None) ->
         if target:
             recipients[_key(item)].add(target)
 
-    def identity(item):
+    def parties(item):
         key = _key(item)
         target = (item.get('receiver') or '').strip()
         if not target and len(recipients[key]) == 1:
             target = next(iter(recipients[key]))
         return (*key, target)
+
+    # 先限制到明确给出的同一机构、同一案例，只有一个可能值时才兼容缺列的老模板。
+    dimensions = ('sender_org', 'receiver_org', 'group')
+    scopes = defaultdict(set)
+    for item in chain(items, labels):
+        key = parties(item)
+        for name in dimensions:
+            value = str(item.get(name) or '').strip()
+            if value:
+                scopes[key, name].add(value)
+
+    def identity(item):
+        key = parties(item)
+        suffix = []
+        for name in dimensions:
+            value = str(item.get(name) or '').strip()
+            matches = scopes[key, name]
+            if not value and len(matches) == 1:
+                value = next(iter(matches))
+            suffix.append(value)
+        return (*key, *suffix)
 
     remaining = defaultdict(deque)
     for item in items:

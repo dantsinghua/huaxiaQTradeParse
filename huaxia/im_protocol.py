@@ -103,7 +103,7 @@ def parse_cq_string(text: str) -> list[dict]:
             if '=' in part:
                 k, v = part.split('=', 1)
                 data[k.strip()] = _cq_unescape(v, param=True)
-        segs.append({'type': m.group(1), 'data': data})
+        segs.append({'type': m.group(1).lower(), 'data': data})
         pos = m.end()
     if pos < len(text):
         segs.append({'type': 'text', 'data': {'text': _cq_unescape(text[pos:], param=False)}})
@@ -271,13 +271,7 @@ def normalize_event(event: dict) -> dict:
         reply['internal_id'] = f"{session_id}:{reply['id']}"
         if reply['internal_id'] == internal_id:
             reply = None
-    immutable = {
-        'post_type': post_type, 'message_type': message_type, 'self_id': self_id, 'message_id': message_id,
-        'user_id': user_id, 'peer_id': peer_id, 'time_ms': time_ms, 'message_seq': seq,
-        'raw_text': body['raw_text'], 'attachments': [[a['type'], a['file_id'] or a['ref']] for a in body['attachments']],
-        'reply': reply['id'] if reply else None,
-    }
-    return {
+    result = {
         'ignored': False,
         'post_type': post_type,
         'message_type': message_type,
@@ -306,8 +300,93 @@ def normalize_event(event: dict) -> dict:
         'target_parser': target_parser,
         'collector_id': collector_id,
         'vision': vision,
-        'immutable_sha256': hashlib.sha256(json.dumps(immutable, sort_keys=True, ensure_ascii=False).encode('utf-8')).hexdigest(),
     }
+    result['immutable_sha256'] = event_digest(result)
+    return result
+
+
+def event_digest(ev: dict, *, sequence=None, time_ms=None) -> str:
+    """只比对不可变业务字段。旧采集端未提供的序号、时间由首次登记口径决定。"""
+    immutable = {key: ev[key] for key in (
+        'post_type', 'message_type', 'self_id', 'message_id', 'user_id', 'peer_id', 'raw_text',
+    )}
+    immutable.update(
+        time_ms=ev['time_ms'] if time_ms is None else time_ms,
+        message_seq=ev['message_seq'] if sequence is None else sequence,
+        attachments=[[a['type'], a['file_id'] or a['ref']] for a in ev['attachments']],
+        reply=ev['reply']['id'] if ev.get('reply') else None,
+    )
+    return hashlib.sha256(json.dumps(immutable, sort_keys=True, ensure_ascii=False).encode('utf-8')).hexdigest()
+
+
+def repair_digest(ev, missing, sequence):
+    """允许更正缺件位置的内容摘要，保留文本、引用、文件类别与其他附件的原始身份。"""
+    items = [{**item, 'file_id': 'missing'} if index in missing else item
+             for index, item in enumerate(ev['attachments'])]
+    return event_digest({**ev, 'attachments': items}, sequence=sequence)
+
+
+def legacy_event(body: dict, now_ms: int) -> dict:
+    """只为无序号的旧上报补默认值。文本、引用、文件和时间仍走协议解析。"""
+    event = dict(body)
+    event.setdefault('post_type', 'message')
+    if event.get('message_direction') == 'sent':
+        event['post_type'] = 'message_sent'
+    if event.get('message_type') is None:
+        event['message_type'] = 'group' if event.get('group_id') is not None else 'private'
+    if event.get('self_id') is None:
+        event['self_id'] = body.get('source_account_id') or '华夏资金交易员'
+    if event.get('user_id') is None:
+        event['user_id'] = body.get('sender_id') or (
+            event['self_id'] if event['post_type'] == 'message_sent' else '对手方资金台')
+    if event['post_type'] == 'message_sent' and event.get('target_id') is None:
+        event['target_id'] = event['user_id'] if event['user_id'] != event['self_id'] else '对手方资金台'
+    if event.get('time') is None:
+        event['time'] = now_ms
+    event['message_seq'] = 1
+    if event.get('message') is None and event.get('raw_message') is None:
+        event['message'] = body.get('raw_text')
+    return event
+
+
+def legacy_scope(body, ev):
+    """显式指定的旧会话保留独立上下文，缺省会话与补齐序号后的标准事件共享登记键。"""
+    default = f"{ev['self_id']}-{ev['peer_id']}"
+    sid = str(body.get('session_id') or body.get('conversation_id') or default).strip() or default
+    if sid in (default, ev['session_id']):
+        return sid, ev['internal_message_id']
+    key = hashlib.sha256(json.dumps([sid, ev['message_id']]).encode()).hexdigest()
+    return sid, 'legacy-' + key
+
+
+def build_repo_raw_event(event: dict, ev: dict) -> dict:
+    """复用解析入口校验后的毫秒、引用和附件标识，重试也只携带标准消息段。"""
+    parts = []
+    attachments = iter(ev['attachments'])
+    reply = ev.get('reply')
+    for seg in _segments_from_event(event):
+        kind = seg['type'].lower()
+        if kind == 'text':
+            data = {'text': str(seg['data'].get('text') or '')}
+        elif kind == 'reply' and reply:
+            data = {k: reply[k] for k in ('id', 'text', 'user_id') if k in reply}
+            if 'time_ms' in reply:
+                data['time'] = reply['time_ms']
+            reply = None
+        elif kind in MEDIA_SEGMENT_TYPES:
+            attachment = next(attachments)
+            # 采集端可使用自有文件编号。入库校验使用内容摘要，原始消息保留其文件编号。
+            file_id = str(seg['data'].get('file_id') or '').strip()
+            if not file_id or '://' in file_id:
+                file_id = attachment['file_id'] or ''
+            data = {'file_id': file_id}
+        else:
+            continue
+        parts.append({'type': kind, 'data': data})
+    raw = {k: ev[k] for k in ('post_type', 'message_type', 'self_id', 'message_id', 'message_seq', 'user_id', 'group_id')}
+    if isinstance(event.get('sender'), dict):
+        raw['sender'] = {k: event['sender'][k] for k in ('user_id', 'nickname', 'card') if k in event['sender']}
+    return {**raw, 'time': ev['time_ms'], 'message': parts}
 
 
 def build_dispatch_payload(ev: dict, domain: str, *, route_decision: dict | None = None) -> dict:

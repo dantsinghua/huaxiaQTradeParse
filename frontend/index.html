@@ -4,6 +4,7 @@
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
   <title>华夏理财｜现券 & 资金语料实时解析工作台 · 前后端分离版</title>
+  <link rel="icon" href="data:," />
   <link rel="stylesheet" href="./css/aurora.css" />
   <script src="./config.js"></script>
 </head>
@@ -79,10 +80,10 @@
       <div class="composer-dock">
         <div class="composer-top">
           <div class="role-toggle">
-            <button class="role-option active" id="radio-our" onclick="window.hxApp.selectComposerRole('sent')">
+            <button class="role-option active" id="radio-our" data-role="sent" aria-pressed="true" onclick="window.hxApp.selectComposerRole('sent')">
               <span class="dot"></span>我方（发送方）
             </button>
-            <button class="role-option" id="radio-peer" onclick="window.hxApp.selectComposerRole('received')">
+            <button class="role-option" id="radio-peer" data-role="received" aria-pressed="false" onclick="window.hxApp.selectComposerRole('received')">
               <span class="dot"></span>对手方（接收方）
             </button>
           </div>
@@ -261,14 +262,15 @@
 
         <!-- 资金看板 -->
         <div id="money-inspector-group" class="domain-inspector-group" style="display:none;">
-          <div class="inspector-card glass-panel">
+          <div class="inspector-card glass-panel" id="mm-inquiry-detail">
             <div class="card-header">
-              <div class="card-title"><span class="spark"></span><span>当前资金消息结构化解析结果</span><span class="turn-sub" id="mm-turn-indicator"></span></div>
+              <div class="card-title"><span class="spark"></span><span id="mm-inquiry-title">本轮资金解析</span><span class="turn-sub" id="mm-turn-indicator"></span></div>
               <span class="status-badge" id="mm-status-badge">等待输入</span>
             </div>
+            <div id="mm-inquiry-source" role="status"></div>
             <div class="meta-grid">
               <div class="meta-box"><div class="meta-box-label">询价 / 行情单号</div><div class="meta-box-value mono" id="mm-inquiry-id">—</div></div>
-              <div class="meta-box"><div class="meta-box-label">当前意图</div><div class="meta-box-value"><span class="intent-tag money-tag" id="mm-intent-cn">等待输入</span></div></div>
+              <div class="meta-box"><div class="meta-box-label" id="mm-intent-label">当前意图</div><div class="meta-box-value"><span class="intent-tag money-tag" id="mm-intent-cn">等待输入</span></div></div>
               <div class="meta-box"><div class="meta-box-label">华夏回购方向</div><div class="meta-box-value" id="mm-repo-dir">—</div></div>
               <div class="meta-box"><div class="meta-box-label">本方产品户 / 对手产品户</div><div class="meta-box-value" id="mm-accounts">—</div></div>
             </div>
@@ -282,7 +284,10 @@
               <div class="meta-box"><div class="meta-box-label">待补要素 / 澄清状态</div><div class="meta-box-value" id="mm-missing-hint">—</div></div>
             </div>
             <div id="mm-inquiries-wrap" style="display:none;margin-top:12px;">
-              <div style="font-size:12px;font-weight:600;color:#93C5FD;margin-bottom:6px;">📋 当前会话并行资金询价单列表</div>
+              <div class="mm-inquiry-tools">
+                <strong>当前会话资金询价 <span id="mm-inquiries-count"></span></strong>
+                <button type="button" class="rb-reset-pill" id="btn-focus-all-money" disabled>返回本轮解析</button>
+              </div>
               <div class="table-scroll">
                 <table class="glass-tbl">
                   <thead><tr><th>笔序</th><th>单号</th><th>方向</th><th>期限</th><th>利率</th><th>金额(万)</th><th>账户</th><th>状态</th></tr></thead>
@@ -315,7 +320,7 @@
 
           <div class="inspector-card glass-panel" id="mm-biz-card" style="display:none;">
             <div class="card-header" style="margin-bottom:8px;">
-              <div class="card-title"><span class="spark"></span><span>业务可感知精简输出要素 (repo_parser)</span></div>
+              <div class="card-title"><span class="spark"></span><span id="mm-biz-title">本轮资金业务明细</span></div>
               <span class="mini-badge fast-path mono" id="mm-fastpath-badge">⚡ 纯规则直出</span>
             </div>
             <div class="table-scroll">
@@ -557,7 +562,7 @@
       </div>
 
       <div class="es-upload-bar">
-        <input type="file" id="es-sync-files-input" multiple accept=".txt,.ok,.zip,.csv" class="dark-input" style="flex:1;padding:5px 8px;font-size:11.5px;" />
+        <input type="file" id="es-sync-files-input" multiple accept=".txt,.ok,.zip" class="dark-input" style="flex:1;padding:5px 8px;font-size:11.5px;" />
         <button class="ghost-btn" onclick="window.hxApp.uploadEsSyncFiles()" style="font-size:12px;">↑ 上传 txt / zip 同步至 ES</button>
       </div>
       <div id="es-sync-toast" class="mono" style="padding:0 16px 4px;font-size:11px;color:#6EE7B7;min-height:16px;"></div>
@@ -588,7 +593,7 @@
         <div class="composer-footer">
           <span class="telemetry-note">POST /v1/entities/fuzzy-match · 纯后端直连检索</span>
           <div class="send-actions">
-            <button class="btn-quick-pair" onclick="document.getElementById('es-query-input').value=''">清空</button>
+            <button class="btn-quick-pair" onclick="window.hxApp.clearEsQuery()">清空</button>
             <button class="btn-primary-send" id="btn-es-run" onclick="window.hxApp.runEsFuzzyQuery()"><span>🔍 执行分词与模糊匹配</span><span>↵</span></button>
           </div>
         </div>

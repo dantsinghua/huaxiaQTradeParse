@@ -10,6 +10,7 @@ import sqlite3
 import threading
 import time
 
+from huaxia.fuzzy_errors import log_fuzzy_error, match_error_response
 from huaxia.im_protocol import build_dispatch_payload
 from huaxia.media_store import parse_upload
 from huaxia.parser_router import DOMAIN_TO_PARSER, RouteDecision
@@ -87,6 +88,9 @@ class LiveChannel:
                 failed.append({'index': i, 'file_id': fid, 'type': att.get('type'),
                                'reason': 'FILE_NOT_UPLOADED'})
         code, ack = self.inbox.admit(message, missing=failed)
+        self.log.info('[LIVE] admit id=%s mode=%s status=%s http=%d duplicate=%s missing=%d',
+                      message['id'][:16], ack.get('domain'), ack.get('status') or ack.get('error'),
+                      code, bool(ack.get('duplicate')), len(failed))
         if code == 200 and not ack.get('duplicate'):
             self._wake.set()
         return code, ack
@@ -174,19 +178,27 @@ class LiveChannel:
 
     def _run(self, task):
         mode, mid, sid = task['mode'], task['id'], task['internal_session']
+        started = time.monotonic()
+
+        def finish(status, **result):
+            self.inbox.finish(mid, status, **result)
+            self.log.info('[LIVE] finish id=%s mode=%s version=%s status=%s stage=%s error=%s ms=%.1f',
+                          mid[:16], mode, task['version'], status, result.get('stage'), result.get('error') or '-',
+                          (time.monotonic() - started) * 1000)
+
         if mode == 'es_fuzzy':
             self.inbox.progress(mid, 'es')
             if not task['raw_text'].strip():
-                self.inbox.finish(mid, 'skipped', error='NO_SEARCHABLE_TEXT', stage='es')
+                finish('skipped', error='NO_SEARCHABLE_TEXT', stage='es')
                 return
             try:
                 result = self.engine.es_service.fuzzy_match({'text': task['raw_text'], 'size': 10})
             except Exception as exc:
-                self.log.warning('[LIVE] entity match failed kind=%s', type(exc).__name__)
-                error = 'ES_TIMEOUT' if isinstance(exc, TimeoutError) else 'ES_QUERY_FAILED'
-                self.inbox.finish(mid, 'failed', error=error, stage='es')
+                _, detail = match_error_response(exc)
+                log_fuzzy_error(self.log, exc, detail)
+                finish('failed', error=detail['error'], stage='es', fuzzy_error=detail)
                 return
-            self.inbox.finish(mid, 'succeeded', es_result=result, stage='done')
+            finish('succeeded', es_result=result, stage='done')
             return
         decision = RouteDecision(target_parser=DOMAIN_TO_PARSER[mode], domain=mode,
                                  matched_layer='L1_EXPLICIT', collector_id=task['collector_id'],
@@ -203,8 +215,8 @@ class LiveChannel:
                 return
             code, result = jobs.status(mode, sid, mid)
         status = 'succeeded' if code == 200 else ('unknown' if code == 504 else 'failed')
-        self.inbox.finish(mid, status, error=result.get('error', ''), turn=result.get('turn'),
-                          stage=result.get('stage', ''), timings_ms=result.get('timings_ms'))
+        finish(status, error=result.get('error', ''), turn=result.get('turn'),
+               stage=result.get('stage', ''), timings_ms=result.get('timings_ms'))
 
 
 def tester_paths(env, root: Path):

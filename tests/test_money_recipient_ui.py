@@ -27,13 +27,13 @@ const turn={domain:'money_market',turn_no:1,execution_engine:'dsl',business_rows
 const getEl=id=>document.getElementById(id);
 const waitPage=()=>new Promise(resolve=>setTimeout(resolve,50));
 const check=(ok,reason)=>{if(!ok)throw Error(reason)};
-function checkRows(root){
+function checkRows(root, expectedIntents = null){
  const table=root.querySelector('.money-table');
  check(table&&[...table.querySelectorAll('thead th')].map(c=>c.textContent).join('|')===keys.join('|'),'HEADERS');
  const actual=table.querySelectorAll('tr[data-kind=actual]');
  check(actual.length===2,'TWO_ROWS');
  check([...actual].every(r=>r.cells.length===23&&[...r.cells].slice(0,5).map(c=>c.textContent).join('|')===Object.values(meta).join('|')),'ORIGIN');
- check([...actual].every(r=>r.cells[5].textContent==='询价')&&actual[0].cells[8].textContent==='7D'&&actual[1].cells[8].textContent==='14D','INQUIRIES');
+ check([...actual].every((r, rowIndex)=>r.cells[5].textContent===(expectedIntents === null ? '询价' : expectedIntents[rowIndex]))&&actual[0].cells[8].textContent==='7D'&&actual[1].cells[8].textContent==='14D','INQUIRIES');
  check(actual[0].cells[22].textContent==='0%'&&actual[1].cells[22].textContent==='95%'&&actual[1].cells[9].textContent==='-0.2%','UNITS');
 }
 const response=data=>({ok:true,status:200,json:async()=>structuredClone(data)});
@@ -104,9 +104,10 @@ class RecipientUI(unittest.TestCase):
         check(getEl('gold-title').textContent.includes('23 列')&&getEl('role-hint').textContent.includes('接收方'),'MONEY_COLUMNS');
         await uploadSample();
         for(const sel of ['#rows .message','#details .origin']) check(document.querySelector(sel).textContent.includes('对方'),'MONEY_RECEIVER');
-        checkRows(getEl('details'));
+        const batchIntents = [first,second].map(row => row['意图']);
+        checkRows(getEl('details'), batchIntents);
         const gold=getEl('details').querySelectorAll('tr[data-kind=gold]');
-        check(gold.length===2&&[...gold].every(r=>r.cells[1].textContent==='对方'&&r.cells[5].textContent==='询价'),'GOLD_RECEIVER');
+        check(gold.length===2&&[...gold].every((r, rowIndex)=>r.cells[1].textContent==='对方'&&r.cells[5].textContent===batchIntents[rowIndex]),'GOLD_RECEIVER');
         getEl('details').querySelector('.money-jumps button:last-child').click();
         const header=getEl('details').querySelector('.money-table thead tr');
         check(Math.abs(header.cells[0].getBoundingClientRect().right-header.cells[18].getBoundingClientRect().left)<2,'PLEDGE_JUMP');

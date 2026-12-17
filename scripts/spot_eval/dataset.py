@@ -287,6 +287,48 @@ def attach_deals(w, items):
     return links, missing
 
 
+def _batch_layout(header):
+    """旧表一行一侧，新表一行一档。仅按表头判定，防止空白卖侧移到买侧。"""
+    names = [bare(value) for value in header[5:9]]
+    if not any('BID' in name or 'OFR' in name for name in names):
+        return False
+    pattern = (('BID', '价'), ('BID', '量'), ('OFR', '价'), ('OFR', '量'))
+    if not all(side in name and field in name for name, (side, field) in zip(names, pattern, strict=True)):
+        raise ValueError('batch_header_changed')
+    return True
+
+
+def _batch_quote(item, row, r, horizontal):
+    code, name = code_market(row[1], row[2]), norm(row[3])
+    side = norm(row[4]).lower()
+    if side not in ('bid', 'ofr') and not (horizontal and side == '双边'):
+        raise ValueError('bad_side')
+    sides = ('bid', 'ofr') if side == '双边' else (side,)
+    # 旧表按同券、同顺序配未使用侧。横向表里同券的下一行始终是另一档。
+    g = None
+    if not horizontal:
+        g = next((z for z in item['gold'] if z['code'] == code and z['name'] == name and side not in z), None)
+    if g is None:
+        g = {'intent': '行情', 'code': code, 'name': name, 'source': [], 'note': []}
+        item['gold'].append(g)
+    g['source'].append(r)
+    if horizontal and side != '双边':
+        opposite = row[7:9] if side == 'bid' else row[5:7]
+        if any(map(filled, opposite)):
+            raise ValueError('batch_side_mismatch')
+    for sd in sides:
+        start = 7 if horizontal and sd == 'ofr' else 5
+        price, qty = row[start:start + 2]
+        g[sd] = as_number(price)
+        g[sd + '_qty'] = as_number(qty, True)
+        g[sd + '_raw'] = norm(price)
+        g[sd + '_qty_raw'] = norm(qty)
+    # 双边报价的辅助数量只校验对应一侧，不把它补进另一侧空量。
+    total = row[9 if horizontal else 7]
+    if filled(total) and as_number(total, True) not in (g[sd + '_qty'] for sd in sides):
+        raise ValueError('volume_total')
+
+
 def batches(w):
     batches = {}
     tm = ''
@@ -300,35 +342,33 @@ def batches(w):
         msg = message(sid, sid, '市场行情源', '交易员', '市场行情源', 'received', tm, clean(row[2]), n)
         batches[n] = wrap(msg, 3, rownum, n, [] if row[1] else ['time_forward' if tm else 'no_time'])
     active = None
-    for r, row in enumerate(w.worksheets[4].iter_rows(min_row=8, max_col=8, values_only=True), 8):
+    horizontal = False
+    for r, row in enumerate(w.worksheets[4].iter_rows(min_row=8, max_col=10, values_only=True), 8):
         if filled(row[0]):
             m = re.fullmatch(r'批量语料(\d+)', bare(row[0]))
             if not m:
                 raise ValueError('bad_group')
             active = int(m[1])
-        if r == 8 or not (filled(row[1]) or filled(row[3])):
+        if r == 8:
+            horizontal = _batch_layout(row)
             continue
-        item = batches[active]
-        code = code_market(row[1], row[2])
-        name = norm(row[3])
-        sd = norm(row[4]).lower()
-        if sd not in ('bid', 'ofr'):
-            raise ValueError('bad_side')
-        g = next((z for z in item['gold'] if z['code'] == code and z['name'] == name and sd not in z), None)
-        if g is None:
-            g = {'intent': '行情', 'code': code, 'name': name, 'source': [], 'note': []}
-            item['gold'].append(g)
-        g[sd] = as_number(row[5])
-        g[sd + '_qty'] = as_number(row[6], True)
-        g['source'].append(r)
-        if filled(row[7]) and g[sd + '_qty'] != as_number(row[7], True):
-            raise ValueError('volume_total')
-        g[sd + '_raw'] = norm(row[5])
-        g[sd + '_qty_raw'] = norm(row[6])
+        if horizontal and filled(row[9]):
+            # J 列也可能是整组没有行情档时的备注。只保留在标注侧，不作为任何一侧的申报量。
+            if active not in batches:
+                raise ValueError('batch_group_missing')
+            batches[active].setdefault('batch_notes', []).append({'row': r, 'value': norm(row[9])})
+        if not (filled(row[1]) or filled(row[3])):
+            if horizontal and any(map(filled, row[4:9])):
+                raise ValueError('batch_identity_missing')
+            continue
+        if active not in batches:
+            raise ValueError('batch_group_missing')
+        _batch_quote(batches[active], row, r, horizontal)
     return list(batches.values())
 
 
-def standard(path):
+def standard(path, *, unlinked_deals=None):
+    """默认要求成交全部可关联。调用方显式收集孤立标注时可继续核对其他消息。"""
     import openpyxl
 
     w = openpyxl.load_workbook(path, data_only=True, keep_links=False)
@@ -336,10 +376,12 @@ def standard(path):
         a, skip = chats(w)
         _, miss = attach_deals(w, a)
         batch = batches(w)
-        if miss:
+        if miss and unlinked_deals is None:
             raise ValueError('unlinked_deal')
         if any(reason == 'header_unresolved' for _, _, reason in skip):
             raise ValueError('unlinked_annotation')
+        if unlinked_deals is not None:
+            unlinked_deals.extend(miss)
         return sorted(a, key=lambda x: (x['tab'], x['group'], x['seq'], x['row'])) + batch, skip
     finally:
         w.close()
@@ -401,7 +443,24 @@ def evaluation_parts(labels):
 
 def prepare(kind, path, out):
     out.mkdir(mode=0o700, parents=True, exist_ok=True)
-    items, skip = standard(path) if kind != 'terminal' else (terminal(path), [])
+    unlinked = []
+    items, skip = standard(path, unlinked_deals=unlinked) if kind != 'terminal' else (terminal(path), [])
+    if unlinked:
+        # 只输出页码、来源行与复核线索，孤立成交不进入标注档或解析输入。
+        report = [
+            {
+                'sheet': 6,
+                'row': d['src_row'],
+                'reason': d.get('reason', 'MISSING_INPUT'),
+                'candidates': [[tab + 1, row] for tab, row in d['candidates']],
+            }
+            for d in unlinked
+        ]
+        review_path = out / 'unlinked_deals.json'
+        with review_path.open('x', encoding='utf-8') as f:
+            json.dump(report, f, indent=2)
+        review_path.chmod(0o600)
+        print('unlinked_deals', len(report), 'see', review_path.name)
     if kind == 'parts':
         items, skip = evaluation_parts(items), []
     if len({m['mid'] for m in items}) != len(items):

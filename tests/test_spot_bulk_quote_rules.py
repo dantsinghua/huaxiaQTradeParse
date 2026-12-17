@@ -77,7 +77,18 @@ class BulkQuoteRulesTest(unittest.TestCase):
         self.assertEqual(len(tail.splitlines()), 2)
         self.assertTrue(tail.endswith('继续出'))
 
-    def test_sent_requote_is_a_market_update_not_chat(self):
+    def assert_bond_info(self, result):
+        self.assertEqual(result['message_intents'], ['BOND_INFO'])
+        self.assertEqual(result['quote_results'], [])
+        self.assertEqual(result['message_analysis']['target_quote_ids'], [])
+        mentions = result['message_analysis']['bond_mentions']
+        self.assertEqual(len(mentions), 1)
+        for bond in mentions:
+            self.assertTrue(bond.get('bond_name') or bond.get('bond_code'))
+            self.assertEqual(set(bond), {'bond_name', 'bond_code', 'market'})
+        return mentions[0]
+
+    def test_requote_only_updates_the_book_for_received_rows(self):
         driver = build_bond_parser_driver({'LLM_POLICY_ALL': 'off'})
         self.addCleanup(driver.close)
         msg = {
@@ -85,12 +96,28 @@ class BulkQuoteRulesTest(unittest.TestCase):
             'message_direction': 'sent', 'sender_id': 'sender',
             'raw_text': '2.1Y 102913101.IB 29临波MTN001 --/2.5 --/600 AAA 中债估值:2.44',
         }
-        first = driver.parse(msg, {})
-        update = {**msg, 'message_id': 'quote-2', 'raw_text': msg['raw_text'].replace('--/2.5', '--/2.48')}
-        second = driver.parse(update, first.state, [msg])
-        view = build_spot_ui_view(update, second.result, 0)
-        routes = ThreeRouteDownstreamPusher().build_route_payloads(
-            'spot_bond', 'repeat-table', update, second.result, view)
+        def publish(payload):
+            first = driver.parse(payload, {})
+            update = {**payload, 'message_id': 'quote-2', 'raw_text': payload['raw_text'].replace('--/2.5', '--/2.48')}
+            second = driver.parse(update, first.state, [payload])
+            view = build_spot_ui_view(update, second.result, 0)
+            routes = ThreeRouteDownstreamPusher().build_route_payloads(
+                'spot_bond', 'repeat-table', update, second.result, view)
+            return first, second, view, routes
+
+        first, second, view, routes = publish(msg)
+        self.assertNotIn('batch_quote', [key for key, _ in routes])
+        self.assertEqual(view['batch_quotes'], [])
+        for forwarded in (first, second):
+            self.assert_bond_info(forwarded.result)
+            self.assertEqual(forwarded.state['quotes'], [])
+            self.assertFalse(forwarded.result['current_results'])
+        forwarded_identity = first.result['message_analysis']['bond_mentions'][0]
+        self.assertEqual([forwarded_identity], second.result['message_analysis']['bond_mentions'])
+
+        first, second, view, routes = publish({**msg, 'message_direction': 'received'})
+        fields = first.result['quote_results'][0]['fields']
+        self.assertEqual(forwarded_identity, {k: fields.get(k) for k in forwarded_identity})
         self.assertEqual([key for key, _ in routes], ['batch_quote'])
         self.assertEqual(view['batch_quotes'][0]['ofr_yield_pct'], 2.48)
         self.assertEqual(view['batch_quotes'][0]['quote_id'], first.result['quote_results'][0]['quote_id'])
@@ -139,18 +166,26 @@ class BulkQuoteRulesTest(unittest.TestCase):
                 view = build_spot_ui_view(msg, out.result, 0)
                 routes = ThreeRouteDownstreamPusher().build_route_payloads(
                     'spot_bond', 'single-table', msg, out.result, view)
-                self.assertEqual([key for key, _ in routes], ['batch_quote'])
-                self.assertEqual(routes[0][1]['quote_count'], 1)
-                self.assertTrue(view['primary_intent_cn'].startswith('批量报价'))
-                self.assertEqual(out.result['message_intents'], ['NEW_QUOTE'])
-                self.assertEqual(view['batch_quotes'][0]['ofr_volume_wan'], 800)
+                if role == 'sent':
+                    self.assert_bond_info(out.result)
+                    self.assertEqual(view['batch_quotes'], [])
+                    self.assertNotIn('batch_quote', [key for key, _ in routes])
+                else:
+                    self.assertEqual([key for key, _ in routes], ['batch_quote'])
+                    self.assertEqual(routes[0][1]['quote_count'], 1)
+                    self.assertTrue(view['primary_intent_cn'].startswith('批量报价'))
+                    self.assertEqual(out.result['message_intents'], ['NEW_QUOTE'])
+                    self.assertEqual(view['batch_quotes'][0]['ofr_volume_wan'], 800)
+                    self.assertEqual(out.state['quotes'][0]['fields']['ofr_volume_wan'], 800)
                 self.assertFalse(out.result['deal_results'])
                 self.assertFalse(out.result['current_results'])
                 if role == 'sent':
-                    # 转发卖盘的单侧尾量不能被简短确认自动当作我方愿意接走的量。
+                    # 转发只提供标的。后续承接不能借用转发行的数量。
                     anchor = next(iter(out.state['bond_anchors'].values()))
                     self.assertIsNone(anchor['ofr_volume_wan'])
-                    self.assertEqual(out.state['quotes'][0]['fields']['ofr_volume_wan'], 800)
+                    self.assertEqual(out.state['quotes'], [])
+                    self.assertIsNone(anchor.get('last_quote_id'))
+                    self.assertIsNone(anchor.get('last_yield_pct'))
                     reply = {**msg, 'message_id': 'confirm', 'raw_text': '拿'}
                     accepted = driver.parse(reply, out.state, [msg])
                     self.assertEqual(accepted.result['message_intents'], ['MATCH_CONFIRM'])
@@ -190,7 +225,7 @@ class BulkQuoteRulesTest(unittest.TestCase):
                                    '</sheetData></worksheet>')
                     self.assertEqual(read_batch_corpus(path), [(2, '第一组'), (4, '第三组')])
 
-    def test_quoted_single_table_from_our_side_remains_market_data(self):
+    def test_single_table_preserves_quantity_only_in_received_book(self):
         driver = build_bond_parser_driver({'LLM_POLICY_ALL': 'off'})
         self.addCleanup(driver.close)
         msg = {
@@ -200,6 +235,16 @@ class BulkQuoteRulesTest(unittest.TestCase):
         }
         out = driver.parse(msg, {})
         view = build_spot_ui_view(msg, out.result, 0)
+        identity = self.assert_bond_info(out.result)
+        self.assertEqual(view['batch_quotes'], [])
+        self.assertEqual(out.state['quotes'], [])
+        self.assertFalse(out.result['current_results'])
+
+        msg = {**msg, 'message_direction': 'received'}
+        out = driver.parse(msg, {})
+        view = build_spot_ui_view(msg, out.result, 0)
+        fields = out.result['quote_results'][0]['fields']
+        self.assertEqual(identity, {k: fields.get(k) for k in identity})
         self.assertEqual(len(view['batch_quotes']), 1)
         self.assertEqual(view['batch_quotes'][0]['net_price'], 101)
         self.assertEqual(view['batch_quotes'][0]['ofr_volume_wan'], 1200)

@@ -1,5 +1,7 @@
 # 现券这句话后来变成了什么
 
+本方转发、补量承价与同券退价按 [2026 年 12 月 16 日行方口径](现券本方转发与承价规则.md) 执行。本方转发的格式化盘口仅保留券身份，不建立行情。
+
 图示见 [现券 bond_parser 架构](C:/Users/anlin/.cursor/projects/c-Users-anlin-Desktop/canvases/bond-parser-architecture.canvas.tsx)。画布分三页，点一个框就能看这一步的规则、输入、输出和例子。
 
 成交之后什么能改，以 `docs/现券成交锁定与改成交-开发修改说明.md` 为准。本文用业务说法描述流程。

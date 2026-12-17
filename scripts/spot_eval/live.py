@@ -191,7 +191,8 @@ def run(args):
         row = json.loads(line)
         if set(row) & {'gold', 'reference_test_text', 'qa_note', 'raw_cell_text'}:
             raise ValueError('gold_leak')
-        if row['message_id'] in seen or not row['raw_text']:
+        if (not row['message_id'] or row['message_id'] in seen or not isinstance(row['raw_text'], str)
+                or (not row['raw_text'] and not getattr(args, 'preserve_empty', False))):
             raise ValueError('invalid_message')
         seen.add(row['message_id'])
         groups[row['session_id']].append(row)
@@ -200,6 +201,9 @@ def run(args):
     securities = local_fuzzy_service()
     key = args.key_file.read_text(encoding='utf-8').strip()
     store = RunStore(args.output, hashlib.sha256(raw).hexdigest())
+    if store.db.execute('select 1 from ok where workflow<>? or workflow is null limit 1', (args.workflow,)).fetchone():
+        store.db.close()
+        raise ValueError('resume_workflow_changed')
     blocked = threading.Event()
     workers = 1 if args.model == 'shim' else args.workers
 
@@ -325,4 +329,5 @@ if __name__ == '__main__':
     p.add_argument('--model', choices=('tokenplan', 'shim'), default='tokenplan')
     p.add_argument('--workers', type=int, default=5)
     p.add_argument('--timeout', type=int, default=210)
+    p.add_argument('--preserve-empty', action='store_true', help='保留原始集内有唯一消息编号的空正文，原样请求工作流')
     sys.exit(run(p.parse_args()))

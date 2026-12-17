@@ -91,9 +91,10 @@ class SpotPipeline:
         deadline: Deadline,
         llm_calls: list[dict[str, Any]],
         fallbacks: list[str],
+        image_paths: list[dict[str, Any]] | None = None,
     ) -> dict[str, Any]:
         msg = copy.deepcopy(req.message)
-        if policy.mode('vision') != 'assist':
+        if policy.mode('vision') != 'assist' or msg.get('vision') == 'off':
             return msg
         client = self.executor.get_client('F-E')
         if client is None:
@@ -102,31 +103,36 @@ class SpotPipeline:
         upload_id = msg.get('upload_file_id')
         img_url = msg.get('image_url')
         img_bytes = msg.get('image_bytes')
-        if not (upload_id or img_url or img_bytes):
+        if not (image_paths or upload_id or img_url or img_bytes):
             for att in msg.get('attachments') or []:
                 if isinstance(att, dict) and str(att.get('type') or att.get('media_type') or '').startswith('image'):
                     upload_id = att.get('upload_file_id') or upload_id
                     img_url = att.get('url') or img_url
                     img_bytes = att.get('bytes') or img_bytes
                     break
-        if not (upload_id or img_url or img_bytes):
+        if not (image_paths or upload_id or img_url or img_bytes):
             return msg
 
         try:
-            if not upload_id and isinstance(img_bytes, (bytes, bytearray)) and hasattr(client, 'upload_image'):
-                sha = hashlib.sha256(bytes(img_bytes)).hexdigest()
-                up = client.upload_image(bytes(img_bytes), sha)
-                upload_id = up.get('id')
-            file_entry = (
-                {'type': 'image', 'transfer_method': 'local_file', 'upload_file_id': upload_id}
-                if upload_id
-                else {'type': 'image', 'transfer_method': 'remote_url', 'url': img_url}
-            )
+            files = []
+            if not image_paths and not upload_id and isinstance(img_bytes, (bytes, bytearray)):
+                image_paths = [{'bytes': bytes(img_bytes)}]
+            if image_paths:
+                for image in image_paths:
+                    raw = image['bytes']
+                    up = client.upload_image(raw, hashlib.sha256(raw).hexdigest())
+                    if not up.get('id'):
+                        raise ValueError('IMAGE_UPLOAD_FAILED')
+                    files.append({'type': 'image', 'transfer_method': 'local_file', 'upload_file_id': up['id']})
+            elif upload_id:
+                files.append({'type': 'image', 'transfer_method': 'local_file', 'upload_file_id': upload_id})
+            else:
+                files.append({'type': 'image', 'transfer_method': 'remote_url', 'url': img_url})
             fe_call = FlowCall(
                 flow='F-E',
                 segment_id='vision',
                 inputs={'payload': '{"hint": null}'},
-                files=[file_entry],
+                files=files,
             )
             fe_res = self.executor.run_one(fe_call, deadline)
             llm_calls.append(fe_res.to_call_record_dict())
@@ -147,7 +153,10 @@ class SpotPipeline:
             fallbacks.append(f'F-E:{type(exc).__name__}')
         return msg
 
-    def parse(self, req_or_payload: ParseRequest | dict[str, Any], *, driver_override: str | None = None) -> ParseResponse:
+    def parse(
+        self, req_or_payload: ParseRequest | dict[str, Any], *, driver_override: str | None = None,
+        image_paths: list[dict[str, Any]] | None = None,
+    ) -> ParseResponse:
         req = parse_request(req_or_payload)
         if not self._inflight_sem.acquire(blocking=False):
             raise MsgParserError('PARSER_BUSY', 'msg_parser inflight limit reached', status=429)
@@ -163,7 +172,7 @@ class SpotPipeline:
             fallbacks: list[str] = []
 
             t_rule0 = time.perf_counter()
-            eff_msg = self._try_run_vision(req, policy, deadline, llm_calls, fallbacks)
+            eff_msg = self._try_run_vision(req, policy, deadline, llm_calls, fallbacks, image_paths)
             outcome = self.rule_engine.run(eff_msg, req.state, req.history)
             report = build_parse_report(eff_msg, outcome)
             rule_ms = (time.perf_counter() - t_rule0) * 1000.0

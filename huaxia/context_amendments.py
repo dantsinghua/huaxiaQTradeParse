@@ -8,6 +8,10 @@ from decimal import Decimal, InvalidOperation
 AM_FIELDS = {'our_account_raw', 'counterparty_institution_raw', 'tenor', 'funding_direction', 'counterparty_trader_raw', 'amount_wan', 'rate_pct', 'collateral_conditions', 'our_trader_raw', 'counterparty_account_raw'}
 AM_NUM = r'\d+(?:\.\d+)?'
 AM_UNIT = r'kw|万元|亿元|万|亿|元|k|w|e'
+AM_ASSIGN = r'(?:改成|改为|改到|调整为|调整到|变成|总共|总计|合计|减到|增至|改)'
+AM_NUMERIC_ASSIGN = re.compile(AM_ASSIGN + r'\s*(?=\d|(?:[A-Za-z]\s*)?[+\-]\s*\d)')
+AM_VALUE = re.compile(r'(?P<amount>' + AM_NUM + r'\s*(?:' + AM_UNIT + r')(?![A-Za-z0-9_]))|'
+                      r'[1-9]\d*\s*(?:个月|[dDmM天日月])|' + AM_NUM + r'(?:\s*(?:%|bp))?', re.I)
 
 
 def am_sync(state):
@@ -28,7 +32,7 @@ def am_sync(state):
             else:
                 item['fields']=copy.deepcopy(record['fields'])
                 if kind=='inquiry' and item.get('status')!='cancelled':item['status']='needs_clarification'
-            record['active']=item.get('status')!='cancelled' and not item.get('superseded_by_quote_id')
+            record['active']=item.get('status') not in ('cancelled','withdrawn') and not item.get('superseded_by_quote_id')
             mids=[item.get('source_message_id'),item.get('created_message_id'),item.get('updated_message_id')]
             for mid in mids:
                 if mid:
@@ -54,6 +58,35 @@ def am_reference(message):
     return mid,present,None
 
 
+def am_withdraw_quote(message, state, engine):
+    """原发送方撤回某条报价时，按原消息定位整组，不从正文猜目标。"""
+    ref, _, error = am_reference(message)
+    other = message.get('withdrawn_message_id')
+    origin = ref or other
+    out = engine['apply_events'](message, state, [{'event_type': 'noop'}])
+    if not origin or out.get('processing_status') != 'ok':
+        return out
+    quotes = [q for q in out['state'].get('quotes', []) if q.get('source_message_id') == origin]
+    if not quotes:
+        return out
+    if (error or (other and other != origin) or any(
+            q.get('sender_id') != message['sender_id'] or q.get('message_direction') != message['message_direction']
+            for q in quotes)):
+        out['processing_status'] = 'needs_clarification'
+        out['message_analysis'] = {'intent': 'OTHER', 'observation_only': True,
+                                   'fact_warning': '撤回来源与报价不一致，请核对'}
+        return out
+    out['message_analysis'] = {'intent': 'CANCEL', 'quote_withdrawal': True}
+    for quote in quotes:
+        if quote.get('status') in ('cancelled', 'withdrawn') or quote.get('superseded_by_quote_id'):
+            continue
+        quote.update(status='withdrawn', updated_message_id=message['message_id'],
+                     version=quote.get('version', 1) + 1)
+        out['quote_results'].append(copy.deepcopy(quote))
+        out['changes'].append({'event_type': 'cancel', 'quote_id': quote['quote_id']})
+    return out
+
+
 def am_intent(message):
     original=message['raw_text'].strip()
     if re.match(r'^(?:麻烦|辛苦|帮我)?\s*(?:提醒|通知|转告|催)',original):return 'REMINDER'
@@ -74,12 +107,78 @@ def am_intent(message):
 
 
 def am_action_text(raw):
-    parts = re.split('([，,；;。\\n]|(?:但是|但|不过|而)(?=价格|利率|价|金额|本金|期限|户名|账户|交易员|券|总量))', raw)
-    for index, part in enumerate(parts):
-        if re.search('(?:不|别|不要|不用|无需|不能)\\s*(?:(?:再|继续|又|额外|另外|进一步|先|去)\\s*){0,3}(?:加|减|增加|减少|改|调整|变更|替换|修改|上调|下调|上浮|下浮|涨|降|换|新开|另开|新增)', part):
-            parts[index] = ' ' * len(part)
-    value = ''.join(parts)
+    value = _am_guard('cg_action_text')(raw)
     return re.sub('(?:换算成?|换成|折合|折算成?)\\s*(?:万元|亿元|元|千元)\\s*(?:就是|为|是|等于)', '单位说明', value)
+
+
+def am_complete_numeric_change(text, e):
+    """数字改值只接收完整的单一金额、利率、期限或清算表达式。"""
+    for m in AM_NUMERIC_ASSIGN.finditer(text):
+        value = e['SETTLEMENT_TERM'].match(text, m.end()) or AM_VALUE.match(text, m.end())
+        if not value:
+            return False
+        if value.lastgroup == 'amount':
+            # 带金额单位的值已有明确边界；二选一和范围仍不能取其中一个数。
+            if re.match(r'\s*(?:(?:还是|或(?:者)?|到|至|[-~/])\s*\d|左右|上下|多|以上|以下|以内|起)', text[value.end():]):
+                return False
+        elif not e['VALUE_END'].match(text, value.end()):
+            return False
+    return True
+
+
+def am_instruction_issue(message, state, e, *, ordinal_target=None):
+    """核对原始引用、动作前的目标和时间单位，禁止把复合指令截成第一笔。"""
+    raw = _am_guard('cg_strip_broker')(message.get('raw_text'))
+    action = _am_guard('CG_INSTRUCTION')
+    live = [i for i in state.get('inquiries', []) if i.get('status') != 'cancelled']
+    if not (live or state.get('quotes')):
+        return None
+    clause_ordinals = _am_guard('cg_ordinals')
+    if (not action.search(raw) and not re.search(r'验券|对券|兑券', raw)
+            and not (len(live) > 1 and len(clause_ordinals(raw)) > 1)):
+        return None
+    if am_intent(message) == 'NEW_INQUIRY':
+        return None
+    normalized = am_action_text(e['_norm'](raw))
+    if (any(not e['SETTLEMENT_TERM'].fullmatch(m[0]) for m in e['SETTLEMENT_SPAN'].finditer(normalized))
+            or not am_complete_numeric_change(normalized, e)):
+        return 'UNSUPPORTED_MONEY_TERM'
+    clauses = _am_guard('cg_action_clauses')(raw)
+    selector = _am_guard('cg_target_selector')
+    ordinals = clause_ordinals(' '.join(clauses), len(live))
+    if len(ordinals) > 1:
+        return 'TARGET_AMBIGUOUS'
+    if (len(clause_ordinals(raw, len(live))) > 1 and sum(bool(action.search(c)) for c in clauses) > 1
+            and any(action.search(c) and not selector(c).strip() for c in clauses)):
+        return 'TARGET_AMBIGUOUS'
+    # 每个已点名的账户、期限分别限定范围，不能先取并集再只校验其中一项。
+    selectors = []
+    names = {i['fields'].get(key) for i in live for key in ('our_account_raw', 'counterparty_account_raw')}
+    for clause in clauses:
+        lead = selector(clause)
+        for tenor in e['_source_tenors'](lead):
+            selectors.append({i['inquiry_id'] for i in live if i['fields'].get('tenor') == tenor})
+        for name in names:
+            if name and (name in lead or re.search(re.escape(name) + r'(?:这笔|那笔)?(?:金额|本金|利率|价格|期限|清算)?(?:改|调整|更正)', clause)):
+                selectors.append({i['inquiry_id'] for i in live
+                                  if name in (i['fields'].get('our_account_raw'), i['fields'].get('counterparty_account_raw'))})
+    ref, supplied, error = am_reference(message)
+    if error:
+        return error
+    explicit = message.get('target_quote_id')
+    linked = state.get('message_quote_links', {}).get(ref, []) if supplied else []
+    if supplied and explicit and explicit not in linked:
+        return 'REFERENCE_TARGET_CONFLICT'
+    bound = {i['inquiry_id'] for i in live if i.get('business_quote_id') in ([explicit] if explicit else linked)}
+    if bound:
+        selectors.append(bound)
+    # 消息本身指定的档位按原报价顺序；只有未关联报价的笔序才按询价创建顺序。
+    if ordinals and selectors and live:
+        selectors.append({ordinal_target} if ordinal_target else
+                         {i['inquiry_id'] for n, i in enumerate(live, 1) if n in ordinals})
+    if live and len(selectors) > 1 and not set.intersection(*selectors):
+        return 'REFERENCE_TARGET_CONFLICT' if bound else 'TARGET_AMBIGUOUS'
+    return None
 
 
 def am_target(message, state, e, *, use_focus=False, preferred_quote_id=None):
@@ -115,8 +214,9 @@ def am_target(message, state, e, *, use_focus=False, preferred_quote_id=None):
         inquiries = [qid for qid in ids if registry[qid]['entity_type'] == 'inquiry']
         if inquiries:
             ids = inquiries
-        raw = message['raw_text']
-        account_matches = [qid for qid in ids if any((registry[qid]['fields'].get(k) and registry[qid]['fields'][k] in raw for k in ('our_account_raw', 'counterparty_account_raw')))]
+        raw = ' '.join(_am_guard('cg_action_clauses')(message['raw_text']))
+        selector = _am_guard('cg_target_selector')(raw)
+        account_matches = [qid for qid in ids if any((registry[qid]['fields'].get(k) and registry[qid]['fields'][k] in selector for k in ('our_account_raw', 'counterparty_account_raw')))]
         if len(account_matches) > 1:
             # "青禾2号那笔加2000w，青禾5号那笔保持不变": a record named only in a keep clause is not the target.
             kept = [qid for qid in account_matches if any(registry[qid]['fields'].get(k) and re.search(re.escape(registry[qid]['fields'][k]) + '[^，,；;。\\n]{0,8}(?:保持|不变|原价|沿用)', raw) for k in ('our_account_raw', 'counterparty_account_raw'))]
@@ -149,22 +249,12 @@ def am_target(message, state, e, *, use_focus=False, preferred_quote_id=None):
     return (record, ids, method)
 
 
-AM_ORDINALS = {'一': 1, '二': 2, '两': 2, '三': 3, '四': 4, '五': 5, '六': 6, '七': 7, '八': 8, '九': 9}
-
-
 def am_ordinal_targets(raw, state, ids):
     """Business quote ids named by ordinal ("第一笔") in modifying clauses; keep clauses ("第二笔保持") do not count."""
     registry = state.get('business_quotes', {})
     order = [i['inquiry_id'] for i in state.get('inquiries', []) if i.get('status') != 'cancelled']
-    picked = []
-    for clause in re.split('[，,；;。\n]', raw or ''):
-        if re.search('保持|不变|原价|沿用', clause):
-            continue
-        for token in re.findall('第\\s*([一二两三四五六七八九]|[1-9])\\s*笔', clause):
-            n = int(token) if token.isdigit() else AM_ORDINALS[token]
-            if 1 <= n <= len(order):
-                picked.extend(q for q in ids if (registry.get(q) or {}).get('entity_id') == order[n - 1])
-    return list(dict.fromkeys(picked))
+    selected = {order[n - 1] for n in _am_guard('cg_ordinals')(raw, len(order)) if 1 <= n <= len(order)}
+    return [q for q in ids if (registry.get(q) or {}).get('entity_id') in selected]
 
 
 def am_amount(number,unit,e):
@@ -180,34 +270,42 @@ def am_condition_rules(raw):
 
 def am_operations(message, e):
     raw = am_action_text(e['_norm'](message['raw_text']))
-    rate_raw = re.sub('[^，,；;\\n。]*(?:折扣|折算|换券)[^，,；;\\n。]*', lambda match: ' ' * len(match[0]), raw)
+    if not am_complete_numeric_change(raw, e):
+        return []
+    # 清算的加号和期限数字都不能参与金额运算。
     ops = []
+    for match in e['SETTLEMENT_TERM'].finditer(raw):
+        speed = 'T+1' if match[0].endswith('1') or match[0].startswith('明天') else 'T+0'
+        ops.append({'field': 'settlement_speed', 'operation': 'set', 'value': speed, 'unit': '清算', 'source_text': match[0]})
+    for span in (e['SETTLEMENT_SPAN'], e['UNSUPPORTED_TENOR']):
+        raw = span.sub(lambda m: ' ' * len(m[0]), raw)
+    rate_raw = re.sub('[^，,；;\\n。]*(?:折扣|折算|换券)[^，,；;\\n。]*', lambda match: ' ' * len(match[0]), raw)
     conditions = am_condition_rules(raw)
     if conditions:
         return [{'field': 'pricing_conditions', 'operation': 'conditions', 'value': conditions, 'unit': '条件价', 'source_text': raw.strip()}]
     for m in re.finditer('([+\\-]|增加|减少|上浮|下浮|上调|下调|加|减|降|涨)\\s*(' + AM_NUM + ')\\s*bp(?![A-Za-z0-9_])', raw, re.I):
         sign = -1 if m[1] in ('-', '减少', '下浮', '下调', '减', '降') else 1
         ops.append({'field': 'rate_pct', 'operation': 'delta', 'delta': float(Decimal(m[2]) * sign / 100), 'unit': '百分点', 'source_text': m[0]})
-    for m in re.finditer('([+\\-]|增加|减少|多发|少发|加|减)\\s*(' + AM_NUM + ')\\s*(' + AM_UNIT + ')?(?![A-Za-z0-9_.%])', raw, re.I):
+    for m in re.finditer('((?<![A-Za-z0-9.])[+\\-]|增加|减少|多发|少发|加|减)\\s*(' + AM_NUM + ')\\s*(' + AM_UNIT + ')?(?![A-Za-z0-9_.%])', raw, re.I):
         if re.search('折扣|折算|利率|价格', raw[max(0, m.start() - 5):m.start()]):
             continue
-        if not m[3] and re.match('\\s*(?:bp(?![A-Za-z0-9_])|%|百分点|号|期|类|年|天|日|个月|折|个|只)', raw[m.end():], re.I):
+        if not m[3] and not e['VALUE_END'].match(raw, m.end(2)):
             continue
         if not m[3] and '.' in m[2] and (not re.search('金额|量|本金', raw[:m.start()])):
             continue
         sign = -1 if m[1] in ('-', '减少', '少发', '减') else 1
         ops.append({'field': 'amount_wan', 'operation': 'delta', 'delta': am_amount(m[2], m[3], e) * sign, 'unit': '万元', 'source_text': m[0]})
-    for m in re.finditer('(?:金额|本金|总量|量)?\\s*(?:改成|改为|改到|调整为|调整到|变成|总共|总计|合计|减到|增至|改)\\s*(' + AM_NUM + ')\\s*(' + AM_UNIT + ')?(?![A-Za-z0-9_.%])', raw, re.I):
+    for m in re.finditer('(?:金额|本金|总量|量)?\\s*' + AM_ASSIGN + '\\s*(' + AM_NUM + ')\\s*(' + AM_UNIT + ')?(?![A-Za-z0-9_.%])', raw, re.I):
         if re.search('利率|报价|价格|折扣|折算|期限', raw[max(0, m.start() - 5):m.start()]):
             continue
-        if not m[2] and re.match('\\s*(?:bp(?![A-Za-z0-9_])|%|百分点)', raw[m.end():], re.I):
+        if not m[2] and not e['VALUE_END'].match(raw, m.end(1)):
             continue
         if not m[2] and '.' in m[1] and (not re.search('金额|本金|总量|量', m[0])):
             continue
         ops.append({'field': 'amount_wan', 'operation': 'set', 'value': am_amount(m[1], m[2], e), 'unit': '万元', 'source_text': m[0]})
     if rate_raw.strip():
         rate_tail_guard = '(?!(?:[A-Za-z0-9_.%]|\\s*(?:(?:bp|kw|k|w|e)(?![A-Za-z0-9_])|亿元|万元|亿|万|元|千元|千|本金|金额|号|期|类|年|天|日|个月|折|个|只|笔)))'
-        for m in re.finditer('(?:(利率|报价|价格|价)\\s*)?(?:改成|改为|改到|更正为|更正成|调整到|调整为|调到|调至|降到|降至|升到|升至|涨到|涨至|改价|改)\\s*(' + AM_NUM + ')\\s*(%)?' + rate_tail_guard, rate_raw, re.I):
+        for m in re.finditer('(?:(利率|报价|价格|价)\\s*)?(?:改成|改为|改到|更正为|更正成|调整到|调整为|调到|调至|降到|降至|升到|升至|涨到|涨至|改(?:利率|价格)[成为到至]|改价|改)\\s*(' + AM_NUM + ')\\s*(%)?' + rate_tail_guard, rate_raw, re.I):
             if m[1] or m[3] or '.' in m[2]:
                 ops.append({'field': 'rate_pct', 'operation': 'set', 'value': float(m[2]), 'unit': '%', 'source_text': m[0]})
         if not ops and re.fullmatch('\\d+\\.\\d+\\s*%?|\\d+\\s*%', rate_raw):
@@ -216,7 +314,7 @@ def am_operations(message, e):
             ops.append({'field': 'rate_pct', 'operation': 'delta', 'delta': float(Decimal(m[2]) * (-1 if m[1] == '-' else 1)), 'unit': '百分点', 'source_text': m[0]})
         for m in re.finditer('(?:利率|价格|价)\\s*(上调|下调|上浮|下浮|涨|降)(?!(?:到|至))\\s*(' + AM_NUM + ')\\s*(%)?' + rate_tail_guard, rate_raw, re.I):
             ops.append({'field': 'rate_pct', 'operation': 'delta', 'delta': float(Decimal(m[2]) * (-1 if m[1] in ('下调', '下浮', '降') else 1)), 'unit': '百分点', 'source_text': m[0]})
-    m = re.search('(?:期限|天数)?\\s*(?:改成|改为|改到|更正为|更正成|改)\\s*(隔夜|\\d+\\s*(?:[dDmM天日]|个月))', raw)
+    m = re.search(r'(?:期限|天数)?\s*(?:改成|改为|改到|更正为|更正成|改)\s*(隔夜|[1-9]\d*\s*(?:[dDmM天日]|个月|月(?!\s*\d)))', raw)
     if m:
         ops.append({'field': 'tenor', 'operation': 'set', 'value': e['_tenor'](m[1]), 'unit': None, 'source_text': m[0]})
     if re.search('换券|(?:押券|抵押券|折扣|折算).*?(?:改|换|加|减)|(?:改|换)(?:成|为|一下|押|用)?\\s*(?:国债|存单|信用债|利率债)', raw):
@@ -229,6 +327,14 @@ def am_operations(message, e):
             code = re.search('(?<!\\d)(\\d{6,12})(?:\\.[A-Za-z]{2})?(?!\\d)', raw)
             value['bond_code'] = code[1] if code else None
         ops.append({'field': 'collateral_conditions', 'operation': 'set', 'value': value, 'unit': None, 'source_text': raw})
+    if (any(op['field'] == 'amount_wan' for op in ops)
+            and not any(op['field'] == 'rate_pct' for op in ops)):
+        # 并列字段共享修改动词。只接受完整的独立利率值，不能取条件、区间或折扣中的数。
+        stated = re.search(r'(?:^|[，,；;\s])\s*(?:利率|年化利率)\s*[:：]?\s*(' + AM_NUM
+                           + r')\s*(%)?\s*[。！!]*$', rate_raw)
+        if stated and (stated[2] or '.' in stated[1]) and len(e['_rates'](rate_raw)) == 1:
+            ops.append({'field': 'rate_pct', 'operation': 'set', 'value': float(stated[1]),
+                        'unit': '%', 'source_text': stated[0]})
     return ops
 
 
@@ -392,7 +498,7 @@ def am_new_inquiry_accounts(message, direction):
 
 
 AM_DIRECT_RESOLUTIONS = ('unique_context', 'explicit_quote_id', 'quoted_message')
-AM_DIRECT_FIELDS = ('amount_wan', 'rate_pct', 'tenor')
+AM_DIRECT_FIELDS = ('amount_wan', 'rate_pct', 'tenor', 'settlement_speed')
 # M4 (用户裁决 2026-12-11): an explicit account correction with a unique target applies directly.
 AM_ACCOUNT_DIRECT_FIELDS = ('our_account_raw', 'counterparty_account_raw')
 AM_ACCOUNT_CORRECTION = re.compile(r'更正|改为|改成|换成|换为|改用|应为|写错|以.{0,16}为准')
@@ -409,7 +515,7 @@ def am_explicit_account_op(op, message):
     )
 
 
-def am_direct_apply(state, record, computed, message, e):
+def am_direct_apply(state, record, computed, message, e, *, proposal_id=None):
     """M4: an explicit numeric amendment with a unique target updates the inquiry without review."""
     inquiry = next((i for i in state['inquiries'] if i['inquiry_id'] == record['entity_id']), None)
     if inquiry is None:
@@ -420,18 +526,36 @@ def am_direct_apply(state, record, computed, message, e):
     for op in computed:
         field, new = op['field'], op['new_value']
         old = inquiry['fields'].get(field)
-        if old == new:
+        # 同值明示重报把继承价变成本轮明确报价，改量时仍以这次来源为准。
+        stated_rate = (field == 'rate_pct' and complete and op.get('operation') == 'set'
+                       and (before.get('field_sources', {}).get(field) or {}).get('kind') == 'matched_quote'
+                       and new in e['_rates'](message['raw_text']))
+        if old == new and not stated_rate:
             continue
         inquiry['fields'][field] = new
-        inquiry.setdefault('field_sources', {})[field] = {'message_ids': [message['message_id']], 'kind': 'explicit_amendment', 'evidence_complete': complete}
+        inquiry.setdefault('field_sources', {})[field] = {
+            'message_ids': [proposal_id, message['message_id']] if proposal_id else [message['message_id']],
+            'kind': 'ack_confirmed_proposal' if proposal_id else 'explicit_amendment', 'evidence_complete': complete}
         changed[field] = {'old': old, 'new': new}
-    # M2/P5: a tenor change re-matches the price against quotes of the new tenor.
-    if 'tenor' in changed and 'rate_pct' not in changed and before.get('field_sources', {}).get('rate_pct', {}).get('kind') == 'matched_quote':
+    # 直接改量也要核对原行情起量。原条件仍有效时不主动切换到其他报价。
+    proof = before.get('field_sources', {}).get('rate_pct', {})
+    awaiting_amount = (before['fields'].get('rate_pct') is None
+                       and (before.get('inherited_price_invalid') or
+                            (before.get('source_quote_id') and 'QUOTE_CONDITIONS_UNMET' in before.get('issues', []))))
+    inherited = (proof.get('kind') == 'matched_quote' or awaiting_amount) and 'rate_pct' not in changed
+    reprice = 'tenor' in changed
+    if inherited and 'amount_wan' in changed:
+        source = next((q for q in state.get('quotes', []) if q.get('quote_id') == proof.get('quote_id')), None)
+        reprice = reprice or not source or not e['_quote_price_eligible'](source, inquiry, state)
+    if inherited and reprice:
         changed['rate_pct'] = {'old': inquiry['fields'].get('rate_pct'), 'new': None}
         inquiry['fields']['rate_pct'] = None
         inquiry['field_sources'].pop('rate_pct', None)
         e['_quote_inheritance'](state, inquiry, message)
         changed['rate_pct']['new'] = inquiry['fields'].get('rate_pct')
+        if awaiting_amount and changed['rate_pct']['new'] is None:
+            changed.pop('rate_pct')
+    e['_mark_quote_validity'](inquiry, before)
     direction = inquiry['fields'].get('funding_direction')
     inquiry['fields']['huaxia_repo_direction'] = '正回购' if direction == '借' else '逆回购' if direction == '出' else None
     e['_confirm'](inquiry)
@@ -454,9 +578,20 @@ def am_direct_apply(state, record, computed, message, e):
     return changes
 
 
-def am_special(message, state, e, model_events=None):
+def am_special(message, state, e, model_events=None, *, ordinal_target=None):
     intent = am_intent(message)
     ref, present, ref_error = am_reference(message)
+    if message['message_id'] not in state.get('seen_message_ids', []):
+        issue = am_instruction_issue(message, state, e, ordinal_target=ordinal_target)
+        if issue or _am_guard('cg_nonassertive_instruction')(message['raw_text']):
+            out = e['apply_events'](message, state, [{'event_type': 'noop'}])
+            if issue and out.get('processing_status') == 'ok':
+                out['processing_status'] = 'needs_clarification'
+                out['issues'].append({'message_id': message['message_id'], 'code': issue})
+                out['message_analysis'] = {'intent': 'OTHER', 'target_quote_id': None, 'candidate_quote_ids': [],
+                                           'target_resolution': issue, 'reply_to_message_id': ref}
+                out['amendment_results'] = []
+            return out
     if not intent and (not present):
         return None
     state = copy.deepcopy(state)
@@ -518,6 +653,30 @@ def am_special(message, state, e, model_events=None):
         if kind == 'quote':
             fields = {k: v for k, v in fields.items() if not k.endswith('_raw')}
         return e['apply_events'](message, state, [{'event_type': kind, 'fields': fields}])
+    if (intent == 'MODIFY' and not present and not message.get('target_quote_id')
+            and re.fullmatch(r'\s*(?:全部|全都|都|所有|均|一起)(?:的)?(?:询价|成交)?(?:笔)?\s*(?:清算|结算|交收)?\s*(?:改[成为]?|调整为)\s*T\s*\+\s*[01][。！!\s]*',
+                             message['raw_text'], re.I)):
+        # 只有明确要求全部修改且字段唯一的清算指令可批量生效。
+        records = [r for r in state['business_quotes'].values() if r['entity_type'] == 'inquiry' and r.get('active')
+                   and (message.get('conversation_type') != 'group' or message['message_direction'] == 'sent'
+                        or r.get('counterparty_sender_id') == message['sender_id'])]
+        if len(records) > 1 and all(r.get('review_status') != 'needs_clarification'
+                                    and r['entity_id'] not in state.get('blocked_inquiries', {}) for r in records):
+            applied = e['apply_events'](message, state, [{'event_type': 'noop'}])
+            if applied['processing_status'] != 'ok':
+                return applied
+            state = applied['state']
+            changes = []
+            op = am_operations(message, e)[0]
+            for r in records:
+                record = state['business_quotes'][r['quote_id']]
+                changes.extend(am_direct_apply(state, record, [dict(op, new_value=op['value'])], message, e))
+            out = e['_state_output'](state, changes, message)
+            out['message_analysis'] = {'intent': 'MODIFY', 'target_quote_id': None, 'target_resolution': 'explicit_all',
+                                       'target_inquiry_ids': [r['entity_id'] for r in records],
+                                       'candidate_quote_ids': [r['quote_id'] for r in records], 'reply_to_message_id': None}
+            out['amendment_results'] = []
+            return out
     intent = intent or ('REMINDER' if re.search('提醒|催|通知|交易员|处理|看下|看一下', message['raw_text']) else 'OTHER')
     record, ids, resolution = am_target(message, state, e, use_focus=True, preferred_quote_id=preferred)
     if state.get('last_message_time') and e['_instant'](message) < e['_instant']({'message_time': state['last_message_time']}):
@@ -694,7 +853,7 @@ def am_special(message, state, e, model_events=None):
                             if kept is not None and kept.get('status') == 'needs_clarification':
                                 e['_confirm'](kept)
         elif applied:
-            am_apply_candidate(state, record, candidate, message)
+            am_apply_candidate(state, record, record['fields'] if errors else candidate, message)
             changes = [{'event_type': 'amendment', 'quote_id': record['quote_id'], 'candidate_only': True}]
         elif record:
             if record['review_status'] != 'needs_clarification':
@@ -796,7 +955,7 @@ def am_ack_resolution(out, message, state, registry, engine):
     resolution = {'kind': kind, 'context_message_id': context.get('message_id'), 'effect': 'none'}
     if kind == 'deal_intent':
         target = next((i for i in state.get('inquiries', []) if i.get('inquiry_id') == context.get('inquiry_id') and i.get('status') != 'cancelled'), None)
-        if target is not None:
+        if target is not None and am_response_allowed(message, state, context, target):
             resolution.update(effect='deal_confirmed', inquiry_id=target['inquiry_id'])
         return resolution
     if kind == 'proposal':
@@ -811,11 +970,27 @@ def am_ack_resolution(out, message, state, registry, engine):
     iid = record['entity_id']
     inq = next((i for i in state.get('inquiries', []) if i.get('inquiry_id') == iid), None)
     held_by = blocked.get(iid)
-    if inq is None or inq.get('status') == 'cancelled' or held_by not in (None, context.get('message_id')):
+    if (inq is None or inq.get('status') == 'cancelled' or held_by not in (None, context.get('message_id'))
+            or not am_response_allowed(message, state, context, inq)):
         return resolution  # held by another (e.g. ambiguous) message: an acknowledgement cannot pick the target
     if 'AMENDMENT_REVIEW_REQUIRED' not in inq.get('issues', []):
         return resolution  # nothing was proposed (invalid values); nothing to confirm
+    held = state.get('amendment_messages', {}).get(held_by, {})
+    if any(set(p.get('issues', [])) - {'AMENDMENT_REVIEW_REQUIRED'} for p in held.get('amendment_results', [])):
+        return resolution  # 含无效字段或冲突的候选，不能由一句应答部分转正。
     before = copy.deepcopy(record.get('baseline_fields') or {})
+    # 一笔询价可累积多轮待核字段，blocked_inquiries 只记最近的消息。
+    # 短答的范围取决于各字段的实际来源。旧候选仍在时保留确认范围，整笔继续待核。
+    changed = {k for k in AM_FIELDS if before.get(k) != record['fields'].get(k)}
+    proofs = inq.get('field_sources') or {}
+    current = {k for k in changed if context['message_id'] in ((proofs.get(k) or {}).get('message_ids') or [])}
+    if changed - current:
+        resolution.update(effect='target_held', inquiry_id=iid, quote_id=record['quote_id'],
+                          acknowledged_fields=sorted(current), pending_fields=sorted(changed - current))
+        out['processing_status'] = 'needs_clarification'
+        out.setdefault('issues', []).append({'message_id': message['message_id'],
+                                               'code': 'PENDING_AMENDMENTS_MULTIPLE_SOURCES'})
+        return resolution
     blocked.pop(iid, None)
     inq['issues'] = [x for x in inq.get('issues', []) if x not in ('AMENDMENT_REVIEW_REQUIRED', 'UNAPPLIED_MESSAGE_REQUIRES_REVIEW')]
     inq.pop('review_status', None)
@@ -844,6 +1019,24 @@ def am_ack_resolution(out, message, state, registry, engine):
     return resolution
 
 
+def am_response_allowed(message, state, context, inquiry):
+    bound = _am_guard('cg_bound_participant')
+    if not bound(inquiry, message):
+        return False
+    source = state.get('sources', {}).get(context.get('message_id')) or {}
+    if (not source or source.get('source_text_complete') is False or message.get('source_text_complete') is False
+            or source.get('privacy_filtered')):
+        return False
+    origin = {'sender_id': context.get('proposer_id') or source.get('sender_id'),
+              'message_direction': context.get('proposer_direction') or source.get('message_direction'),
+              'conversation_type': message.get('conversation_type')}
+    if not bound(inquiry, origin):
+        return False
+    ref, supplied, error = am_reference(message)
+    return not error and (not supplied or ref == context.get('message_id')
+                          or inquiry.get('business_quote_id') in state.get('message_quote_links', {}).get(ref, []))
+
+
 def am_accept_proposal(out, message, state, registry, engine, context, resolution):
     """待应答提议: the other side's acknowledgement puts the proposed terms into effect (audit kept)."""
     resolution['proposal_message_id'] = context.get('message_id')
@@ -854,12 +1047,26 @@ def am_accept_proposal(out, message, state, registry, engine, context, resolutio
     inq = next((i for i in state.get('inquiries', []) if i.get('inquiry_id') == iid and i.get('status') != 'cancelled'), None)
     if inq is None:
         return resolution
+    if context.get('target_version') is not None and context['target_version'] != inq.get('version'):
+        resolution['effect'] = 'target_held'
+        return resolution
+    if not am_response_allowed(message, state, context, inq):
+        resolution['effect'] = 'target_held'
+        return resolution
     if iid in state.get('blocked_inquiries', {}):
         resolution['effect'] = 'target_held'
         return resolution
-    changed = {k: v for k, v in (context.get('terms') or {}).items() if k in AM_DIRECT_FIELDS and inq['fields'].get(k) != v}
+    terms = context.get('terms') or {}
+    proposed = state['sources'][context['message_id']]
+    if (not terms or not set(terms) <= {'amount_wan', 'rate_pct', 'tenor'}
+            or not engine['_exact_money_terms'](proposed['raw_text'],
+                [terms['amount_wan']] if 'amount_wan' in terms else [],
+                [terms['rate_pct']] if 'rate_pct' in terms else [])):
+        resolution['effect'] = 'target_held'
+        return resolution
+    changed = {k: v for k, v in terms.items() if inq['fields'].get(k) != v}
     if not changed:
-        if context.get('kind') == 'deal':
+        if context.get('proposal_kind', context.get('kind')) == 'deal' or resolution.get('accepted_by') == 'ack_deal':
             resolution.update(effect='deal_confirmed', inquiry_id=iid)
         else:
             resolution.update(effect='already_applied', inquiry_id=iid)
@@ -870,19 +1077,14 @@ def am_accept_proposal(out, message, state, registry, engine, context, resolutio
         return resolution
     computed = [{'field': k, 'operation': 'set', 'old_value': inq['fields'].get(k), 'delta': None, 'new_value': v,
                  'unit': '万元' if k == 'amount_wan' else '%' if k == 'rate_pct' else '期限'} for k, v in changed.items()]
-    changes = am_direct_apply(state, record, computed, message, engine)
-    for key in changed:
-        proof = (inq.get('field_sources') or {}).get(key)
-        if isinstance(proof, dict):
-            proof['message_ids'] = [context.get('message_id'), message['message_id']]
-            proof['kind'] = 'ack_confirmed_proposal'
+    changes = am_direct_apply(state, record, computed, message, engine, proposal_id=context['message_id'])
     out.setdefault('changes', []).extend(changes)
     out.setdefault('amendment_results', []).append({'message_id': message['message_id'], 'quote_id': record['quote_id'], 'base_version': record.get('version'),
         'version': record.get('version'), 'operations': computed, 'candidate_fields': copy.deepcopy(record['fields']), 'processing_status': 'applied',
         'applied_to_candidate': False, 'review_required': False, 'source': 'ack_confirmation', 'confirmed_message_id': context.get('message_id'), 'issues': []})
     current = {c.get('inquiry_id'): c for c in out.get('current_results', [])}
     if iid in current:
-        current[iid].update({k: copy.deepcopy(inq[k]) for k in ('fields', 'status', 'issues', 'missing_fields', 'version') if k in inq})
+        current[iid].update(copy.deepcopy(inq))
     else:
         out.setdefault('current_results', []).append(copy.deepcopy(inq))
     resolution.update(effect='proposal_applied', inquiry_id=iid, quote_id=record['quote_id'], terms=changed)
@@ -935,6 +1137,29 @@ def am_explicit_numeric_ops(ops, message, inquiry, state, engine):
 
 def am_finalize(out,message):
     state=out['state'];registry=state.setdefault('business_quotes',{});blocked_inqs=state.get('blocked_inquiries',{})
+    analysis = out.get('message_analysis') or {}
+    # 未接纳的消息不能确认待定提议，也不能改变留给下一轮的焦点或字段来源。
+    mid = message.get('message_id')
+    if (out.get('processing_status') in ('duplicate', 'security_blocked') or out.get('privacy_filtered')
+            or analysis.get('target_resolution') in ('MESSAGE_ID_CONTENT_CONFLICT', 'LATE_MESSAGE_REPLAY_REQUIRED')
+            or any(p.get('message_id') == mid and p.get('code') in ('MESSAGE_ID_CONTENT_CONFLICT', 'LATE_MESSAGE_REPLAY_REQUIRED')
+                   for p in out.get('issues') or [])):
+        out.setdefault('message_analysis', {'intent': 'OTHER', 'target_quote_id': None,
+                       'target_resolution': 'not_applied', 'candidate_quote_ids': [],
+                       'reply_to_message_id': message.get('reply_to_message_id')})
+        out.setdefault('business_records', copy.deepcopy(list(registry.values())))
+        out.setdefault('amendment_results', [])
+        out.setdefault('message_intents', [])
+        return out
+    if analysis.get('observation_only') or analysis.get('collateral_only'):
+        # 非交易事实会打断上一轮提议，但不构成复述、解锁或确认。保持资金快照不变。
+        if out.get('processing_status') != 'duplicate' and state.get('last_message_id') == message.get('message_id'):
+            state['last_content'] = {'kind': 'other', 'message_id': message['message_id']}
+            state['ack_proposals'] = [p for p in state.get('ack_proposals', []) if p.get('kind') != 'proposal']
+        out['business_records'] = copy.deepcopy(list(registry.values()))
+        out.setdefault('amendment_results', [])
+        out.setdefault('message_intents', [])
+        return out
     engine=_am_engine()
     is_ack=am_ack_resolution(out,message,state,None,engine)
     blocked_inqs=state.get('blocked_inquiries',{})
@@ -1069,4 +1294,6 @@ def am_finalize(out,message):
                     state['ack_proposals']=(state.get('ack_proposals',[])+[dict(entry,inquiry_id=iid)])[-20:]
     else:
         out['message_analysis']['ack_resolution']=is_ack
+        if is_ack.get('pending_fields'):
+            out['message_analysis']['target_warning'] = '本轮应答未覆盖此前待核的修改，请核对整笔要素'
     return out

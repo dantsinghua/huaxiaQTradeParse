@@ -470,13 +470,16 @@ def _resolve_our_direction_for_quote(
     1. 同券在谈询价单（按代码或规范化简称匹配）的 `our_direction`；
     2. 关联父模糊询盘 `parent_fuzzy_inquiry_id` 的 `our_direction`；
     3. 会话内所有活跃询价/模糊询盘方向一致时的唯一我方方向；
-    4. 我方主动发出的单边报价（`message_direction=='sent'` 且 `quote_side in ('bid', 'ofr')`）。
     若我方尚无方向，返回 ""，遵循《14-森浦Quebee三接口适配.md》“我方还没有方向时，行情不发，只在内部保留盘口”。
     """
-    q_code, _ = split_code_market(str(qf.get('security_id') or qf.get('bond_code') or ''))
+    q_security = str(qf.get('security_id') or qf.get('bond_code') or '')
+    q_code, q_suffix = split_code_market(q_security)
+    q_market = qf.get('market') or (q_suffix if '.' in q_security else None)
     q_nk = _norm_bname_key(qf.get('symbol') or qf.get('bond_name'))
 
     active_dirs: set[str] = set()
+    previous_dirs: set[str] = set()
+    previous_bond = ''
     for inq in state.get('inquiries') or []:
         if not isinstance(inq, dict) or inq.get('status') in ('cancelled', 'expired'):
             continue
@@ -484,10 +487,20 @@ def _resolve_our_direction_for_quote(
         od = str(inf.get('our_direction') or '').strip().lower()
         if od not in ('bid', 'ofr'):
             continue
-        active_dirs.add(od)
-        ic, _ = split_code_market(str(inf.get('security_id') or inf.get('bond_code') or ''))
+        security = str(inf.get('security_id') or inf.get('bond_code') or '')
+        ic, suffix = split_code_market(security)
+        market = inf.get('market') or (suffix if '.' in security else None)
         ink = _norm_bname_key(inf.get('symbol') or inf.get('bond_name'))
-        if (q_code and ic and q_code == ic) or (q_nk and ink and q_nk == ink):
+        same = (q_code == ic) if q_code and ic else bool(q_nk and ink and q_nk == ink)
+        if same and q_market and market and q_market != market:
+            continue
+        if inq.get('status') == 'filled':
+            previous_dirs.add(od)
+            if same and not previous_bond:
+                previous_bond = od
+            continue
+        active_dirs.add(od)
+        if same:
             return od
 
     pfid = str(quote_obj.get('parent_fuzzy_inquiry_id') or '').strip()
@@ -500,13 +513,13 @@ def _resolve_our_direction_for_quote(
             if pfid and str(fz.get('fuzzy_inquiry_id') or '') == pfid:
                 return f_od
 
+    # 存在在谈业务时，已成交记录不能改变当前方向。仅存历史的会话沿用原有回退。
+    if not active_dirs:
+        if previous_bond:
+            return previous_bond
+        active_dirs = previous_dirs
     if len(active_dirs) == 1:
         return next(iter(active_dirs))
-
-    msg_dir = str(message.get('message_direction') or '').strip().lower()
-    q_side = str(qf.get('quote_side') or '').strip().lower()
-    if msg_dir == 'sent' and q_side in ('bid', 'ofr'):
-        return q_side
 
     explicit_our = str(message.get('our_direction') or '').strip().lower()
     if explicit_our in ('bid', 'ofr'):
@@ -685,7 +698,8 @@ def build_quebee_mq_messages(
     # =========================================================================
     quote_split_idx = 0
     for q in enriched_result.get('quote_results') or []:
-        if not isinstance(q, dict):
+        if (not isinstance(q, dict) or message.get('message_direction') == 'sent'
+                or q.get('message_direction') == 'sent'):
             continue
         qf = q.get('fields') or {}
         if qf.get('quote_side') == 'pledge_quote':
@@ -854,6 +868,11 @@ def build_quebee_mq_messages(
     for d in enriched_result.get('deal_results') or []:
         if not isinstance(d, dict):
             continue
+        # 裸确认可能展示上一张单据，只有本轮新建、修订、补充或撤回的成交才产生业务事件。
+        if ('MATCH_CONFIRM' in intents and d.get('source_message_id')
+                and msg_id not in {str(d.get(k) or '') for k in
+                                   ('source_message_id', 'updated_message_id', 'withdrawn_message_id')}):
+            continue
         df = d.get('fields') or {}
         sec_id = str(df.get('security_id') or '').strip()
         side_code = str(df.get('side_code') or '').strip()
@@ -872,7 +891,8 @@ def build_quebee_mq_messages(
         p_type = str(df.get('price_type') or '3')
         y_type = str(df.get('yield_type') or ('MATURITY' if p_type == '3' else ''))
         y_str = price_str if p_type == '3' else str(df.get('yield_str') or '')
-        d_status = str(d.get('quebee_status') or status_deal)
+        d_status = (status_cancelled if d.get('status') in ('withdrawn', 'cancelled')
+                    else str(d.get('quebee_status') or status_deal))
 
         d_data = {
             'secondaryTradeID': deal_id,

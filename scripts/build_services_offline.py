@@ -133,7 +133,7 @@ def install_services(root: Path) -> None:
     copy_file(OPS / 'manager.py', root / 'ops/manager.py', executable=False)
     copy_file(OPS / 'README.md', root / 'README.md', executable=False)
     copy_file(ROOT / 'docs/资金跑批测试页-表结构与验收.md', root / 'README-money-batch.md', executable=False)
-    for action in ('init', 'verify', 'check-config', 'start', 'stop', 'restart', 'status', 'logs'):
+    for action in ('init', 'verify', 'check-config', 'es-check', 'start', 'stop', 'restart', 'status', 'logs'):
         write_text_file(
             root / (action + '.sh'),
             '#!/bin/sh\nset -eu\nBASE=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd -P)\n'

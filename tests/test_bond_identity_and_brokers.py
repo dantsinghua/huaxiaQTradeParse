@@ -175,15 +175,48 @@ class BondIdentityAndBrokerTests(unittest.TestCase):
                          [False, False, True, True, True, True, False])
         self.assertEqual([r['target_ref'] for r in es['risk_flags']], ['c1#3', 'c1#4', 'c1#5', 'c1#6'])
         self.assertEqual(shown[-1]['bond_code'], '882208100123')
-        for lookup in (es, None):
-            mq = build_repo_mq_messages(copy.deepcopy(raw), message=msg, session_id='s1',
-                                        es_resolved=lookup, fuzzy_service=self.service)
-            self.assertEqual([m['route'] for m in mq], ['repo_collateral_match', 'repo_collateral_verify'])
-            for item in mq:
-                bonds = item['payload']['data']['bonds']
-                self.assertEqual([b['bondCode'] for b in bonds],
-                                 ['882203.IB', '882203.SH', '882203.IB', '882205.IB', '882201.SH', '882201', '882208100123.SH'])
-                self.assertEqual([b['bondId'] for b in bonds[4:6]], ['', ''])
+        expected_codes = ['882203.IB', '882203.SH', '882203.IB', '882205.IB', '882201.SH', '882201', '882208100123.SH']
+        self.assertEqual([
+            '.'.join(filter(None, (bond['bond_code'], bond.get('market')))) for bond in shown
+        ], expected_codes)
+
+        def publishable(candidate, binding):
+            return build_repo_mq_messages(
+                copy.deepcopy(candidate),
+                message=msg,
+                session_id='s1',
+                es_resolved=binding,
+                fuzzy_service=self.service,
+            )
+
+        # 风险与身份仍按行保留。冲突名单不能自动写入，只有结果类型也不得发空验券。
+        for binding in (es, None):
+            self.assertEqual(publishable(raw, binding), [])
+
+        # 同样的市场对照用于三种可区分的输入，不改原样本或覆盖其身份冲突。
+        for kind, conclusion, topics in (
+            ('COLLATERAL_RESULT', False, []),
+            ('COLLATERAL_REQUEST', False, ['repo_collateral_match']),
+            ('COLLATERAL_RESULT', True, ['repo_collateral_match', 'repo_collateral_verify']),
+        ):
+            with self.subTest(kind=kind, conclusion=conclusion):
+                candidate = copy.deepcopy(raw)
+                record = candidate['collateral_results'][0]
+                record['kind'] = kind
+                record['bond_items'] = record['bond_items'][:2]
+                if conclusion:
+                    record['bond_items'][0]['eligibility'] = '通过'
+                    record['bond_items'][1]['eligibility'] = '不通过'
+                entities = self.service.resolve_corpus_entities('money_market', msg, candidate)
+                for binding in (entities, None):
+                    envelopes = publishable(candidate, binding)
+                    self.assertEqual([item['route'] for item in envelopes], topics)
+                    for item in envelopes:
+                        bonds = item['payload']['data']['bonds']
+                        self.assertEqual([b['bondCode'] for b in bonds], expected_codes[:2])
+                    if conclusion:
+                        verified = envelopes[-1]['payload']['data']['bonds']
+                        self.assertEqual([b['eligible'] for b in verified], [True, False])
 
     def test_repo_name_and_code_align_without_changing_business_facts(self):
         raw = _collateral({'bond_name_raw': '26星港债01', 'eligibility': '通过'},
@@ -301,7 +334,16 @@ class BondIdentityAndBrokerTests(unittest.TestCase):
             items = view['money_collaterals'][0]['bond_items']
             self.assertEqual(len(items), len(expected))
             self.assertEqual([r['code'] for r in response.review_flags], risks)
-            self.assertEqual([b['bondCode'] for b in response.mq_messages[0]['payload']['data']['bonds']], expected)
+            # 冲突行保留原码和风险，不能按候选自动落单。多候选但无冲突的名单仍可发对券。
+            self.assertEqual([
+                '.'.join(filter(None, (bond['bond_code'], bond.get('market')))) for bond in items
+            ], expected)
+            if 'BOND_IDENTITY_CONFLICT' in risks:
+                self.assertEqual(response.mq_messages, [])
+            else:
+                self.assertEqual([b['bondCode'] for b in response.mq_messages[0]['payload']['data']['bonds']], expected)
+                topics = ['repo_collateral_match'] if risks else ['repo_collateral_match', 'repo_collateral_verify']
+                self.assertEqual([entry['route'] for entry in response.mq_messages], topics)
             if not risks:
                 self.assertEqual([b['eligibility'] for b in items], ['通过', '不通过'])
             else:

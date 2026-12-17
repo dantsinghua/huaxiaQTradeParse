@@ -12,13 +12,20 @@ import copy
 import re
 from typing import Any
 
-from huaxia.bond_identity import bond_code_parts, bond_span_matches, bound_bond_entity, resolve_bond_identity
+from huaxia.bond_identity import bond_code_parts, bond_name_key, bond_span_matches, bound_bond_entity, resolve_bond_identity
+from huaxia.collateral_rules import _request_kind, collateral_conclusion, collateral_uncertain
+from huaxia.context_amendments import am_reference
+from huaxia.context_collateral import cc_inquiry_anchor, cc_same_peer
 from huaxia.context_engine import CORE_FIELDS
 from huaxia.es_sync_fuzzy import EsFuzzyService
 from huaxia.guard import discount_to_ratio
 from huaxia.money_brokers import mask_broker_mentions
-from huaxia.repo_parser.collateral_binding import bind_verified_bonds, guard_short_reply
+from huaxia.repo_parser.collateral_binding import (
+    bind_verified_bonds, checked_collateral_inquiry, collateral_reference_rejected, guard_identity_updates, guard_short_reply,
+    is_collateral_action, mark_inquiry_review,
+)
 from huaxia.repo_parser.rules import sync_repo_deals
+from huaxia.repo_parser.targets import money_effect_blocked, pending_amendment
 
 _NEGATED_PREFIX_RE = re.compile(r'(?:不给|不出给|不借给|不发给|不发|不用|不是|取消|撤回)\s*(?:[\u4e00-\u9fffA-Za-z0-9\-]{0,12}的)?\s*$')
 _RECEIVER_PREFIX_RE = re.compile(
@@ -31,7 +38,9 @@ _COLLATERAL_PREFIX_RE = re.compile(r'(?:押券|质押券|券清单|债券清单|
 _COLLATERAL_DOC_HEADER_RE = re.compile(r'(?:押券|质押券|券清单|债券清单|[对兑验]券|质押|担保券)')
 _COLLATERAL_CODE = re.compile(r'(?<![0-9A-Za-z.])[0-9]{6,12}(?:\.[A-Za-z]{2,4})?(?![0-9A-Za-z.]|万|亿|元|张|手)')
 _COLLATERAL_SUFFIX_RE = re.compile(
-    r'^[ \t]*(?:可押|不可押|可以押|不能押|可质押|不可质押|通过|不通过|合格|不合格|待核验|待查|折扣|打折'
+    r'^[ \t]*[:：]?[ \t]*(?:可押|不可押|不?可以押|不能押|可质押|不可质押|不能质押|押不了|'
+    r'(?:(?:不|未|没)[\u4e00-\u9fff]{0,3}|无法|拒绝|难以|很难|已|肯定|明确)?通过|'
+    r'没过|合格|不合格|待核验|待查|折扣|折算率|质押率|打折'
     r'|\d{1,3}(?:[.．]\d+)?\s*折)'
 )
 _NON_BOND_NUMBER = re.compile(r'(?:编号|单号|数量|金额|本金|面额|面值|日期|时间|账号|账户|电话|流水号)\s*[:：]?\s*$')
@@ -49,18 +58,6 @@ _APPROVAL_OR_CHANNEL_PASS_NOISE_RE = re.compile(
     r'|通过\s*(?:微信|企微|企业微信|邮件|邮箱|系统|平台|线下|电话|QTrade|群|截图|图片|表格|附件)'
     r'|(?:等|待|若|如果|要是|先等)[^，,。；;\n]{0,14}(?:通过|批准|批复|同意)(?:后|了|之后|以后|再)?',
     re.I,
-)
-_EXPLICIT_VERIFY_PASS_RE = re.compile(
-    r'(?<!不)可押|(?<!不)可以押|(?<!不)可质押|(?<!不)可以质押|(?:验券|核验|[对兑]券|看券|准入|质押|押券)\s*(?:已\s*)?通过',
-)
-_EXPLICIT_VERIFY_FAIL_RE = re.compile(
-    r'不可押|不能押|押不了|不可质押|不能质押|(?:验券|核验|[对兑]券|看券|准入|质押|押券)\s*不通过',
-)
-_POST_BOND_BARE_PASS_RE = re.compile(
-    r'^\s*[:：\-—]?\s*(?:全部|都|均|也|已)?\s*(?<!不)(?:通过|合格)(?!(?:微信|企微|邮件|系统|平台|线下|电话|后|之后|再))',
-)
-_POST_BOND_BARE_FAIL_RE = re.compile(
-    r'^\s*[:：\-—]?\s*(?:全部|都|均|也)?\s*(?:不通过|不合格)',
 )
 
 
@@ -134,16 +131,24 @@ def _classify_repo_entity_role(raw_text: str, match: dict[str, Any], *, message_
     return 'mentioned'
 
 
-def _collateral_mentions(text: str, hits: list[dict], service: EsFuzzyService) -> list[dict]:
+def _collateral_mentions(text: str, hits: list[dict], service: EsFuzzyService, parents: list[dict]) -> list[dict]:
     """相邻券码与简称作为一条。显式码未入库或市场冲突时，不能只用旁边的简称另起一条。"""
-    spans = {(hit['start'], hit['end']) for hit in hits}
+    spans = {(hit['start'], hit['end']) for hit in hits if hit.get('repo_role') == 'collateral_bond'}
+    names = {(hit['start'], hit['end']) for hit in hits
+             if not _COLLATERAL_CODE.fullmatch(text[hit['start']:hit['end']])}
     for token in _COLLATERAL_CODE.finditer(text):
         before, after = text[:token.start()], text[token.end():]
         if (_NEGATED_PREFIX_RE.search(before) or _NON_BOND_NUMBER.search(before)
                 or re.match(r'^[ \t]*(?:万|亿|元|张|手)', after)):
             continue
-        if _COLLATERAL_DOC_HEADER_RE.search(before) or _COLLATERAL_SUFFIX_RE.search(after):
+        adjacent = {(a, b) for a, b in names if
+                    (b <= token.start() and not text[b:token.start()].strip(' \t')) or
+                    (a >= token.end() and not text[token.end():a].strip(' \t'))}
+        if _COLLATERAL_DOC_HEADER_RE.search(before) or _COLLATERAL_SUFFIX_RE.search(after) or spans & adjacent:
+            # 全文检索有时只返回数字部分，显式市场后缀属于同一只券。
+            spans = {(a, b) for a, b in spans if not (token.start() <= a and b <= token.end())}
             spans.add(token.span())
+            spans.update(adjacent)
     ordered = sorted(spans)
     result = []
     i = 0
@@ -164,7 +169,24 @@ def _collateral_mentions(text: str, hits: list[dict], service: EsFuzzyService) -
                 code, name = (token, other) if is_code else (other, token)
                 i += 1
                 end = other_end
-        hit, risk = resolve_bond_identity(service, code, '', name)
+        # 对话里已唯一点明的市场或券码先于主数据排序。显式码名不一致时保留双方原值。
+        digits, suffix = bond_code_parts(code)
+        known = set()
+        for parent in parents:
+            for bond in parent.get('bond_items') or []:
+                prior = bond_code_parts(bond.get('bond_code'), bond.get('market'))
+                if not prior[0] or (digits and digits != prior[0]) or (suffix and suffix != prior[1]):
+                    continue
+                if name and bond_name_key(name) != bond_name_key(bond.get('bond_name_raw') or bond.get('bond_name')):
+                    continue
+                known.add(prior)
+        if len(known) == 1:
+            digits, suffix = next(iter(known))
+        elif len(known) > 1 and split_at is None:
+            # 原单同码多市场或同名多券时，主数据即使只收录一只也不能替对话消歧。
+            result.append({'code': code, 'short_name': name, 'start': start, 'end': end})
+            continue
+        hit, risk = resolve_bond_identity(service, digits, suffix, name)
         if split_at is not None and not hit:
             # 通过顿号或斜线列举的券码、简称只有核实为同一只时才合并。
             end, i = split_at, i - 1
@@ -179,6 +201,22 @@ def _collateral_mentions(text: str, hits: list[dict], service: EsFuzzyService) -
     return result
 
 
+def account_binding(resolved: dict, role: str, raw: str) -> dict:
+    """槽位是整轮摘要。逐笔输出只复用与本行原值和角色一致的实体。"""
+    name = str(raw or '').strip()
+    if not name:
+        return {}
+    slot = (resolved.get('slots') or {}).get(role) or resolved.get(role + '_entity')
+    choices = [slot, *(i for i in resolved.get('items') or [] if i.get('role_code') == role)]
+    for item in choices:
+        if not isinstance(item, dict) or item.get('match_status') == 'ambiguous' or item.get('review_required'):
+            continue
+        if name in (item.get('raw_mention'), item.get('text'), item.get('matched_value'),
+                    item.get('short_name'), item.get('full_name')):
+            return item
+    return {}
+
+
 def enrich_repo_result_with_fuzzy_entities(
     engine_result: dict[str, Any],
     *,
@@ -190,7 +228,7 @@ def enrich_repo_result_with_fuzzy_entities(
 ) -> tuple[dict[str, Any], dict[str, Any]]:
     """在 `repo_parser` 解析动作内运行加固后的模糊匹配接口，识别产品户、资管计划、机构、债券并同步结果。"""
     res = copy.deepcopy(engine_result)
-    if res.get('processing_status') == 'security_blocked':
+    if money_effect_blocked(res):
         empty_es = {
             'domain': 'money_market',
             'items': [],
@@ -290,7 +328,9 @@ def enrich_repo_result_with_fuzzy_entities(
     cp_acc_cand = next((x for x in active_accounts if x.get('repo_role') == 'counterparty_account'), None)
     if our_acc_cand is None and cp_acc_cand is None and len(active_accounts) == 1:
         only_acc = active_accounts[0]
-        if only_acc.get('repo_role') == 'account_candidate':
+        # 修改量价时提到的产品可用于定位原笔，不能据发言人把它再填进另一侧。
+        if (only_acc.get('repo_role') == 'account_candidate'
+                and (res.get('message_analysis') or {}).get('intent') != 'MODIFY'):
             if msg_dir == 'sent':
                 our_acc_cand = only_acc
             else:
@@ -310,7 +350,7 @@ def enrich_repo_result_with_fuzzy_entities(
 
     def _backfill_inquiry(inq: dict[str, Any]) -> bool:
         changed = False
-        if inq.get('status') == 'cancelled':
+        if inq.get('status') == 'cancelled' or pending_amendment(inq, state):
             return False
         touched = (
             str(inq.get('updated_message_id') or '') == mid
@@ -323,12 +363,12 @@ def enrich_repo_result_with_fuzzy_entities(
         explicit_cp_acct_change = bool(re.search(r'发(?:给)?|对手户|对方户', raw_text) and re.search(r'这笔|上面|刚才', raw_text))
         if (not inf.get('our_account_raw') or explicit_our_acct_change) and our_acc_cand is not None:
             val = _display_entity_name(our_acc_cand)
-            if val and inf.get('our_account_raw') != val:
+            if val and val not in (inf.get('our_account_raw'), inf.get('counterparty_account_raw')):
                 inf['our_account_raw'] = val
                 changed = True
         if (not inf.get('counterparty_account_raw') or explicit_cp_acct_change) and cp_acc_cand is not None:
             val = _display_entity_name(cp_acc_cand)
-            if val and inf.get('counterparty_account_raw') != val:
+            if val and val not in (inf.get('counterparty_account_raw'), inf.get('our_account_raw')):
                 inf['counterparty_account_raw'] = val
                 changed = True
         if not inf.get('counterparty_institution_raw') and cp_inst_cand is not None:
@@ -349,18 +389,39 @@ def enrich_repo_result_with_fuzzy_entities(
 
     # 若文本识别到质押券（含无市场后缀的纯数字券码列表或逐券验券回复），而规则层未提取到具体 bond_items，补充结构化押券识别项
     # 严格遵循《Kafka与数据同步改造说明及计划》第 263 行：每只券按其所属子句独立提取结论，未给出可押结论时绝不伪造 eligibility
-    col_bonds = [b for b in bonds if b.get('repo_role') == 'collateral_bond']
-    can_update = not res.get('privacy_filtered') and res.get('processing_status') != 'duplicate'
+    col_bonds = [b for b in bonds if b.get('repo_role') != 'excluded_target']
+    can_update = bool(mid and (not state.get('last_message_id') or state['last_message_id'] == mid))
     if can_update and state:
         guard_short_reply(res, message, previous_collaterals)
     existing_cols = [c for c in (res.get('collateral_results') or []) if isinstance(c, dict)]
     touched_cols = [
         c for c in existing_cols
-        if str(c.get('source_message_id') or '') == mid or mid in (c.get('source_message_ids') or [])
+        if str(c.get('source_message_id') or '') == mid
     ]
     has_populated_touched_col = any(bool(c.get('bond_items')) for c in touched_cols)
-
-    col_bonds = [] if has_populated_touched_col else _collateral_mentions(raw_text, col_bonds, fuzzy_service)
+    # 工作流已拒绝的回复不能再由全文检索改挂。只有未识别明细的占位项允许补全。
+    held = any(issue != 'COLLATERAL_DETAILS_UNRESOLVED'
+               for item in res.get('message_items') or []
+               if item.get('kind') in ('COLLATERAL_REQUEST', 'COLLATERAL_RESULT', 'BOND_LIST')
+               for issue in item.get('issues') or [])
+    held = held or any(issue.get('message_id') == mid and issue.get('code') != 'COLLATERAL_DETAILS_UNRESOLVED'
+                       and str(issue.get('code')).startswith(('COLLATERAL_', 'BOND_'))
+                       for issue in res.get('issues') or [])
+    ref, supplied, ref_error = am_reference(message)
+    parents = [r for r in (previous_collaterals or state.get('collateral_records') or [])
+               if r.get('source_message_id') != mid and r.get('status') not in ('cancelled', 'withdrawn')
+               and r.get('request_kind', 'request') == 'request' and cc_same_peer(r, message)]
+    if supplied:
+        direct = [r for r in parents if ref in (r.get('source_message_ids') or [])]
+        anchor = cc_inquiry_anchor(state, message, touched_cols[0] if touched_cols else {}, ref)
+        parents = direct or [r for r in parents if anchor and r.get('inquiry_id') == anchor]
+    inquiry_only = _request_kind(raw_text) == 'consultation'
+    if (not can_update or held or ref_error or collateral_reference_rejected(message, res)
+            or has_populated_touched_col or len(touched_cols) > 1
+            or not inquiry_only and not is_collateral_action(touched_cols[0] if touched_cols else {}, message)):
+        col_bonds = []
+    else:
+        col_bonds = _collateral_mentions(raw_text, col_bonds, fuzzy_service, parents)
     if col_bonds:
         clauses_with_spans: list[tuple[int, int]] = []
         pos_cursor = 0
@@ -388,13 +449,9 @@ def enrich_repo_result_with_fuzzy_entities(
             cleaned_clause = _APPROVAL_OR_CHANNEL_PASS_NOISE_RE.sub(' ', local_clause)
             cleaned_after = _APPROVAL_OR_CHANNEL_PASS_NOISE_RE.sub(' ', after_bond_in_clause)
 
-            b_elig: str | None = None
-            if not re.search(r'[?？]|可以吗|能押吗|可押吗|行吗|待核验|待查', local_clause):
-                if _EXPLICIT_VERIFY_FAIL_RE.search(cleaned_clause) or _POST_BOND_BARE_FAIL_RE.search(cleaned_after):
-                    b_elig = '不通过'
-                elif _EXPLICIT_VERIFY_PASS_RE.search(cleaned_clause) or _POST_BOND_BARE_PASS_RE.search(cleaned_after):
-                    b_elig = '通过'
-            discount = _bond_discount(after_bond_in_clause)
+            asked = inquiry_only or collateral_uncertain(local_clause)
+            b_elig = None if asked else collateral_conclusion(cleaned_clause)
+            discount = None if asked else _bond_discount(after_bond_in_clause)
 
             c_clean, mkt = bond_code_parts(cb.get('code'), cb.get('market'))
             b_item: dict[str, Any] = {
@@ -423,23 +480,34 @@ def enrich_repo_result_with_fuzzy_entities(
 
         inferred_kind = 'COLLATERAL_RESULT' if any_conclusion else 'COLLATERAL_REQUEST'
         if touched_cols:
-            target_col = touched_cols[-1]
+            target_col = touched_cols[0]
             target_col['bond_items'] = bond_items
             if any_conclusion:
                 target_col['kind'] = 'COLLATERAL_RESULT'
             collateral_enriched = True
         elif any_conclusion or any(not cb.get('unresolved') for cb in col_bonds):
             # 仅有陌生数字且没有原券单、可核标的或结论时，不能据此创设券单。
-            existing_cols.append({
+            observation = {
                 'kind': inferred_kind,
                 'source_message_id': mid,
                 'source_message_ids': [mid],
+                'evidence_text': raw_text,
                 'bond_items': bond_items,
-            })
+            }
+            # 明确提交持仓并询问能否质押，是送券请求。仅有咨询、计划、假设时不得建单。
+            named_check = (_request_kind(raw_text) == 'request'
+                           and re.search(r'(?:质押|押券|抵押|担保券)[^，,。；;\n]{0,45}\d{6,12}', raw_text)
+                           and re.search(r'能否|是否|可否|能不能|可以吗', raw_text)
+                           and not re.search(r'如果|假如|先不|暂不|未确认|待确认|等回复', raw_text))
+            if not any_conclusion and (not _COLLATERAL_DOC_HEADER_RE.search(raw_text)
+                                       or collateral_uncertain(raw_text) and not named_check):
+                # 仅供本轮主数据识别展示。咨询和流程话术不能成为待回复的送券单。
+                observation['request_kind'] = 'consultation'
+            existing_cols.append(observation)
             res['collateral_results'] = existing_cols
             collateral_enriched = True
 
-    if slot_backfilled or collateral_enriched:
+    if slot_backfilled:
         res['current_results'] = copy.deepcopy(state.get('inquiries') or [])
         res['final_results'] = [copy.deepcopy(i) for i in res['current_results'] if i.get('status') == 'confirmed']
         sync_repo_deals(
@@ -470,8 +538,26 @@ def enrich_repo_result_with_fuzzy_entities(
                 risks.append({'source': 'bond_identity', 'severity': 'high',
                               'code': 'BOND_IDENTITY_UNRESOLVED', 'field': 'bond_code',
                               'target_ref': ref, 'reason': '债券标的未能匹配，保留原值待核对'})
-        if can_update and len(touched_cols) <= 1:
-            bind_verified_bonds(res, message, current, es_resolved)
+        bind_verified_bonds(res, message, current, es_resolved)
+    elif has_populated_touched_col:
+        guard_identity_updates(res, message, previous_collaterals, es_resolved)
+    # 将已核实的询价归属留在券单上，后续只答一只券时无需重新根据在谈单数量推断。
+    for doc in res.get('collateral_results') or []:
+        if doc.get('source_message_id') != mid or not doc.get('record_id'):
+            continue
+        iid, issue = checked_collateral_inquiry(message, state, res, doc)
+        if issue:
+            mark_inquiry_review(res, message, doc, issue)
+            continue
+        if iid:
+            doc['inquiry_id'] = iid
+            for stored in state.get('collateral_records') or []:
+                if stored.get('record_id') == doc['record_id'] and stored.get('source_message_id') == mid:
+                    stored['inquiry_id'] = iid
+    if collateral_enriched and not es_resolved.get('risk_flags') and not res.get('deal_results'):
+        # 仅继续紧邻的明确押券补充，禁止按最后一张成交或一次验券结果回写。
+        from huaxia.repo_parser.rules import supplement_pledge_list
+        supplement_pledge_list(state, res, message)
     slots = es_resolved.setdefault('slots', {})
 
     # 若槽位级 lookup 因缺失前缀/同音字未命中，优先采用本轮句法消歧后的精准匹配实体补齐

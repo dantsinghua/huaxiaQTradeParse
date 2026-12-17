@@ -55,17 +55,29 @@ class SpotBulkQuoteAcceptanceTests(unittest.TestCase):
             '1.42Y 998771504.IB 26拟星丁MTN004 AA+ 780万 1.87 中债估值:1.82',
             direction,
         )
-        self.assertEqual(_book(response), [
-            ('bid', 2.11, 1400, None, None),
-            ('bid', 1.87, 780, None, None),
-        ])
+        if direction == 'sent':
+            self.assertEqual(response.result['message_intents'], ['BOND_INFO'])
+            self.assertEqual(response.result['quote_results'], [])
+            self.assertEqual(response.result['message_analysis']['target_quote_ids'], [])
+            mentions = response.result['message_analysis']['bond_mentions']
+            self.assertEqual(len(mentions), 2)
+            for bond in mentions:
+                self.assertTrue(bond.get('bond_name') or bond.get('bond_code'))
+                self.assertEqual(set(bond), {'bond_name', 'bond_code', 'market'})
+            self.assertEqual(response.state['quotes'], [])
+            self.assertNotEqual(mentions[0], mentions[1])
+        else:
+            self.assertEqual(_book(response), [
+                ('bid', 2.11, 1400, None, None),
+                ('bid', 1.87, 780, None, None),
+            ])
         self.assertFalse(response.state['inquiries'])
         self.assertFalse(response.state['deals'])
 
     def test_global_bid_preserves_size_and_yield_received(self):
         self._assert_global_bid_without_opening_orders('received')
 
-    def test_global_bid_preserves_size_and_yield_sent(self):
+    def test_global_bid_sent_recognizes_both_bonds_only(self):
         self._assert_global_bid_without_opening_orders('sent')
 
     def test_small_volume_survives_missing_price_without_using_valuation(self):

@@ -17,7 +17,7 @@ from huaxia.es_sync_fuzzy import (
     validate_es_sync_dir,
 )
 
-from .fields import KEYS, bare, code_market, filled, norm
+from .fields import KEYS, bare, code_market, filled, norm, quote_parts
 
 
 def load(path):
@@ -49,6 +49,13 @@ def base_row(row, kind):
     }
 
 
+def bond_info_records(legacy_rows):
+    """复用业务视图已核实的逐券身份，不将其放进行情、询价或成交表。"""
+    for row in legacy_rows:
+        if row.get('intent_category') == '券信息':
+            yield row['message_id'], base_row(row, '券信息')
+
+
 def convert(row, kind):
     z = base_row(row, kind)
     if kind == '行情':
@@ -60,12 +67,17 @@ def convert(row, kind):
             settle=row.get('settlement_raw') or '',
             quote_id=row.get('quote_id'),
             form=row.get('price_form'),
+            bid_type=row.get('bid_price_form'),
+            ofr_type=row.get('ofr_price_form'),
+            book_before_tail=row.get('book_before_tail'),
             description=row.get('parse_note'),
         )
         return z
     z.update(
         side=norm(row.get('our_direction')).lower(),
         counter=row.get('counterparty_name') or '',
+        own_account=row.get('our_account_raw') or '',
+        counter_account=row.get('counterparty_account_raw') or '',
     )
     if kind == '成交':
         z.update(
@@ -76,6 +88,9 @@ def convert(row, kind):
             state=row.get('deal_status'),
             event=row.get('deal_event'),
             deal_id=row.get('deal_id'),
+            linked_inquiry=row.get('inquiry_id'),
+            deal_qty=row.get('deal_volume_wan'),
+            account_source=row.get('account_source'),
         )
     else:
         z.update(
@@ -88,20 +103,25 @@ def convert(row, kind):
             ofr_qty=row.get('counter_market_ofr_volume_wan'),
             counter_price=row.get('counter_price'),
             counter_qty=row.get('counter_volume_wan'),
+            counter_price_type=row.get('counter_price_form'),
+            bid_type=row.get('counter_market_bid_type'),
+            ofr_type=row.get('counter_market_ofr_type'),
             state=row.get('inquiry_status'),
             inq_id=row.get('inquiry_id'),
+            market_quote_id=row.get('counter_market_quote_id'),
             form=row.get('our_price_form'),
         )
     return z
 
 
-def inquiry_ids(result, state, session=None):
+def inquiry_ids(result, state, session=None, *, conversation=None):
     """只认本轮同会话的询价实体，成交单或行情上引用的编号不算。"""
 
     def same_session(obj):
-        return session is None or all(
-            not obj.get(k) or obj[k] == session for k in ('session_id', 'conversation_id')
-        )
+        # 案例会话负责隔离重放，conversation_id 是 IM 原会话，二者不一定同名。
+        return ((not session or not obj.get('session_id') or obj['session_id'] == session)
+                and (not (conversation or session) or not obj.get('conversation_id')
+                     or obj['conversation_id'] == (conversation or session)))
 
     return {
         item['inquiry_id']
@@ -135,7 +155,7 @@ def local_fuzzy_service(root=None):
     return service if service.counts_by_type().get('bond') else None
 
 
-def project(items, run_db, root=None):
+def project(items, run_db, root=None, *, include_context=False):
     """用实际工作流返回的结果和状态构建原业务三表，保留所有无业务输出消息。"""
     es = local_fuzzy_service(root)
     with sqlite3.connect(f'file:{run_db}?mode=ro', uri=True) as con:
@@ -165,7 +185,11 @@ def project(items, run_db, root=None):
                 r, s = json.loads(rec[7]), json.loads(rec[8])
                 if r.get('message_id') != p['message_id']:
                     raise ValueError('run_identity')
-                ids[m['mid']] = inquiry_ids(r, s, sid)
+                if p['session_id'] != sid or any(
+                    obj.get('conversation_id', p['conversation_id']) != p['conversation_id'] for obj in (r, s)
+                ):
+                    raise ValueError('conversation_changed')
+                ids[m['mid']] = inquiry_ids(r, s, sid, conversation=p['conversation_id'])
                 z = {
                     'status': r.get('processing_status'),
                     'records': [],
@@ -180,6 +204,9 @@ def project(items, run_db, root=None):
                         if q.get('fields', {}).get('has_trailing_phrase')
                     ],
                 }
+                if include_context:
+                    from .original import projection_context
+                    z.update(projection_context(p, r, s, ids[m['mid']]))
                 result[m['mid']] = z
                 builder.add_message(
                     p,
@@ -204,6 +231,8 @@ def project(items, run_db, root=None):
                     if record.get('quote_id') in current['tails']:
                         record['tail'] = True
                     current['records'].append(record)
+            for mid, record in bond_info_records(out['legacy_rows']):
+                result[mid]['records'].append(record)
     return result
 
 
@@ -304,6 +333,50 @@ def _own_tail(m, actual, quote, last):
         inquiry['_own_tail_qty'] = qty if equivalent('own_qty', inquiry, {'own_qty': qty}) else None
 
 
+def _comparison_head(m, actual, first):
+    """本方旧行情只有整句实测确有唯一同券报价时才能补测。不能向本方新结果反灌盘口。"""
+    quotes = [q for q in first['records'] if q['intent'] == '行情']
+    if (m.get('direction') or m.get('payload', {}).get('message_direction')) != 'sent':
+        return quotes[0] if len(quotes) == 1 else None
+    if len(first['records']) != 1 or first['records'][0].get('intent') not in ('行情', '券信息'):
+        return None
+    security = first['records'][0]
+    candidates = [x for x in actual if x['intent'] == '行情' and bond_match(x, security)]
+    if len(candidates) != 1:
+        return None
+    code = candidates[0].get('code')
+    if code and security.get('code') and not bond_match({'code': code}, {'code': security['code']}):
+        return None
+    if quotes:
+        return quotes[0]
+
+    # 新版拆段执行只返回券信息。核对旧数据时可用原文明示价量作对照，不改变发送方。
+    from huaxia.spot_bond_parser import parse_market_quotes
+
+    parts = quote_parts(m.get('text', ''))
+    if not parts:
+        return None
+    entries, _ = parse_market_quotes(parts[0])
+    if len(entries) != 1:
+        return None
+    fields = entries[0]
+    result = {'intent': '行情', 'name': fields.get('bond_name'),
+              'code': code_market(fields.get('bond_code'), fields.get('market')), 'split': '原行情段'}
+    if not bond_match(result, security):
+        return None
+    for side in ('bid', 'ofr'):
+        prices = fields.get('market_prices')
+        if prices:
+            value = prices.get(side, {}).get('value')
+        else:
+            value = fields.get(side + '_yield_pct')
+            if value is None:
+                value = fields.get(side + '_price_yuan')
+        result[side] = value
+        result[side + '_qty'] = fields.get(side + '_volume_wan')
+    return result
+
+
 def eval_rows(m, main, parts):
     """生成核对候选。拆段候选仅可比对空缺项，不能挤走整句实测或新增业务行。"""
     actual = [dict(x) for x in main['records']]
@@ -312,10 +385,9 @@ def eval_rows(m, main, parts):
     if not parts:
         return actual
     first, tail = parts
-    first_quotes = [q for q in first['records'] if q['intent'] == '行情']
-    if len(first_quotes) != 1:
+    q = _comparison_head(m, actual, first)
+    if not q:
         return actual
-    q = first_quotes[0]
     opts = [x for x in tail['records'] if bond_match(x, q) and x['intent'] in ('询价', '行情')]
     # 有的整句行情没有末行标记。只在同券、单一候选、同侧新价三者都能确认时识别该档。
     no_size = []

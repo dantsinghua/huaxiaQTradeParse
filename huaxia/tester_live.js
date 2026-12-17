@@ -202,6 +202,8 @@
     empty.textContent = '等待接收上报消息';
     chat.replaceChildren(empty);
     view.turns = [];
+    view.inquiryHistory = [];
+    view.activeInquiry = null;
     view.selected = -1;
     get('live-follow').disabled = true;
     get('live-older').hidden = true;
@@ -282,11 +284,21 @@
     button.setAttribute('aria-pressed', String(!value));
   }
 
+  function liveFuzzyFailure(event) {
+    if (event?.mode !== 'es_fuzzy' || !['failed', 'succeeded'].includes(event.status)) return null;
+    if (event.fuzzy_error) return event.fuzzy_error;
+    if (event.error || event.status === 'failed' || !Array.isArray(event.es_result?.matches)) {
+      return { error: event.error };
+    }
+    return null;
+  }
+
   function makeRow(event, index) {
+    const fuzzyFailure = liveFuzzyFailure(event);
     const message = event.raw_text || event.turn?.ui_view?.raw_text || '（非文本消息）';
     const sender = event.sender_name || (event.message_direction === 'sent' ? event.our_party : event.counterparty);
     let row;
-    if (event.turn?.ui_view) {
+    if (!fuzzyFailure && event.turn?.ui_view) {
       const turn = event.turn;
       const v = { ...turn.ui_view, raw_text: message, sender_name: sender, message_direction: event.message_direction };
       row = buildTurnRowElement({ ...turn, ui_view: v }, index);
@@ -299,10 +311,17 @@
       row.querySelector('.msg-header span:last-child').textContent = sender || '—';
       row.querySelector('.msg-bubble').textContent = message;
       const badge = row.querySelector('.msg-foot span');
-      badge.textContent = event.es_result
-        ? `模糊匹配 · 命中 ${event.es_result.matches?.length || 0} 条`
-        : statuses[event.status] || '等待结果';
-      if (event.status === 'failed') badge.classList.add('risk');
+      if (fuzzyFailure) {
+        badge.textContent = esQueryErrorLabel(undefined, fuzzyFailure);
+        badge.title = esQueryError(undefined, fuzzyFailure);
+        badge.style.whiteSpace = 'normal';
+        badge.style.overflowWrap = 'anywhere';
+      } else {
+        badge.textContent = Array.isArray(event.es_result?.matches)
+          ? `模糊匹配 · 命中 ${event.es_result.matches.length} 条`
+          : statuses[event.status] || '等待结果';
+      }
+      if (fuzzyFailure || event.status === 'failed') badge.classList.add('risk');
     }
     if (event.reply_to_message_id) {
       const link = document.createElement('button');
@@ -412,15 +431,19 @@
     });
     while (chat.children.length > at) chat.lastElementChild.remove();
     view.turns = entries.map(e => e.turn);
+    view.inquiryHistory = ordered.map(e => e.turn).filter(Boolean);
     const focus = !following && selected ? current.records.get(selected.id) : last;
     selectEvent(focus);
+    if (view.activeInquiry) highlightInquiryTurns(view.activeInquiry, view);
     setFollow(following);
     chat.scrollTop = following ? chat.scrollHeight : anchor;
   }
 
   function showResult(event) {
+    view.activeInquiry = null;
     let kind = 'progress';
-    if (event?.status === 'succeeded') {
+    const fuzzyFailure = liveFuzzyFailure(event);
+    if (!fuzzyFailure && event?.status === 'succeeded') {
       if (event.mode === 'es_fuzzy' && event.es_result) kind = 'es_fuzzy';
       else if (event.turn?.ui_view && event.turn.domain === event.mode) kind = event.mode;
     }
@@ -430,11 +453,16 @@
     get('live-selected').textContent = event ? `本条 · ${labels[event.mode]} v${event.version} · ${event.message_id}` : '';
     if (kind === 'progress') {
       highlightInquiryTurns(null, view);
-      get('live-progress-title').textContent = !event ? '等待新消息' : statuses[event.status] || '等待结果';
+      const status = fuzzyFailure ? 'failed' : event?.status;
+      get('live-progress-title').textContent = !event ? '等待新消息' : statuses[status] || '等待结果';
       get('live-progress-text').textContent = event?.raw_text || '';
       get('live-progress-text').hidden = !event?.raw_text;
       const stage = event?.stage && parseStages[event.stage];
-      const error = typeof event?.error === 'string' && /^[A-Z0-9_]{1,80}$/.test(event.error) ? event.error : '';
+      let error = typeof event?.error === 'string' && /^[A-Z0-9_]{1,80}$/.test(event.error) ? event.error : '';
+      if (event?.mode === 'es_fuzzy') {
+        error = fuzzyFailure ? esQueryError(undefined, fuzzyFailure)
+          : error === 'NO_SEARCHABLE_TEXT' ? '没有可检索的文本' : '';
+      }
       get('live-progress-note').textContent = event
         ? [`消息编号 ${event.message_id}`, stage, error].filter(Boolean).join(' · ')
         : '联测通道的消息与结果将在此显示。';
@@ -682,17 +710,20 @@
 
   for (const [mode, button] of Object.entries(modeButtons)) button.onclick = () => changeMode(mode);
   entry.onclick = () => {
+    if (dialog.open) return;
+    if (location.hash !== '#live') history.replaceState(history.state, '', '#live');
     document.body.append(dialog);
     dialog.showModal();
     entry.setAttribute('aria-expanded', 'true');
     startSync();
   };
   function leave() {
+    if (!dialog.open) return;
     invalidate();
     dialog.close();
     dialog.remove();
     entry.setAttribute('aria-expanded', 'false');
-    if (location.hash === '#live') history.replaceState(history.state, '', location.pathname + location.search);
+    if (location.hash === '#live') history.replaceState(history.state, '', domainHashes[currentDomain]);
     entry.focus({ preventScroll: true });
   }
   get('live-exit').onclick = leave;
@@ -701,5 +732,9 @@
     leave();
   };
   resetFeed();
+  window.addEventListener('hashchange', () => {
+    if (location.hash === '#live') entry.click();
+    else leave();
+  });
   if (location.hash === '#live') entry.click();
 })();

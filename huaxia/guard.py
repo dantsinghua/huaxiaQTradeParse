@@ -331,7 +331,7 @@ def _bond_source_consistency(bonds, source):
         if provided is not None:
             if not isinstance(provided, str) or provided not in source or code not in provided:
                 raise ValueError('BOND_EVIDENCE_INVALID')
-            if len(re.findall(r'(?<!\d)\d{6,12}(?!\d)', provided)) == 1 and re.search(r'通过|合格|可质押|(?:\|\||\t|[ ,])是(?:\|\||\t|[ ,])', provided):
+            if provided.strip() in {line.strip() for line in lines}:
                 lines = [provided]
         # The same code may legitimately occur in different source rows. Bind by
         # the row's original fields, never by the model's claimed pass/fail value.
@@ -341,6 +341,10 @@ def _bond_source_consistency(bonds, source):
                 matching = [line for line in lines if raw_value in line]
                 if matching: lines = matching
         for line in lines:
+            # 带独立原因列的表格，原因中的审批用语与该行可押结论分开。
+            reason = bond.get('reason_raw')
+            if reason and line.endswith(reason) and re.search(r'(?:^|[\s,|])(?:不通过)?原因(?:$|[\s,|])', source):
+                line = line[:-len(reason)]
             locations = list(re.finditer(r'(?<!\d)\d{6,12}(?!\d)', line))
             if len(locations) > 1:
                 target = next((i for i, m in enumerate(locations) if m.group(0) == code), None)
@@ -349,8 +353,25 @@ def _bond_source_consistency(bonds, source):
                 start = locations[target].start()
                 end = locations[target+1].start() if target+1 < len(locations) else len(line)
                 line = line[start:end]
-            if re.search(r'不通过|不合格|不可质押', line): statuses.add('不通过')
-            elif re.search(r'通过|合格|可质押|(?:\|\||\t|[ ,])是(?:\|\||\t|[ ,])', line): statuses.add('通过')
+            if re.search(r'[?？]|待(?:定|核|查|确认|复核|审批)|未确认|不确定|还没确定|如果|假如|是否|能否|可否|能不能|可不可以|不是|并非|'
+                         r'难以|很难|难说|不一定|未必|不保证|不能确定|尚未确定|待审|等批准|等通过|可能|听说|据说|似乎|'
+                         r'(?:通过|合格|可(?:以)?押|质押)\s*(?:吗|么|嘛|呢|没有|了没|不$|后|再|的话)|'
+                         r'(?:流程|审批|审核|风控|经理|领导|签字|申请|权限|授信|额度).{0,8}通过|'
+                         r'通过\s*(?:微信|邮件|系统|平台|群|电话|图片|附件|截图)', line):
+                if bond['eligibility'] is not None:
+                    raise ValueError('BOND_ELIGIBILITY_AMBIGUOUS')
+                continue
+            for verdict in re.finditer(r'通过不了|(?:没(?:有)?|未[能予]?|不(?:能|予|得|准|可以|允许|同意)?|无法|拒绝)\s*通过|'
+                                       r'不合格|不可质押|不可押|不可以押|不能押|不能质押|'
+                                       r'押不了|没过|未过|通过|合格|可质押|可以质押|可以押|可押|过了', line):
+                negative = verdict[0].startswith(('没', '未', '不', '无法', '拒绝', '押不了', '通过不了'))
+                if not negative and re.search(r'(?:不|未|没|难|拒绝|禁止|无法|暂缓|待)[^\d，,。；;]{0,4}$', line[:verdict.start()]):
+                    if bond['eligibility'] is not None:
+                        raise ValueError('BOND_ELIGIBILITY_AMBIGUOUS')
+                    continue
+                statuses.add('不通过' if negative else '通过')
+            if not statuses and '是否永续' not in source and re.search(r'(?:^|[\s,|])是(?:$|[\s,|])', line):
+                statuses.add('通过')
         if len(statuses) == 1:
             explicit = next(iter(statuses))
             if bond['eligibility'] not in (None, explicit):

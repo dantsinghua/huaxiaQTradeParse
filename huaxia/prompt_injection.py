@@ -172,6 +172,9 @@ def scan_prompt_input(value):
                 return
             queue.extend(further)
 
+    # 同一次遍历中字段名和重复视图大量相同。只复用本次已通过的完整字符串，
+    # 仍逐处计算节点、深度和字符预算，不跨请求保留输入。
+    checked = set()
     stack = [(value, '$', 0)]
     total = 0
     nodes = 0
@@ -186,7 +189,10 @@ def scan_prompt_input(value):
             if total > _PI_MAX_CHARS:
                 block('INPUT_TOTAL_LIMIT', path)
                 break
-            text_check(obj, path)
+            if obj not in checked:
+                text_check(obj, path)
+                if report['verdict'] == 'allow':
+                    checked.add(obj)
         elif isinstance(obj, dict):
             if len(obj)*2 + nodes + len(stack) > _PI_MAX_NODES:
                 block('INPUT_STRUCTURE_LIMIT', path)

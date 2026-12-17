@@ -1,11 +1,11 @@
 {
-  "dify/huaxia-spot-bond-context.yml": "5eba19690d883abb97f87bccd8d9786d32c688759bf7a417118df2f33553a971",
-  "examples/dify/huaxia-spot-bond-context-dify-1.18.yml": "e04f386cc20f44e471aa565221eeaca26896b4e22bc7d5029ec5152e164976fe",
-  "huaxia/prompt_injection.py": "486b82ce5eb5578e69b21f813780a86e2bdffaffe7dd0106fd403076e63f973c",
-  "huaxia/spot_bond_parser.py": "158fd5feb2c6ef05e8ca3bd657b0a6dc3d26a9683a736dc9458aa94a72c84f4f",
-  "huaxia/spot_bond_context.py": "cd47608c2e2bcb3040ab38f5b630846ed010c999d7342a73ef4de6c6c1919f8e",
-  "huaxia/spot_bond_workflow.py": "abf503181588ffd9c5aa42351efade2588d29d5fd4ae646fd85d7537713d01c1",
+  "dify/huaxia-spot-bond-context.yml": "2b772ce9c979c08a07e43a94b8acee81167d9e4ba2974445b4cd95cf196ea1fd",
+  "examples/dify/huaxia-spot-bond-context-dify-1.18.yml": "66c4a3a744e9c94a920989f3707f42f6c911df1fa66dc17a0f51cdf26dd704ac",
+  "huaxia/prompt_injection.py": "b0cfdba4af9eca3a4769a3a6629c8c86ed8429f6dddc4c0b0da4043cbd4ebaf1",
+  "huaxia/spot_bond_parser.py": "7e5322df6957dddd9f11e006af7b74502f569170d0f3468fb3fa703699000049",
+  "huaxia/spot_bond_context.py": "0871617d1c6c5adfa841c135ed6651483ba2f242bf4056a9dd877fb11f4cfbbf",
+  "huaxia/spot_bond_workflow.py": "cde118afdc42e330e038a8ebdb36f509fc3a6aba32a0b01e58f0e1860164cdd3",
   "huaxia/ocr_normalize.py": "5c30e4878e6bac76d8f2ecb9993edaa6ab183e702fe7891aafe6453f625f84e4",
   "prompts/spot-bond-context.txt": "569b9eba2b09473253511d28e77c66edaf9b95ac9074027bfb1587840aefd49e",
-  "schemas/spot-bond-contract.json": "b45256e13d1b86a552d4e2d9afb5935388366b9ba2e206316c019b1be370dcb1"
+  "schemas/spot-bond-contract.json": "af40212960ccc61c12f18327058b7710d641e5c8107de323a9de9f7ef5a3a151"
 }

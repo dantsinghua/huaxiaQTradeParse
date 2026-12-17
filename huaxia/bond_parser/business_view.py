@@ -281,6 +281,15 @@ def _format_settlement_date(settlement_raw: str | None, message_time: str | None
     return str(settlement_raw).strip()
 
 
+def _same_display_bond(row: dict, code: str | None, name: str | None) -> bool:
+    """业务行已确认的证券优先。显式券码或市场不同，不能只因简称相同就吞行。"""
+    left, left_market = bond_code_parts(row.get('bond_code'), row.get('market'))
+    right, right_market = bond_code_parts(code)
+    if left and right:
+        return left == right and (not left_market or not right_market or left_market == right_market)
+    return bool(name and _norm_short_name(name) == _norm_short_name(row.get('bond_name')))
+
+
 def build_bond_business_rows(
     engine_result: dict[str, Any],
     *,
@@ -289,7 +298,7 @@ def build_bond_business_rows(
     review_flags: list[dict[str, Any]] | None = None,
     fuzzy_service: Any | None = None,
 ) -> list[dict[str, Any]]:
-    """将现券单轮解析结果转化为精简、无歧义的业务可感知记录列表（行情 / 询价 / 成交）。"""
+    """将单轮现券解析结果整理为行情、询价、成交及独立的券信息行。"""
     msg = message or {}
     direction = str(msg.get('message_direction') or engine_result.get('message_direction') or 'received').strip().lower()
     is_sent = (direction == 'sent')
@@ -346,6 +355,20 @@ def build_bond_business_rows(
     has_formal_ticket_in_msg = bool(parsed_tickets)
     quote_results_list = [q for q in (engine_result.get('quote_results') or []) if isinstance(q, dict)]
     rows: list[dict[str, Any]] = []
+    # 明示成交价但尚不能唯一归单时，展示已知事实。没有成交编号，不计入成交账本。
+    reported = (engine_result.get('message_analysis') or {}).get('reported_deal') or {}
+    pending = None
+    if not reported.get('deal_id') and reported.get('yield_pct') is not None:
+        bcode, bname, flags = row_identity(reported, '')
+        flags.append('明示成交价待核，未生成成交编号')
+        pending = {
+            'intent_category': '成交', 'sub_intent': '明示成交价待核', 'counts_as_deal': False,
+            'bond_code': bcode or '', 'bond_name': bname or '', 'our_direction': reported.get('our_direction'),
+            'deal_id': '', 'inquiry_id': '', 'deal_volume_wan': None,
+            'deal_price_display': format_deal_price_display(reported['yield_pct'], price_form='收益率')[2],
+            'fast_path': fast_path, 'fast_path_label': fast_label,
+            'risk_flags': flags, 'risk_flags_text': ' / '.join(flags),
+        }
 
     # 1. 成交记录（独立 deal_id，行权与清算日严格基于当前消息自身格式化成交要素，done/tkn/gvn不无中生有）
     for d in engine_result.get('deal_results') or []:
@@ -440,7 +463,7 @@ def build_bond_business_rows(
             seen_iids.add(iid)
 
     has_deal_this_turn = bool(engine_result.get('deal_results'))
-    is_pure_ack_or_chat = bool(set(intents) <= {'CHAT', 'ACK', 'IGNORE', 'DUPLICATE_IGNORED'}) and not amended_iids
+    is_pure_ack_or_chat = set(intents) <= {'CHAT', 'ACK', 'IGNORE', 'DUPLICATE_IGNORED', 'BOND_INFO'} and not amended_iids
     for inq in inq_items:
         iid_cur = str(inq.get('inquiry_id') or '')
         if (
@@ -474,7 +497,8 @@ def build_bond_business_rows(
         our_p, our_pf = _extract_price_and_form(inf, 'our')
         cnt_p, cnt_pf = _extract_price_and_form(inf, 'counter')
         cnt_vol = inf.get('counter_volume_wan')
-        if is_sent and bool(quote_results_list) and str(inq.get('created_message_id') or '') == mid:
+        if (is_sent and (quote_results_list or (engine_result.get('message_analysis') or {}).get('bond_mentions'))
+                and str(inq.get('created_message_id') or '') == mid):
             if inq.get('has_pending_ask'):
                 # 我方转发对手结构化盘口并追问议价（如 "3k 可以点 问问价格能不能好点儿"）：我方报量保留、我方报价待定留空，保留对手方盘口报价/报量
                 our_p, our_pf = None, ''
@@ -487,12 +511,9 @@ def build_bond_business_rows(
         elif not cur_msg_ex:
             ex_inq = ''
         elif len(quote_results_list) >= 2:
-            clean_bc = (bcode or '').split('.')[0]
-            norm_bn = _norm_short_name(bname)
             matched_qs = [
                 q for q in quote_results_list
-                if (clean_bc and str((q.get('fields') or {}).get('bond_code') or '').split('.')[0] == clean_bc)
-                or (norm_bn and _norm_short_name((q.get('fields') or {}).get('bond_name')) == norm_bn)
+                if _same_display_bond(q.get('fields') or {}, bcode, bname)
             ]
             if matched_qs:
                 ex_inq = '行权' if any(
@@ -531,14 +552,12 @@ def build_bond_business_rows(
         })
 
     # 3. 纯行情记录 & 对手方跟帖补充方向（"ofr"/"bid"）批量转询价记录
-    inq_bcodes = {r['bond_code'].split('.')[0] for r in rows if r.get('bond_code')}
-    inq_bnames = {_norm_short_name(r['bond_name']) for r in rows if r.get('bond_name')}
+    # 只对消息里已展示的询价、成交去重，不能吞掉同简称异券、同码异市场或并列的多档行情。
+    prior_business_rows = tuple(rows)
     for q in quote_results_list:
         qf = q.get('fields') or {}
         bcode, bname, row_flags = row_identity(qf, q.get('quote_id') or '')
-        cc = (bcode or '').split('.')[0]
-        nn = _norm_short_name(bname)
-        if (cc and cc in inq_bcodes) or (nn and nn in inq_bnames):
+        if any(_same_display_bond(row, bcode, bname) for row in prior_business_rows):
             continue
         q_status = str(q.get('status') or 'active')
         q_side = qf.get('quote_side')
@@ -557,7 +576,14 @@ def build_bond_business_rows(
         is_side_supplement = (not is_sent and bool(mid) and str(qf.get('supplemented_side_on_message_id') or '') == mid)
         has_trailing_phrase = (not is_sent and bool(qf.get('has_trailing_phrase')))
 
-        if is_side_supplement:
+        sale_id = (engine_result.get('message_analysis') or {}).get('sale_quote_id')
+        if sale_id and sale_id == q.get('quote_id'):
+            # 旧单行视图保留原盘口的类别。逐条明细按 book_before_tail 拆为原行情和更新后的卖报。
+            combined = bool(q.get('book_before_tail'))
+            intent_cls, sub = ('行情' if combined else '询价'), '对手按成交价报卖'
+            our_p, our_v, our_dir_q = None, None, 'bid' if combined else ''
+            cnt_p, cnt_v = ofr_p, qf.get('ofr_volume_wan')
+        elif is_side_supplement:
             intent_cls = '询价'
             sub = '对方新增询价'
             our_p, our_v = None, None
@@ -592,11 +618,20 @@ def build_bond_business_rows(
             price = qf['market_prices'].get(q_side, {})
             cnt_p = price.get('value')
             q_form = {'N': '净价', 'F': '全价', 'Y': '收益率'}.get(price.get('kind'), '')
+        # 单行行情视图沿用原来的参考价展示位置。盘口、询价和成交单不从这里反取价格。
+        reference = q.get('market_trade_reference') or {}
+        if (not is_sent and not has_trailing_phrase and not is_side_supplement
+                and reference.get('message_id') == mid and reference.get('yield_pct') is not None):
+            sub = '市场成交参考价与原盘口量'
+            cnt_p, q_form = format_business_price(reference['yield_pct']), '收益率'
+            cnt_v = qf.get('bid_volume_wan' if q_side == 'bid' else 'ofr_volume_wan')
+            leg_flags = [*leg_flags, '价格仅作成交参考，数量取自原盘口，两者不构成报价']
         q_ex_ok = (qf.get('exercise_flag') == '行权' and q_ev_ex == '行权' and (not raw_msg_text.strip() or cur_msg_ex == '行权'))
 
         rows.append(
             {
                 'intent_category': intent_cls,
+                'quote_id': q.get('quote_id') or '',
                 'sub_intent': sub,
                 'bond_name': bname or '',
                 'bond_code': bcode or '',
@@ -622,4 +657,40 @@ def build_bond_business_rows(
             }
         )
 
+    if pending:
+        # 复合消息保留原行情或询价行的独立身份，不把它们升级为成交单。
+        if rows:
+            pending['intent_category'] = '成交待核'
+        rows.append(pending)
+    pending_account = (engine_result.get('message_analysis') or {}).get('pending_account')
+    if pending_account:
+        rows.append({
+            'intent_category': '补充', 'sub_intent': '本方户名补充待核', 'our_account_raw': pending_account,
+            'inquiry_id': '', 'deal_id': '', 'risk_flags': ['本方户名归属待核'],
+            'risk_flags_text': '本方户名归属待核', 'fast_path': fast_path, 'fast_path_label': fast_label,
+        })
+    # 只投影本轮点名的券，不从历史盘口、在谈询价或原文重建报价。
+    for mention in (engine_result.get('message_analysis') or {}).get('bond_mentions') or ():
+        if not isinstance(mention, dict) or not (mention.get('bond_code') or mention.get('bond_name')):
+            continue
+        code, name, flags = row_identity(mention, '')
+        if not (code or name):
+            continue
+        existing = next((row for row in rows if _same_display_bond(row, code, name)), None)
+        if existing is not None:
+            if existing['intent_category'] == '券信息':
+                # 同券重复点名仅补身份缺项，独立的真实业务行不被覆盖。
+                existing['bond_code'] = existing['bond_code'] or code or ''
+                existing['bond_name'] = existing['bond_name'] or name or ''
+                existing['risk_flags'] = list(dict.fromkeys([*existing['risk_flags'], *flags]))
+                existing['risk_flags_text'] = ' / '.join(existing['risk_flags'])
+            continue
+        rows.append({
+            'intent_category': '券信息', 'bond_name': name or '', 'bond_code': code or '',
+            'sub_intent': '', 'exercise_type': '', 'settlement_date': '',
+            'inquiry_id': '', 'deal_id': '', 'our_direction': '',
+            'our_price': None, 'our_volume_wan': None, 'counter_price': None, 'counter_volume_wan': None,
+            'fast_path': fast_path, 'fast_path_label': fast_label,
+            'risk_flags': flags, 'risk_flags_text': ' / '.join(flags),
+        })
     return rows

@@ -32,7 +32,7 @@
       cursor:pointer;border:1px solid var(--money-line);border-radius:8px;background:#ffffff06;
       font:inherit;font-size:12px;font-weight:500;color:#c5d1e5;padding:4px 9px;
     }
-    .money-result button:hover,.money-result button:focus-visible {
+    .money-result button:hover,.money-result button:focus-visible,.money-result button[aria-pressed=true] {
       background:#3b82f629;color:#bae6fd;border-color:#60a5fa57;
     }
     .money-result .money-unit { font-size:11.5px;color:var(--money-muted);margin-bottom:8px; }
@@ -76,7 +76,14 @@
   // 旧快照仅有我方/对方标记时，按双方互为收发补齐展示，不回写原消息。
   const recipient = (sender, receiver) => present(receiver) ? receiver
     : sender === '我方' ? '对方' : sender === '对方' ? '我方' : '';
-  const intentLabel = text => String(text ?? '').replace(/回购市场报价|市场行情|行情/g, '询价');
+  // 跑批按实测列逐项展示。实时页的旧快照缺少逐行关联，原有报价沿用询价展示。
+  function intentLabel(text, view) {
+    const label = String(text ?? '').replace(/回购市场报价|市场行情/g, '行情');
+    if (!view || !label.includes('行情')) return label;
+    const rows = view.money_rows || [];
+    const published = view.money_row_links?.length === rows.length && rows.some(r => r['意图'] === '行情');
+    return published ? label : label.replace(/行情/g, '询价');
+  }
   const hasData = values => fields.some(name => present(values[name]));
   const display = (field, value) => {
     if (!present(value)) return '—';
@@ -113,7 +120,9 @@
     scroller.tabIndex = 0;
     scroller.setAttribute('role','region');
     scroller.setAttribute('aria-label','资金结果，横向滚动查看全部字段');
-    const table = make('table','money-table');
+    // 实时页切换询价时复用表格节点，重建表头和明细，保持辅助技术和焦点的引用。
+    const table = panel.id === 'mm-result-table' && panel.querySelector('.money-table') || make('table','money-table');
+    table.replaceChildren();
     table.setAttribute('aria-label',compare ? '资金标注与实测结果' : '资金解析结果');
     const group = make('colgroup');
     for (const w of widths) {
@@ -136,15 +145,26 @@
       const jump = make('button','',name);
       jump.type = 'button';
       jump.title = '定位至' + columns[index];
+      jump.setAttribute('aria-pressed', String(!index));
       jump.onclick = () => {
+        for (const other of jumps.children) other.setAttribute('aria-pressed', String(other === jump));
         // 末组铺满冻结列右侧，否则滚到最右还会露出上一个字段的一截。
         const extra = Math.max(0, scroller.clientWidth - widths[0] - tailWidth);
         table.style.width = tableWidth + extra + 'px';
         for (let i = lastGroup; i < widths.length; i++) {
           group.children[i].style.width = widths[i] + extra / (widths.length - lastGroup) + 'px';
         }
-        const start = header.cells[index].getBoundingClientRect().left - table.getBoundingClientRect().left;
-        scroller.scrollLeft = index ? start - header.cells[0].offsetWidth : 0;
+        let target = index;
+        if (name === '量价' && panel.dataset.scope) {
+          // 单笔详情已显示方向与期限，小屏优先定位有值的一方价量。
+          // 整轮和跑批仍从“意图”开始，方便逐列比对同一档的实测与标注。
+          const own = details.some(({actual:r}) => r && (present(r['我方报价']) || present(r['我方报量'])));
+          const firstQuote = columns.indexOf(own ? '我方报价' : '对方报价');
+          const required = widths[0] + widths.slice(index, firstQuote + 2).reduce((a,b) => a+b, 0);
+          if (scroller.clientWidth < required) target = firstQuote;
+        }
+        const start = header.cells[target].getBoundingClientRect().left - table.getBoundingClientRect().left;
+        scroller.scrollLeft = target ? start - header.cells[0].offsetWidth : 0;
       };
       jumps.append(jump);
     }
@@ -169,6 +189,7 @@
       function line(kind, values) {
         const row = body.insertRow();
         row.dataset.kind = kind;
+        if (item.inquiryId) row.dataset.owner = item.inquiryId;
         row.setAttribute('aria-label','第 ' + number + ' 档' + (kind === 'gold' ? '行方标注' : '实测结果'));
         row.classList.toggle('money-even', index % 2 === 1);
         for (const [i,field] of columns.entries()) {
@@ -176,7 +197,8 @@
           const origin = meta && i < firstField ? meta : values;
           const value = field === '接收方' ? recipient(origin['发送方'],origin[field]) : origin[field];
           cell.textContent = display(field, value);
-          if (i === 0) cell.dataset.label = '#' + number + (kind === 'gold' ? ' 标注' : ' 实测');
+          if (i === 0) cell.dataset.label = panel.dataset.scope && details.length === 1 ? '实测'
+            : '#' + number + (kind === 'gold' ? ' 标注' : ' 实测');
           if (different.has(field)) cell.classList.add('diff');
           if (kind === 'actual' && Object.hasOwn(used,field) &&
               display(field, used[field]) !== display(field, value)) {
@@ -218,10 +240,67 @@
     next();
   }
 
+  // 会话中的同一轮可能产生多笔询价，一笔询价也可能跨多轮。只按完整编号、
+  // 会话代次和历史位置选取行，不拿相似的期限、价格或表格下标推断业务关联。
+  function sameSnapshot(turn, anchor) {
+    return turn?.domain === anchor?.domain && turn.session_id === anchor.session_id &&
+      (turn.session_epoch || '') === (anchor.session_epoch || '') &&
+      (turn === anchor || (Number.isInteger(turn.turn_no) && turn.turn_no <= anchor.turn_no));
+  }
+
+  function selectInquiry(anchor, item, history) {
+    const id = item.inquiry_id;
+    const quotes = new Set([item.quote_id, item.business_quote_id, ...(item.related_quote_ids || [])].filter(Boolean));
+    const linked = row => row.inquiry_id ? row.inquiry_id === id : quotes.has(row.quote_id);
+    const sources = new Set([item.created_message_id, item.updated_message_id, ...(item.source_message_ids || [])].filter(Boolean));
+    let source, selectedRows;
+    for (const turn of history) {
+      if (!sameSnapshot(turn, anchor) || !turn.ui_view || (source && source.turn_no > turn.turn_no)) continue;
+      const v = turn.ui_view;
+      const entry = (v.money_inquiries || []).find(value => value.inquiry_id === id);
+      if (entry?.version != null && item.version != null && entry.version !== item.version) continue;
+      const links = v.money_row_links?.length === v.money_rows?.length ? v.money_row_links || [] : [];
+      const rows = (v.money_rows || []).filter((_, i) => links[i] && linked(links[i]));
+      const direct = sources.has(v.message_id) || entry?.is_current_turn;
+      if (!rows.length && !direct) continue;
+      // 没有明细的沟通轮次不能把上一笔无关询价带过来。
+      if (!rows.length && source && selectedRows.length && !entry?.is_current_turn) continue;
+      source = turn;
+      selectedRows = rows;
+    }
+    const v = source?.ui_view || {};
+    const deals = (v.repo_deals || []).filter(linked);
+    const collaterals = (v.money_collaterals || []).filter(linked);
+    const refs = new Set([id, ...quotes, ...deals.map(d => d.deal_id), ...collaterals.map(cc => cc.record_id)].filter(Boolean));
+    const risk = list => (list || []).filter(f => !f.target_ref || refs.has(f.target_ref) ||
+      refs.has(String(f.target_ref).split('#')[0]));
+    const names = new Set([item.our_account_raw, item.counterparty_account_raw, item.counterparty_institution_raw,
+      ...collaterals.flatMap(group => (group.bond_items || []).flatMap(b => [b.bond_code,b.bond_name_raw]))].filter(Boolean));
+    const matches = (v.es_entities?.items || []).filter(hit =>
+      [hit.raw_text,hit.matched_text,hit.raw_mention,hit.matched_value,hit.code,hit.short_name,hit.full_name].some(name => names.has(name)));
+    return {
+      ...source, domain: 'money_market', detailFor: item, anchorNo:anchor.turn_no,
+      business_rows: (source?.business_rows || []).filter(linked),
+      parser: {...source?.parser, risk_flags: risk(source?.parser?.risk_flags)},
+      risk_flags: risk(source?.risk_flags), review_flags: risk(source?.review_flags),
+      ui_view: {
+        ...v, ...item, role_label:v.role_label, message_direction:v.message_direction,
+        money_rows: selectedRows || [],
+        money_row_links: selectedRows?.length ? (v.money_row_links || []).filter(linked) : [],
+        money_collaterals: collaterals, repo_deals: deals,
+        money_amendments: (v.money_amendments || []).filter(a => refs.has(a.target_id)),
+        money_quotes: (v.money_quotes || []).filter(linked),
+        es_entities: {...v.es_entities, count:matches.length, items:matches},
+      },
+    };
+  }
+
   function showTurn(root, turn) {
-    const rows = turn?.ui_view?.money_rows;
+    const v = turn?.ui_view;
+    const rows = v?.money_rows;
+    const item = turn?.detailFor;
     let panel = root.getElementById('mm-result-table');
-    if (!Array.isArray(rows) || !rows.length) {
+    if (!rows?.length && !item) {
       panel?.remove();
       return;
     }
@@ -230,8 +309,27 @@
       panel.id = 'mm-result-table';
       root.getElementById('mm-inquiry-detail').after(panel);
     }
-    render(panel, rows.map(actual => ({actual})));
+    panel.dataset.scope = item?.inquiry_id || '';
+    if (!rows?.length) {
+      render(panel, []);
+      panel.querySelector('.money-scroll').hidden = true;
+      panel.querySelector('.money-jumps').hidden = true;
+      panel.querySelector('.money-unit').textContent = '本笔询价暂无可核对的关联明细。返回本轮解析可查看整轮结果。';
+      return;
+    }
+    const links = v.money_row_links?.length === rows.length ? v.money_row_links : [];
+    render(panel, rows.map((actual, i) => ({
+      actual: links.length ? actual : {...actual, '意图':intentLabel(actual['意图'], v)},
+      inquiryId:links[i]?.inquiry_id
+    })));
+    if (item) {
+      panel.querySelector('.money-title').firstChild.textContent =
+        '第 ' + (item.seq_no ?? '—') + ' 笔资金结果 · 来源 #' + turn.turn_no;
+      // 查看某一笔时先把它的价量（或本轮验券字段）放到用户眼前。
+      const onlyBonds = rows.every(row => ['验券','对券'].includes(row['意图']));
+      panel.querySelectorAll('.money-jumps button')[onlyBonds ? 3 : 1].click();
+    }
   }
 
-  window.TesterMoney = {render, showTurn, fields, recipient, intentLabel};
+  window.TesterMoney = {render, showTurn, fields, recipient, intentLabel, selectInquiry, sameSnapshot};
 })();

@@ -275,10 +275,13 @@ class LiveInbox:
                 self._change(db, mid, 'running', stage)
 
     def finish(self, mid, status, *, error='', stage='', turn=None, es_result=None, timings_ms=None,
-               expected_revision=None):
+               expected_revision=None, fuzzy_error=None):
         if status not in ('succeeded', 'failed', 'skipped', 'unknown'):
             raise ValueError('INVALID_TERMINAL_STATE')
-        result = _dump({'turn': turn, 'es_result': es_result, 'timings_ms': timings_ms or {}})
+        payload = {'turn': turn, 'es_result': es_result, 'timings_ms': timings_ms or {}}
+        if fuzzy_error is not None:
+            payload['fuzzy_error'] = fuzzy_error
+        result = _dump(payload)
         with self._transaction() as db:
             current = db.execute('SELECT status,revision FROM live_message WHERE stream=? AND id=?',
                                  (self.stream, mid)).fetchone()

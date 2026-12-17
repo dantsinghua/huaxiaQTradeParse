@@ -496,15 +496,49 @@ class MoneySingleTermAckTests(unittest.TestCase):
                 self.assertEqual(A.money_snapshot(st), A.money_snapshot(held), '单要素应答不解除复核')
 
     def test_single_term_ack_is_transparent_for_nearest_context(self):
-        # 提议后夹一句“利率OK”，对方再回“好”：提议仍生效（单要素应答不覆盖最近上文）
+        # 保留原测试入口。单要素答复自身不改状态，也不允许下一条纯应答跨过它确认旧提议。
         A = self.A
         for prop, expect in A.MONEY_PENDING_PROPOSALS:
             for text in MONEY_SINGLE_TERM:
                 with self.subTest(proposal=prop, between=text):
-                    _, st = A.money_chain([('received', prop), ('sent', text), ('sent', '好')])
-                    f = A.money_fields(st)
-                    for k, v in expect.items():
-                        self.assertEqual(f[k], v)
+                    dialogue = [('received', prop), ('sent', text), ('sent', '好')]
+                    turns, final_state = A.money_chain(dialogue)
+                    self.assertEqual(len(turns), 3)
+                    proposal_result, partial_result, final_result = turns
+                    before = proposal_result['current_results'][0]
+                    for result in (partial_result, final_result):
+                        self.assertFalse(result['changes'])
+                        self.assertFalse(result['message_intents'])
+                        self.assertFalse(result.get('deal_results'))
+                        self.assertEqual(len(result['current_results']), 1)
+                        inquiry = result['current_results'][0]
+                        for field in ('inquiry_id', 'status', 'version', 'fields', 'history'):
+                            self.assertEqual(inquiry.get(field), before.get(field))
+                    self.assertEqual(len(final_state['inquiries']), 1)
+                    for field in ('inquiry_id', 'status', 'version', 'fields', 'history'):
+                        self.assertEqual(final_state['inquiries'][0].get(field), before.get(field))
+                    self.assertFalse(final_state.get('deals'))
+
+                    # 同一提议和最后的应答，只移除单要素答复或换成请对方考虑。
+                    proposal, _, final_ack = dialogue
+                    proposed = expect
+                    self.assertTrue(any(before['fields'][key] != value for key, value in proposed.items()))
+                    for bridge in ([], [(proposal[0], '你看看')]):
+                        positive, updated = A.money_chain([proposal, *bridge, final_ack])
+                        self.assertFalse(any(item['changes'] for item in positive[1:-1]))
+                        self.assertEqual(len(positive[-1]['changes']), 1)
+                        self.assertEqual(positive[-1]['changes'][0]['inquiry_id'], before['inquiry_id'])
+                        self.assertNotIn('DEAL_CONFIRMED', positive[-1]['message_intents'])
+                        self.assertEqual(len(updated['inquiries']), 1)
+                        self.assertFalse(updated.get('deals'))
+                        observed = A.money_fields(updated)
+                        for inquiry in (positive[-1]['current_results'][0], updated['inquiries'][0]):
+                            self.assertEqual(inquiry['inquiry_id'], before['inquiry_id'])
+                            self.assertEqual(inquiry['version'], before['version'] + 1)
+                            for key, value in proposed.items():
+                                self.assertEqual(inquiry['fields'][key], value)
+                        for key, value in proposed.items():
+                            self.assertEqual(observed[key], value)
 
 
 if __name__ == '__main__':

@@ -130,19 +130,83 @@ class CollateralPublicAcceptance(unittest.TestCase):
             for field in ('borrower_account_raw', 'lender_account_raw', 'tenor', 'counterparty_grade_raw'):
                 self.assertEqual(got.get(field), wanted.get(field), field)
 
+    def _check_same_side_report(self, step, state_before, state_after, previous, output, expected):
+        from huaxia.repo_parser.mq_format import build_repo_mq_messages
+
+        self.assertEqual(output['collateral_results'], previous)
+        self.assertEqual(json.loads(state_after)['collateral_records'], previous)
+        self.assertEqual(output['processing_status'], 'needs_clarification')
+        self.assertIn('COLLATERAL_SAME_SIDE_REVIEW', [issue['code'] for issue in output['issues']])
+        self.assertEqual(len(output['message_items']), 1)
+        report = output['message_items'][0]
+        self.assertEqual(report['extraction_status'], 'needs_review')
+        self.assertFalse(report.get('record_id'))
+        self.assertFalse(any(bond.get('eligibility') for bond in report['bond_items']))
+        self.assertEqual(build_repo_mq_messages(
+            dict(output, state=json.loads(state_after)), message=step['input'],
+            session_id=step['input']['conversation_id'],
+        ), [])
+        targets = expected['collateral_results']
+        self.assertEqual(len(targets[0]['bond_items']), len(previous[0]['bond_items']))
+        for item in targets[0]['bond_items']:
+            self.assertEqual(report['reported_eligibility'], item['eligibility'])
+
+        # 从相同初态交由另一侧明确答复。逐券沿用旧金标，验证授权后仍能完整落单。
+        authorized = copy.deepcopy(step)
+        source = authorized['input']
+        source['sender_id'] = 'opposite-side-reviewer'
+        self.assertNotEqual(source['sender_id'], step['input']['sender_id'])
+        source['message_direction'] = 'received' if step['input']['message_direction'] == 'sent' else 'sent'
+        accepted, accepted_state = execute_step(authorized, state_before)
+        records = accepted['collateral_results']
+        self.assertEqual(len(records), 1)
+        self.assertEqual(records[0]['record_id'], previous[0]['record_id'])
+        self.assertEqual(records[0]['extraction_status'], expected['extraction_status'])
+        self.assertEqual(
+            set(records[0]['source_message_ids']),
+            set(previous[0]['source_message_ids']) | {source['message_id']},
+        )
+        self.assertEqual(json.loads(accepted_state)['collateral_records'], records)
+        self.assert_items(records, targets)
+        self.assert_items(accepted['message_items'], targets)
+
     def check_case(self, case):
         state = '{}'
         previous = []
         known_ids = set()
+        prior_input = None
         for step in case['steps']:
             with self.subTest(message=step['input']['message_id']):
                 known_ids.add(step['input']['message_id'])
+                state_before = state
                 public, state = execute_step(step, state)
                 self.assertIn('collateral_results', public)
                 records = public['collateral_results']
                 self.assert_metadata(records, known_ids)
                 expectation = step['expected']
-                if expectation.get('preserve_prior_business_facts'):
+                source = step['input']
+                targets = expectation['collateral_results']
+                same_side_report = (
+                    prior_input is not None
+                    and len(previous) == len(targets) == 1
+                    and previous[0]['kind'] == 'COLLATERAL_REQUEST'
+                    and prior_input['sender_id'] == source['sender_id']
+                    and prior_input['message_direction'] == source['message_direction']
+                    and not source.get('reply_to_message_id')
+                    and source.get('source_text_complete') is True
+                    and not any(b.get('eligibility') for b in previous[0]['bond_items'])
+                    and not any(
+                        value and value in source['raw_text']
+                        for bond in previous[0]['bond_items']
+                        for value in (bond.get('bond_code'), bond.get('bond_name_raw'))
+                    )
+                    and targets[0]['kind'] == 'COLLATERAL_RESULT'
+                    and bool(targets[0]['bond_items'])
+                    and all(b.get('eligibility') for b in targets[0]['bond_items'])
+                )
+                if same_side_report:
+                    self._check_same_side_report(step, state_before, state, previous, public, expectation)
+                elif expectation.get('preserve_prior_business_facts'):
                     # Public history may be retained, but a bare acknowledgement
                     # must not create or alter any bond/business fact.
                     self.assertEqual([business_view(x) for x in records],
@@ -159,7 +223,7 @@ class CollateralPublicAcceptance(unittest.TestCase):
                         self.assertLessEqual(set(expectation.get('required_context_message_ids', [])),
                                              set(record['source_message_ids']))
                 # Legacy fields describe this message, and must retain its facts.
-                if expectation['collateral_results'] and not expectation.get('required_context_message_ids'):
+                if not same_side_report and (expectation['collateral_results'] and not expectation.get('required_context_message_ids')):
                     self.assert_items(public.get('message_items', []), expectation['collateral_results'])
                 if expectation['no_repo_output']:
                     self.assertEqual(public['current_results'], [])
@@ -169,6 +233,7 @@ class CollateralPublicAcceptance(unittest.TestCase):
                     self.assertTrue(public.get('issues') or public.get('processing_status') in
                                     ('needs_review', 'needs_clarification', 'blocked'))
                 previous = copy.deepcopy(records)
+                prior_input = source
 
     def test_unique_request_reply_cannot_cross_scope_or_group_sender(self):
         source = CASES[12]

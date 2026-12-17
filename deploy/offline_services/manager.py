@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import argparse
+import base64
 import errno
 import fcntl
 import hashlib
@@ -18,6 +19,9 @@ import subprocess
 import sys
 import tempfile
 import time
+import urllib.error
+import urllib.parse
+import urllib.request
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -76,6 +80,95 @@ def config(name):
         if key:
             values.setdefault(key, _parse_env_value(value))
     return values
+
+
+def _check_es_scope(scope, cfg):
+    try:
+        return _count_es_documents(scope, cfg)
+    except Exception as exc:
+        # 两侧配置互相独立。不要因一侧的无效地址或超时值漏查另一侧。
+        print(scope, 'ERROR invalid_config', type(exc).__name__)
+        return False
+
+
+def _count_es_documents(scope, cfg):
+    """只访问配置中一个索引的计数接口，不实例化接收器或启动同步线程。"""
+    from huaxia.es_sync_fuzzy import EsFuzzyService
+    from huaxia.fuzzy_http import SearchBudget
+
+    endpoint = cfg.get('ES_BASE_URL', '').strip()
+    if not endpoint:
+        print(f'{scope} remote_es=not_configured')
+        return True
+    if (cfg.get('ES_ALLOW_DELETE', '').strip().lower() in ('1', 'yes', 'on', 'true')
+            or cfg.get('ES_PRESERVE_EXISTING', 'true').strip().lower() in ('0', 'no', 'off', 'false')):
+        print(f'{scope} ERROR unsafe_delete_config')
+        return False
+    index = cfg.get('ES_INDEX') or ('huaxia_entity_master' if scope == 'receiver' else 'huaxia_tester_entities')
+    url = urllib.parse.urlsplit(endpoint)
+    if (url.query or url.fragment or url.username is not None or index.startswith('_')
+            or index in ('.', '..') or not re.fullmatch(r'[\w.-]+', index)):
+        print(f'{scope} ERROR invalid_endpoint_or_index')
+        return False
+    key = cfg.get('ES_API_KEY', '').strip()
+    user = (cfg.get('ES_USERNAME') or cfg.get('ES_USER') or '').strip()
+    if scope == 'receiver' and not key and user:
+        pair = user + ':' + cfg.get('ES_PASSWORD', '')
+        key = 'Basic ' + base64.b64encode(pair.encode()).decode('ascii')
+    es = EsFuzzyService(es_base_url=endpoint, es_index=index, es_api_key=key,
+                        es_timeout=int(cfg.get('ES_TIMEOUT_SECONDS', '10')),
+                        use_env_credentials=False, preserve_existing=True, ca_file=cfg.get('HTTP_CA_FILE'))
+    budget = SearchBudget(min(15, es.es_timeout))
+    target = es.es_base_url + '/' + urllib.parse.quote(index, safe='') + '/_count'
+
+    def count(query):
+        req = urllib.request.Request(target + query, headers=es._es_headers(), method='GET')
+        req.search_budget = budget
+        with es._opener().open(req, timeout=budget.remaining()) as response:
+            if response.status != 200:
+                raise urllib.error.HTTPError('', response.status, 'unexpected_status', {}, None)
+            data = json.load(response)
+        if (not isinstance(data, dict) or type(data.get('count')) is not int or data['count'] < 0
+                or not isinstance(data.get('_shards'), dict) or type(data['_shards'].get('failed')) is not int
+                or data['_shards']['failed'] != 0 or data.get('error') is not None
+                or data.get('timed_out', False) is not False):
+            raise ServiceError('invalid_count_response')
+        return data['count']
+
+    start = time.monotonic()
+    try:
+        total = count('')
+        grams = count('?q=_exists_%3Aname.gram')
+        budget.remaining()
+    except urllib.error.HTTPError as exc:
+        exc.close()
+        print(f'{scope} ERROR http={exc.code}')
+        return False
+    except Exception as exc:
+        timed_out = isinstance(getattr(exc, 'reason', exc), TimeoutError) or time.monotonic() >= budget.deadline
+        print(scope, 'ERROR', 'timeout' if timed_out else type(exc).__name__)
+        return False
+    finally:
+        budget.close()
+    elapsed = round((time.monotonic() - start) * 1000)
+    print(f'{scope} GET_only documents={total} gram_documents={grams} '
+          f'timeout_s={es.es_timeout} check_ms={elapsed}')
+    return True
+
+
+def check_es():
+    from huaxia.msg_receiver_service import _parse_env_value
+    from huaxia.tester_live_runtime import tester_paths, tester_settings
+
+    if not env_file('receiver').is_file():
+        print('receiver not_initialized')
+        return 3
+    rec = config('receiver')
+    ok = _check_es_scope('receiver', rec)
+    if int(rec.get(LINK_PORT) or '0'):
+        tester = tester_settings(tester_paths(rec, BASE) / 'tester.env', _parse_env_value)
+        ok = _check_es_scope('tester', tester) and ok
+    return 0 if ok else 1
 
 
 def initialize():
@@ -567,12 +660,14 @@ def manage(action):
 
 def main():
     parser = argparse.ArgumentParser(description='华夏理财离线服务管理')
-    actions = ('start', 'stop', 'restart', 'status', 'verify', 'check-config', 'init', 'logs')
+    actions = ('start', 'stop', 'restart', 'status', 'verify', 'check-config', 'es-check', 'init', 'logs')
     parser.add_argument('action', choices=actions, nargs='?', default='status')
     action = parser.parse_args().action
     rc = 1
     change = action in ('start', 'stop', 'restart', 'init')
     try:
+        if action == 'es-check':
+            return check_es()
         # 同用户同机的并发升级、启动和停止串行，不依赖之前安装的 PID 文件。
         fd = os.open(
             f'/tmp/huaxia-services-{os.geteuid()}.lock',

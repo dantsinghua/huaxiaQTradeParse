@@ -51,7 +51,7 @@ class RuleLayerGateTests(_EvalMixin, unittest.TestCase):
                 self.assertEqual(st.get('passed'), st.get('total'), f'重点专项 {name} 未清零：{st}')
 
     def test_GATE_03_formatted_quote_gates(self) -> None:
-        """GATE-03 格式化行情：我方纯行情 0 段误建询价、S15 估值冒充 0、S14 对峙提取、received/sent 切分全部正确、B 组 29/29。"""
+        """本方逐券展示且无行情，对方行情完整，保留估值与独立询价约束。"""
         rep = self.report('mp_off', S.pipeline_driver(self.rules_pipe))
         g = rep['formatted']['gates']
         self.assertEqual(g['sent_false_inquiry_samples'], 0, g)
@@ -59,9 +59,43 @@ class RuleLayerGateTests(_EvalMixin, unittest.TestCase):
         self.assertTrue(g['s14_counter_extracted'], g)
         self.assertEqual(g['received_quote_count_ok'], g['samples'], g)
         self.assertEqual(g['sent_quote_count_ok'], g['samples'], g)
+        self.assertEqual(g["sent_bond_identity_ok"], g["samples"], g)
+        self.assertEqual(g["sent_bond_only_ok"], g["samples"], g)
+        self.assertEqual(g["errors"], 0, g)
         b = rep['batch']['gates']
         self.assertEqual(b['all_ok'], b['corpus'], b)
 
+    def test_formatted_gate_rejects_wrong_bond_or_hidden_market(self):
+        sample = {
+            "id": "synthetic", "template": "双边",
+            "text": "2.5Y 250211.IB 25国开11 2.375/2.380 3200/3500\n"
+                    "2.6Y 250212.IB 25国开12 2.385/2.390 3600/3700",
+            "expected_quotes": 2,
+        }
+
+        class Driver(self.ev.EngineDriver):
+            def process(self, message, state, history):
+                res, st = super().process(message, state, history)
+                if message["message_direction"] == "sent":
+                    mentions = res["message_analysis"]["bond_mentions"]
+                    if defect == "swapped":
+                        left, right = mentions
+                        left["bond_code"], right["bond_code"] = right["bond_code"], left["bond_code"]
+                    elif defect == "price":
+                        mentions[0]["yield_pct"] = 2.375
+                    elif defect == "book":
+                        st["quotes"] = [{"quote_id": "spurious"}]
+                return res, st
+
+        for defect in ("none", "swapped", "price", "book"):
+            with self.subTest(defect=defect):
+                report = self.ev.evaluate_formatted(Driver(), [sample])
+                gates = report["gates"]
+                self.assertEqual(gates["errors"], 0)
+                self.assertEqual(gates["received_quote_count_ok"], 1)
+                self.assertEqual(gates["sent_quote_count_ok"], 1)
+                self.assertEqual(gates["sent_bond_identity_ok"], int(defect not in ("swapped", "price")))
+                self.assertEqual(gates["sent_bond_only_ok"], int(defect == "none"))
 
 class LlmZeroRegressionGateTests(_EvalMixin, unittest.TestCase):
 

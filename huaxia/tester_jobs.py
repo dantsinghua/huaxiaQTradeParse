@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import logging
 import threading
 import time
 import urllib.error
@@ -237,4 +238,10 @@ class TesterJobs:
                 limit = 256 if state == 'succeeded' and self.hub.db_store is not None else self.hub._max_sessions
                 while len(cache) > limit:
                     cache.popitem(last=False)
+            if getattr(self.hub, 'tester_sandbox', False):
+                logging.getLogger('huaxia.msg_receiver').info(
+                    '[TESTER-PARSE] task=%s domain=%s status=%s http=%d ms=%s',
+                    hashlib.sha256(job.key[2].encode()).hexdigest()[:16], job.key[0],
+                    state, code, json.dumps(job.timings, sort_keys=True, separators=(',', ':')),
+                )
         return {}, '{}'

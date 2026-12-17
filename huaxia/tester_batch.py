@@ -3,7 +3,9 @@
 from __future__ import annotations
 
 import http.client
+import logging
 import os
+import re
 import secrets
 import threading
 import time
@@ -16,6 +18,7 @@ from huaxia.bond_parser.business_sheets import SpotBusinessSheetBuilder
 from huaxia.context_client import DifyContextClient, DifyRunError
 from huaxia.context_engine import _scope_date
 from huaxia.es_sync_fuzzy import EsFuzzyService
+from huaxia.fuzzy_errors import fuzzy_error_response
 from huaxia.money_fields import MONEY_DOMAIN, money_detail
 from huaxia.money_scoring import money_compare
 from huaxia.repo_parser.fuzzy_enrichment import enrich_repo_result_with_fuzzy_entities
@@ -24,14 +27,17 @@ from huaxia.repo_parser.rules import sync_repo_deals
 from huaxia.repo_parser.targets import reconcile_money_target
 from huaxia.spot_reference import add_reference_risk, prepare_reference
 from huaxia.tester_batch_io import HEADERS, KEYS, associate, import_workbook
+from scripts.spot_eval.bank_review import adjudicate, is_bank_feedback
 from scripts.spot_eval.fields import filled, message, quote_parts
 from scripts.spot_eval.project import (
+    bond_info_records,
     bond_match,
     convert,
     inquiry_ids,
     local_fuzzy_service,
 )
 from scripts.spot_eval.scoring import score_message
+from scripts.spot_eval.original import business_rows, pair_details, projection_context
 
 _LABELS = dict(zip(KEYS[4:], HEADERS[4:], strict=True))
 _FIELDS = {**_LABELS, 'code': '证券代码或简称'}
@@ -53,8 +59,13 @@ class WorkflowParser:
         self.workflow_id = workflow_id
         self.sessions = {}
         self.fuzzy_service = fuzzy_service
+        self.last_business_rows = None
 
     def __call__(self, payload, *, prior_ticket=None):
+        self.last_business_rows = None
+        if isinstance(self.fuzzy_service, _TesterBondLookup):
+            self.fuzzy_service.unavailable = False
+            self.fuzzy_service.match_warning = ''
         sid = payload['conversation_id']
         if sid not in self.sessions:
             self.sessions[sid] = ({}, deque(maxlen=16), SpotBusinessSheetBuilder(fuzzy_service=self.fuzzy_service))
@@ -70,6 +81,8 @@ class WorkflowParser:
             raise ValueError('workflow_blocked')
         add_reference_risk(result, risk)
         records = _project(builder, payload, result, after)
+        context = projection_context(payload, result, after, inquiry_ids(result, after, sid))
+        self.last_business_rows = business_rows({'records': records, **context})
         history.append(payload)
         self.sessions[sid] = after, history, builder
         return records, evidence.get('workflow_run_id', '')
@@ -105,6 +118,7 @@ def _project(builder, payload, result, after):
                 rec['tail'] = True
             records.append(rec)
         rows.clear()
+    records.extend(rec for mid, rec in bond_info_records(builder.legacy_rows) if mid == payload['message_id'])
     builder.coverage_rows.clear()
     builder.legacy_rows.clear()
     return records
@@ -135,8 +149,10 @@ def local_parts(item, fuzzy_service=None):
         state = snapshot.pop('state')
         result.append({'run': None, 'records': _project(builder, payload, snapshot, state)})
     head, tail = result
-    quotes = [x for x in head['records'] if x['intent'] == '行情']
-    if len(quotes) != 1 or not any(bond_match(quotes[0], x) for x in tail['records']):
+    # 本方转发的头段现在只产出标的。是否有可核对的旧盘口由整句实测决定。
+    kinds = ('行情', '券信息') if item.get('direction') == 'sent' else ('行情',)
+    heads = [x for x in head['records'] if x['intent'] in kinds]
+    if len(heads) != 1 or not any(bond_match(heads[0], x) for x in tail['records']):
         return None
     return result
 
@@ -170,6 +186,34 @@ def _batch_mode(domain='spot_bond'):
     return common
 
 
+def _gateway_match(lookup, payload):
+    """仅查询失败时保留本条首个故障。正常零命中仍可缓存，不影响解析状态。"""
+    try:
+        status, result = lookup.gateway.call('POST', '/v1/entities/fuzzy-match', payload)
+    except Exception as exc:
+        status, result = fuzzy_error_response(exc, gateway=True)
+    if status == 200 and isinstance(result, dict) and isinstance(result.get('matches'), list):
+        return result
+    if not lookup.unavailable:
+        lookup.unavailable = True
+        data = result if isinstance(result, dict) else {}
+        reason = {
+            'ES_TIMEOUT': 'ES 匹配超时', 'ES_QUERY_FAILED': 'ES 接口报错',
+            'ES_UNAVAILABLE': 'ES 不可用', 'ES_BUSY': 'ES 繁忙',
+            'RECEIVER_TIMEOUT': '接收端转发超时', 'RECEIVER_UNAVAILABLE': '接收端连接失败',
+            'RECEIVER_INVALID_RESPONSE': '接收端响应异常', 'RECEIVER_ERROR': '接收端返回错误',
+            'FUZZY_INTERNAL_ERROR': '匹配程序异常',
+            'MASTER_REFRESH_TIMEOUT': '主数据刷新超时', 'MASTER_REFRESH_FAILED': '主数据刷新失败',
+        }.get(data.get('error')) if isinstance(data.get('error'), str) else None
+        if not reason:
+            reason = '匹配输入有误' if status == 422 else '模糊匹配服务不可用'
+        rid = data.get('request_id')
+        lookup.match_warning = reason + '，主数据未核实'
+        if isinstance(rid, str) and re.fullmatch(r'[A-Za-z0-9._:-]{1,128}', rid):
+            lookup.match_warning += ' · 请求编号 ' + rid
+    return None
+
+
 class _MoneyLookup(EsFuzzyService):
     """复用与测试台相同的实体消歧，仅经配置的私有端口检索，缓存限本批。"""
 
@@ -180,6 +224,7 @@ class _MoneyLookup(EsFuzzyService):
         self.bonds = OrderedDict()
         self.bond_hits = 0
         self.unavailable = False
+        self.match_warning = ''
 
     def fuzzy_match(self, payload):
         key = (payload['text'], tuple(payload.get('entity_types') or ()), payload.get('size'))
@@ -190,12 +235,8 @@ class _MoneyLookup(EsFuzzyService):
         if key in cache:
             cache.move_to_end(key)
             return cache[key]
-        try:
-            status, result = self.gateway.call('POST', '/v1/entities/fuzzy-match', payload)
-            if status != 200 or not isinstance(result, dict) or not isinstance(result.get('matches'), list):
-                raise ValueError('MATCH_UNAVAILABLE')
-        except (OSError, ValueError, http.client.HTTPException):
-            self.unavailable = True
+        result = _gateway_match(self, payload)
+        if result is None:
             return {'matches': []}
         if bond:
             cache[key] = {'matches': result['matches']}
@@ -225,6 +266,7 @@ class MoneyWorkflowParser:
     def __call__(self, payload):
         if isinstance(self.fuzzy_service, _MoneyLookup):
             self.fuzzy_service.unavailable = False
+            self.fuzzy_service.match_warning = ''
         # 资金引擎需要完整时间。仅在请求副本补足批次日期，预览和导出不引入虚构时间。
         stamp = payload['message_time']
         if 'T' not in stamp:
@@ -267,16 +309,16 @@ class _TesterBondLookup:
     def __init__(self, gateway):
         self.gateway = gateway
         self.cache = OrderedDict()
+        self.unavailable = False
+        self.match_warning = ''
 
     def fuzzy_match(self, request):
         text = request['text']
         if text in self.cache:
             self.cache.move_to_end(text)
             return self.cache[text]
-        status, answer = self.gateway.call(
-            'POST', '/v1/entities/fuzzy-match', {'text': text, 'entity_types': ['bond'], 'size': 100}
-        )
-        if status != 200:
+        answer = _gateway_match(self, {'text': text, 'entity_types': ['bond'], 'size': 100})
+        if answer is None:
             return {'matches': []}
         result = {'matches': answer.get('matches', [])}
         self.cache[text] = result
@@ -343,7 +385,8 @@ def _compare(item, gold, records, fuzzy_service=None):
     check['gold'] = gold
     review = {f'{item["mid"]}/{i}': g['reason'] for i, g in enumerate(gold, 1) if filled(g.get('reason'))}
     parts = local_parts(item, fuzzy_service) if records and any(g.get('intent') == '行情' for g in gold) else None
-    scored = score_message(check, {'records': records}, parts=parts, review=review)
+    # 行方口径另取包含上下文的整句业务快照，不使用拆段补测或逐档候选。
+    scored = score_message(check, {'records': records}, parts=parts, review=review, include_bank=False)
     return [
         {
             'status': q['status'],
@@ -353,6 +396,7 @@ def _compare(item, gold, records, fuzzy_service=None):
             'bad': [_FIELDS[k] for k in q['bad']],
             'source': ('本地规则 · ' if (q['actual'] or {}).get('split') else '') + q['source'],
             'reason': q['reason'],
+            **({'bank_feedback': q['gold']['bank_feedback']} if 'bank_feedback' in (q['gold'] or {}) else {}),
         }
         for q in scored
         if q['gold'] or q['actual']
@@ -369,6 +413,7 @@ def _plain(records, *, missing=False, fields=_fields):
             'bad': [],
             'source': '',
             'reason': record.get('reason', ''),
+            **({'bank_feedback': record['bank_feedback']} if missing and 'bank_feedback' in record else {}),
         }
         for record in records
     ]
@@ -384,6 +429,70 @@ def _mark(row, details, totals):
     else:
         # 已关联但未填业务字段仍属于已关联范围，不因没有计分项打乱执行顺序。
         row['verdict'] = 'excluded'
+
+
+def _count_original(totals, gold, records, *, failed=False):
+    """原消息口径单独统计。存疑仍比较，明确错标不影响同消息其余有效档。"""
+    marked = []
+    for entry in gold:
+        reason = str(entry.get('reason') or '').strip()
+        if reason.startswith(('明确错标', '标注错误', '确认错标', '已确认标注错误')):
+            continue
+        g = dict(entry)
+        if g.get('intent') == '成交' and filled(g.get('own_qty')) and not filled(g.get('deal_qty')):
+            g['deal_qty'] = g.pop('own_qty')
+        marked.append(g)
+    if gold and not marked:
+        totals['original_excluded'] += 1
+        return
+    totals['original_counted'] += 1
+    if not failed and (not marked or not any(
+        pair['bad'] for pair in pair_details(marked, records)
+    )):
+        totals['original_passed'] += 1
+
+
+def _bank_label(item):
+    return item.get('bank_input') or any(
+        'bank_feedback' in g or is_bank_feedback(g.get('reason')) for g in item['gold']
+    )
+
+
+def _check_bank_links(items, links, partial):
+    """同名同文的后补标注还要核实所属会话，映射不唯一时保留上次核对结果。"""
+    forward, reverse = {}, {}
+    for item in items:
+        label = links.get(item['mid'])
+        if not label or not _bank_label(label):
+            continue
+        source, target = item['session'], label['session']
+        if (item['mid'] in partial or item['direction'] != label['direction']
+                or item['seq'] != label['seq']
+                or (item['time'] and label['time'] and item['time'] != label['time'])
+                or forward.setdefault(source, target) != target or reverse.setdefault(target, source) != source):
+            raise BatchError(409, '行方反馈与原批次的会话、收发方向、序号或时间不符，或重复消息只标注了一部分。请核对后重试。')
+
+
+def _review_spot(row, item, label, records, totals):
+    failed = bool(row.get('error'))
+    _count_original(totals, label['gold'], records, failed=failed)
+    if not _bank_label(label):
+        return
+    # 显式启用行方列的空标注消息也计入行方分母，不向原逐档比较添加空档位。
+    marks = label['gold'] or [{'bank_feedback': ''}]
+    decision = adjudicate(marks, records, direction=item['direction'], failed=failed)
+    row['bank_review'] = decision
+    row['bank_input'] = bool(label.get('bank_input'))
+    # 行方意见是历史裁决，实测只更新复跑结论；技术失败不参与恢复数或残留数。
+    if failed:
+        decision['replay'] = '解析失败'
+    elif decision['status'] == 'failed':
+        decision['replay'] = '已符合' if decision['recovered'] else '仍有差异'
+        totals['bank_recovered' if decision['recovered'] else 'bank_remaining'] += 1
+    else:
+        decision['replay'] = '无指定项'
+    totals.update(bank_counted=1, bank_passed=int(decision['status'] == 'passed'),
+                  bank_failed=int(decision['status'] == 'failed'), bank_technical_failures=int(failed))
 
 
 def _row(item, key, state='pending'):
@@ -420,6 +529,7 @@ class BatchJob:
                     detail['status'] = 'pending'
                 self.details[item['mid']] = pending
         self.results = {}
+        self.business = {}
         self.run_ids = {}
         self.fuzzy_service = None
         self.totals = Counter(matched=len(items) if mode == 'gold' else 0)
@@ -450,6 +560,17 @@ class BatchJob:
             'average_ms': round(1000 * self.duration / n, 3) if n else None,
             'accuracy': m['passed'] / m['graded'] if m['graded'] else None,
             'message_accuracy': m['passed_messages'] / m['graded_messages'] if m['graded_messages'] else None,
+            'original_accuracy': m['original_passed'] / m['original_counted'] if m['original_counted'] else None,
+            **({
+                'bank_counted': m['bank_counted'],
+                'bank_passed': m['bank_passed'],
+                'bank_failed': m['bank_failed'],
+                'bank_technical_failures': m['bank_technical_failures'],
+                'bank_unparsed': m['bank_unparsed'],
+                'bank_recovered': m['bank_recovered'],
+                'bank_remaining': m['bank_remaining'],
+                'bank_accuracy': m['bank_passed'] / m['bank_counted'] if m['bank_counted'] else None,
+            } if m['bank_counted'] or m['bank_unparsed'] else {}),
             **{
                 k: m[k]
                 for k in (
@@ -462,6 +583,9 @@ class BatchJob:
                     'unlabeled',
                     'unparsed',
                     'excluded',
+                    'original_counted',
+                    'original_passed',
+                    'original_excluded',
                 )
             },
         }
@@ -515,7 +639,7 @@ class BatchJob:
         try:
             with serial:
                 start = time.monotonic()
-                for item in self.items:
+                for ordinal, item in enumerate(self.items, 1):
                     key = item['mid']
                     with self.lock:
                         self.rows[key]['state'] = 'running'
@@ -550,7 +674,10 @@ class BatchJob:
                         # 资金跑批结算已发起消息的耗时和缺失标注，之后终止整个批次。
                         fatal, error = exc, str(exc)
                         records, rid = [], ''
-                    except (OSError, http.client.HTTPException, DifyRunError, ValueError, KeyError, TypeError):
+                    except (OSError, http.client.HTTPException, DifyRunError, ValueError, KeyError, TypeError) as exc:
+                        logging.getLogger(__name__).warning(
+                            '[BATCH] id=%s domain=%s row=%d exception=%s ms=%.1f',
+                            self.id[:12], self.domain, ordinal, type(exc).__name__, (time.monotonic() - then) * 1000)
                         error = '本条解析失败，后续消息沿用上一条成功状态。'
                         records, rid = [], ''
                     seconds = time.monotonic() - then
@@ -561,15 +688,20 @@ class BatchJob:
                     with self.lock:
                         row = self.rows[key]
                         self.results[key], self.run_ids[key], self.details[key] = records, rid, details
+                        if self.domain == 'spot_bond':
+                            self.business[key] = (getattr(parser, 'last_business_rows', None)
+                                                  or business_rows({'records': records}))
                         row.update(state='failed' if error else 'done', seconds=seconds, error=error)
-                        if self.domain == MONEY_DOMAIN and getattr(self.fuzzy_service, 'unavailable', False):
-                            row['warning'] = '模糊匹配服务不可用，主数据未核实'
+                        if getattr(self.fuzzy_service, 'unavailable', False):
+                            row['warning'] = getattr(self.fuzzy_service, 'match_warning', '') or '模糊匹配服务不可用，主数据未核实'
                         self.failed += int(bool(error))
                         self.finished += int(not error)
                         self.duration += seconds
                         self.elapsed = time.monotonic() - start
                         if self.mode == 'gold':
                             _mark(row, details, self.totals)
+                            if self.domain == 'spot_bond':
+                                _review_spot(row, item, item, self.business[key], self.totals)
                         self._update(key)
                     if fatal is not None:
                         raise fatal
@@ -577,6 +709,9 @@ class BatchJob:
                 self.phase = 'completed'
                 self._update(None)
         except Exception as exc:  # noqa: BLE001 - 后台线程必须收口到终态，避免返回带语料的内部错误。
+            logging.getLogger(__name__).error(
+                '[BATCH] id=%s domain=%s completed=%d failed=%d exception=%s',
+                self.id[:12], self.domain, self.finished, self.failed, type(exc).__name__)
             with self.lock:
                 self.phase = 'failed'
                 self.error = str(exc) if isinstance(exc, BatchError) else '批次执行中断，已完成的结果可以继续查看。'
@@ -593,30 +728,48 @@ class BatchJob:
         with self.lock:
             if self.phase != 'completed':
                 raise BatchError(409, '请等待本批解析完成后再核对。')
-            partial = set() if self.domain == MONEY_DOMAIN else None
+            bank = self.domain == 'spot_bond' and any(_bank_label(label) for label in labels)
+            partial = set() if self.domain == MONEY_DOMAIN or bank else None
             links, missing = associate(self.items, labels, partial_repeats=partial)
+            if bank:
+                _check_bank_links(self.items, links, partial)
             # 先完整构造，后替换。失败时旧视图和原实测保持不变。
             rows, details = {}, {}
             totals = Counter(matched=len(links), unparsed=len(missing), unlabeled=len(self.items) - len(links))
+
+            def clean_row(key):
+                return {k: v for k, v in self.rows[key].items() if k not in ('label_warning', 'bank_input', 'bank_review')}
+
             for item in self.items:
                 key = item['mid']
                 if key in links:
-                    rows[key] = dict(self.rows[key])
-                    rows[key].pop('label_warning', None)
+                    rows[key] = clean_row(key)
                     if partial and key in partial:
                         rows[key]['label_warning'] = '同文重复且仅部分标注，按出现顺序关联，请核对'
                     details[key] = self._grade(item, links[key]['gold'], self.results[key])
                     _mark(rows[key], details[key], totals)
+                    if self.domain == 'spot_bond':
+                        actual = self.business.get(key) or business_rows({'records': self.results[key]})
+                        _review_spot(rows[key], item, links[key], actual, totals)
             for item in self.items:
                 key = item['mid']
                 if key not in links:
-                    rows[key] = dict(self.rows[key], verdict='unlabeled')
-                    rows[key].pop('label_warning', None)
+                    rows[key] = dict(clean_row(key), verdict='unlabeled')
                     details[key] = _plain(self.results[key], fields=self.fields)
+                    if self.domain == 'spot_bond':
+                        _count_original(totals, [], self.results[key], failed=bool(rows[key].get('error')))
             for i, item in enumerate(missing):
                 key = f'u{i + 1}'
                 rows[key] = _row(item, key, 'missing')
                 details[key] = _plain(item['gold'], missing=True, fields=self.fields)
+                if self.domain == 'spot_bond' and _bank_label(item):
+                    totals['bank_unparsed'] += 1
+                    rows[key]['bank_input'] = bool(item.get('bank_input'))
+                    rows[key]['bank_review'] = {
+                        'status': 'unparsed', 'category': '未关联', 'bad': [], 'recovered': False,
+                        'observed_bad': [], 'replay': '未关联',
+                        'basis': '没有找到对应的原始消息，单列为未解析，不计入行方分母',
+                    }
             self.rows, self.details, self.totals = rows, details, totals
             self.mode = 'gold'
             self.version += 1

@@ -28,6 +28,37 @@ def _unwrap_model_json_text(raw):
     return s.strip()
 
 
+def _decode_event_output(raw):
+    """只折叠模型重复输出的等价事件对象。数组内的重复档位、事件顺序均保留。"""
+    if not isinstance(raw, str):
+        return raw, False
+    text = _unwrap_model_json_text(raw)
+    try:
+        return json.loads(text), False
+    except json.JSONDecodeError as exc:
+        if exc.msg != 'Extra data':
+            raise
+
+    def unique_object(pairs):
+        obj = dict(pairs)
+        if len(obj) != len(pairs):
+            raise ValueError('DUPLICATE_EVENT_KEY')
+        return obj
+
+    decoder = json.JSONDecoder(object_pairs_hook=unique_object)
+    first, pos = decoder.raw_decode(text)
+    if (not isinstance(first, dict) or not isinstance(first.get('events'), list)
+            or set(first) - {'events', 'collateral_items'}):
+        raise ValueError('EVENT_DOCUMENT_REQUIRED')
+    reference = json.dumps(first, sort_keys=True, allow_nan=False)
+    while pos < len(text):
+        start = re.compile(r'\s*').match(text, pos).end()
+        duplicate, pos = decoder.raw_decode(text, start)
+        if json.dumps(duplicate, sort_keys=True, allow_nan=False) != reference:
+            raise ValueError('CONFLICTING_EVENT_DOCUMENTS')
+    return first, True
+
+
 def _context_security_scan(value):
     handler=globals().get('scan_prompt_input')
     if handler is None:
@@ -72,11 +103,25 @@ def _context_market_events(message,engine,state=None):
     return handler(message,engine,state)
 
 
-def _context_collateral_candidate(message):
+def _context_collateral_candidate(message, state=None):
     handler=globals().get('cc_candidate')
     if handler is None:
         from huaxia.context_collateral import cc_candidate as handler
-    return handler(message)
+    return handler(message, state)
+
+
+def _funding_handler(name):
+    if name in globals():
+        return globals()[name]
+    from huaxia import funding_blocks
+    return getattr(funding_blocks, name)
+
+
+def _collateral_short(message, state):
+    handler = globals().get('cc_short_reply')
+    if handler is None:
+        from huaxia.context_collateral import cc_short_reply as handler
+    return handler(message, state)
 
 
 def _attach_collateral(output,message,**kwargs):
@@ -102,6 +147,59 @@ def _match_standard_names(output, master_data_json, message=None):
 def _context_collateral_only(candidate):
     # Complete collateral requests have their own account/tenor fields.
     return all(i['kind'] in ('COLLATERAL_REQUEST','COLLATERAL_RESULT','BOND_LIST') for i in candidate['items'])
+
+
+def _structured_turn(message, state, e):
+    """同一入口处理纯文本与 OCR 的可核清单，统一在安全和来源校验之后执行。"""
+    if (message['message_id'] in state.get('seen_message_ids', []) or e['_privacy_filtered'](message)
+            or re.match(r'^\s*\[withdraw msg\]', message['raw_text'], re.I)):
+        return None, None
+    text = _guard_handler('cg_strip_broker')(message['raw_text'])
+    if _guard_handler('cg_is_single_term_ack')(text):
+        return _funding_handler('fb_fact')(message, state, e, 'SINGLE_TERM_ACK'), None
+    if (_guard_handler('CG_DEAL_DOCUMENT').search(text)
+            and not re.search(r'\d|撤销|取消|作废|更正|改成|改为|确认成交|已成交|成交了|[验对兑]券', text)):
+        # 转发或索取成交凭据不等于报户，尤其是以“编号”结尾的短句。
+        return _funding_handler('fb_fact')(message, state, e, 'DEAL_DOCUMENT'), None
+    special = _funding_handler('fb_structured_turn')(message, state, e, _guard_handler)
+    if special is not None:
+        separate = (special.get('message_analysis') or {}).pop('collateral_text', None)
+        if separate:
+            msg = dict(message, raw_text=separate)
+            candidate = _context_collateral_candidate(msg)
+            if candidate:
+                check = globals().get('cc_checked_document')
+                review = globals().get('cc_review')
+                if check is None:
+                    from huaxia.context_collateral import cc_checked_document as check, cc_review as review
+                items, errors = check(candidate, msg)
+                special['message_items'] = [review(item, errors + ['COLLATERAL_REPLY_TARGET_UNRESOLVED'])[1]
+                                            for item in items if item.get('bond_items')]
+        return special, None
+    # 多档独立行情各带押券限制。先逐行核对完整报价，不能把所有期限当作同一张旧单的筛选条件。
+    raw = message['raw_text']
+    if ('\n' in raw and re.search(r'押|压|评级|对券', raw)
+            and not any(message.get(k) for k in ('reply_to_message_id', 'reply_reference', 'target_quote_id', 'target_ordinal'))
+            and not _guard_handler('CG_NONASSERTIVE').search(raw)
+            and not re.search(r'撤|改|调整|换券|成交|发单|这笔|那笔|补券', raw)):
+        events = _context_market_events(message, e, state) or _funding_handler('fb_offer_events')(message, state, e)
+        if events and 2 <= len(events) <= 40 and all(x['event_type'] == 'quote'
+                and x['fields'].get('funding_direction') and x['fields'].get('tenor')
+                and x['fields'].get('rate_pct') is not None for x in events):
+            market = e['apply_events'](message, state, events)
+            if market.get('processing_status') == 'ok':
+                market['independent_market'] = True
+                return market, None
+    detail = _context_collateral_candidate(message, state)
+    if (detail and not detail.get('mixed') and not any(item.get('bond_items') for item in detail['items'])
+            and _context_market_events(message, e, state)):
+        # “宽松对券”等库存限定词不单独生成一张送券请求。
+        return None, None
+    if ((detail and not detail.get('mixed') and _context_collateral_only(detail))
+            or (not detail and _collateral_short(message, state))):
+        special = e['apply_events'](message, state, [{'event_type': 'collateral'}])
+        special.setdefault('message_analysis', {'intent': 'OTHER'})['collateral_only'] = True
+    return special, detail
 
 
 def _guard_handler(name):
@@ -131,6 +229,9 @@ def _guard_model_events(parsed,message,state):
 
 def prepare_context(message_json, state_json='{}', history_json='[]', images_present=False, master_data_json='[]'):
     e = _engine()
+    # Dify 的可选输入可能以空值传入。统一成默认空列表，非空畸形 JSON 仍交主数据校验。
+    if master_data_json is None or master_data_json == '':
+        master_data_json = '[]'
     message = json.loads(message_json)
     e['validate_message'](message)
     state = e['load_state'](state_json, message)
@@ -170,10 +271,21 @@ def prepare_context(message_json, state_json='{}', history_json='[]', images_pre
     special = None
     is_private = e['_privacy_filtered'](message)
     proposal = None
-    if text_fast and (not is_private) and not (message['message_id'] in state.get('seen_message_ids', []) or message['message_id'] in state.get('message_quote_links', {})):
+    pure_image = bool(has_pic_tag and not re.sub(r'\[/pic/[^\]]+\]', '', raw, flags=re.I).strip())
+    if text_fast and not has_pic_tag:
+        special, detail = _structured_turn(message, state, e)
+    nonassertive = text_fast and not is_private and _guard_handler('cg_nonassertive_instruction')(raw)
+    if special is None and text_fast and (not is_private) and not (message['message_id'] in state.get('seen_message_ids', []) or message['message_id'] in state.get('message_quote_links', {})):
         # 待应答提议: a question with explicit terms on an existing inquiry changes nothing until the other side acknowledges it.
         proposal = _guard_handler('cg_detect_proposal')(message, state, e)
-        if proposal is None:
+        if proposal and proposal.get('blocked'):
+            reason = proposal['blocked']
+            warning = ('提议的量价不明确、超出范围或来源不完整，请核对'
+                       if reason in ('PROPOSAL_TERMS_UNCLEAR', 'NONASSERTIVE_PROPOSAL')
+                       else '提议人与在谈业务或引用不一致，请核对')
+            special = _funding_handler('fb_fact')(message, state, e, reason, warning=warning)
+            proposal = None
+        elif proposal is None and not nonassertive:
             # A question offering terms not yet established is the proposer's offer: same rules as the declarative form.
             offer_text = _guard_handler('cg_question_offer_text')(message, state, e)
             if offer_text:
@@ -181,7 +293,13 @@ def prepare_context(message_json, state_json='{}', history_json='[]', images_pre
                 raw = offer_text.strip()
                 standalone_terms = re.fullmatch('\\s*(\\d+(?:\\.\\d+)?\\s*(?:kw|k|w|e|亿|万))\\s*[,，]?\\s*(隔夜|O/N|ON|\\d+\\s*(?:[dDmM天日]|个月))\\s*', raw, re.I)
                 direction_question = None
-    if proposal is not None:
+    if special is not None:
+        pass
+    elif nonassertive and (proposal is None or _guard_handler('CG_CONDITION').search(raw)
+                         or _guard_handler('CG_NEGATED').search(raw)):
+        special = e['apply_events'](message, state, [{'event_type': 'noop'}])
+        proposal = None
+    elif proposal is not None:
         fast = e['apply_events'](message, state, [{'event_type': 'noop'}])
         fast['message_analysis'] = {'intent': 'OTHER', 'target_quote_id': None, 'candidate_quote_ids': [], 'target_resolution': 'pending_proposal', 'reply_to_message_id': message.get('reply_to_message_id'), 'pending_proposal': proposal}
         fast['amendment_results'] = []
@@ -195,17 +313,20 @@ def prepare_context(message_json, state_json='{}', history_json='[]', images_pre
         fast = e['apply_events'](message, state, [])
     elif (kind in ('image', 'mixed') or has_pic_tag) and (not images_present):
         targets = [i for i in active if message.get('conversation_type') != 'group' or message['message_direction'] == 'sent' or i.get('counterparty_sender_id') in (None, message['sender_id'])]
-        events = [{'event_type': 'ambiguous', 'target_id': i['inquiry_id'], 'reason': 'IMAGE_ORIGINAL_MISSING'} for i in targets]
+        # 只有占位符时只冻结隐式确认，不逐笔改版本或重发历史询价。
+        events = [] if pure_image else [{'event_type': 'ambiguous', 'target_id': i['inquiry_id'], 'reason': 'IMAGE_ORIGINAL_MISSING'} for i in targets]
         state = e['apply_events'](message, state, events or [{'event_type': 'noop'}])['state']
         state['issues'].append({'message_id': message['message_id'], 'code': 'IMAGE_ORIGINAL_MISSING'})
         state.setdefault('blocked_inquiries', {}).update({i['inquiry_id']: message['message_id'] for i in active if message.get('conversation_type') != 'group' or message['message_direction'] == 'sent' or i.get('counterparty_sender_id') in (None, message['sender_id'])})
         fast = e['_state_output'](state, [], message, 'needs_clarification')
+        if pure_image:
+            fast['message_analysis'] = {'intent': 'OTHER', 'observation_only': True, 'fact_kind': 'MISSING_IMAGE'}
     elif is_private:
         fast = e['apply_events'](message, state, [{'event_type': 'noop'}])
         fast['privacy_filtered'] = True
         fast['state'].setdefault('sources', {}).get(message['message_id'], {})['privacy_filtered'] = True
     elif re.match('^\\s*\\[withdraw msg\\]', raw, re.I):
-        fast = e['apply_events'](message, state, [{'event_type': 'noop'}])
+        fast = _amendment_handler('am_withdraw_quote')(message, state, e)
     elif text_fast and _guard_handler('cg_third_party_ask')(raw):
         # "上家是哪家" / "你家2.93e等哪家~": a question about a third party carries no action -> no model call, no change (cf. G8).
         fast = e['apply_events'](message, state, [{'event_type': 'noop'}])
@@ -213,7 +334,8 @@ def prepare_context(message_json, state_json='{}', history_json='[]', images_pre
         fast = e['apply_events'](message, state, [{'event_type': 'noop'}])
     elif text_fast and active and re.fullmatch('(?:(?:刚才|刚刚|之前|已经)?(?:说|他说|对方说)?(?:已经|已)?还[钱款]了?|(?:我|我们)?(?:去)?(?:看|查|核实|确认)(?:一下|下))[。！!~～]?', raw):
         fast = e['apply_events'](message, state, [{'event_type': 'noop'}])
-    elif text_fast and e['_collateral_label'](re.sub('^(?:我|我们)?(?:押|压)?', '', raw).replace(' ', '')):
+    elif (text_fast and not e['_source_tenors'](raw) and not e['_rates'](raw)
+          and e['_collateral_label'](re.sub('^(?:我|我们)?(?:押|压)?', '', raw).replace(' ', ''))):
         fast = e['apply_events'](message, state, [{'event_type': 'collateral'}])
     elif text_fast and len(active) == 1 and (len(e['_amounts'](raw)) == 1) and re.fullmatch('(?:只剩|改为|改成|减到|减至|合计|总计)\\s*\\d+(?:\\.\\d+)?\\s*(?:kw|k|w|e|亿元|万元|亿|万)[。！!~～]?', raw, re.I) and (not raw.startswith('只剩') or message['message_direction'] == 'received'):
         fast = e['apply_events'](message, state, [{'event_type': 'update', 'target_id': active[0]['inquiry_id'], 'fields': {'amount_wan': e['_amounts'](raw)[0]}}])
@@ -238,22 +360,24 @@ def prepare_context(message_json, state_json='{}', history_json='[]', images_pre
         fast = e['apply_events'](message, state, [{'event_type': 'question', 'question_field': 'unknown'}])
     elif text_fast and re.fullmatch('\\d+[?？]?', raw) and (not ((state.get('pending_question') or {}).get('question_field') == 'amount_wan' and (state.get('pending_question') or {}).get('target_id'))):
         fast = e['apply_events'](message, state, [{'event_type': 'ack'}])
-    elif text_fast and (_guard_handler('cg_is_ack')(raw) or re.fullmatch('(?:早早?|谢谢|稍等)(?:[，,\\s~～!！。]*)', raw, re.I)):
+    elif text_fast and (_guard_handler('cg_is_ack')(raw) or _guard_handler('cg_is_invitation')(raw)
+                        or re.fullmatch('(?:早早?|谢谢|稍等)(?:[，,\\s~～!！。]*)', raw, re.I)):
         # 应答语通用口径: an acknowledgement never reaches the model; its meaning comes from the most recent content (am_finalize).
         fast = e['apply_events'](message, state, [{'event_type': 'ack'}])
     elif text_fast and (not state['inquiries']) and (not state['quotes']) and (not re.search('借|出|回购|隔夜|券|\\d|账户|户|利率|金额|价格|资金|整量|散量|早还|宽松', raw)):
         fast = e['apply_events'](message, state, [{'event_type': 'noop'}])
     if fast is None and text_fast:
         try:
-            detail = _context_collateral_candidate(message)
             events = _context_market_events(message, e, state)
-            if events is None and detail and _context_collateral_only(detail):
+            if events is None and detail and not detail.get('mixed') and _context_collateral_only(detail):
                 events = [{'event_type': 'collateral'}]
             if events is None:
                 handler = globals().get('context_fast_events')
                 if handler is None:
                     from huaxia.context_fast_rules import context_fast_events as handler
                 events = handler(message, state, e)
+            if events is None and not detail:
+                events = _funding_handler('fb_offer_events')(message, state, e)
             if events is not None:
                 proposal = e['apply_events'](message, state, events)
                 if proposal['processing_status'] == 'ok':
@@ -262,7 +386,9 @@ def prepare_context(message_json, state_json='{}', history_json='[]', images_pre
             pass
     if fast:
         missing = not images_present and (kind in ('image', 'mixed') or bool(re.search('\\[/pic/[^\\]]+\\]', raw, re.I)))
-        fast = _attach_collateral(fast, message, candidate=detail, images_missing=missing)
+        if not (fast.get('message_analysis') or {}).get('observation_only') and not fast.get('independent_market'):
+            fast = _attach_collateral(fast, message, candidate=detail, images_missing=missing)
+        _funding_handler('fb_annotate_quotes')(fast, message, state, e)
         fast = _amendment_handler('am_finalize')(fast, message)
         fast = _match_standard_names(fast, master_data_json, message)
     result = {k: v for k, v in fast.items() if k != 'state'} if fast else {}
@@ -317,17 +443,26 @@ def contextual_result(model_output, message_json, state_json, master_data_json='
     state = e['load_state'](state_json, message)
     security_base_state = json.loads(security_base_state_json) if security_base_state_json else copy.deepcopy(state)
     try:
-        parsed_for_scan = json.loads(_unwrap_model_json_text(model_output)) if isinstance(model_output, str) else model_output
+        parsed_for_scan, repeated = _decode_event_output(model_output)
     except (ValueError, TypeError):
-        parsed_for_scan = model_output
+        parsed_for_scan, repeated = model_output, False
     security = _context_security_scan({'message': message, 'state': state, 'raw_model_output': model_output, 'model_output': parsed_for_scan})
     if security['verdict'] == 'block':
         return _security_context_output(message, security_base_state, security)
     parsed_for_scan, guard_actions = _guard_model_events(parsed_for_scan, message, state)
+    if repeated:
+        guard_actions.append('REPEATED_EVENT_DOCUMENT')
     proposed_events = parsed_for_scan.get('events', []) if isinstance(parsed_for_scan, dict) else []
-    special = _amendment_handler('am_special')(message, state, e, model_events=proposed_events)
+    special, detail = _structured_turn(message, state, e)
+    if special is None and isinstance(proposed_events, list) and detail is None:
+        special = _funding_handler('fb_check_payment')(message, state, e, _guard_handler, proposed_events)
+    if special is None:
+        special = _amendment_handler('am_special')(message, state, e, model_events=proposed_events)
     if special is not None:
-        special = _amendment_handler('am_finalize')(_attach_collateral(special, message), message)
+        if not (special.get('message_analysis') or {}).get('observation_only') and not special.get('independent_market'):
+            special = _attach_collateral(special, message, candidate=detail)
+        _funding_handler('fb_annotate_quotes')(special, message, state, e)
+        special = _amendment_handler('am_finalize')(special, message)
         special = _match_standard_names(special, master_data_json, message)
         if guard_actions:special.setdefault('message_analysis', {})['model_guard_actions'] = guard_actions
         saved = special.pop('state')
@@ -338,7 +473,8 @@ def contextual_result(model_output, message_json, state_json, master_data_json='
     items = parsed_for_scan.get('collateral_items') if isinstance(parsed_for_scan, dict) else None
     result = json.loads(output['result_json'])
     result['state'] = json.loads(output['state_json'])
-    result = _attach_collateral(result, message, model_items=items)
+    result = _attach_collateral(result, message, model_items=items, candidate=detail)
+    _funding_handler('fb_annotate_quotes')(result, message, state, e)
     result = _amendment_handler('am_finalize')(result, message)
     result = _match_standard_names(result, master_data_json, message)
     if guard_actions:result.setdefault('message_analysis', {})['model_guard_actions'] = guard_actions

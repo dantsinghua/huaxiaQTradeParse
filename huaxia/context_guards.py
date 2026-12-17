@@ -27,6 +27,7 @@ CG_ACCOUNT_NOT_NAME = _cg_re.compile(
     r'^(?:信用|利率|存单|CD|同业存单|国债|地方债|政金债|城投|金融债|商金债|二级|永续|信用债|利率债|AAA|AA\+?|隔夜|[0-9]+\s*(?:[天dDmM]|个月)|'
     r'借|出|借入|借出|融入|融出|正回购|逆回购|质押|押|券|债|现金|非现金|非?现金户|非?专户|账户|产品|本方户|对手户|户)(?:债|券)?(?:的|吧|呢|啊|哈)?$', _cg_re.I)
 CG_ACCOUNT_QUESTION = _cg_re.compile(r'[?？]|吗|怎么|哪[个里儿]?|什么|啥|多少|如何|是否')
+CG_DEAL_DOCUMENT = _cg_re.compile(r'成交(?:单号?|记录|回报|明细|价格?|编号|金额|信息|确认单|数量|量|结果)|交易(?:编号|流水号)')
 # 单要素应答（利率OK/金额没问题/期限可以/价格OK…）: agreeing on one term is never a deal confirmation or review release.
 CG_TERM_WORDS = r'(?:利率|价格|价钱|价|金额|量|数量|期限|天数|账户|户名|户|对手|押品|押券|券|清算|方向)'
 CG_SINGLE_TERM_ACK_WORD = r'(?:ok[的a]?|okk+|可以|没问题|行|好[的滴嘞]?|收到|同意|对[的]?|没毛病|接受|也?可以|都?行)'
@@ -42,6 +43,99 @@ def cg_no_numeric_volume_change(message):
     """G9: "我加量 稍等" announces a volume change without a value; the record is kept as is."""
     raw = _cg_text(message)
     return bool(CG_VOLUME_CHANGE.search(raw)) and not CG_NUMERIC.search(raw)
+
+
+CG_CONDITION = _cg_re.compile(
+    r'如果|假如|假设|假定|要是|一旦|若|除非|暂缓|待定|禁止|考虑|打算|搁置|再(?:看|说|议|想)|'
+    r'(?:尚?未|还?没(?:有)?|待)(?:决定|确定|确认|定下|执行)|(?<!行)不(?:行|合适|妥|执行|同意|允许)|'
+    r'(?:^|[，,；;。\n])\s*(?:暂时|先|暂)?(?:不要|别动|不动|不改)\s*(?=[，,；;。\n]|$)')
+CG_INSTRUCTION_QUESTION = _cg_re.compile(r'[?？]|吗|是否|能否|可否|要不要|行不行|可以不|可不可以|行不$|好不好|(?:行|可以|合适)(?:么|吧)')
+CG_NEW_ORDER = _cg_re.compile(r'另起|另开|新开|另来一笔|另一笔|新询价|新报价')
+CG_INSTRUCTION = _cg_re.compile(
+    r'取消|撤销|作废|撤单|改|换券|更正|调整|加量|减量|上调|下调|上浮|下浮|'
+    r'(?:加|减|多发|少发|涨|降|[+\-＋－])\s*\d|清算|结算|交收|T\s*\+|'
+    r'(?:押|压)\s*(?:AAA|AA\+?)?\s*(?:券|利率|信用|存单|国债|地方债|同业存单|CD)', _cg_re.I)
+CG_ANY_INSTRUCTION = _cg_re.compile(CG_INSTRUCTION.pattern + '|' + CG_NEW_ORDER.pattern, _cg_re.I)
+CG_NEGATED = _cg_re.compile(
+    r'(?:不(?:要|用|能|想|必|许|需要|打算|考虑|是)?|别|勿|无需|没(?:有)?|未)'
+    r'[^，,；;。\n]{0,20}?(?:' + CG_ANY_INSTRUCTION.pattern + r'|成交|换|押|加|减|变更|替换|新增|done)', _cg_re.I)
+CG_NONASSERTIVE = _cg_re.compile('|'.join((CG_CONDITION.pattern, CG_INSTRUCTION_QUESTION.pattern, CG_NEGATED.pattern)), _cg_re.I)
+CG_KEEP = _cg_re.compile(r'保持|不变|不动|别动|原价|沿用')
+CG_FIELD = _cg_re.compile(
+    r'(?P<rate>利率|价格|报价|年化|bp|%)|(?P<amount>金额|本金|总量|加量|减量)|'
+    r'(?P<tenor>期限|天数)|(?P<settlement>清算|结算|交收|T\s*\+)|'
+    r'(?P<account>户名|账户|产品户|交易员)|(?P<cancel>取消|撤销|作废|撤单)', _cg_re.I)
+CG_CLAUSE_BOUNDARY = _cg_re.compile(
+    r'([，,；;。\n]|(?:但是|但|不过|而|只是)(?=\s*(?:价格|利率|价|金额|本金|期限|户名|账户|交易员|券|总量|清算|第))|'
+    r'(?:并且|且|同时|以及)(?=[^，,；;。\n]{0,48}(?:改|调整|取消|撤销|押)))')
+CG_ORDINAL = _cg_re.compile(
+    r'第\s*([1-9]\d{0,2}|[一二两三四五六七八九十]{1,3})\s*[笔档条]|'
+    r'前者|后者|前一[笔档]|后一[笔档]|最后一[笔档]|(?<!\w)[1-9]\d{0,2}号[那这]笔')
+
+
+def cg_ordinal(token, size):
+    if '号' in token:
+        token = token.split('号', 1)[0]
+    if token.isascii():
+        return int(token)
+    if token in ('前者', '前一笔', '前一档', '后者', '后一笔', '后一档'):
+        return (1 if token.startswith('前') else 2) if size == 2 else 0
+    if token.startswith('最后'):
+        return size
+    chars = '零一二三四五六七八九'
+    token = token.replace('两', '二')
+    if '十' in token:
+        a, _, b = token.partition('十')
+        if len(a) <= 1 and len(b) <= 1 and '十' not in a + b:
+            return (chars.index(a) if a else 1) * 10 + (chars.index(b) if b else 0)
+    return chars.index(token) if len(token) == 1 and token in chars else 0
+
+
+def cg_ordinals(text, size=2):
+    return {cg_ordinal(m[1] or m[0], size) for m in CG_ORDINAL.finditer(text)}
+
+
+def cg_action_text(raw):
+    """按分句屏蔽否定动作，保留分隔符和原文位置，供定位和提取共用。"""
+    parts = CG_CLAUSE_BOUNDARY.split(raw or '')
+    for index in range(0, len(parts), 2):
+        if CG_NEGATED.search(parts[index]) or CG_KEEP.search(parts[index]):
+            parts[index] = ' ' * len(parts[index])
+    return ''.join(parts)
+
+
+def cg_action_clauses(raw):
+    """保留实际动作分句，排除只说明另一笔维持原状的分句。"""
+    parts = CG_CLAUSE_BOUNDARY.split(raw or '')[::2]
+    return [c.strip() for c in parts if c.strip() and not (CG_KEEP.search(c) or CG_NEGATED.search(c))]
+
+
+def cg_target_selector(text):
+    """只用动作之前的既有要素定位，修改后的账户或期限是新值。"""
+    # “只改甲户那笔”中的甲户是目标。“改为甲户”中的甲户是新值。
+    text = _cg_re.sub(r'^(?:只|仅)?改(?!\s*(?:[成为到至\d]|隔夜|O/N|ON|(?:本方|我方|对手)?(?:户|户名|账户)[为成]))', '', text)
+    return _cg_re.split(r'改|更正|调整|换成|减至|降至|加到|变为|增加|减少|合计|总计', text, 1)[0]
+
+
+def cg_nonassertive_instruction(raw):
+    """否定、询问和假设不能触发撤销、改量、改价、改期限、清算或押券。"""
+    if not CG_ANY_INSTRUCTION.search(raw or ''):
+        return False
+    if CG_CONDITION.search(raw) or CG_INSTRUCTION_QUESTION.search(raw):
+        return True
+    if not (CG_NEGATED.search(raw) or CG_KEEP.search(raw)):
+        return False
+    # 不把同一动作的前后矛盾当成指令，也不让一个字段的否定吞掉另一个字段的明确修改。
+    denied = [(cg_ordinals(c), {m.lastgroup for m in CG_FIELD.finditer(c)})
+              for c in CG_CLAUSE_BOUNDARY.split(raw)[::2] if CG_NEGATED.search(c) or CG_KEEP.search(c)]
+    active = [c for c in cg_action_clauses(raw) if CG_ANY_INSTRUCTION.search(c)]
+    for clause in active:
+        ordinals = cg_ordinals(clause)
+        fields = {m.lastgroup for m in CG_FIELD.finditer(clause)}
+        for other, blocked in denied:
+            if fields & blocked and (not ordinals or not other or ordinals & other):
+                return True
+    return all(_cg_re.match(r'^(?:改|调整)[成到为至]', c) for c in active)
 
 
 def _cg_text(message):
@@ -109,7 +203,8 @@ def cg_account_shape_ok(value, state):
     if not value:
         return False
     bare = _cg_re.sub(r'[\s~～。，,.!！]+', '', value)
-    if CG_ACCOUNT_QUESTION.search(value) or cg_is_ack(bare) or cg_is_decoration(bare) or CG_ACCOUNT_NOT_NAME.fullmatch(bare):
+    if (CG_ACCOUNT_QUESTION.search(value) or CG_DEAL_DOCUMENT.search(value)
+            or cg_is_ack(bare) or cg_is_decoration(bare) or CG_ACCOUNT_NOT_NAME.fullmatch(bare)):
         return False
     if value in cg_known_accounts(state):
         return True
@@ -283,7 +378,7 @@ CG_ACK = _cg_re.compile(r'(?:' + CG_DECOR + r')*' + CG_ACK_WORD + r'(?:(?:' + CG
 CG_DECORATION_ONLY = _cg_re.compile(r'(?:' + CG_DECOR + r')*')
 CG_DEAL_INTENT = _cg_re.compile(
     r'(?:我|那|就|那就|ok|好)?(?:还)?(?:点|点吧|点了|点你|要|要了|要吧|我要|拿|拿了|我拿|收|收了|给你|给你吧|给你了|给我|给我吧|出给你|tkn|taken|gvn|given|done|成交|成交吧|成交了|走|走吧)(?:吗|不)?', _cg_re.I)
-CG_DEAL_NEGATION = _cg_re.compile(r'不|别|没法|拿不了|不行|算了|\bref\b|撤', _cg_re.I)
+CG_DEAL_NEGATION = _cg_re.compile(r'不|别|没法|拿不了|不行|算了|\bref\b|撤|[?？]|吗|是否|如果|假如|要是|若是?', _cg_re.I)
 CG_NUMERIC_TOKEN = _cg_re.compile(r'[0-9０-９]+(?:\.[0-9]+)?\s*(?:%|bp|BP|kw|KW|[eEwWkK]|亿|万)?')
 
 
@@ -309,8 +404,10 @@ def cg_is_decoration(raw):
 
 
 def cg_deal_intent(raw):
-    """A non-negated deal intent such as \"46给你吧\" / \"点\" / \"要了\" / \"还要吗\"."""
+    """疑问式意向须等到下一句应答才生效。否定和条件句没有成交意向。"""
     text = cg_strip_broker(raw)
+    if _cg_re.fullmatch(r'(?:你|你们|那|这笔)?\s*(?:还)?(?:点不点|要不要|拿不拿|收不收|(?:点|要|拿|收)吗)[?？!！。\s]*', text):
+        return True
     if not text or CG_DEAL_NEGATION.search(text):
         return False
     core = CG_NUMERIC_TOKEN.sub('', text)
@@ -374,14 +471,18 @@ def cg_content_kind(message, out, state):
     target's latest proposal (or 'other' when it has none).
     """
     raw = str(message.get('raw_text') or '')
-    if cg_is_ack(raw) or cg_is_decoration(raw) or cg_is_invitation(raw) or cg_is_single_term_ack(raw):
+    if cg_is_ack(raw) or cg_is_decoration(raw) or cg_is_invitation(raw):
         return None
     entry = {'message_id': message.get('message_id'), 'kind': 'other'}
+    if cg_is_single_term_ack(raw):
+        # 只确认一个要素是新的上文。后续短答不能越过它确认整笔或变更。
+        return entry
     if _cg_re.match(r'^\s*\[withdraw msg\]', raw, _cg_re.I):
         return entry
     pending = (out.get('message_analysis') or {}).get('pending_proposal')
     if isinstance(pending, dict) and pending.get('inquiry_id'):
-        return dict(pending, message_id=message.get('message_id'), kind='proposal')
+        return dict(pending, message_id=message.get('message_id'), kind='proposal',
+                    proposal_kind=pending.get('kind'))
     target_only = cg_target_only(message, out, state)
     if target_only is not None:
         return target_only
@@ -394,6 +495,10 @@ def cg_content_kind(message, out, state):
         active = [i for i in (state or {}).get('inquiries', []) if i.get('status') != 'cancelled']
         focus = (state or {}).get('focus_id')
         deal_target = focus if any(i.get('inquiry_id') == focus for i in active) else (active[0].get('inquiry_id') if len(active) == 1 else None)
+        target = next((i for i in active if i.get('inquiry_id') == deal_target), None)
+        if target is not None and not cg_bound_participant(target, message):
+            return entry
+        entry.update(proposer_id=message.get('sender_id'), proposer_direction=message.get('message_direction'))
     # "46给你吧" both reprices and accepts: once the price change took effect, the acceptance is what a later ack confirms.
     if deal_target and not held:
         entry.update(kind='deal_intent', inquiry_id=deal_target)
@@ -467,6 +572,13 @@ def cg_third_party_ask(raw):
     return not _cg_re.search(r'[0-9]+\.[0-9]+|[0-9]+\s*%|bp', no_amounts)
 
 
+def cg_bound_participant(inquiry, message):
+    """群聊中，提议和确认都要属于同一位已绑定的对手。"""
+    if message.get('conversation_type') != 'group' or message.get('message_direction') == 'sent':
+        return True
+    return bool(message.get('sender_id') and inquiry.get('counterparty_sender_id') == message['sender_id'])
+
+
 def cg_detect_proposal(message, state, engine):
     """Return {'inquiry_id', 'terms', 'kind', 'proposer_direction', 'proposer_id'} or None."""
     raw = cg_strip_broker(message.get('raw_text') or '')
@@ -477,14 +589,47 @@ def cg_detect_proposal(message, state, engine):
     active = [i for i in (state or {}).get('inquiries', []) if i.get('status') != 'cancelled']
     if not active:
         return None
+    if (CG_CONDITION.search(raw) or CG_NEGATED.search(raw)
+            or _cg_re.search(r'不要了|不(?:拿|借|收|出|成交|做)|没(?:法|有)|未确认|尚未|暂不|再说', raw)):
+        return {'blocked': 'NONASSERTIVE_PROPOSAL'}
     try:
         rates = list(dict.fromkeys(engine['_rates'](raw)))
         amounts = list(dict.fromkeys(engine['_amounts'](raw)))
         tenors = list(engine['_source_tenors'](raw))
     except Exception:  # noqa: BLE001 - unparsable text is not a proposal
         return None
+    if (message.get('source_text_complete') is False
+            or not engine['_exact_money_terms'](raw, amounts, rates)):
+        return {'blocked': 'PROPOSAL_TERMS_UNCLEAR'}
     if len(rates) > 1 or len(amounts) > 1 or len(tenors) > 1:
         return None
+    # 协商提议和正式修改使用相同的显式引用校验，不能因当前只有一笔询价就忽略无效引用。
+    reference = globals().get('am_reference')
+    if reference is None:
+        from huaxia.context_amendments import am_reference as reference
+    ref, supplied, error = reference(message)
+    if error:
+        return {'blocked': error}
+    if supplied or message.get('target_quote_id') or message.get('target_ordinal') is not None:
+        locate = globals().get('am_target')
+        if locate is None:
+            from huaxia.context_amendments import am_target as locate
+        record, _, method = locate(message, state, engine)
+        if not record:
+            return {'blocked': method}
+        if record.get('entity_type') != 'inquiry':
+            return None
+        target_id = record['entity_id']
+        slot = message.get('target_ordinal')
+        if slot is not None:
+            linked = state.get('message_quote_links', {}).get(ref, []) if supplied else [
+                i.get('business_quote_id') for i in active]
+            if (type(slot) is not int or not 1 <= slot <= len(linked) or
+                    linked[slot - 1] != record['quote_id']):
+                return {'blocked': 'REFERENCE_TARGET_CONFLICT'}
+        active = [i for i in active if i['inquiry_id'] == target_id]
+        if not active:
+            return {'blocked': 'TARGET_NOT_FOUND'}
     # target: single active inquiry, or the unique one named by account / tenor, or the focus for "这笔"
     named = [i for i in active if any(isinstance((i.get('fields') or {}).get(k), str) and (i.get('fields') or {}).get(k) and i['fields'][k] in raw
                                       for k in ('our_account_raw', 'counterparty_account_raw'))]
@@ -498,6 +643,10 @@ def cg_detect_proposal(message, state, engine):
         target = next(i for i in active if i.get('inquiry_id') == state.get('focus_id'))
     else:
         return None
+    if not cg_bound_participant(target, message):
+        return {'blocked': 'REFERENCE_PARTICIPANT_MISMATCH'}
+    if target.get('inquiry_id') in state.get('blocked_inquiries', {}):
+        return {'blocked': 'TARGET_UNRESOLVED'}
     fields = target.get('fields') or {}
     terms = {}
     if rates:
@@ -519,7 +668,10 @@ def cg_detect_proposal(message, state, engine):
         if fields.get(key) is None or (key == 'rate_pct' and target.get('price_under_negotiation')):
             return None
     changed = {k: v for k, v in terms.items() if fields.get(k) != v and not (isinstance(v, float) and isinstance(fields.get(k), (int, float)) and abs(fields[k] - v) < 1e-9)}
+    whole = (set(terms) == {'amount_wan', 'rate_pct', 'tenor'} or cg_deal_intent(raw)
+             or bool(_cg_re.search(r'成交|拍板|要不要|拿不拿|点不点', raw)))
     return {'inquiry_id': target.get('inquiry_id'), 'terms': terms, 'changed_terms': changed,
-            'kind': 'modification' if changed else 'deal',
+            'kind': 'modification' if changed else 'deal' if whole else 'term_check',
+            'target_version': target.get('version'),
             'proposer_direction': message.get('message_direction'), 'proposer_id': message.get('sender_id'),
             'message_id': message.get('message_id')}

@@ -16,7 +16,7 @@ from __future__ import annotations
 
 import base64
 from collections import OrderedDict
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
 from datetime import datetime, timedelta, timezone
 import hashlib
 import importlib
@@ -1403,7 +1403,12 @@ class UnifiedRelationalStore:
         parser_trace: dict | None = None,
         review_flags: list[dict] | None = None,
         review_status: str = '',
-    ) -> None:
+        mq_drafts: list[dict] | None = None,
+        queue_claim: dict | None = None,
+        sync_claim: tuple[str, str] | None = None,
+        check_head: bool = False,
+    ) -> set[str]:
+        """同一事务提交会话、业务数据、HTTP / MQ Outbox 和异步消费结果。"""
         scope = make_scope_key(domain, session_id)
         version = int((state or {}).get('version') or total_turns)
         mid = str(message.get('message_id') or '')
@@ -1415,13 +1420,13 @@ class UnifiedRelationalStore:
         proc_status = str(engine_result.get('processing_status') or ui_view.get('processing_status') or 'ok')
         elapsed_ms = float(ui_view.get('elapsed_ms') or 0.0)
 
+        session_cols = [
+            'domain', 'session_id', 'scope_key', 'our_party', 'counterparty',
+            'session_epoch', 'version', 'total_turns', 'state_json', 'history_json',
+            'states_by_date_json', 'histories_by_date_json', 'created_at', 'updated_at',
+        ]
         sess_sql = self._driver.upsert_sql(
-            'hx_sessions',
-            [
-                'domain', 'session_id', 'scope_key', 'our_party', 'counterparty',
-                'session_epoch', 'version', 'total_turns', 'state_json', 'history_json',
-                'states_by_date_json', 'histories_by_date_json', 'created_at', 'updated_at',
-            ],
+            'hx_sessions', session_cols,
             ['domain', 'session_id'],
             [
                 'our_party', 'counterparty', 'session_epoch', 'version', 'total_turns',
@@ -1484,10 +1489,33 @@ class UnifiedRelationalStore:
                 'attempts', 'max_attempts', 'next_retry_at_ms', 'pushed_at', 'created_at', 'updated_at',
             ],
             ['delivery_id'],
-            ['target_url', 'payload_json', 'updated_at'],
+            [],
         )
 
+        inserted_mq = set()
         with self._driver.transaction(write=True) as cur:
+            if sync_claim is not None:
+                self.finish_sync_message(sync_claim, cursor=cur)
+            if queue_claim is not None:
+                if (queue_claim['domain'], queue_claim['session_id'], queue_claim['message_id']) != (domain, session_id, mid):
+                    raise StorageConflictError('QUEUE_CLAIM_SCOPE_MISMATCH')
+                if not self.finish_queued_qidian_message(queue_claim, cursor=cur):
+                    raise StorageConflictError('QUEUE_LEASE_LOST')
+            if check_head or queue_claim is not None:
+                if turn_no == 1 and not session_epoch:
+                    # 两台服务可同时创建首轮。先争用唯一键，避免对不存在的行加锁后同时写入。
+                    cur.execute(self._driver.upsert_sql('hx_sessions', session_cols, ['domain', 'session_id'], []),
+                                (domain, session_id, scope, our_party, counterparty, '', 0, 0, None,
+                                 '[]', '{}', '{}', created_at, updated_at))
+                cur.execute(
+                    'SELECT session_epoch, total_turns FROM hx_sessions WHERE domain=? AND session_id=?'
+                    + self._driver.for_update_suffix(), (domain, session_id),
+                )
+                head = cur.fetchone() or {}
+                if not head or (head.get('session_epoch') or '') != session_epoch:
+                    raise StorageConflictError('SESSION_RESET_DURING_PARSE')
+                if int(head.get('total_turns') or 0) != turn_no - 1:
+                    raise StorageConflictError('QUEUE_SESSION_CHANGED' if queue_claim else 'SESSION_TURN_CHANGED')
             cur.execute(
                 sess_sql,
                 (
@@ -1620,6 +1648,10 @@ class UnifiedRelationalStore:
                             updated_at,
                         ),
                     )
+            for draft in mq_drafts or ():
+                if self.insert_mq_outbox_record_if_absent(draft, cursor=cur):
+                    inserted_mq.add(draft['mq_message_id'])
+        return inserted_mq
 
     # ------------------------------------------------------------------
     # 2b. 图片元数据（hx_message_images）：body=本条消息原图，reply=被引消息原图指针。
@@ -1783,6 +1815,13 @@ class UnifiedRelationalStore:
             out_imgs.append(full)
         return {**disp, 'original_images': out_imgs}
 
+    def session_head(self, domain: str, session_id: str) -> tuple[str, int]:
+        with self._driver.transaction(write=False) as cur:
+            cur.execute('SELECT session_epoch, total_turns FROM hx_sessions WHERE domain=? AND session_id=?',
+                        (domain, session_id))
+            row = cur.fetchone() or {}
+            return row.get('session_epoch') or '', int(row.get('total_turns') or 0)
+
     def load_session(self, domain: str, session_id: str, *, max_turns: int = 200) -> dict | None:
         with self._driver.transaction(write=False) as cur:
             cur.execute(
@@ -1806,8 +1845,18 @@ class UnifiedRelationalStore:
             )
             orows = cur.fetchall()
 
+            # 迟到消息不能降低水位，且历史窗口可能已经不包含最晚发送的消息。
+            cur.execute(
+                "SELECT occurred_at_ms, source_sequence FROM hx_messages WHERE domain=? AND session_id=? "
+                "AND session_epoch=? AND message_json LIKE ? ORDER BY occurred_at_ms DESC, source_sequence DESC LIMIT 1",
+                (domain, session_id, epoch, '%"im":{%'),
+            )
+            watermark = cur.fetchone()
         turns = self._restore_turns(domain, session_id, mrows, orows)
-        return self._restore_session(epoch, srow, turns)
+        session = self._restore_session(epoch, srow, turns)
+        if watermark:
+            session['im_last_order'] = (int(watermark['occurred_at_ms']), int(watermark['source_sequence']))
+        return session
 
     def save_tester_reply(self, turn: dict, digest: str) -> None:
         """把提交后才产生的回执写入测试台消息的扩展信息，不触发第二次入库或投递。"""
@@ -1906,6 +1955,7 @@ class UnifiedRelationalStore:
                 'turn_no': t_no,
                 'domain': domain,
                 'session_id': session_id,
+                'session_epoch': mr.get('session_epoch') or '',
                 'execution_engine': exec_eng,
                 'message': msg_obj,
                 'ui_view': _json_loads(mr['ui_view_json'], {}),
@@ -1990,6 +2040,22 @@ class UnifiedRelationalStore:
     def reset_session(self, domain: str, session_id: str, new_epoch: str, *, purge: bool = False) -> bool:
         now_s = utc_now_iso()
         with self._driver.transaction(write=True) as cur:
+            # 和消费提交保持相同锁序。已在旧会话上开始的解析不得在重置后作为新首轮重放。
+            # 保留原始收件和失败证据，不触碰其他会话和未领取的新消息。
+            cur.execute(
+                "SELECT message_id, source_id, batch_id, lease_id, attempts FROM hx_qidian_messages "
+                "WHERE domain=? AND session_id=? AND status='queued' AND attempts>0"
+                + self._driver.for_update_suffix(), (domain, session_id),
+            )
+            for row in cur.fetchall():
+                claim = dict(row)
+                if not claim['lease_id']:
+                    # 已退避的旧一轮暂时没有持有人，在同一事务内认领并结束。
+                    claim['lease_id'] = uuid.uuid4().hex
+                    cur.execute("UPDATE hx_qidian_messages SET lease_id=? WHERE message_id=? "
+                                "AND status='queued' AND lease_id IS NULL", (claim['lease_id'], claim['message_id']))
+                self.finish_queued_qidian_message(claim, error='SESSION_RESET_DURING_PARSE',
+                                                  max_attempts=1, cursor=cur)
             cur.execute(
                 'SELECT session_id FROM hx_sessions WHERE domain=? AND session_id=?',
                 (domain, session_id),
@@ -2536,6 +2602,87 @@ class UnifiedRelationalStore:
             )
             return bool(cur.rowcount)
 
+    def find_ingress_receipt(self, key, session_id, message_id, *, native_key=None):
+        """先读收件登记，再核对旧同步版本已写入的消息或原始流水，防止升级后再次解析。"""
+        with self._driver.transaction(write=False) as cur:
+            for ident in dict.fromkeys((key, native_key or key)):
+                cur.execute('SELECT message_id, source_id, batch_id, immutable_sha256, domain, session_id, status, '
+                            'occurred_at_ms, source_sequence, required_files_json, '
+                            "CASE WHEN status='sync_pending' THEN dispatch_json ELSE NULL END AS sync_json "
+                            'FROM hx_qidian_messages WHERE message_id=?', (ident,))
+                row = cur.fetchone()
+                if row is not None:
+                    receipt = dict(row)
+                    pending_files = _json_loads(receipt.pop('required_files_json'), None)
+                    if isinstance(pending_files, dict):
+                        receipt['repair'] = pending_files.get('repair')
+                    elif isinstance(pending_files, list):
+                        receipt['required_file_ids'] = pending_files
+                    options = _json_loads(receipt.pop('sync_json'), {})
+                    receipt['parse'] = options.get('parse', True)
+                    return receipt
+            cur.execute('SELECT domain, message_json FROM hx_messages WHERE message_id=? AND session_id=? '
+                        'ORDER BY created_at ASC LIMIT 1', (message_id, session_id))
+            prior = cur.fetchone()
+            if prior:
+                return {'domain': prior['domain'], 'session_id': session_id,
+                        'legacy_turn': _json_loads(prior['message_json'], {})}
+            # ix_hx_mq_outbox_session 的首列是业务域，不能只用会话号去查所有业务。
+            cur.execute("SELECT payload_json FROM hx_mq_outbox WHERE domain='money_market' AND route='repo_raw_message' "
+                        "AND session_id=? AND message_id=? ORDER BY created_at ASC LIMIT 1", (session_id, message_id))
+            raw = cur.fetchone()
+            if raw:
+                return {'domain': 'money_market', 'session_id': session_id,
+                        'legacy_raw': _json_loads(raw['payload_json'], {}).get('data') or {}}
+        return None
+
+    def _check_ingress_alias(self, cur, key, other_key):
+        """旧版自定义会话号与有序协议的原生键可能不同，必须在登记的同一写事务内核对。"""
+        if not other_key or key == other_key:
+            return
+        cur.execute('SELECT status FROM hx_qidian_messages WHERE message_id=?'
+                    + self._driver.for_update_suffix(), (other_key,))
+        if cur.fetchone() is not None:
+            raise StorageConflictError('INGRESS_RECHECK')
+
+    def claim_sync_message(self, key, digest, domain, session_id, source_id, *, time_ms=0, native_key=None,
+                           parse=True):
+        """没有序号的兼容请求也要先登记身份。sync_pending 不交给异步队列消费。"""
+        now, stamp, lease = epoch_ms_now(), utc_now_iso(), uuid.uuid4().hex
+        columns = ['message_id', 'source_id', 'batch_id', 'domain', 'session_id', 'immutable_sha256',
+                   'status', 'created_at', 'updated_at', 'occurred_at_ms', 'dispatch_json']
+        with self._driver.transaction(write=True) as cur:
+            cur.execute(self._driver.upsert_sql('hx_qidian_messages', columns, ['message_id'], []),
+                        (key, source_id, 'legacy-sync', domain, session_id, digest, 'sync_pending', stamp, stamp, time_ms,
+                         _json_dumps({'parse': bool(parse)})))
+            self._check_ingress_alias(cur, key, native_key)
+            cur.execute('SELECT batch_id, domain, immutable_sha256, status, lease_id, available_at_ms FROM hx_qidian_messages '
+                        'WHERE message_id=?' + self._driver.for_update_suffix(), (key,))
+            row = cur.fetchone()
+            if row['batch_id'] != 'legacy-sync' or row['domain'] != domain:
+                raise StorageConflictError('INGRESS_RECHECK')
+            if row['immutable_sha256'] != digest:
+                raise MessageIdConflictError('MESSAGE_ID_CONTENT_CONFLICT')
+            if row['status'] == 'processed':
+                return None
+            if row['status'] != 'sync_pending' or (row['lease_id'] and row['available_at_ms'] > now):
+                raise StorageConflictError('SYNC_MESSAGE_BUSY')
+            # 正常结束立即释放，进程中断后允许同一报文重新认领。旧持有人不能提交。
+            cur.execute("UPDATE hx_qidian_messages SET lease_id=?, available_at_ms=?, updated_at=? "
+                        "WHERE message_id=?", (lease, now + 600_000, stamp, key))
+        return key, lease
+
+    def finish_sync_message(self, claim, *, cursor=None, failed=False):
+        if cursor is None:
+            with self._driver.transaction(write=True) as cur:
+                return self.finish_sync_message(claim, cursor=cur, failed=failed)
+        cursor.execute("UPDATE hx_qidian_messages SET status=?, lease_id=NULL, available_at_ms=0, updated_at=?, "
+                       "dispatch_json=CASE WHEN ?=1 THEN dispatch_json ELSE NULL END "
+                       "WHERE message_id=? AND status='sync_pending' AND lease_id=?",
+                       ('sync_pending' if failed else 'processed', utc_now_iso(), int(failed), *claim))
+        if not failed and cursor.rowcount != 1:
+            raise StorageConflictError('SYNC_MESSAGE_LEASE_LOST')
+
     def enqueue_im_message(
         self,
         *,
@@ -2548,6 +2695,8 @@ class UnifiedRelationalStore:
         source_sequence: int,
         dispatch_payload: dict,
         available_at_ms: int,
+        sync_key: str | None = None,
+        barrier_digest: str | None = None,
     ) -> str:
         """外部 IM 采集端单条消息入有序队列（复用 hx_qidian_messages）。
 
@@ -2560,12 +2709,17 @@ class UnifiedRelationalStore:
         lock_sfx = self._driver.for_update_suffix()
         with self._driver.transaction(write=True) as cur:
             cur.execute(
-                f'SELECT immutable_sha256, status FROM hx_qidian_messages WHERE message_id=?{lock_sfx}',
+                f'SELECT batch_id, immutable_sha256, status FROM hx_qidian_messages WHERE message_id=?{lock_sfx}',
                 (message_id,),
             )
             row = cur.fetchone()
             if row is not None:
+                if row['batch_id'] == 'legacy-sync':
+                    raise StorageConflictError('INGRESS_RECHECK')
                 if row['status'] == 'awaiting_file':
+                    if sync_key and row['immutable_sha256'] != barrier_digest:
+                        raise StorageConflictError('INGRESS_RECHECK')
+                    self._check_ingress_alias(cur, message_id, sync_key)
                     cur.execute(
                         "UPDATE hx_qidian_messages SET source_id=?, domain=?, session_id=?, immutable_sha256=?, "
                         "occurred_at_ms=?, source_sequence=?, dispatch_json=?, status='queued', attempts=0, "
@@ -2618,6 +2772,7 @@ class UnifiedRelationalStore:
                     now_s,
                 ),
             )
+            self._check_ingress_alias(cur, message_id, sync_key)
         return 'queued'
 
     def record_im_file_barrier(
@@ -2633,6 +2788,9 @@ class UnifiedRelationalStore:
         required_file_ids: list[str],
         reason: str,
         dispatch_payload: dict | None = None,
+        sync_key: str | None = None,
+        barrier_digest: str | None = None,
+        repair: dict | None = None,
     ) -> str:
         """当消息引用的附件缺失或校验失败时，写入会话严格保序队头屏障 (status='awaiting_file')。
 
@@ -2643,18 +2801,26 @@ class UnifiedRelationalStore:
         now_s = utc_now_iso()
         lock_sfx = self._driver.for_update_suffix()
         req_json = _json_dumps([str(x) for x in required_file_ids if x])
+        if repair and dispatch_payload is None:
+            # 入站缺件只存校验信息。消费时缺件的自动释放仍使用原本的文件编号列表。
+            req_json = _json_dumps({'files': required_file_ids, 'repair': repair})
         disp_json = _json_dumps(dispatch_payload) if dispatch_payload is not None else None
         with self._driver.transaction(write=True) as cur:
             cur.execute(
-                f'SELECT immutable_sha256, status FROM hx_qidian_messages WHERE message_id=?{lock_sfx}',
+                f'SELECT batch_id, immutable_sha256, status FROM hx_qidian_messages WHERE message_id=?{lock_sfx}',
                 (message_id,),
             )
             row = cur.fetchone()
             if row is not None:
-                if row['status'] == 'processed':
+                if row['batch_id'] == 'legacy-sync':
+                    raise StorageConflictError('INGRESS_RECHECK')
+                if row['status'] != 'awaiting_file':
                     if row['immutable_sha256'] != immutable_sha256:
                         raise MessageIdConflictError('MESSAGE_ID_CONTENT_CONFLICT')
                     return 'duplicate'
+                if sync_key and row['immutable_sha256'] != barrier_digest:
+                    raise StorageConflictError('INGRESS_RECHECK')
+                self._check_ingress_alias(cur, message_id, sync_key)
                 cur.execute(
                     "UPDATE hx_qidian_messages SET source_id=?, domain=?, session_id=?, immutable_sha256=?, "
                     "occurred_at_ms=?, source_sequence=?, dispatch_json=?, status='awaiting_file', "
@@ -2706,6 +2872,7 @@ class UnifiedRelationalStore:
                     now_s,
                 ),
             )
+            self._check_ingress_alias(cur, message_id, sync_key)
         return 'awaiting_file'
 
     def transition_claimed_to_awaiting_file(
@@ -2721,13 +2888,10 @@ class UnifiedRelationalStore:
         with self._driver.transaction(write=True) as cur:
             cur.execute(
                 "UPDATE hx_qidian_messages SET status='awaiting_file', lease_id=NULL, "
-                "last_error=?, required_files_json=?, updated_at=? WHERE message_id=?",
-                (
-                    str(reason or 'ATTACHMENT_FILE_VERIFY_FAILED')[:250],
-                    req_json,
-                    now_s,
-                    claim['message_id'],
-                ),
+                "last_error=?, required_files_json=?, updated_at=? WHERE message_id=? "
+                "AND status='queued' AND lease_id=?",
+                (str(reason or 'ATTACHMENT_FILE_VERIFY_FAILED')[:250], req_json, now_s, claim['message_id'],
+                 claim['lease_id']),
             )
 
     def release_im_messages_awaiting_file(self, file_id: str, verify_fn) -> int:
@@ -2793,6 +2957,40 @@ class UnifiedRelationalStore:
             row = cur.fetchone()
         return dict(row) if row else None
 
+    @staticmethod
+    def _exclude_sessions(keys: tuple[str, ...]) -> tuple[str, list[str]]:
+        excluded = []
+        params = []
+        for key in keys:
+            domain, sep, sid = key.partition('::')
+            if sep:
+                excluded.append('AND NOT (q.domain=? AND q.session_id=?)')
+                params.extend((domain, sid))
+        return ' '.join(excluded), params
+
+    def lookup_im_domain(self, session_id: str, order: tuple[int, int], reply_id: str | None = None) -> str | None:
+        """被引消息按本会话内的完整标识查找，无引用时只用未消费消息补充会话路由。"""
+        with self._driver.transaction(write=False) as cur:
+            if reply_id:
+                cur.execute(
+                    "SELECT q.domain FROM hx_qidian_messages q WHERE q.message_id=? AND q.session_id=? "
+                    "AND (q.status IN ('queued','awaiting_file') OR (q.status='processed' AND EXISTS ("
+                    "SELECT 1 FROM hx_sessions s JOIN hx_messages m ON m.domain=s.domain "
+                    "AND m.session_id=s.session_id AND m.session_epoch=s.session_epoch "
+                    "WHERE s.domain=q.domain AND s.session_id=q.session_id AND m.message_id=q.message_id)))",
+                    (reply_id, session_id),
+                )
+                row = cur.fetchone()
+                if row:
+                    return row['domain']
+            cur.execute(
+                "SELECT domain FROM hx_qidian_messages WHERE session_id=? AND domain IN ('spot_bond','money_market') "
+                "AND status IN ('queued','awaiting_file') AND (occurred_at_ms,source_sequence)<(?,?) "
+                "ORDER BY occurred_at_ms DESC, source_sequence DESC, created_at DESC, message_id DESC LIMIT 1",
+                (session_id, *order),
+            )
+            return (cur.fetchone() or {}).get('domain')
+
     def claim_next_queued_qidian_message(
         self,
         *,
@@ -2801,47 +2999,22 @@ class UnifiedRelationalStore:
     ) -> dict | None:
         """从异步队列认领一条待解析消息：跨会话并行，同会话严格按 (occurred_at_ms, source_sequence) 队头串行！"""
         now_ms = epoch_ms_now()
-        lock_sfx = self._driver.for_update_suffix()
+        lock_sfx = self._driver.for_update_skip_locked_suffix()
+        excluded, params = self._exclude_sessions(exclude_session_keys)
         with self._driver.transaction(write=True) as cur:
+            # 先筛选真正可领取的会话队头，再取一条。后续消息数量不应影响别的会话。
             cur.execute(
-                f"SELECT * FROM hx_qidian_messages WHERE status='queued' AND available_at_ms<=? "
-                f"ORDER BY occurred_at_ms ASC, source_sequence ASC, created_at ASC LIMIT 64{lock_sfx}",
-                (now_ms,),
+                "SELECT q.* FROM hx_qidian_messages q WHERE q.status='queued' AND q.available_at_ms<=? "
+                "AND NOT EXISTS (SELECT 1 FROM hx_qidian_messages p "
+                "WHERE p.domain=q.domain AND p.session_id=q.session_id AND p.message_id<>q.message_id "
+                "AND p.status IN ('queued','awaiting_file') AND ("
+                "(p.lease_id IS NOT NULL AND p.available_at_ms>?) OR "
+                "(p.occurred_at_ms, p.source_sequence, p.created_at, p.message_id) < "
+                "(q.occurred_at_ms, q.source_sequence, q.created_at, q.message_id))) "
+                f"{excluded} ORDER BY q.occurred_at_ms, q.source_sequence, q.created_at, q.message_id LIMIT 1{lock_sfx}",
+                (now_ms, now_ms, *params),
             )
-            candidates = cur.fetchall()
-            if not candidates:
-                return None
-            excluded = set(exclude_session_keys or ())
-            chosen = None
-            for cand in candidates:
-                skey = f"{cand['domain']}::{cand['session_id']}"
-                if skey in excluded:
-                    continue
-                # 检查同会话是否有更早的未完成 queued 或 awaiting_file（附件退回保序屏障）消息，绝不越序抢跑
-                cur.execute(
-                    "SELECT 1 FROM hx_qidian_messages WHERE domain=? AND session_id=? "
-                    "AND status IN ('queued', 'awaiting_file') "
-                    "AND message_id<>? AND ("
-                    "occurred_at_ms<? OR "
-                    "(occurred_at_ms=? AND source_sequence<?) OR "
-                    "(occurred_at_ms=? AND source_sequence=? AND created_at<?)"
-                    ") LIMIT 1",
-                    (
-                        cand['domain'],
-                        cand['session_id'],
-                        cand['message_id'],
-                        cand['occurred_at_ms'],
-                        cand['occurred_at_ms'],
-                        cand['source_sequence'],
-                        cand['occurred_at_ms'],
-                        cand['source_sequence'],
-                        cand['created_at'],
-                    ),
-                )
-                if cur.fetchone() is not None:
-                    continue
-                chosen = cand
-                break
+            chosen = cur.fetchone()
             if chosen is None:
                 return None
             lease = uuid.uuid4().hex
@@ -2850,6 +3023,9 @@ class UnifiedRelationalStore:
                 'WHERE message_id=?',
                 (lease, now_ms + max(5000, int(lease_ms)), utc_now_iso(), chosen['message_id']),
             )
+            cur.execute('SELECT session_epoch, total_turns FROM hx_sessions WHERE domain=? AND session_id=?',
+                        (chosen['domain'], chosen['session_id']))
+            head = cur.fetchone() or {}
             return {
                 'message_id': chosen['message_id'],
                 'source_id': chosen['source_id'],
@@ -2857,6 +3033,7 @@ class UnifiedRelationalStore:
                 'domain': chosen['domain'],
                 'session_id': chosen['session_id'],
                 'lease_id': lease,
+                'session_head': (head.get('session_epoch') or '', int(head.get('total_turns') or 0)),
                 'attempts': int(chosen['attempts'] or 0) + 1,
                 'dispatch_payload': self._rehydrate_queued_images(cur, chosen, _json_loads(chosen['dispatch_json'], {})),
             }
@@ -2868,13 +3045,23 @@ class UnifiedRelationalStore:
         error: str | None = None,
         max_attempts: int = 6,
         retry_base_ms: int = 1000,
-    ) -> None:
+        cursor=None,
+    ) -> bool:
         now_s = utc_now_iso()
         now_ms = epoch_ms_now()
         mid = claim['message_id']
         src = claim['source_id']
         bid = claim['batch_id']
-        with self._driver.transaction(write=True) as cur:
+        with (nullcontext(cursor) if cursor is not None else self._driver.transaction(write=True)) as cur:
+            # 截止时间决定何时可以重领。提交时在行锁内校验实际持有者，
+            # 长耗时任务若没有被接管，仍可登记成功或失败，防止整条会话无限重跑。
+            cur.execute(
+                "SELECT message_id FROM hx_qidian_messages WHERE message_id=? AND source_id=? AND batch_id=? "
+                "AND status='queued' AND lease_id=?" + self._driver.for_update_suffix(),
+                (mid, src, bid, claim['lease_id']),
+            )
+            if cur.fetchone() is None:
+                return False
             if error is None:
                 cur.execute(
                     "UPDATE hx_qidian_messages SET status='processed', lease_id=NULL, last_error=NULL, dispatch_json=NULL, updated_at=? "
@@ -2899,10 +3086,10 @@ class UnifiedRelationalStore:
                     "WHERE message_id=?",
                     (error[:250], now_ms + delay_ms, now_s, mid),
                 )
-                return
+                return True
 
             cur.execute(
-                "SELECT COUNT(*) AS rem FROM hx_qidian_messages WHERE source_id=? AND batch_id=? AND status='queued'",
+                "SELECT COUNT(*) AS rem FROM hx_qidian_messages WHERE source_id=? AND batch_id=? AND status IN ('queued','awaiting_file')",
                 (src, bid),
             )
             rem = int((cur.fetchone() or {}).get('rem') or 0)
@@ -2916,6 +3103,7 @@ class UnifiedRelationalStore:
                     'UPDATE hx_qidian_batches SET status=?, last_error=?, updated_at=? WHERE source_id=? AND batch_id=?',
                     ('partial_failed' if fail_cnt else 'processed', error[:250] if fail_cnt and error else None, now_s, src, bid),
                 )
+            return True
 
     def set_collector_source_domain(self, source_id: str, default_domain: str | None) -> dict:
         now_s = utc_now_iso()
@@ -2982,7 +3170,7 @@ class UnifiedRelationalStore:
             'ack': _json_loads(r['ack_json'], None),
         }
 
-    def save_outbox_record(self, rec: dict, *, next_retry_at_ms: int = 0, max_attempts: int = 8) -> None:
+    def save_outbox_record(self, rec: dict, *, next_retry_at_ms: int = 0, max_attempts: int = 8) -> bool:
         now_s = utc_now_iso()
         raw_url = rec.get('raw_target_url') if 'raw_target_url' in rec else rec.get('target_url') or ''
         if raw_url.startswith('(未配置'):
@@ -3004,6 +3192,14 @@ class UnifiedRelationalStore:
             ],
         )
         with self._driver.transaction(write=True) as cur:
+            if rec.get('lease_id'):
+                cur.execute(
+                    "SELECT delivery_id FROM hx_downstream_outbox WHERE delivery_id=? AND lease_id=? "
+                    "AND status IN ('pending','retry_pending')" + self._driver.for_update_suffix(),
+                    (rec['delivery_id'], rec['lease_id']),
+                )
+                if cur.fetchone() is None:
+                    return False
             cur.execute(
                 sql,
                 (
@@ -3032,40 +3228,32 @@ class UnifiedRelationalStore:
                     now_s,
                 ),
             )
+            return True
 
     def claim_due_outbox_delivery(
         self,
         *,
         exclude_session_keys: tuple[str, ...] = (),
         lease_ms: int = 30000,
+        delivery_id: str | None = None,
     ) -> dict | None:
-        """认领一条到期的待重试 Outbox 记录（status='retry_pending' 或 'pending'），同会话严格按 turn_no 队头串行投递。"""
+        """前台首投与后台重试共用同一租约，先排除受阻会话，再领取到期记录。"""
         now_ms = epoch_ms_now()
-        lock_sfx = self._driver.for_update_suffix()
+        lock_sfx = self._driver.for_update_skip_locked_suffix()
+        excluded, params = self._exclude_sessions(exclude_session_keys)
+        if delivery_id is not None:
+            excluded += ' AND q.delivery_id=?'
+            params.append(delivery_id)
         with self._driver.transaction(write=True) as cur:
             cur.execute(
-                f"SELECT * FROM hx_downstream_outbox WHERE status IN ('pending', 'retry_pending') "
-                f"AND next_retry_at_ms<=? ORDER BY next_retry_at_ms ASC, turn_no ASC LIMIT 64{lock_sfx}",
-                (now_ms,),
+                "SELECT q.* FROM hx_downstream_outbox q WHERE q.status IN ('pending', 'retry_pending') "
+                "AND q.next_retry_at_ms<=? AND NOT EXISTS (SELECT 1 FROM hx_downstream_outbox p "
+                "WHERE p.domain=q.domain AND p.session_id=q.session_id AND p.session_epoch=q.session_epoch "
+                "AND p.status IN ('pending', 'retry_pending') AND p.turn_no<q.turn_no) "
+                f"{excluded} ORDER BY q.next_retry_at_ms, q.turn_no, q.delivery_id LIMIT 1{lock_sfx}",
+                (now_ms, *params),
             )
-            candidates = cur.fetchall()
-            if not candidates:
-                return None
-            excluded = set(exclude_session_keys or ())
-            chosen = None
-            for cand in candidates:
-                skey = f"{cand['domain']}::{cand['session_id']}"
-                if skey in excluded:
-                    continue
-                cur.execute(
-                    "SELECT 1 FROM hx_downstream_outbox WHERE domain=? AND session_id=? "
-                    "AND status IN ('pending', 'retry_pending') AND delivery_id<>? AND turn_no<? LIMIT 1",
-                    (cand['domain'], cand['session_id'], cand['delivery_id'], cand['turn_no']),
-                )
-                if cur.fetchone() is not None:
-                    continue
-                chosen = cand
-                break
+            chosen = cur.fetchone()
             if chosen is None:
                 return None
             lease = uuid.uuid4().hex
@@ -3088,24 +3276,25 @@ class UnifiedRelationalStore:
             out['raw_target_url'] = row['target_url'] or ''
             return out
 
-    def mark_outbox_for_manual_retry(self, delivery_id: str, *, override_url: str | None = None) -> dict | None:
-        now_s = utc_now_iso()
+    def mark_outbox_for_manual_retry(
+        self, delivery_id: str, *, override_url: str | None = None, lease_ms: int = 30000,
+    ) -> dict | None:
         now_ms = epoch_ms_now()
+        lease = uuid.uuid4().hex
         with self._driver.transaction(write=True) as cur:
-            cur.execute('SELECT * FROM hx_downstream_outbox WHERE delivery_id=?', (delivery_id,))
+            cur.execute('SELECT * FROM hx_downstream_outbox WHERE delivery_id=?' + self._driver.for_update_suffix(),
+                        (delivery_id,))
             row = cur.fetchone()
-            if row is None:
+            if row is None or (row['lease_id'] and row['next_retry_at_ms'] > now_ms):
                 return None
             new_url = override_url if override_url is not None else (row['target_url'] or '')
             cur.execute(
                 "UPDATE hx_downstream_outbox SET status='retry_pending', target_url=?, next_retry_at_ms=?, "
-                "lease_id=NULL, updated_at=? WHERE delivery_id=?",
-                (new_url, now_ms, now_s, delivery_id),
+                "lease_id=?, updated_at=? WHERE delivery_id=?",
+                (new_url, now_ms + max(5000, int(lease_ms)), lease, utc_now_iso(), delivery_id),
             )
-            cur.execute('SELECT * FROM hx_downstream_outbox WHERE delivery_id=?', (delivery_id,))
-            updated = cur.fetchone()
-            out = self._format_outbox_row(updated)
-            out['raw_target_url'] = updated['target_url'] or ''
+            out = self._format_outbox_row(row)
+            out.update(status='retry_pending', raw_target_url=new_url, lease_id=lease)
             return out
 
     def list_outbox_deliveries(
@@ -3283,7 +3472,7 @@ class UnifiedRelationalStore:
         with self._driver.transaction(write=True) as cur:
             cur.execute(sql, params)
 
-    def insert_mq_outbox_record_if_absent(self, rec: dict) -> bool:
+    def insert_mq_outbox_record_if_absent(self, rec: dict, *, cursor=None) -> bool:
         """仅当 mq_message_id 尚不存在时插入（主线程先落库 pending + 租约）；已存在返回 False 且不改动任何列。
 
         用普通 INSERT + 捕获主键冲突实现，不依赖驱动 rowcount 语义（PyMySQL CLIENT.FOUND_ROWS 等）。
@@ -3291,7 +3480,7 @@ class UnifiedRelationalStore:
         cols, params = self._mq_outbox_param_tuple(rec)
         sql = f"INSERT INTO hx_mq_outbox ({', '.join(cols)}) VALUES ({', '.join(['?'] * len(cols))})"
         try:
-            with self._driver.transaction(write=True) as cur:
+            with (nullcontext(cursor) if cursor is not None else self._driver.transaction(write=True)) as cur:
                 cur.execute(sql, params)
             return True
         except Exception as exc:  # noqa: BLE001
@@ -3343,7 +3532,8 @@ class UnifiedRelationalStore:
     def find_repo_raw_message_outbox(self, session_id: str, message_id: str) -> dict | None:
         with self._driver.transaction(write=False) as cur:
             cur.execute(
-                "SELECT * FROM hx_mq_outbox WHERE route='repo_raw_message' AND session_id=? AND message_id=? "
+                "SELECT * FROM hx_mq_outbox WHERE domain='money_market' AND route='repo_raw_message' "
+                "AND session_id=? AND message_id=? "
                 "ORDER BY created_at DESC LIMIT 1",
                 (str(session_id), str(message_id)),
             )

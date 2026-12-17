@@ -328,7 +328,59 @@ class MsgReceiverAndTesterWebIntegrationTests(unittest.TestCase):
         m3 = money_results_by_id['money_collateral_check']
         self.assertEqual(m3[-1]['ui_view']['rate_pct'], 1.52)
         self.assertEqual(m3[-1]['ui_view']['inquiry_status'], 'confirmed')
-        self.assertGreaterEqual(len(m3[3]['ui_view']['money_collaterals']), 2)
+        # 同一券单分两次答复，累计卡片保留整单，当前明细只显示本轮点名的券。
+        submitted, partial, completed = m3[1:4]
+
+        def bond_key(bond):
+            return bond['bond_code'], bond['market']
+
+        def verdict(bond):
+            return bond.get('eligibility'), bond.get('discount_raw'), bond.get('discount_ratio')
+
+        self.assertEqual(len(submitted['engine_result']['collateral_results']), 1)
+        opening = submitted['engine_result']['collateral_results'][0]
+        batch_id = opening.get('record_id')
+        self.assertTrue(batch_id)
+        original_keys = [bond_key(bond) for bond in opening['bond_items']]
+        self.assertEqual(len(set(original_keys)), 3)
+        message_ids = []
+        for turn, positions, answered, discounts in (
+            (submitted, (0, 1, 2), 0, 0),
+            (partial, (0, 1), 2, 1),
+            (completed, (2,), 3, 2),
+        ):
+            engine, view = turn['engine_result'], turn['ui_view']
+            message_ids.append(view['message_id'])
+            self.assertEqual(len(engine['collateral_results']), 1)
+            record = engine['collateral_results'][0]
+            self.assertEqual(record['record_id'], batch_id)
+            self.assertEqual(record['source_message_ids'], message_ids)
+            bonds = record['bond_items']
+            self.assertEqual([bond_key(bond) for bond in bonds], original_keys)
+            self.assertEqual([bool(b.get('eligibility')) for b in bonds], [i < answered for i in range(3)])
+            self.assertEqual(sum(bool(b.get('discount_raw')) for b in bonds), discounts)
+
+            self.assertEqual(len(view['money_collaterals']), 1)
+            card = view['money_collaterals'][0]
+            self.assertEqual(card['record_id'], batch_id)
+            self.assertEqual([bond_key(b) for b in card['bond_items']], original_keys)
+            for visible, stored in zip(card['bond_items'], bonds, strict=True):
+                self.assertEqual(visible['eligibility'], stored.get('eligibility') or '待核验')
+                self.assertEqual(visible.get('discount_ratio'), stored.get('discount_ratio'))
+
+            selected = [bonds[i] for i in positions]
+            rows = view['money_rows']
+            self.assertEqual([row['债券代码'] for row in rows], ['.'.join(bond_key(b)) for b in selected])
+            self.assertEqual([row['是否可质押'] for row in rows], [b.get('eligibility') for b in selected])
+            self.assertEqual([link['collateral_id'] for link in view['money_row_links']], [batch_id] * len(selected))
+
+        earlier = partial['engine_result']['collateral_results'][0]['bond_items']
+        final = completed['engine_result']['collateral_results'][0]['bond_items']
+        self.assertEqual([verdict(b) for b in earlier[:2]], [verdict(b) for b in final[:2]])
+        self.assertEqual(
+            m3[4]['engine_result']['collateral_results'],
+            completed['engine_result']['collateral_results'],
+        )
 
         # 逐条跑完所有 3 个现券案例，确认全部实时调用现券 Dify DSL 成功并触发三路推送
         spot_results_by_id: dict[str, list[dict]] = {}
@@ -555,8 +607,29 @@ class MsgReceiverAndTesterWebIntegrationTests(unittest.TestCase):
         _, preset_res = self._web_post_json('/api/presets/run', {'preset_id': 'fuzzy_eryong'})
         turn1 = preset_res['batch']['results'][0]['ui_view']
         turn2 = preset_res['batch']['results'][1]['ui_view']
-        # K1 业务口径：我方首轮发纯格式化行情只记行情不建询价单，第二轮口语询价新建询价单
-        self.assertEqual(turn1['inquiry_status'], 'quote_only')
+        # 首轮本方转发只展示券信息，下一轮独立询价仍应建单。
+        first = preset_res["batch"]["results"][0]
+        self.assertEqual(turn1["message_direction"], "sent")
+        self.assertEqual(turn1["intent_codes"], ["BOND_INFO"])
+        self.assertEqual(turn1["inquiry_status"], "")
+        self.assertEqual(turn1["inquiry_id"], "")
+        self.assertEqual(turn1["batch_quotes"], [])
+        for key in ("bid_yield_pct", "ofr_yield_pct", "bid_volume_wan", "ofr_volume_wan"):
+            self.assertIsNone(turn1[key])
+        result = first["engine_result"]
+        self.assertEqual(result["quote_results"], [])
+        self.assertEqual(result["current_results"], [])
+        self.assertEqual(result["message_analysis"]["target_quote_ids"], [])
+        identity = {k: turn1[k] for k in ("bond_name", "bond_code", "market")}
+        self.assertTrue(all(identity.values()))
+        self.assertEqual(result["message_analysis"]["bond_mentions"], [identity])
+        (row,) = first["business_rows"]
+        self.assertEqual(row["intent_category"], "券信息")
+        self.assertEqual(row["bond_name"], turn1["bond_name"])
+        self.assertEqual(row["bond_code"], f"{turn1['bond_code']}.{turn1['market']}")
+        for key in ("our_price", "our_volume_wan", "counter_price", "counter_volume_wan"):
+            self.assertIsNone(row[key])
+        self.assertEqual(first["mq_deliveries"], [])
         self.assertIn('NEW_INQUIRY', turn2['intent_codes'])
         self.assertEqual(turn2['bid_yield_pct'], 2.26)
 

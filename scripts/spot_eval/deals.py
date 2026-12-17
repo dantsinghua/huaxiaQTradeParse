@@ -118,6 +118,7 @@ def _indexes(workbook):
     messages = defaultdict(list)
     lines = defaultdict(set)
     metadata = {}
+    bodies = {}
     for sheet, ws in enumerate(workbook.worksheets[:3]):
         col = 8 if sheet < 2 else 7
         first = 3 if sheet < 2 else 2
@@ -130,7 +131,29 @@ def _indexes(workbook):
             for line in _lines(text):
                 lines[line].add(key)
             metadata[key] = (record[0], record[1], record[-2])
-    return messages, lines, metadata
+            if record[1] in ('发送', '接收'):
+                bodies[key] = str(text)
+    return messages, lines, metadata, bodies
+
+
+def _unlinked_reason(fields, bodies, candidates, group, in_window):
+    """同价量、清算、双边机构只能提供复核位置，不能证明是同一张券。"""
+    if candidates:
+        return 'AMBIGUOUS_OR_OUT_OF_ORDER', candidates
+    if not all(_compact(fields[k]) for k in ('counter', 'seller', 'settle', 'price', 'qty', 'code', 'name')):
+        return 'NO_UNIQUE_SOURCE', []
+    near = []
+    for key, body in bodies.items():
+        if not _amount_in(fields['price'], body) or not _amount_in(fields['qty'], body):
+            continue
+        compact = _compact(body)
+        if all(_compact(fields[k]) in compact for k in ('counter', 'seller', 'settle')) and in_window(group, key):
+            near.append(key)
+    if len(near) == 1:
+        body = _compact(bodies[near[0]])
+        if all(_compact(fields[k]) not in body for k in ('name', 'code')):
+            return 'BOND_IDENTITY_CONFLICT', near
+    return 'NO_UNIQUE_SOURCE', near
 
 
 def read_deals(workbook):
@@ -138,7 +161,7 @@ def read_deals(workbook):
     if len(workbook.worksheets) < 6 or '成交' not in workbook.worksheets[5].title:
         raise ValueError('deal_sheet_missing')
     groups = _groups(workbook, workbook.worksheets[5])
-    messages, lines, metadata = _indexes(workbook)
+    messages, lines, metadata, bodies = _indexes(workbook)
     by_text = defaultdict(list)
     for g, details in groups.items():
         by_text[_compact(details[0][1][0])].append(g)
@@ -182,6 +205,9 @@ def read_deals(workbook):
                     selected = candidates[0]
                     method = 'SPLIT_LINE' if split else 'EXACT_LINE'
             sheet, row = selected or (None, None)
+            fields = _fields(r, text)
+            if selected is None:
+                fields['reason'], candidates = _unlinked_reason(fields, bodies, candidates, g, in_window)
             results.append(
                 dict(
                     sheet=sheet,
@@ -190,7 +216,7 @@ def read_deals(workbook):
                     group_row=g,
                     method=method,
                     candidates=[list(p) for p in candidates],
-                    **_fields(r, text),
+                    **fields,
                 )
             )
     return results

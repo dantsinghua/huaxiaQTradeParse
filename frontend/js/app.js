@@ -4,6 +4,7 @@
  */
 import { BackendApiClient } from './api.js';
 import { MqRealtimeConsumer } from './mq_ws.js';
+import { projectMoneyInquiry } from './money_inquiry.js';
 import {
   ES_QUERY_PRESETS,
   ES_TYPE_NAMES_CN,
@@ -28,6 +29,7 @@ const BROKER_COMP_NAMES = {
 };
 
 let currentDomain = 'spot_bond';
+let lastParserDomain = 'spot_bond';
 let composerRole = 'sent';
 let sessionTurns = [];
 let selectedTurnIdx = -1;
@@ -42,6 +44,7 @@ let loadedSessionKey = '';
 let loadSeq = 0;
 let isBusy = false;
 let wsAutoReloadTimer = null;
+const incomingBySession = new Map();
 
 const mqConsumer = new MqRealtimeConsumer(api, {
   onStatusChange: handleMqWsStatusChange,
@@ -49,10 +52,15 @@ const mqConsumer = new MqRealtimeConsumer(api, {
 });
 
 let esSelectedTypes = [];
+let esActiveQuery = null;
+let esRequestedQuery = null;
 let esStatusCache = null;
 let esPreviewType = 'bond';
 let esBottomTab = 'json';
-let esHasRunInitialQuery = false;
+let esInitialQueryPending = true;
+let inquiryLoadSeq = 0;
+let outboxLoadSeq = 0;
+let detailLoadSeq = 0;
 
 const domainPartyState = {
   spot_bond: { our: '我方交易员', peer: '平安信用债', sid: '我方交易员-平安信用债' },
@@ -63,8 +71,21 @@ const playback = {
   running: false,
   paused: false,
   aborted: false,
-  stepDelayMs: Number(window.HUAXIA_FRONTEND_CONFIG?.demoStepDelayMs) || 2000,
+  stepDelayMs: Number(window.HUAXIA_FRONTEND_CONFIG?.demoStepDelayMs ?? 2000),
 };
+
+function setPlaybackDelay(value) {
+  const select = document.getElementById('step-delay-select');
+  const delay = Number.isFinite(value) ? Math.min(10000, Math.max(0, value)) : 2000;
+  select.querySelector('option[data-custom]')?.remove();
+  if (![...select.options].some(o => o.value === String(delay))) {
+    const opt = new Option(`间隔 ${delay / 1000}s`, String(delay));
+    opt.dataset.custom = '1';
+    select.add(opt);
+  }
+  select.value = String(delay);
+  playback.stepDelayMs = delay;
+}
 
 function syncDownloadLinks() {
   const xlsxLinks = document.querySelectorAll('.js-dl-xlsx');
@@ -79,21 +100,22 @@ function syncDownloadLinks() {
 
 function setBusy(flag, hintText = '') {
   isBusy = flag;
-  document.querySelectorAll('.js-action-btn, #btn-reset, .preset-pill, .domain-btn').forEach((b) => {
+  document.querySelectorAll('.js-action-btn, #btn-reset, .preset-pill, .domain-btn, .role-option, #our-party, #peer-party, #session-id, #msg-input, .topbar-actions button').forEach((b) => {
     b.disabled = flag;
   });
   if (hintText) {
     document.getElementById('send-hint').textContent = hintText;
   }
+  if (!flag) scheduleHistoryRefresh();
 }
 
 function saveCurrentPartyInputs() {
   if (currentDomain !== 'spot_bond' && currentDomain !== 'money_market') return;
-  domainPartyState[currentDomain] = {
+  Object.assign(domainPartyState[currentDomain], {
     our: document.getElementById('our-party').value.trim() || (currentDomain === 'spot_bond' ? '我方交易员' : '华夏资金交易员'),
     peer: document.getElementById('peer-party').value.trim() || (currentDomain === 'spot_bond' ? '平安信用债' : '股份行资金台'),
     sid: document.getElementById('session-id').value.trim(),
-  };
+  });
 }
 
 function previewSessionId() {
@@ -109,6 +131,7 @@ function commitPartyChange() {
 }
 
 function onManualSessionIdChange() {
+  if (!document.getElementById('session-id').value.trim()) previewSessionId();
   saveCurrentPartyInputs();
   loadSessionHistory();
 }
@@ -137,6 +160,7 @@ function applyDomainUI(dom) {
   document.getElementById('db-workspace').style.display = isDb ? 'grid' : 'none';
 
   if (isEs || isDb) return;
+  lastParserDomain = dom;
 
   document.getElementById('spot-inspector-group').style.display = isSpot ? 'flex' : 'none';
   document.getElementById('money-inspector-group').style.display = isMoney ? 'flex' : 'none';
@@ -144,21 +168,32 @@ function applyDomainUI(dom) {
     ? '输入现券对话、非标数字报价（如 985 / 2575 / 57给我吧）、批量私域行情或成交回执单...'
     : '输入资金回购询价、市场行情、改利率改量、押券清单或逐券折扣验券回复（如：青禾稳健19号借7D 6200万 1.57%）...';
 
-  document.getElementById('import-paste-text').value = isSpot ? SPOT_PASTE_SAMPLE : MONEY_PASTE_SAMPLE;
+  const state = domainPartyState[dom];
+  document.getElementById('our-party').value = state.our;
+  document.getElementById('peer-party').value = state.peer;
+  document.getElementById('session-id').value = state.sid || `${state.our}-${state.peer}`;
+  document.getElementById('msg-input').value = state.draft || '';
+  document.getElementById('import-paste-text').value = state.paste ?? (isSpot ? SPOT_PASTE_SAMPLE : MONEY_PASTE_SAMPLE);
+  selectComposerRole(state.role || 'sent');
   renderPresetStrip();
 }
 
 function switchDomain(dom) {
   if (isBusy || playback.running || currentDomain === dom) return;
   saveCurrentPartyInputs();
+  if (domainPartyState[currentDomain]) {
+    Object.assign(domainPartyState[currentDomain], {
+      draft: document.getElementById('msg-input').value,
+      paste: document.getElementById('import-paste-text').value,
+      role: composerRole,
+    });
+  }
+  ++loadSeq;
   currentDomain = dom;
   if (dom === 'es_fuzzy') {
     applyDomainUI(dom);
     loadEsStatus().then(() => {
-      if (!esHasRunInitialQuery) {
-        esHasRunInitialQuery = true;
-        runEsFuzzyQuery();
-      }
+      if (esInitialQueryPending) runEsFuzzyQuery();
     });
     return;
   }
@@ -167,10 +202,6 @@ function switchDomain(dom) {
     refreshDbOpsWorkspace();
     return;
   }
-  const saved = domainPartyState[dom];
-  document.getElementById('our-party').value = saved.our;
-  document.getElementById('peer-party').value = saved.peer;
-  document.getElementById('session-id').value = saved.sid || `${saved.our}-${saved.peer}`;
   applyDomainUI(dom);
   loadSessionHistory();
 }
@@ -179,6 +210,7 @@ function selectComposerRole(role) {
   composerRole = role;
   document.getElementById('radio-our').classList.toggle('active', role === 'sent');
   document.getElementById('radio-peer').classList.toggle('active', role === 'received');
+  document.querySelectorAll('.role-option').forEach(btn => btn.setAttribute('aria-pressed', String(btn.dataset.role === role)));
   const sendBtn = document.getElementById('btn-primary-send');
   const lbl = document.getElementById('send-btn-label');
   if (role === 'sent') {
@@ -209,7 +241,7 @@ function renderPresetStrip() {
   let html = `<span class="preset-label">${isSpot ? '现券演示流：' : '资金演示流：'}</span>`;
   filtered.forEach((p) => {
     const fullTitle = p.label || '';
-    html += `<button class="preset-pill${isSpot ? '' : ' money-pill'}" title="${escapeHtml(fullTitle)}" onclick="window.hxApp.runPresetSequential('${escapeHtml(p.preset_id)}')">${escapeHtml(fullTitle)}</button>`;
+    html += `<button class="preset-pill${isSpot ? '' : ' money-pill'}" title="${escapeHtml(fullTitle)}" data-preset="${escapeHtml(p.preset_id)}" onclick="window.hxApp.runPresetSequential(this.dataset.preset)">${escapeHtml(fullTitle)}</button>`;
   });
   strip.innerHTML = html;
 }
@@ -219,12 +251,10 @@ async function checkBackendHealth() {
     const { ok, status, data } = await api.getHealth();
     const pill = document.getElementById('status-pill');
     if (status === 404 && data && data.error === 'NOT_FOUND') {
-      // 后端处于公开模式（MSG_RECEIVER_PUBLIC_ONLY=1）：只对外部 IM 采集端开放 POST /v1/messages（单条消息事件）与 POST /v1/files（附件转存），
-      // 测试台的解析、导入、台账等功能依赖内部路由，需把后端设为 MSG_RECEIVER_PUBLIC_ONLY=0 才可用
-      pill.classList.remove('offline');
+      pill.classList.add('offline');
       document.getElementById('backend-status-text').textContent =
-        `公开模式在线 · 测试台功能不可用（需 MSG_RECEIVER_PUBLIC_ONLY=0） (${api.baseUrl || '同源'})`;
-      return { status: 'ok', public_only: true, service: 'msg_receiver（公开模式）', database: null };
+        '此地址仅支持上传，请连接专用测试后端';
+      return null;
     }
     const isOnline = ok && data && data.status === 'ok';
     pill.classList.toggle('offline', !isOnline);
@@ -243,12 +273,23 @@ async function checkBackendHealth() {
     } else {
       document.getElementById('backend-status-text').textContent = `后端离线 (${api.baseUrl || '同源'})`;
     }
-    return data;
+    return isOnline ? data : null;
   } catch (_err) {
     document.getElementById('status-pill').classList.add('offline');
     document.getElementById('backend-status-text').textContent = `无法连接后端 (${api.baseUrl || '同源'})`;
     return null;
   }
+}
+
+function displaySession(turns) {
+  sessionTurns = turns;
+  focusedBondKey = '';
+  focusedQuoteId = '';
+  selectedMqEventId = '';
+  selectedTurnIdx = turns.length - 1;
+  renderChatList({ scrollToBottom: true });
+  if (selectedTurnIdx >= 0) renderTurnResult(turns[selectedTurnIdx]);
+  else clearResultPane();
 }
 
 async function loadSessionHistory() {
@@ -257,33 +298,31 @@ async function loadSessionHistory() {
   if (!sid) return;
   const targetKey = `${currentDomain}::${sid}`;
   const mySeq = ++loadSeq;
+  if (targetKey !== loadedSessionKey) {
+    loadedSessionKey = '';
+    displaySession([]);
+  }
   try {
     const { ok, status, data } = await api.getSessionDetail(currentDomain, sid);
-    if (mySeq !== loadSeq) return;
-    loadedSessionKey = targetKey;
-    if (status === 404 || !ok) {
-      sessionTurns = [];
-      selectedTurnIdx = -1;
-      renderChatList({ scrollToBottom: false });
-      clearResultPane();
-      return;
+    if (mySeq !== loadSeq) return false;
+    if (!ok && !(status === 404 && data.error === 'SESSION_NOT_FOUND')) {
+      loadedSessionKey = '';
+      document.getElementById('send-hint').textContent = '读取会话失败，请核对连接后重试';
+      return false;
     }
-    sessionTurns = (data.turns || []).slice().sort((a, b) => {
+    loadedSessionKey = targetKey;
+    const turns = (data.turns || []).slice().sort((a, b) => {
       const sa = Number((a.ui_view && a.ui_view.send_time_ms) || 0);
       const sb = Number((b.ui_view && b.ui_view.send_time_ms) || 0);
       if (sa && sb && sa !== sb) return sa - sb;
       return Number(a.turn_no || 0) - Number(b.turn_no || 0);
     });
-    focusedBondKey = '';
-    selectedTurnIdx = sessionTurns.length - 1;
-    renderChatList({ scrollToBottom: true });
-    if (selectedTurnIdx >= 0) {
-      renderTurnResult(sessionTurns[selectedTurnIdx]);
-    } else {
-      clearResultPane();
-    }
+    displaySession(turns);
+    return true;
   } catch (e) {
-    console.error(e);
+    loadedSessionKey = '';
+    console.error('读取会话失败', e.name);
+    return false;
   }
 }
 
@@ -328,13 +367,13 @@ async function sendChatMessage(forceDirection) {
   const our = document.getElementById('our-party').value.trim() || (currentDomain === 'spot_bond' ? '我方交易员' : '华夏资金交易员');
   const peer = document.getElementById('peer-party').value.trim() || (currentDomain === 'spot_bond' ? '平安信用债' : '股份行资金台');
   const sid = document.getElementById('session-id').value.trim() || `${our}-${peer}`;
+  document.getElementById('session-id').value = sid;
   const targetKey = `${currentDomain}::${sid}`;
 
   setBusy(true, '正在直连 /v1/messages/parse 实时解析...');
   try {
-    if (loadedSessionKey !== targetKey) {
-      await loadSessionHistory();
-    }
+    if (loadedSessionKey !== targetKey && !await loadSessionHistory()) return;
+    ++loadSeq;
     input.value = '';
     appendPendingBubble(forceDirection, forceDirection === 'sent' ? our : peer, text, 1, 1);
 
@@ -347,32 +386,57 @@ async function sendChatMessage(forceDirection) {
       raw_text: text,
     });
     if (!ok) {
-      document.getElementById('pending-msg-row')?.remove();
+      renderChatList();
       input.value = text;
+      document.getElementById('send-hint').textContent = '解析未完成，请核对回执';
       alert('解析失败: ' + (data.error || status));
       return;
     }
-    loadedSessionKey = targetKey;
-    sessionTurns.push(data);
-    selectedTurnIdx = sessionTurns.length - 1;
-    settleLatestTurnBubble(data, selectedTurnIdx);
-    renderTurnResult(data);
+    if (!await showAcceptedTurn(data)) return;
     document.getElementById('send-hint').textContent =
       `第 #${data.turn_no} 轮实时解析落库完成 · ${data.ui_view.elapsed_ms}ms · ${data.execution_engine}`;
 
     if (document.getElementById('auto-flip-role').checked) {
       selectComposerRole(forceDirection === 'sent' ? 'received' : 'sent');
     }
-    input.focus();
+    if (data.delivery_unconfirmed) document.getElementById('send-hint').textContent = '已保存，待核对下游回执，请勿重发';
     checkBackendHealth();
     if (currentDomain === 'spot_bond') {
       refreshDeliveries(false);
     }
   } catch (err) {
-    alert('请求异常: ' + err);
+    renderChatList();
+    document.getElementById('send-hint').textContent = '显示异常，请核对会话后再操作';
+    console.error('解析显示异常', err.name);
   } finally {
     setBusy(false);
+    input.focus();
   }
+}
+
+async function showAcceptedTurn(turn) {
+  const last = sessionTurns[sessionTurns.length - 1];
+  const mid = turn.message.message_id;
+  if ((!last || last.session_epoch === turn.session_epoch) &&
+      turn.turn_no === (last?.turn_no ?? 0) + 1 &&
+      !sessionTurns.some(item => item.message?.message_id === mid)) {
+    sessionTurns.push(turn);
+    selectedTurnIdx = sessionTurns.length - 1;
+    settleLatestTurnBubble(turn, selectedTurnIdx);
+    renderTurnResult(turn);
+    return true;
+  }
+  // 其他页面可能已重置或推进同会话。只读恢复当前历史，不能混入旧代次或重复提交。
+  const loaded = await loadSessionHistory();
+  const index = loaded ? sessionTurns.findIndex(item => item.session_epoch === turn.session_epoch &&
+    item.turn_no === turn.turn_no && item.message?.message_id === mid) : -1;
+  if (index < 0) {
+    renderChatList();
+    document.getElementById('send-hint').textContent = '消息已解析，请核对当前会话历史，勿重复发送';
+    return false;
+  }
+  if (index !== selectedTurnIdx) selectTurnInPlace(index);
+  return true;
 }
 
 function onStepDelayChange() {
@@ -409,44 +473,21 @@ async function playMessagesSequentially(rawMessages, { domain, resetBefore = tru
   const first = rawMessages[0];
   const our = first.our_party || document.getElementById('our-party').value.trim() || '我方';
   const peer = first.counterparty || document.getElementById('peer-party').value.trim() || '对手方';
-  const sid = first.session_id || `${our}-${peer}`;
 
-  document.getElementById('our-party').value = our;
-  document.getElementById('peer-party').value = peer;
-  document.getElementById('session-id').value = sid;
-  saveCurrentPartyInputs();
-
+  ++loadSeq;
   playback.running = true;
   playback.paused = false;
   playback.aborted = false;
   document.getElementById('btn-pause-play').textContent = '⏸ 暂停';
+  document.getElementById('playback-fill').style.width = '0%';
+  document.getElementById('playback-text').textContent = '准备会话…';
   document.getElementById('playback-bar').classList.add('active');
   setBusy(true, `正在启动 ${label}...`);
 
   try {
-    if (resetBefore) {
-      await fadeOutExistingChatBubbles();
-      const resetSessionSet = new Set();
-      for (const msgItem of rawMessages) {
-        const rOur = msgItem.our_party || our;
-        const rPeer = msgItem.counterparty || peer;
-        const rSid = msgItem.session_id || `${rOur}-${rPeer}`;
-        const rKey = `${currentDomain}::${rSid}`;
-        if (!resetSessionSet.has(rKey)) {
-          resetSessionSet.add(rKey);
-          await api.resetSession(currentDomain, rSid);
-        }
-      }
-      loadedSessionKey = `${currentDomain}::${sid}`;
-      sessionTurns = [];
-      selectedTurnIdx = -1;
-      focusedBondKey = '';
-      renderChatList({ scrollToBottom: false });
-      clearResultPane();
-    } else if (loadedSessionKey !== `${currentDomain}::${sid}`) {
-      await loadSessionHistory();
-    }
-
+    // 跨会话前装载各自历史。只在第一次播放该会话时重置，停止时不影响尚未播放的会话。
+    const histories = new Map();
+    let completed = 0;
     const total = rawMessages.length;
     for (let i = 0; i < total; i++) {
       if (playback.aborted) break;
@@ -461,6 +502,26 @@ async function playMessagesSequentially(rawMessages, { domain, resetBefore = tru
       const mSid = item.session_id || `${mOur}-${mPeer}`;
       const roleStr = String(item.role || item.message_direction || '我方').trim().toLowerCase();
       const dir = ['对方', '对手', '对手方', 'received', 'peer'].includes(roleStr) ? 'received' : 'sent';
+      const key = `${currentDomain}::${mSid}`;
+      const firstVisit = !histories.has(key);
+      if (firstVisit && resetBefore) {
+        if (!await resetSessionChecked(mSid)) return;
+        histories.set(key, []);
+      }
+      if (key !== loadedSessionKey || firstVisit) {
+        document.getElementById('our-party').value = mOur;
+        document.getElementById('peer-party').value = mPeer;
+        document.getElementById('session-id').value = mSid;
+        saveCurrentPartyInputs();
+        if (histories.has(key)) {
+          loadedSessionKey = key;
+          displaySession(histories.get(key));
+        } else {
+          if (!await loadSessionHistory()) return;
+          histories.set(key, sessionTurns);
+        }
+      }
+      if (playback.aborted) break;
 
       document.getElementById('playback-fill').style.width = `${Math.round(((i + 0.4) / total) * 100)}%`;
       document.getElementById('playback-text').textContent = `正在实时解析 ${i + 1}/${total} (${dir === 'sent' ? '我方' : '对手方'})`;
@@ -476,31 +537,23 @@ async function playMessagesSequentially(rawMessages, { domain, resetBefore = tru
         raw_text: item.raw_text,
       });
       if (!ok) {
-        document.getElementById('pending-msg-row')?.remove();
+        renderChatList();
+        document.getElementById('send-hint').textContent = `第 ${i + 1} 条消息解析未完成`;
         alert(`第 ${i + 1} 条消息解析失败: ` + (turnData.error || status));
         break;
       }
 
-      if (mSid !== document.getElementById('session-id').value) {
-        document.getElementById('our-party').value = mOur;
-        document.getElementById('peer-party').value = mPeer;
-        document.getElementById('session-id').value = mSid;
-        saveCurrentPartyInputs();
-        sessionTurns = [turnData];
-        loadedSessionKey = `${currentDomain}::${mSid}`;
-        selectedTurnIdx = 0;
-        renderChatList({ scrollToBottom: true });
-      } else {
-        sessionTurns.push(turnData);
-        loadedSessionKey = `${currentDomain}::${mSid}`;
-        selectedTurnIdx = sessionTurns.length - 1;
-        settleLatestTurnBubble(turnData, selectedTurnIdx);
-      }
-      renderTurnResult(turnData);
+      if (!await showAcceptedTurn(turnData)) return;
+      histories.set(key, sessionTurns);
+      completed++;
 
       document.getElementById('playback-fill').style.width = `${Math.round(((i + 1) / total) * 100)}%`;
       document.getElementById('send-hint').textContent =
         `[${i + 1}/${total}] 第 #${turnData.turn_no} 轮解析落库完成 (${turnData.ui_view.elapsed_ms}ms · ${turnData.execution_engine})`;
+      if (turnData.delivery_unconfirmed) {
+        document.getElementById('send-hint').textContent = `第 ${i + 1} 条已保存，待核对下游回执，已停止`;
+        break;
+      }
 
       if (i < total - 1 && !playback.aborted) {
         const secTxt = (playback.stepDelayMs / 1000).toFixed(1).replace(/\.0$/, '');
@@ -509,6 +562,7 @@ async function playMessagesSequentially(rawMessages, { domain, resetBefore = tru
       }
     }
 
+    if (playback.aborted) document.getElementById('send-hint').textContent = `已停止播放，完成 ${completed}/${total} 条`;
     checkBackendHealth();
     if (currentDomain === 'spot_bond') {
       refreshDeliveries(false);
@@ -551,19 +605,24 @@ async function simulateQuickRound() {
   });
 }
 
+async function resetSessionChecked(sid) {
+  const { ok, data } = await api.resetSession(currentDomain, sid);
+  if (ok && data.reset === true && data.session_id === sid && data.domain === currentDomain) return true;
+  document.getElementById('send-hint').textContent = '重置失败，请核对会话后重试';
+  return false;
+}
+
 async function resetCurrentSession() {
   if (isBusy || playback.running) return;
   const sid = document.getElementById('session-id').value.trim();
+  if (!sid) return;
+  ++loadSeq;
   setBusy(true, `正在重置会话 ${sid}...`);
   try {
+    if (!await resetSessionChecked(sid)) return;
     await fadeOutExistingChatBubbles();
-    await api.resetSession(currentDomain, sid);
     loadedSessionKey = `${currentDomain}::${sid}`;
-    sessionTurns = [];
-    selectedTurnIdx = -1;
-    focusedBondKey = '';
-    renderChatList({ scrollToBottom: false });
-    clearResultPane();
+    displaySession([]);
     selectComposerRole('sent');
     document.getElementById('send-hint').textContent = `会话 ${sid} 已重置并切换新 Epoch`;
   } finally {
@@ -738,7 +797,7 @@ function renderSpotBusinessCard(turn) {
   }).join('');
 }
 
-function renderRepoDealsAndBusinessCard(turn) {
+function renderRepoDealsAndBusinessCard(turn, focused = false) {
   const dealCard = document.getElementById('mm-deal-card');
   const deals = (turn.engine_result && Array.isArray(turn.engine_result.deal_results)) ? turn.engine_result.deal_results : [];
   if (dealCard) {
@@ -763,6 +822,8 @@ function renderRepoDealsAndBusinessCard(turn) {
       }).join('');
     } else {
       dealCard.style.display = 'none';
+      document.getElementById('mm-deal-tbody').replaceChildren();
+      document.getElementById('mm-deal-id-label').textContent = '';
     }
   }
 
@@ -771,31 +832,37 @@ function renderRepoDealsAndBusinessCard(turn) {
   const fast = isTurnFastPath(turn);
   const fpBadge = document.getElementById('mm-fastpath-badge');
   if (fpBadge) {
+    fpBadge.hidden = focused && !turn.sourceTurn;
     fpBadge.className = `mini-badge ${fast ? 'fast-path' : 'llm-path'} mono`;
     fpBadge.textContent = fast ? '⚡ 纯规则直出' : '🤖 大模型辅助';
   }
   const rows = Array.isArray(turn.business_rows) ? turn.business_rows : [];
+  const title = focused ? '所选询价业务明细' : '本轮资金业务明细';
+  document.getElementById('mm-biz-title').textContent = focused && turn.sourceTurn
+    ? `${title} · 来源第 ${turn.sourceTurn} 轮 · ${turn.ui_view.intent_cn}` : title;
   if (!rows.length) {
-    bizCard.style.display = 'none';
+    bizCard.style.display = focused ? 'flex' : 'none';
+    document.getElementById('mm-biz-tbody').innerHTML = focused
+      ? '<tr class="mm-empty"><td colspan="7">截至本轮，暂无与该询价版本明确关联的业务明细</td></tr>' : '';
     return;
   }
   bizCard.style.display = 'flex';
   document.getElementById('mm-biz-tbody').innerHTML = rows.map((r) => {
     const idCol = r.deal_id
-      ? `<span style="color:#6EE7B7;font-weight:700;">${escapeHtml(r.deal_id)}</span>${r.inquiry_id ? '<br><span style="font-size:10px;color:var(--text-muted);">源:' + escapeHtml(r.inquiry_id.slice(0, 14)) + '</span>' : ''}`
-      : escapeHtml(r.inquiry_id ? String(r.inquiry_id).slice(0, 14) : '—');
+      ? `<span style="color:#6EE7B7;font-weight:700;">${escapeHtml(r.deal_id)}</span>${r.inquiry_id ? '<br><span style="font-size:10px;color:var(--text-muted);">源 ' + escapeHtml(r.inquiry_id) + '</span>' : ''}`
+      : escapeHtml(r.inquiry_id || '—');
     const riskCell = r.risk_flags_text
       ? `<span class="mini-badge risk mono">${escapeHtml(r.risk_flags_text)}</span>`
-      : '<span style="color:var(--text-muted);">无冲突</span>';
+      : `<span style="color:var(--text-muted);">${focused ? '未记录本笔风险' : '无冲突'}</span>`;
     return `
-      <tr>
+      <tr data-inquiry-id="${escapeHtml(r.inquiry_id || '')}">
         <td><strong>${escapeHtml(r.intent_category)}</strong><br><span style="font-size:10.5px;color:#6EE7B7;">${escapeHtml(r.sub_intent || '')}</span></td>
-        <td class="mono">${escapeHtml(r.repo_direction || r.our_direction || '—')} · ${escapeHtml(r.tenor || '—')}</td>
-        <td class="mono">${r.our_rate_pct != null ? escapeHtml(r.our_rate_pct) + '%' : '--'} / ${r.our_amount_wan != null ? escapeHtml(r.our_amount_wan) : '--'}</td>
-        <td class="mono">${r.counter_rate_pct != null ? escapeHtml(r.counter_rate_pct) + '%' : '--'} / ${r.counter_amount_wan != null ? escapeHtml(r.counter_amount_wan) : '--'}</td>
-        <td class="mono">${idCol}</td>
-        <td style="font-size:11px;">${escapeHtml([r.our_account, r.counterparty_name, r.settlement_speed].filter(Boolean).join(' ｜ ') || '—')}</td>
-        <td>${riskCell}</td>
+        <td class="mono" data-label="方向 / 期限">${escapeHtml(r.repo_direction || r.our_direction || '—')} · ${escapeHtml(r.tenor || '—')}</td>
+        <td class="mono" data-label="我方价 / 量(万)">${r.our_rate_pct != null ? escapeHtml(r.our_rate_pct) + '%' : '--'} / ${r.our_amount_wan != null ? escapeHtml(r.our_amount_wan) : '--'}</td>
+        <td class="mono" data-label="对手价 / 量(万)">${r.counter_rate_pct != null ? escapeHtml(r.counter_rate_pct) + '%' : '--'} / ${r.counter_amount_wan != null ? escapeHtml(r.counter_amount_wan) : '--'}</td>
+        <td class="mono" data-label="成交 ID / 询价单号">${idCol}</td>
+        <td data-label="本方户 / 对手 / 清算" style="font-size:11px;">${escapeHtml([r.our_account, r.counterparty_name, r.settlement_speed].filter(Boolean).join(' ｜ ') || '—')}</td>
+        <td data-label="风险标记">${riskCell}</td>
       </tr>
     `;
   }).join('');
@@ -826,8 +893,11 @@ function buildTurnRowElement(turn, idx, { animateIn = false } = {}) {
     }
   } else {
     const repoDeals = (turn.engine_result && Array.isArray(turn.engine_result.deal_results)) ? turn.engine_result.deal_results : [];
-    if (repoDeals.length) statusTag = `<span class="mini-badge deal">✅ 成交 ${escapeHtml(repoDeals[0].deal_id || '')}</span>`;
-    else if (v.repo_deals && v.repo_deals.length) statusTag = `<span class="mini-badge deal">✅ 成交要素齐备</span>`;
+    if (repoDeals.length) {
+      const label = repoDeals.length > 1 ? `${repoDeals.length} 笔成交记录` :
+        (repoDeals[0].confirmation_stage === 'terms_confirmed' ? '要素齐备' : '成交') + ' ' + (repoDeals[0].deal_id || '');
+      statusTag = `<span class="mini-badge deal">${escapeHtml(label)}</span>`;
+    }
     else if (v.inquiry_status === 'confirmed') statusTag = `<span class="mini-badge deal">要素齐备</span>`;
     else if (v.inquiry_status === 'cancelled') statusTag = `<span class="mini-badge cancel">已撤单</span>`;
     else if (v.inquiry_status === 'needs_clarification') statusTag = `<span class="mini-badge quote">待澄清</span>`;
@@ -847,10 +917,12 @@ function buildTurnRowElement(turn, idx, { animateIn = false } = {}) {
     const lbl = ctx.bond_name && ctx.security_id && ctx.bond_name !== ctx.security_id
       ? `${ctx.bond_name} (${ctx.security_id})`
       : (ctx.bond_name || ctx.security_id || ctx.bond_key);
-    return `<button type="button" class="ctx-bond-pill${isAct ? ' active' : ''}" data-bkey="${escapeHtml(ctx.bond_key)}" title="点击切换聚焦该在聊债券" onclick="window.hxApp.selectFocusedBond('${escapeHtml(ctx.bond_key)}', event)">🏷️ ${escapeHtml(String(lbl).slice(0, 24))}</button>`;
+    return `<button type="button" class="ctx-bond-pill${isAct ? ' active' : ''}" data-bkey="${escapeHtml(ctx.bond_key)}" title="点击切换聚焦该在聊债券" onclick="window.hxApp.selectFocusedBond(this.dataset.bkey, event)">🏷️ ${escapeHtml(String(lbl).slice(0, 24))}</button>`;
   }).join('');
 
-  const summaryText = turn.domain === 'spot_bond' ? '' : (v.summary_badge || '');
+  const moneyCount = (v.money_inquiries || []).filter(i => i.is_current_turn).length;
+  const summaryText = turn.domain === 'spot_bond' ? '' :
+    moneyCount > 1 ? `本轮 ${moneyCount} 笔询价` : (v.summary_badge || '');
   const sendTimeTxt = v.send_time_ms ? formatSendTimeMs(v.send_time_ms) : '';
   row.innerHTML = `
     <div class="msg-header">
@@ -862,7 +934,7 @@ function buildTurnRowElement(turn, idx, { animateIn = false } = {}) {
     <div class="msg-bubble">${escapeHtml(v.raw_text)}</div>
     <div class="msg-foot">
       <span class="mini-badge">${escapeHtml(v.primary_intent_cn || v.intent_cn)}</span>
-      ${v.inquiry_id ? `<span class="mini-badge mono">${escapeHtml(String(v.inquiry_id).split(' ')[0].slice(0, 16))}</span>` : ''}
+      ${v.inquiry_id && moneyCount <= 1 ? `<span class="mini-badge mono">${escapeHtml(turn.domain === 'money_market' ? v.inquiry_id : String(v.inquiry_id).split(' ')[0].slice(0, 16))}</span>` : ''}
       ${summaryText ? `<span class="mini-badge">${escapeHtml(summaryText.slice(0, 22))}</span>` : ''}
       ${statusTag}
       ${pathBadge}
@@ -937,7 +1009,8 @@ function clearResultPane() {
   document.getElementById('batch-quotes-card').style.display = 'none';
   document.getElementById('spot-es-entities-card').style.display = 'none';
   document.getElementById('cnt-current').textContent = '0';
-  renderSpotMqStreamPanel();
+  if (deliveryTab === 'current') renderCurrentDeliveries([]);
+  else renderSpotMqStreamPanel();
 
   document.getElementById('mm-turn-indicator').textContent = '';
   const mmBadge = document.getElementById('mm-status-badge');
@@ -956,6 +1029,12 @@ function clearResultPane() {
   document.getElementById('mm-collateral-req').textContent = '—';
   document.getElementById('mm-missing-hint').textContent = '—';
   document.getElementById('mm-inquiries-wrap').style.display = 'none';
+  document.getElementById('mm-inquiries-tbody').replaceChildren();
+  document.getElementById('btn-focus-all-money').onclick = null;
+  document.getElementById('mm-inquiry-source').textContent = '';
+  document.getElementById('mm-inquiry-title').textContent = '本轮资金解析';
+  document.getElementById('mm-intent-label').textContent = '当前意图';
+  document.getElementById('mm-biz-tbody').replaceChildren();
   if (document.getElementById('mm-risk-card')) document.getElementById('mm-risk-card').style.display = 'none';
   if (document.getElementById('mm-deal-card')) document.getElementById('mm-deal-card').style.display = 'none';
   if (document.getElementById('mm-biz-card')) document.getElementById('mm-biz-card').style.display = 'none';
@@ -1211,7 +1290,7 @@ function renderSpotActiveBondsCard(activeBonds) {
     const badgeCls = isDone ? 'deal' : (b.status === 'cancelled' ? 'cancel' : 'quote');
     const chipsHtml = buildQuebeeChipsHtml(b);
     return `
-      <div class="rb-card${isFocused ? ' focused' : ''}${isDone ? ' deal-done' : ''}" onclick="window.hxApp.selectFocusedBond('${escapeHtml(b.bond_key)}', event)">
+      <div class="rb-card${isFocused ? ' focused' : ''}${isDone ? ' deal-done' : ''}" data-bond="${escapeHtml(b.bond_key)}" onclick="window.hxApp.selectFocusedBond(this.dataset.bond, event)">
         <div class="rb-top">
           <div>
             <div class="rb-bond-title">${escapeHtml(b.bond_name || b.bond_key)}</div>
@@ -1565,11 +1644,76 @@ function renderFuzzyPartyBoxHtml(roleTitle, rawText, entObj, emptyFallback = '�
 }
 
 function renderMoneyTurnResult(turn) {
+  const items = (turn.ui_view.money_inquiries || []).filter(Boolean);
+  const box = document.getElementById('mm-inquiries-tbody');
+  const reset = document.getElementById('btn-focus-all-money');
+  const index = selectedTurnIdx;
+  document.getElementById('mm-inquiries-wrap').style.display = items.length ? 'block' : 'none';
+  document.getElementById('mm-inquiries-count').textContent = items.length + ' 笔';
+  const counts = new Map();
+  for (const item of items) counts.set(item.inquiry_id, (counts.get(item.inquiry_id) || 0) + 1);
+  box.innerHTML = items.map(item => {
+    const id = item.inquiry_id;
+    const selectable = id && counts.get(id) === 1;
+    const status = item.status === 'confirmed' ? 'deal' : (item.status === 'cancelled' ? 'cancel' : 'quote');
+    return `
+      <tr data-inquiry-id="${escapeHtml(id)}">
+        <td class="mono">${escapeHtml(item.seq_no)}</td>
+        <td><button type="button" class="mm-inquiry-link mono" aria-pressed="false" aria-controls="mm-inquiry-detail mm-biz-card"
+                    ${selectable ? '' : 'disabled'}>${escapeHtml(id || '未提供编号')}</button>
+          <span class="mm-version">${item.version != null ? 'v' + escapeHtml(item.version) : ''}</span></td>
+        <td data-label="方向">${escapeHtml(item.huaxia_repo_direction || item.funding_direction || '—')}</td>
+        <td data-label="期限" class="mono">${escapeHtml(item.tenor || (item.tenor_options || []).join('/') || '—')}</td>
+        <td data-label="利率" class="mono">${item.rate_pct != null ? escapeHtml(item.rate_pct) + '%' : '—'}</td>
+        <td data-label="金额(万)" class="mono">${escapeHtml(item.amount_wan ?? '—')}</td>
+        <td data-label="账户">${escapeHtml([item.our_account_raw, item.counterparty_account_raw].filter(Boolean).join(' → ') || '—')}</td>
+        <td><span class="mini-badge ${status}">${escapeHtml(item.status_cn || item.inquiry_status_cn || '—')}</span></td>
+      </tr>`;
+  }).join('');
+
+  function show(id) {
+    // 上一轮的控件在异步刷新或切换会话后不能再改写当前面板。
+    if (turn !== sessionTurns[index] || index !== selectedTurnIdx || currentDomain !== turn.domain ||
+        document.getElementById('session-id').value.trim() !== turn.session_id) return;
+    const focused = id ? projectMoneyInquiry(sessionTurns, index, id) : null;
+    const selected = focused?.ui_view;
+    for (const row of box.rows) {
+      const active = Boolean(selected && row.dataset.inquiryId === selected.inquiry_id);
+      row.classList.toggle('focused', active);
+      row.querySelector('button').setAttribute('aria-pressed', String(active));
+    }
+    reset.disabled = !selected;
+    document.getElementById('mm-inquiry-title').textContent = selected ? '资金询价详情' : '本轮资金解析';
+    document.getElementById('mm-intent-label').textContent = selected ? '询价版本' : '当前意图';
+    document.getElementById('mm-inquiry-source').textContent = selected
+      ? [`截至第 ${turn.turn_no} 轮`, selected.role_label && `发起方 ${selected.role_label}`,
+        focused.sourceTurns.length ? '关联消息 ' + focused.sourceTurns.map(n => '#' + n).join('、') : '暂无关联消息',
+        selected.business_quote_id && '业务报价号 ' + selected.business_quote_id].filter(Boolean).join(' · ')
+      : '';
+    document.querySelectorAll('#chat-list .msg-row').forEach((row, i) => {
+      const source = sessionTurns[i];
+      const related = selected && source?.session_id === turn.session_id && source.turn_no <= turn.turn_no &&
+        source.session_epoch === turn.session_epoch && focused.sourceTurns.includes(source.turn_no);
+      row.classList.toggle('money-source', Boolean(related));
+    });
+    renderMoneyPanels(focused || turn, Boolean(selected));
+  }
+  for (const row of box.rows) {
+    const button = row.querySelector('button');
+    if (!button.disabled) row.onclick = () => show(row.classList.contains('focused') ? null : row.dataset.inquiryId);
+  }
+  reset.onclick = () => show(null);
+  show(null);
   const v = turn.ui_view;
   const stClock = v.send_time_ms ? ` · sendTime ${formatSendTimeMs(v.send_time_ms)}` : '';
-  document.getElementById('mm-turn-indicator').textContent = `#${turn.turn_no} · ${v.role_label}${stClock} · ${turn.execution_engine}`;
+  document.getElementById('mm-turn-indicator').textContent = `#${turn.turn_no} · ${v.role_label}${stClock}`;
+  document.getElementById('mm-turn-indicator').title = turn.execution_engine;
   document.getElementById('mm-engine-tag').textContent = `${turn.execution_engine} · ${v.elapsed_ms}ms`;
+  renderMoneyMqStreamPanel(turn);
+}
 
+function renderMoneyPanels(turn, focused) {
+  const v = turn.ui_view;
   const stBadge = document.getElementById('mm-status-badge');
   stBadge.textContent = v.inquiry_status_cn || '已解析';
   if (v.inquiry_status === 'confirmed') stBadge.className = 'status-badge done';
@@ -1646,8 +1790,12 @@ function renderMoneyTurnResult(turn) {
     const qf = FIELD_LABELS_CN[v.pending_question.question_field] || v.pending_question.question_field;
     hintParts.push(`等待回复追问: ${qf}`);
   }
-  if (v.issues && v.issues.length) hintParts.push(`核验标记: ${v.issues.join(', ')}`);
-  document.getElementById('mm-missing-hint').textContent = hintParts.length ? hintParts.join(' ｜ ') : '六要素无缺失或无需补录';
+  if (v.issues?.length) {
+    const issues = v.issues.map(it => typeof it === 'string' ? it : it?.code || it?.reason || '请核对原始输出');
+    hintParts.push('核验标记：' + issues.join('、'));
+  }
+  document.getElementById('mm-missing-hint').textContent = hintParts.length ? hintParts.join(' ｜ ')
+    : (focused ? '未记录待补或核验项' : '六要素无缺失或无需补录');
 
   const rdCard = document.getElementById('mm-repo-deals-card');
   const rDeals = v.repo_deals || [];
@@ -1675,26 +1823,7 @@ function renderMoneyTurnResult(turn) {
     `).join('');
   } else {
     rdCard.style.display = 'none';
-  }
-
-  const inqWrap = document.getElementById('mm-inquiries-wrap');
-  const mInqs = v.money_inquiries || [];
-  if (mInqs.length >= 2) {
-    inqWrap.style.display = 'block';
-    document.getElementById('mm-inquiries-tbody').innerHTML = mInqs.map((item) => `
-      <tr>
-        <td class="mono">#${escapeHtml(item.seq_no)}</td>
-        <td class="mono">${escapeHtml(String(item.inquiry_id || '').slice(0, 14))} (v${escapeHtml(item.version)})</td>
-        <td>${escapeHtml(item.huaxia_repo_direction || item.funding_direction || '—')}</td>
-        <td class="mono">${escapeHtml(item.tenor || '—')}</td>
-        <td class="mono">${item.rate_pct != null ? escapeHtml(item.rate_pct) + '%' : '—'}</td>
-        <td class="mono">${item.amount_wan != null ? escapeHtml(item.amount_wan) : '—'}</td>
-        <td>${escapeHtml([item.our_account_raw, item.counterparty_account_raw].filter(Boolean).join(' → ') || '—')}</td>
-        <td><span class="mini-badge ${item.status === 'confirmed' ? 'deal' : (item.status === 'cancelled' ? 'cancel' : 'quote')}">${escapeHtml(item.status_cn)}</span></td>
-      </tr>
-    `).join('');
-  } else {
-    inqWrap.style.display = 'none';
+    document.getElementById('mm-repo-deals-list').replaceChildren();
   }
 
   const amCard = document.getElementById('mm-amend-card');
@@ -1702,7 +1831,8 @@ function renderMoneyTurnResult(turn) {
   const amLines = [];
   amList.forEach((am) => {
     (am.operations || []).forEach((op) => {
-      amLines.push(`<div class="amend-item">🔄 <strong>[版本 v${escapeHtml(am.version)}]</strong> ${escapeHtml(op.field_cn || op.field)}：<span class="mono">${escapeHtml(fmtNum(op.old_value))}</span> → <strong class="mono" style="color:#6EE7B7;">${escapeHtml(fmtNum(op.new_value))}</strong>${op.delta != null ? ` <span class="mono" style="color:#FCD34D;">(${op.delta > 0 ? '+' : ''}${escapeHtml(op.delta)})</span>` : ''}</div>`);
+      const source = am.sourceTurn ? `第 ${escapeHtml(am.sourceTurn)} 轮 · ` : '';
+      amLines.push(`<div class="amend-item">🔄 <strong>[${source}版本 v${escapeHtml(am.version)}]</strong> ${escapeHtml(op.field_cn || op.field)}：<span class="mono">${escapeHtml(fmtNum(op.old_value))}</span> → <strong class="mono" style="color:#6EE7B7;">${escapeHtml(fmtNum(op.new_value))}</strong>${op.delta != null ? ` <span class="mono" style="color:#FCD34D;">(${op.delta > 0 ? '+' : ''}${escapeHtml(op.delta)})</span>` : ''}</div>`);
     });
   });
   if (amLines.length) {
@@ -1710,6 +1840,7 @@ function renderMoneyTurnResult(turn) {
     document.getElementById('mm-amend-body').innerHTML = amLines.join('');
   } else {
     amCard.style.display = 'none';
+    document.getElementById('mm-amend-body').replaceChildren();
   }
 
   const colCard = document.getElementById('mm-collateral-card');
@@ -1767,10 +1898,14 @@ function renderMoneyTurnResult(turn) {
     document.getElementById('mm-collateral-tbody').innerHTML = rows.join('');
   } else {
     colCard.style.display = 'none';
+    document.getElementById('mm-collateral-tbody').replaceChildren();
+    document.getElementById('mm-collateral-party-banner').replaceChildren();
   }
 
+  document.getElementById('mm-risk-body').replaceChildren();
+  document.getElementById('mm-es-entities-tbody').replaceChildren();
   renderRiskFlagsCard(turn, 'mm-risk-card', 'mm-risk-count', 'mm-risk-body');
-  renderRepoDealsAndBusinessCard(turn);
+  renderRepoDealsAndBusinessCard(turn, focused);
   renderCorpusEsEntitiesCard(v.es_entities, 'mm-es-entities-card', 'mm-es-entities-meta', 'mm-es-entities-tbody');
 
   const qCard = document.getElementById('mm-quotes-card');
@@ -1791,9 +1926,8 @@ function renderMoneyTurnResult(turn) {
     `).join('');
   } else {
     qCard.style.display = 'none';
+    document.getElementById('mm-quotes-tbody').replaceChildren();
   }
-
-  renderMoneyMqStreamPanel(turn);
 }
 
 /* ==================== Kafka WebSocket 实时按 sendTime 保序消费流 & Outbox 面板 ==================== */
@@ -1828,20 +1962,30 @@ function handleMqWsEventsUpdated(_allOrdered, newEvents, isSnapshot) {
     renderMoneyMqStreamPanel(curTurn);
   }
 
-  if (!isSnapshot && !isBusy && !playback.running && Array.isArray(newEvents) && newEvents.length) {
-    const curSid = document.getElementById('session-id')?.value?.trim() || '';
-    const hitsActiveSession = newEvents.some((ev) => ev.domain === currentDomain && ev.session_id === curSid);
-    if (hitsActiveSession) {
-      const knownMsgIds = new Set(sessionTurns.map((t) => t.ui_view && t.ui_view.message_id).filter(Boolean));
-      const hasUnseenMsg = newEvents.some((ev) => ev.message_id && !knownMsgIds.has(ev.message_id));
-      if (hasUnseenMsg && !wsAutoReloadTimer) {
-        wsAutoReloadTimer = setTimeout(() => {
-          wsAutoReloadTimer = null;
-          loadSessionHistory();
-        }, 120);
-      }
-    }
+  if (isSnapshot) return;
+  const sid = document.getElementById('session-id').value.trim();
+  for (const event of newEvents) {
+    if (!event.message_id || event.domain !== currentDomain || event.session_id !== sid) continue;
+    const key = `${event.domain}::${sid}`;
+    if (!incomingBySession.has(key)) incomingBySession.set(key, new Set());
+    incomingBySession.get(key).add(event.message_id);
   }
+  scheduleHistoryRefresh();
+}
+
+function scheduleHistoryRefresh() {
+  if (isBusy || playback.running || !incomingBySession.size || wsAutoReloadTimer) return;
+  wsAutoReloadTimer = setTimeout(() => {
+    wsAutoReloadTimer = null;
+    if (isBusy || playback.running) return;
+    const sid = document.getElementById('session-id').value.trim();
+    const incoming = incomingBySession.get(`${currentDomain}::${sid}`);
+    incomingBySession.clear();
+    if (!incoming) return;
+    // 同一条消息可能发出多路事件。只回查界面尚未显示的消息，避免冲掉本机的选中状态。
+    for (const turn of sessionTurns) incoming.delete(turn.message?.message_id || turn.ui_view?.message_id);
+    if (incoming.size) loadSessionHistory();
+  }, 120);
 }
 
 function selectMqStreamEvent(mqMessageId, domain) {
@@ -1889,7 +2033,7 @@ function renderSpotMqStreamPanel() {
     const d = p.data || p;
     const bondTag = d.symbol || d.securityID || '';
     return `
-      <div class="mq-stream-row${isAct ? ' active' : ''}" onclick="window.hxApp.selectMqStreamEvent('${escapeHtml(ev.mq_message_id)}', 'spot_bond')">
+      <div class="mq-stream-row${isAct ? ' active' : ''}" data-message="${escapeHtml(ev.mq_message_id)}" onclick="window.hxApp.selectMqStreamEvent(this.dataset.message, 'spot_bond')">
         <div>
           <span class="mini-badge deal mono">#${i + 1} · ${escapeHtml(formatSendTimeMs(ev.sendTime))}</span>
           <strong class="mono" style="color:#93C5FD;margin-left:5px;">${escapeHtml(ev.topic)}</strong>
@@ -1960,13 +2104,10 @@ function renderMoneyMqStreamPanel(turn) {
   if (!listEl || !sumEl || !jsonEl) return;
 
   const curSid = document.getElementById('session-id')?.value?.trim() || '';
-  const allDomainEvents = mqConsumer.getEvents({ domain: 'money_market', limit: 400 });
-  let baseEvents = mqConsumer.getEvents({ domain: 'money_market', sessionId: curSid, limit: 120 });
-  if (!baseEvents.length) {
-    baseEvents = allDomainEvents.slice(-120);
-  }
+  const baseEvents = mqConsumer.getEvents({ domain: 'money_market', sessionId: curSid, limit: 120 })
+    .filter(event => event.session_id === curSid);
   const cntEl = document.getElementById('cnt-mm-mq_ws');
-  if (cntEl) cntEl.textContent = `${allDomainEvents.length} 条`;
+  if (cntEl) cntEl.textContent = `当前会话 ${baseEvents.length} 条`;
 
   const bucketCounts = { ALL: baseEvents.length, deal: 0, quote: 0, match: 0, verify: 0, message: 0 };
   baseEvents.forEach((ev) => {
@@ -1984,9 +2125,9 @@ function renderMoneyMqStreamPanel(turn) {
 
   if (!events.length) {
     listEl.style.display = 'none';
-    sumEl.textContent = moneyMqTopicTab === 'ALL'
-      ? '等待消费五路 `huaxia.repo.*` Kafka 消息（按 sendTime 升序 · 与现券 Quebee 严格隔离）'
-      : `当前筛选 [${moneyMqTopicTab}] 暂无消息（切换「全部五路」查看其他资金 Topic 报文）`;
+    listEl.replaceChildren();
+    sumEl.textContent = `当前会话 · ${moneyMqTopicTab === 'ALL' ? '全部五路' : moneyMqTopicTab} 暂无流水`
+      + (turn ? `。下方 JSON 为第 ${turn.turn_no} 轮完整解析结果` : '');
     jsonEl.innerHTML = syntaxHighlight((turn && turn.engine_result) || {});
     return;
   }
@@ -2002,7 +2143,7 @@ function renderMoneyMqStreamPanel(turn) {
     const summaryTxt = summarizeRepoMqEvent(ev);
     const sendTimeRaw = p.sendTime || ev.sendTime;
     return `
-      <div class="mq-stream-row${isAct ? ' active' : ''}" onclick="window.hxApp.selectMqStreamEvent('${escapeHtml(ev.mq_message_id)}', 'money_market')">
+      <div class="mq-stream-row${isAct ? ' active' : ''}" data-message="${escapeHtml(ev.mq_message_id)}" onclick="window.hxApp.selectMqStreamEvent(this.dataset.message, 'money_market')">
         <div>
           <span class="mini-badge deal mono">#${i + 1} · ${escapeHtml(formatSendTimeMs(ev.sendTime))}</span>
           <strong class="mono" style="color:#6EE7B7;margin-left:5px;">${escapeHtml(ev.topic)}</strong>
@@ -2013,7 +2154,7 @@ function renderMoneyMqStreamPanel(turn) {
       </div>
     `;
   }).join('');
-  sumEl.textContent = `已按 sendTime 升序消费 ${events.length} 条资金五路 Kafka 报文（零篡改 SHA256=${String(activeEv.payload_sha256 || '').slice(0, 12)}）`;
+  sumEl.textContent = `当前会话流水 · 共 ${events.length} 条，按 sendTime 升序。下方 JSON 为选中报文，独立于询价筛选（SHA256=${String(activeEv.payload_sha256 || '').slice(0, 12)}）`;
   jsonEl.innerHTML = syntaxHighlight(activeEv.payload || (turn && turn.engine_result) || {});
 }
 
@@ -2080,17 +2221,34 @@ function selectDeliveryTab(tab) {
   }
 }
 
-function copyPreJson(preId, btnId) {
-  const txt = document.getElementById(preId).textContent || '';
-  navigator.clipboard?.writeText(txt);
+async function copyPreJson(preId, btnId) {
+  const pre = document.getElementById(preId);
   const btn = document.getElementById(btnId);
+  if (btn.disabled) return;
+  btn.disabled = true;
   const old = btn.textContent;
-  btn.textContent = '已复制 ✓';
-  setTimeout(() => { btn.textContent = old; }, 1300);
+  try {
+    await navigator.clipboard.writeText(pre.textContent || '');
+    btn.textContent = '已复制 ✓';
+  } catch {
+    const range = document.createRange();
+    range.selectNodeContents(pre);
+    const selection = window.getSelection();
+    selection.removeAllRanges();
+    selection.addRange(range);
+    btn.textContent = '已选中，请手动复制';
+  } finally {
+    setTimeout(() => {
+      btn.textContent = old;
+      btn.disabled = false;
+    }, 1700);
+  }
 }
 
 /* ==================== 弹窗：批量导入 / Dify工作流配置 / 后端直连配置 ==================== */
 function openImportModal() {
+  // 从台账或检索页进入时，明确展示本次导入使用的解析业务。
+  if (currentDomain !== lastParserDomain) switchDomain(lastParserDomain);
   syncDownloadLinks();
   document.getElementById('import-modal').classList.add('open');
 }
@@ -2106,18 +2264,46 @@ async function saveConnectionConfig() {
   const urlVal = document.getElementById('conn-base-url').value.trim();
   const keyVal = document.getElementById('conn-api-key').value.trim();
   const msgEl = document.getElementById('conn-probe-msg');
-  api.setConnection(urlVal, keyVal);
-  syncDownloadLinks();
+  if (urlVal && !/^https?:\/\//i.test(urlVal)) {
+    msgEl.textContent = '请填写完整的 HTTP 或 HTTPS 地址，同源部署可留空';
+    return;
+  }
+  const candidate = new BackendApiClient({ baseUrl: urlVal, apiKey: keyVal });
   msgEl.textContent = '正在探测后端连通性...';
-  const health = await checkBackendHealth();
-  if (health && health.status === 'ok') {
-    msgEl.textContent = `✅ 连接成功！服务: ${health.service} | 数据库: ${(health.database && health.database.dialect) || 'memory'}`;
-    mqConsumer.reconnect();
-    await loadPresets();
-    await loadSessionHistory();
-    setTimeout(() => closeModal('conn-modal'), 600);
-  } else {
-    msgEl.textContent = '❌ 无法连接至该地址或 API Key 未授权';
+  const button = document.querySelector('#conn-modal .btn-primary-send');
+  button.disabled = true;
+  try {
+    const { ok, data: health } = await candidate.getHealth();
+    if (!ok || health.status !== 'ok') {
+      msgEl.textContent = health.error === 'NOT_FOUND' ? '该地址仅支持上传，请使用专用测试后端' : '无法连接后端';
+      return;
+    }
+    // 健康检查无需密钥，保存之前还要通过受保护的接口。
+    const meta = await candidate.getMeta();
+    if (!meta.ok) {
+      msgEl.textContent = '❌ 测试接口未授权或不可用，原连接未改变';
+      return;
+    }
+    if (!document.getElementById('conn-modal').classList.contains('open') ||
+        document.getElementById('conn-base-url').value.trim() !== urlVal ||
+        document.getElementById('conn-api-key').value.trim() !== keyVal) return;
+    const changed = api.baseUrl !== candidate.baseUrl || api.apiKey !== candidate.apiKey;
+    if (!api.setConnection(urlVal, keyVal)) {
+      msgEl.textContent = '连接可用，但浏览器无法保存设置。请允许本站使用本地存储';
+      return;
+    }
+    msgEl.textContent = `✅ 连接成功！服务: ${health.service} | 数据库: ${health.database?.dialect || 'memory'}`;
+    if (changed) {
+      // 切换后端必须一起更换会话、主数据、流水和推送来源。
+      window.location.reload();
+    } else {
+      mqConsumer.reconnect();
+      await loadPresets();
+      await loadSessionHistory();
+      setTimeout(() => closeModal('conn-modal'), 600);
+    }
+  } finally {
+    button.disabled = false;
   }
 }
 
@@ -2197,7 +2383,10 @@ async function saveWorkflowsConfig() {
   const spotKeyInput = document.getElementById('cfg-spot-key').value;
   const moneyKeyInput = document.getElementById('cfg-money-key').value;
   const stepDelay = Number(document.getElementById('cfg-step-delay').value);
-  const effDelay = Number.isNaN(stepDelay) ? 2000 : stepDelay;
+  if (!document.getElementById('cfg-step-delay').checkValidity()) {
+    outEl.textContent = '发送间隔应为 0 至 10000 毫秒，步长 100 毫秒';
+    return;
+  }
 
   const spotPatch = {
     mode: document.getElementById('cfg-spot-mode').value,
@@ -2225,7 +2414,7 @@ async function saveWorkflowsConfig() {
       outEl.textContent = `❌ 保存失败: ${data.error || status}`;
       return;
     }
-    playback.stepDelayMs = effDelay;
+    setPlaybackDelay(stepDelay);
     outEl.textContent = '✅ 工作流配置已热更新并同步至数据库！';
     checkBackendHealth();
     setTimeout(() => closeModal('config-modal'), 700);
@@ -2614,58 +2803,168 @@ function buildHighlightedQueryHtml(text, matches) {
   return html;
 }
 
+function clearEsFuzzyResult(message = '', failed = false) {
+  const badge = document.getElementById('es-latency-badge');
+  badge.textContent = message;
+  badge.style.whiteSpace = failed ? 'normal' : '';
+  badge.style.overflowWrap = failed ? 'anywhere' : '';
+  for (const id of ['es-highlighted-text', 'es-matches-summary', 'es-matches-tbody', 'es-raw-json']) {
+    document.getElementById(id).textContent = '';
+  }
+}
+
+function invalidateEsQuery() {
+  esInitialQueryPending = false;
+  esRequestedQuery = null;
+  clearEsFuzzyResult();
+  document.getElementById('btn-es-run').disabled = false;
+}
+
+function clearEsQuery() {
+  document.getElementById('es-query-input').value = '';
+  invalidateEsQuery();
+  document.getElementById('es-latency-badge').textContent = '等待检索';
+  document.getElementById('es-matches-summary').textContent = '0 条命中';
+  document.getElementById('es-raw-json').textContent = '{}';
+}
+
+function esQueryErrorLabel(status, data) {
+  if (status === 422 || data?.source === 'input' || data?.reason === 'INVALID_INPUT') return '匹配输入有误，请检查查询内容';
+  switch (data?.error) {
+    case 'ES_TIMEOUT':
+      switch (data.reason) {
+        case 'ES_SEARCH_TIMEOUT': return 'ES 搜索超时';
+        case 'ES_HTTP_TIMEOUT': return 'ES HTTP 超时';
+        case 'ES_IO_TIMEOUT': return '等待 ES 响应超时';
+        case 'MATCH_DEADLINE': return '匹配总时限超时';
+        default: return 'ES 检索超时';
+      }
+    case 'ES_BUSY': return 'ES 检索服务繁忙';
+    case 'ES_UNAVAILABLE': return 'ES 检索服务暂不可用';
+    case 'ES_QUERY_FAILED':
+      switch (data.reason) {
+        case 'ES_HTTP_ERROR': return 'ES 接口报错（HTTP 请求失败）';
+        case 'ES_ITEM_ERROR': return 'ES 接口报错（单项查询失败）';
+        case 'ES_SHARD_FAILED': return 'ES 接口报错（分片查询失败）';
+        case 'ES_BULK_ERROR': return 'ES 接口报错（主数据写入失败）';
+        case 'ES_INVALID_RESPONSE': return 'ES 接口报错（响应格式异常）';
+        default: return 'ES 接口报错（查询失败）';
+      }
+    case 'FUZZY_INTERNAL_ERROR': return '匹配程序异常';
+    case 'MASTER_REFRESH_TIMEOUT': return '主数据刷新超时';
+    case 'MASTER_REFRESH_FAILED': return '主数据刷新失败';
+    case 'BROWSER_TIMEOUT': return '浏览器等待超时';
+    case 'RECEIVER_TIMEOUT': return '接收端转发超时';
+    case 'RECEIVER_UNAVAILABLE': return '接收端连接失败';
+    case 'RECEIVER_INVALID_RESPONSE': return '接收端返回格式异常';
+    case 'RECEIVER_ERROR': return '接收端返回错误';
+  }
+  if (status === 0) return '网络连接异常';
+  if (status === 200) return '检索响应格式异常';
+  if (status === 504) return '网关超时（HTTP 504）';
+  if (status === 500) return '服务端错误（HTTP 500，原因未明）';
+  return Number.isInteger(status) && status >= 400 && status <= 599 ? `检索失败（HTTP ${status}）` : '模糊匹配失败';
+}
+
+function esQueryError(status, data) {
+  const parts = [`❌ ${esQueryErrorLabel(status, data)}`];
+  const upstream = data?.upstream_status;
+  if (Number.isInteger(upstream) && upstream >= 100 && upstream <= 599) parts.push(`上游 HTTP ${upstream}`);
+  // 旧接口和网关可能只返回 HTTP 状态，没有重试标志。
+  if (data?.retryable === true || (data?.retryable === undefined && [0, 200, 500, 502, 503, 504].includes(status))) {
+    parts.push('请稍后重试');
+  }
+  const id = data?.request_id;
+  if (typeof id === 'string' && /^[A-Za-z0-9._:-]{1,128}$/.test(id)) parts.push(`请求编号 ${id}`);
+  return parts.join(' · ');
+}
+
+function readEsQuery() {
+  const text = document.getElementById('es-query-input').value.trim();
+  const body = { text, size: 10 };
+  if (esSelectedTypes.length) body.entity_types = [...esSelectedTypes];
+  return { body, key: JSON.stringify([text, [...esSelectedTypes].sort()]) };
+}
+
 async function runEsFuzzyQuery() {
-  const text = (document.getElementById('es-query-input').value || '').trim();
-  if (!text) return;
+  esInitialQueryPending = false;
+  const query = readEsQuery();
+  if (!query.body.text) return invalidateEsQuery();
+  if (esRequestedQuery && esRequestedQuery.key !== query.key) invalidateEsQuery();
   const btn = document.getElementById('btn-es-run');
   if (btn && btn.disabled) return;
-  if (btn) btn.disabled = true;
-  const badgeEl = document.getElementById('es-latency-badge');
-  badgeEl.textContent = '检索中...';
-  try {
-    const reqBody = { text, size: 10 };
-    if (esSelectedTypes.length > 0) reqBody.entity_types = esSelectedTypes;
-    const { ok, status, data } = await api.fuzzyMatch(reqBody);
-    if (!ok) {
-      badgeEl.textContent = `❌ 检索失败: ${(data && data.error) || status}`;
-      return;
-    }
-    const matches = data.matches || [];
-    badgeEl.textContent = `${data.driver || 'es'} · ${data.elapsed_ms ?? 0}ms · 候选词片 ${data.candidate_span_count ?? 0}`;
-    document.getElementById('es-highlighted-text').innerHTML = buildHighlightedQueryHtml(text, matches);
-    document.getElementById('es-matches-summary').textContent =
-      `共识别 ${matches.length} 条命中（覆盖范围：${(data.searched_type_labels || []).join(' / ')}）`;
 
-    const tbody = document.getElementById('es-matches-tbody');
-    if (!matches.length) {
-      tbody.innerHTML = `<tr><td colspan="7" style="text-align:center;color:var(--text-muted);padding:18px;">未命中任何主数据实体</td></tr>`;
-    } else {
-      tbody.innerHTML = matches.map((m) => {
-        const hitName = m.matched_on === 'name';
-        const hitAlias = m.matched_on === 'alias';
-        const hitCode = m.matched_on === 'code';
-        const stageCls = m.match_stage === 'exact' ? 'deal' : (m.match_stage === 'contains' ? 'quote' : '');
-        const stageShort = String(m.match_stage_label || '').replace(/匹配|容错|代码/g, '').trim() || m.match_stage || '';
-        const pkDisp = m.primary_key ? `<br><span style="font-size:10.5px;color:#93C5FD;">PK: ${escapeHtml(m.primary_key)}</span>` : '';
-        return `
-          <tr>
-            <td style="white-space:nowrap;"><strong class="mono">${escapeHtml(m.text)}</strong><br><span class="mono" style="font-size:10.5px;color:var(--text-muted);">[${m.start}, ${m.end})</span></td>
-            <td style="white-space:nowrap;"><span class="ent-badge ${escapeHtml(m.entity_type)}">${escapeHtml(m.entity_type_label)}</span></td>
-            <td style="white-space:nowrap;"><span class="mini-badge ${stageCls}">${escapeHtml(m.matched_field_label)}${stageShort ? ' · ' + escapeHtml(stageShort) : ''}</span></td>
-            <td><span class="${hitName ? 'matched-val-hl' : ''}">${escapeHtml(m.full_name || '—')}</span></td>
-            <td><span class="${hitAlias ? 'matched-val-hl' : ''}">${m.short_name ? escapeHtml(m.short_name) : '—'}</span></td>
-            <td class="mono" style="white-space:nowrap;"><span class="${hitCode ? 'matched-val-hl' : ''}">${escapeHtml(m.code || '—')}</span>${pkDisp}</td>
-            <td class="mono" style="white-space:nowrap;">${Number(m.score || 0).toFixed(3)}</td>
-          </tr>
-        `;
-      }).join('');
-    }
-    document.getElementById('es-raw-json').innerHTML = syntaxHighlight(data);
-  } catch (err) {
-    badgeEl.textContent = `❌ 请求异常: ${(err && err.message) || err}`;
-  } finally {
-    if (btn) btn.disabled = false;
+  // 同时只发一个请求，期间仅保留最后一次明确提交的查询。
+  esRequestedQuery = query;
+  btn.disabled = true;
+  if (esActiveQuery) {
+    clearEsFuzzyResult(esActiveQuery === query.key ? '检索中...' : '等待检索...');
+    return;
   }
+
+  try {
+    while (esRequestedQuery) {
+      const { body, key } = esRequestedQuery;
+      esActiveQuery = key;
+      clearEsFuzzyResult('检索中...');
+      const { ok, status, data } = await api.fuzzyMatch(body, esStatusCache?.search_timeout_seconds)
+        .catch(() => ({ ok: false, status: 0 }));
+      if (!esRequestedQuery) return;
+      if (esRequestedQuery.key !== readEsQuery().key) return invalidateEsQuery();
+      if (esRequestedQuery.key !== key) continue;
+      esRequestedQuery = null;
+      if (!ok) {
+        clearEsFuzzyResult(esQueryError(status, data), true);
+      } else if (data?.error || !Array.isArray(data?.matches)
+          || !data.matches.every(m => m && typeof m === 'object' && !Array.isArray(m))) {
+        // 矛盾的成功报文不可信，不能沿用其中的旧错误或请求编号。
+        clearEsFuzzyResult(esQueryError(200, { retryable: false }), true);
+      } else {
+        renderEsFuzzyResult(body.text, data);
+      }
+    }
+  } catch {
+    clearEsFuzzyResult(esQueryError(200), true);
+  } finally {
+    esActiveQuery = null;
+    esRequestedQuery = null;
+    btn.disabled = false;
+  }
+}
+
+function renderEsFuzzyResult(text, data) {
+  const badgeEl = document.getElementById('es-latency-badge');
+  const matches = data.matches || [];
+  badgeEl.textContent = `${data.driver || 'es'} · ${data.elapsed_ms ?? 0}ms · 候选词片 ${data.candidate_span_count ?? 0}`;
+  document.getElementById('es-highlighted-text').innerHTML = buildHighlightedQueryHtml(text, matches);
+  document.getElementById('es-matches-summary').textContent =
+    `共识别 ${matches.length} 条命中（覆盖范围：${(data.searched_type_labels || []).join(' / ')}）`;
+
+  const tbody = document.getElementById('es-matches-tbody');
+  if (!matches.length) {
+    tbody.innerHTML = `<tr><td colspan="7" style="text-align:center;color:var(--text-muted);padding:18px;">未命中任何主数据实体</td></tr>`;
+  } else {
+    tbody.innerHTML = matches.map((m) => {
+      const hitName = m.matched_on === 'name';
+      const hitAlias = m.matched_on === 'alias';
+      const hitCode = m.matched_on === 'code';
+      const stageCls = m.match_stage === 'exact' ? 'deal' : (m.match_stage === 'contains' ? 'quote' : '');
+      const stageShort = String(m.match_stage_label || '').replace(/匹配|容错|代码/g, '').trim() || m.match_stage || '';
+      const pkDisp = m.primary_key ? `<br><span style="font-size:10.5px;color:#93C5FD;">PK: ${escapeHtml(m.primary_key)}</span>` : '';
+      return `
+        <tr>
+          <td style="white-space:nowrap;"><strong class="mono">${escapeHtml(m.text)}</strong><br><span class="mono" style="font-size:10.5px;color:var(--text-muted);">[${m.start}, ${m.end})</span></td>
+          <td style="white-space:nowrap;"><span class="ent-badge ${escapeHtml(m.entity_type)}">${escapeHtml(m.entity_type_label)}</span></td>
+          <td style="white-space:nowrap;"><span class="mini-badge ${stageCls}">${escapeHtml(m.matched_field_label)}${stageShort ? ' · ' + escapeHtml(stageShort) : ''}</span></td>
+          <td><span class="${hitName ? 'matched-val-hl' : ''}">${escapeHtml(m.full_name || '—')}</span></td>
+          <td><span class="${hitAlias ? 'matched-val-hl' : ''}">${m.short_name ? escapeHtml(m.short_name) : '—'}</span></td>
+          <td class="mono" style="white-space:nowrap;"><span class="${hitCode ? 'matched-val-hl' : ''}">${escapeHtml(m.code || '—')}</span>${pkDisp}</td>
+          <td class="mono" style="white-space:nowrap;">${Number(m.score || 0).toFixed(3)}</td>
+        </tr>
+      `;
+    }).join('');
+  }
+  document.getElementById('es-raw-json').innerHTML = syntaxHighlight(data);
 }
 
 /* ==================== 数据库持久化台账 & 上下游接入监控工作区 (db_ops) ==================== */
@@ -2706,17 +3005,21 @@ async function loadDbStatsPanel() {
 }
 
 async function loadPersistedInquiriesTable() {
+  const seq = ++inquiryLoadSeq;
   const dom = document.getElementById('db-filter-domain').value;
   const dealFlag = document.getElementById('db-filter-deal').value;
   const bondCode = document.getElementById('db-filter-bond').value.trim();
   const { ok, data } = await api.queryInquiries({ domain: dom, isDeal: dealFlag, bondCode, limit: 50 });
+  if (seq !== inquiryLoadSeq) return;
   const tbody = document.getElementById('db-inquiries-tbody');
   if (!ok || !data.items || !data.items.length) {
-    tbody.innerHTML = `<tr><td colspan="7" style="text-align:center;color:var(--text-muted);padding:16px;">暂无匹配的结构化询价/成交记录</td></tr>`;
+    const text = ok ? '暂无匹配的结构化询价/成交记录' : '读取台账失败，请刷新重试';
+    tbody.innerHTML = `<tr><td colspan="7" style="text-align:center;color:var(--text-muted);padding:16px;">${text}</td></tr>`;
     return;
   }
   tbody.innerHTML = data.items.map((it) => `
-    <tr style="cursor:pointer;" onclick="window.hxApp.inspectInquiryRevisions('${escapeHtml(it.domain)}','${escapeHtml(it.session_id)}','${escapeHtml(it.inquiry_id)}')">
+    <tr style="cursor:pointer;" data-domain="${escapeHtml(it.domain)}" data-session="${escapeHtml(it.session_id)}" data-inquiry="${escapeHtml(it.inquiry_id)}"
+        onclick="window.hxApp.inspectInquiryRevisions(this.dataset.domain, this.dataset.session, this.dataset.inquiry)">
       <td><span class="mini-badge">${it.domain === 'spot_bond' ? '现券' : '资金'}</span></td>
       <td class="mono">${escapeHtml(it.inquiry_id)} <span style="color:#93C5FD;">v${escapeHtml(it.version)}</span></td>
       <td>${escapeHtml(it.bond_name || it.bond_code || it.tenor || '—')}</td>
@@ -2729,19 +3032,24 @@ async function loadPersistedInquiriesTable() {
 }
 
 async function inspectInquiryRevisions(domain, sessionId, inquiryId) {
+  const seq = ++detailLoadSeq;
   const { ok, data } = await api.getInquiryRevisions(domain, sessionId, inquiryId);
+  if (seq !== detailLoadSeq) return;
   const viewer = document.getElementById('db-detail-json');
   document.getElementById('db-detail-title').textContent = `询价单 [${inquiryId}] 数据库修订审计轨迹 (${(data.revisions || []).length} 次变更)`;
   viewer.innerHTML = syntaxHighlight(ok ? data : { error: 'LOAD_FAILED' });
 }
 
 async function loadOutboxTable() {
+  const seq = ++outboxLoadSeq;
   const route = document.getElementById('outbox-filter-route').value;
   const status = document.getElementById('outbox-filter-status').value;
   const { ok, data } = await api.listDeliveries({ route, status, limit: 40 });
+  if (seq !== outboxLoadSeq) return;
   const tbody = document.getElementById('db-outbox-tbody');
   if (!ok || !data.deliveries || !data.deliveries.length) {
-    tbody.innerHTML = `<tr><td colspan="6" style="text-align:center;color:var(--text-muted);padding:16px;">暂无 Outbox 投递记录</td></tr>`;
+    const text = ok ? '暂无 Outbox 投递记录' : '读取投递记录失败，请刷新重试';
+    tbody.innerHTML = `<tr><td colspan="6" style="text-align:center;color:var(--text-muted);padding:16px;">${text}</td></tr>`;
     return;
   }
   tbody.innerHTML = data.deliveries.map((d) => {
@@ -2754,8 +3062,8 @@ async function loadOutboxTable() {
         <td class="mono">${escapeHtml(d.attempts ?? 0)}/${escapeHtml(d.max_attempts ?? 8)} ${d.http_status ? `(HTTP ${escapeHtml(d.http_status)})` : ''}</td>
         <td class="mono" style="font-size:11px;">${escapeHtml(d.session_id)}</td>
         <td style="white-space:nowrap;">
-          <button class="retry-btn" onclick="window.hxApp.inspectOutboxPayload('${escapeHtml(d.delivery_id)}')">报文</button>
-          <button class="retry-btn" onclick="window.hxApp.manualRetryOutbox('${escapeHtml(d.delivery_id)}')">↻ 重推</button>
+          <button class="retry-btn" data-id="${escapeHtml(d.delivery_id)}" onclick="window.hxApp.inspectOutboxPayload(this.dataset.id)">报文</button>
+          <button class="retry-btn" data-id="${escapeHtml(d.delivery_id)}" onclick="window.hxApp.manualRetryOutbox(this.dataset.id)">↻ 重推</button>
         </td>
       </tr>
     `;
@@ -2764,6 +3072,7 @@ async function loadOutboxTable() {
 }
 
 function inspectOutboxPayload(deliveryId) {
+  ++detailLoadSeq;
   const item = (window._latestOutboxList || []).find((x) => x.delivery_id === deliveryId);
   if (!item) return;
   document.getElementById('db-detail-title').textContent = `Outbox 投递报文详情 [${deliveryId.slice(0, 16)}]`;
@@ -2771,6 +3080,7 @@ function inspectOutboxPayload(deliveryId) {
 }
 
 async function manualRetryOutbox(deliveryId) {
+  const seq = ++detailLoadSeq;
   const { ok, status, data } = await api.retryDelivery(deliveryId);
   if (!ok) {
     alert('重推失败: ' + (data.error || status));
@@ -2778,6 +3088,7 @@ async function manualRetryOutbox(deliveryId) {
   }
   await loadOutboxTable();
   await loadDbStatsPanel();
+  if (seq !== detailLoadSeq) return;
   document.getElementById('db-detail-title').textContent = `Outbox 手工重推结果 [${deliveryId.slice(0, 16)}]`;
   document.getElementById('db-detail-json').innerHTML = syntaxHighlight(data.delivery || data);
 }
@@ -2813,6 +3124,7 @@ async function saveCollectorRouting() {
   try {
     const raw = document.getElementById('qidian-routing-json').value.trim();
     parsedMap = raw ? JSON.parse(raw) : {};
+    if (!parsedMap || typeof parsedMap !== 'object' || Array.isArray(parsedMap)) throw new TypeError();
   } catch (_e) {
     msgEl.textContent = '❌ 席位映射必须为合法 JSON 对象，如 {"seat-01":"spot_bond"}';
     return;
@@ -2834,6 +3146,8 @@ function bindKeyboardAndGlobals() {
     }
   });
 
+  document.getElementById('es-query-input')?.addEventListener('input', invalidateEsQuery);
+  document.querySelector('#es-workspace .send-actions .btn-quick-pair')?.addEventListener('click', invalidateEsQuery);
   document.getElementById('es-query-input')?.addEventListener('keydown', (e) => {
     if ((e.ctrlKey || e.metaKey) && e.key === 'Enter') {
       e.preventDefault();
@@ -2901,6 +3215,7 @@ function bindKeyboardAndGlobals() {
     switchEsBottomTab,
     toggleEsTypeFilter,
     runEsPreset,
+    clearEsQuery,
     runEsFuzzyQuery,
     refreshDbOpsWorkspace,
     loadPersistedInquiriesTable,
@@ -2915,19 +3230,31 @@ function bindKeyboardAndGlobals() {
 
 async function bootstrapSeparatedApp() {
   bindKeyboardAndGlobals();
+  setPlaybackDelay(playback.stepDelayMs);
   syncDownloadLinks();
   const cfgDefault = window.HUAXIA_FRONTEND_CONFIG?.defaultDomain;
   if (cfgDefault === 'spot_bond' || cfgDefault === 'money_market') {
     currentDomain = cfgDefault;
   }
   applyDomainUI(currentDomain);
-  await checkBackendHealth();
-  mqConsumer.start();
-  await loadPresets();
-  await loadSessionHistory();
-  refreshDeliveries(false);
-  loadEsStatus();
-  setInterval(checkBackendHealth, 8000);
+  async function connect() {
+    const health = await checkBackendHealth();
+    if (!health || !(await api.getMeta()).ok) {
+      if (health) {
+        document.getElementById('status-pill').classList.add('offline');
+        document.getElementById('backend-status-text').textContent = '测试接口未授权或不可用，请检查后端连接';
+      }
+      setTimeout(connect, 30000);
+      return;
+    }
+    mqConsumer.start();
+    await loadPresets();
+    await loadSessionHistory();
+    refreshDeliveries(false);
+    loadEsStatus();
+    setInterval(checkBackendHealth, 8000);
+  }
+  await connect();
 }
 
 bootstrapSeparatedApp();

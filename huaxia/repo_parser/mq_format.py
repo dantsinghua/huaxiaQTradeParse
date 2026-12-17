@@ -23,10 +23,20 @@ import os
 import re
 from typing import Any
 
-from huaxia.bond_identity import bond_code_display, bond_hit_matches, bound_bond_entity, lookup_bond_entity
+from huaxia.bond_identity import bond_code_display, bond_hit_matches, bound_bond_entity, resolve_bond_identity
 from huaxia.bond_parser.extractors import format_epoch_ms, format_trade_date_yyyymmdd
+from huaxia.context_amendments import am_reference
+from huaxia.context_collateral import cc_positions
+from huaxia.guard import discount_to_ratio
+from huaxia.im_protocol import parse_cq_string, parse_time_ms
 from huaxia.money_brokers import BROKERS, broker_label_id
 from huaxia.mq_publisher import resolve_repo_deal_topic
+from huaxia.repo_parser.collateral_binding import (
+    INQUIRY_INACTIVE, checked_collateral_inquiry, collateral_warnings, explicit_bond_result,
+    is_collateral_action, mark_inquiry_review,
+)
+from huaxia.repo_parser.fuzzy_enrichment import account_binding
+from huaxia.repo_parser.targets import _reference_ids, money_effect_blocked, pending_amendment, source_quote_id
 
 REPO_TOPIC_DEAL_DEFAULT = 'huaxia.repo.deal'
 REPO_TOPIC_QUOTE_DEFAULT = 'huaxia.repo.quote'
@@ -302,7 +312,7 @@ def _parse_collateral_eligibility(raw_elig: Any) -> bool | None:
         return None
     if s in ('通过', '合格', '可质押', '可押', '可以押', '是', 'true', 'True'):
         return True
-    if s in ('不通过', '不合格', '不可质押', '不可押', '不能押', '否', 'false', 'False'):
+    if s in ('不通过', '不合格', '不可质押', '不可押', '不可以押', '不能押', '否', 'false', 'False'):
         return False
     return None
 
@@ -315,9 +325,70 @@ def _format_discount_str(b: dict[str, Any]) -> str:
             return m_num.group(1)
         return raw_d
     ratio = b.get('discount_ratio')
-    if isinstance(ratio, (int, float)) and not isinstance(ratio, bool) and ratio > 0:
+    if isinstance(ratio, (int, float)) and not isinstance(ratio, bool) and 0 <= ratio <= 1:
         return f'{float(ratio) * 100:g}'
     return ''
+
+
+def _discount_value(bond: dict) -> float | None:
+    """折扣比例只参与有效性和版本比较，发报仍用原有字符串格式。"""
+    ratio = bond.get('discount_ratio')
+    raw = bond.get('discount_raw')
+    if raw not in ('', None):
+        try:
+            parsed = discount_to_ratio(raw)
+        except ValueError:
+            return None
+        if ratio is not None and parsed != ratio:
+            return None
+        ratio = parsed
+    if isinstance(ratio, (int, float)) and not isinstance(ratio, bool) and 0 <= ratio <= 1:
+        return ratio
+    return None
+
+
+def _unpriced_quote_id(inquiry, message, state, quotes_ledger):
+    """尚未报量时只追溯开单消息明确引用的起量行情，不据此承价。"""
+    fields = inquiry.get('fields') or {}
+    if (inquiry.get('inherited_price_invalid') or fields.get('amount_wan') is not None
+            or inquiry.get('status') in ('cancelled', 'withdrawn')):
+        return ''
+    created = inquiry.get('created_message_id')
+    opening = message if created == message.get('message_id') else (state.get('sources') or {}).get(created)
+    if (not created or not opening or opening.get('message_id') != created
+            or opening.get('source_text_complete') is False or opening.get('privacy_filtered')):
+        return ''
+    ref = extract_reply_to_message_id(opening)
+    if not ref:
+        return ''
+    try:
+        links, issue = _reference_ids(opening, state)
+    except (KeyError, ValueError, AttributeError):
+        # 旧快照缺少作用域或有效时间时无法核实引用，仍可输出未关联的询价。
+        return ''
+    if issue or len(links or []) != 1:
+        return ''
+    key = links[0]
+    card = (state.get('business_quotes') or {}).get(key) or {}
+    if (card.get('entity_type') != 'quote' or not card.get('active') or card.get('review_status') == 'needs_clarification'
+            or opening.get('target_quote_id') not in (None, key)
+            or inquiry.get('source_quote_id') not in (None, '', key, card.get('entity_id'))):
+        return ''
+    quote = next((q for q in state.get('quotes') or [] if q.get('quote_id') == card.get('entity_id')), None)
+    if (not quote or not quote.get('min_ticket_wan') or quote.get('condition_evaluation_required')
+            or quote.get('unresolved_quote_conditions') or quote.get('source_text_complete') is False
+            or quote.get('status') in ('cancelled', 'withdrawn') or quote.get('superseded_by_quote_id')
+            or quote.get('review_status') == 'needs_clarification'
+            or quote.get('message_direction') == opening.get('message_direction')
+            or (inquiry.get('counterparty_sender_id') and quote.get('message_direction') == 'received'
+                and inquiry['counterparty_sender_id'] != quote.get('sender_id'))
+            or any(not fields.get(k) or fields[k] != (quote.get('fields') or {}).get(k)
+                   for k in ('tenor', 'funding_direction'))):
+        return ''
+    matched = [entry['quote_id'] for entry in quotes_ledger.values()
+               if key in (entry.get('internal_quote_ids') or []) and ref in (entry.get('message_ids') or [])
+               and (entry.get('last_snapshot') or {}).get('status') == 'active']
+    return matched[0] if len(matched) == 1 else ''
 
 
 def build_repo_mq_messages(
@@ -336,7 +407,7 @@ def build_repo_mq_messages(
     并将跨轮持久化的业务编号账本写入 `enriched_result['state']['_repo_mq_ledger']`。
     """
     del business_rows
-    if enriched_result.get('processing_status') in ('security_blocked', 'duplicate'):
+    if money_effect_blocked(enriched_result):
         return []
 
     topics = {**get_configured_repo_topics(), **(topics_override or {})}
@@ -369,10 +440,6 @@ def build_repo_mq_messages(
     msg_dir = str(message.get('message_direction') or 'sent').strip().lower()
 
     es_info = es_resolved or enriched_result.get('es_entity_recognitions') or {}
-    es_slots = es_info.get('slots') or {}
-    our_acc_slot = es_slots.get('our_account') or es_info.get('our_account_entity')
-    cp_acc_slot = es_slots.get('counterparty_account') or es_info.get('counterparty_account_entity')
-    cp_inst_slot = es_slots.get('counterparty_institution') or es_info.get('counterparty_institution_entity')
     bond_lookup = es_info.get('bond_lookup') or {}
 
     mq_items: list[dict[str, Any]] = []
@@ -384,6 +451,8 @@ def build_repo_mq_messages(
     raw_quotes = [q for q in (enriched_result.get('quote_results') or []) if isinstance(q, dict)]
     slots_used_in_message: set[str] = set()
     for q_idx, q in enumerate(raw_quotes):
+        if pending_amendment(q, state):
+            continue
         qf = q.get('fields') if isinstance(q.get('fields'), dict) else q
         q_dir = str(qf.get('funding_direction') or q.get('funding_direction') or '').strip()
         q_tenor = str(qf.get('tenor') or q.get('tenor') or ','.join(qf.get('tenor_options') or q.get('tenor_options') or [])).strip()
@@ -401,21 +470,23 @@ def build_repo_mq_messages(
         if broker:
             inst_std, inst_pk = BROKERS[broker][0], ''
         else:
-            inst_std, inst_pk, _ = _resolve_entity_alignment(raw_inst, cp_inst_slot if msg_dir == 'received' else None, fuzzy_service, ('institution',))
+            inst_slot = account_binding(es_info, 'counterparty_institution', raw_inst) if msg_dir == 'received' else None
+            inst_std, inst_pk, _ = _resolve_entity_alignment(raw_inst, inst_slot or None, fuzzy_service, ('institution',))
 
         # 同一方向+期限（或引用被改价的原行情消息 / base_quote_id）复用同一个 QT- 编号
+        # 一条原消息可有多个档位。先认内部编号，只有唯一匹配时才按消息号回退。
         slot_key = ''
-        if reply_to_id:
-            for k_ex, v_ex in quotes_ledger.items():
-                if reply_to_id == v_ex.get('source_message_id') or reply_to_id in (v_ex.get('message_ids') or []):
-                    slot_key = k_ex
+        for internal in (q.get('quote_snapshot_id'), q.get('quote_id'), q.get('base_quote_id')):
+            if internal:
+                keys = [key for key, meta in quotes_ledger.items() if str(internal) in (meta.get('internal_quote_ids') or [])]
+                if len(keys) == 1:
+                    slot_key = keys[0]
                     break
-        if not slot_key and q.get('base_quote_id'):
-            base_qid = str(q.get('base_quote_id') or '').strip()
-            for k_ex, v_ex in quotes_ledger.items():
-                if base_qid in (v_ex.get('internal_quote_ids') or []):
-                    slot_key = k_ex
-                    break
+        if not slot_key and reply_to_id:
+            keys = [key for key, meta in quotes_ledger.items() if reply_to_id == meta.get('source_message_id')
+                    or reply_to_id in (meta.get('message_ids') or [])]
+            if len(keys) == 1:
+                slot_key = keys[0]
         if not slot_key:
             slot_key = f'{inst_std or raw_inst}|{q_dir}|{q_tenor}' if (q_dir or q_tenor) else str(q.get('quote_id') or f'q-{q_idx}')
         # 同一条消息内的多行行情（如「出隔夜 2e AAA / 出隔夜 0.7e 押存单」）各自建 QT，后一行不得覆盖前一行
@@ -516,31 +587,53 @@ def build_repo_mq_messages(
     merged_inqs_map: dict[str, dict[str, Any]] = {}
     for src_i in [*state_inqs, *cur_inqs]:
         merged_inqs_map[str(src_i['inquiry_id'])] = src_i
+    raw_collaterals = [c for c in (enriched_result.get('collateral_results') or []) if isinstance(c, dict)]
+    collateral_turn = any(c.get('source_message_id') == msg_id for c in raw_collaterals)
 
     for i_idx, (internal_iid, inq) in enumerate(merged_inqs_map.items()):
+        if pending_amendment(inq, state) or internal_iid in (state.get('blocked_inquiries') or {}):
+            continue
         inf = inq.get('fields') or {}
         rec_entry = inq_ledger.get(internal_iid)
         is_new_inq = rec_entry is None
+        if (collateral_turn and ((rec_entry or {}).get('last_snapshot') or {}).get('status') == 'cancelled'
+                and msg_id not in (inq.get('created_message_id'), inq.get('updated_message_id'))
+                and not any(d.get('inquiry_id') == internal_iid and d.get('updated_message_id') == msg_id
+                            for d in turn_deals)):
+            # 旧会话副本随验券答复传回时，不能先把撤销账本重新写成已成交。
+            continue
+        invalid_price = (inf.get('rate_pct') is None and (inq.get('inherited_price_invalid') or
+                         'QUOTE_CONDITIONS_UNMET' in (inq.get('issues') or [])))
+        previous_deal = deal_by_iid.get(internal_iid) or {}
+        if (invalid_price and (previous_deal.get('status') == 'confirmed' or (rec_entry or {}).get('deal_id'))
+                and inq.get('status') != 'cancelled' and previous_deal.get('status') not in ('withdrawn', 'cancelled')):
+            # 不能把这一轮不满足起量的新金额和旧成交利率合成一条已确认的更新。
+            continue
 
         # 识别是否来源于会话内一条已有资金行情 (sourceQuoteId)
         src_quote_id = str(rec_entry.get('source_quote_id') or '') if rec_entry else ''
-        if is_new_inq and quotes_ledger:
+        origin = source_quote_id(inq)
+        if invalid_price:
+            src_quote_id = _unpriced_quote_id(inq, message, state, quotes_ledger)
+            if rec_entry:
+                rec_entry['source_quote_id'] = src_quote_id
+        elif origin and quotes_ledger:
+            linked_quotes = [meta['quote_id'] for meta in quotes_ledger.values()
+                             if origin in (meta.get('internal_quote_ids') or [])]
+            if len(linked_quotes) == 1:
+                src_quote_id = linked_quotes[0]
+                if rec_entry:
+                    rec_entry['source_quote_id'] = src_quote_id
+        elif is_new_inq and quotes_ledger:
             f_dir_now = str(inf.get('funding_direction') or '').strip()
             t_now = str(inf.get('tenor') or '').strip()
-            if reply_to_id:
-                for q_meta in reversed(list(quotes_ledger.values())):
-                    if reply_to_id == q_meta.get('source_message_id') or reply_to_id in (q_meta.get('message_ids') or []):
-                        src_quote_id = str(q_meta['quote_id'])
-                        break
-            if not src_quote_id:
-                for q_meta in reversed(list(quotes_ledger.values())):
-                    qd = str(q_meta.get('direction') or '')
-                    qt = str(q_meta.get('tenor') or '')
-                    # 行情方向为我方看到的方向或对手报出方向，期限吻合即自动关联
-                    if (not qt or not t_now or qt == t_now) and q_meta.get('source_message_id') != msg_id:
-                        if not qd or not f_dir_now or qd in (f_dir_now, '出' if f_dir_now == '借' else '借'):
-                            src_quote_id = str(q_meta['quote_id'])
-                            break
+            choices = [meta for meta in quotes_ledger.values()
+                       if meta.get('source_message_id') != msg_id
+                       and (not reply_to_id or reply_to_id == meta.get('source_message_id') or reply_to_id in (meta.get('message_ids') or []))
+                       and (not meta.get('tenor') or not t_now or meta['tenor'] == t_now)
+                       and (not meta.get('direction') or not f_dir_now or meta['direction'] in (f_dir_now, '出' if f_dir_now == '借' else '借'))]
+            if len(choices) == 1:
+                src_quote_id = str(choices[0]['quote_id'])
 
         if is_new_inq:
             ext_inq_id = _alloc_prefixed_id(ledger, 'inquiry', 'INQ', date_tag)
@@ -559,7 +652,7 @@ def build_repo_mq_messages(
         linked_deal = deal_by_iid.get(internal_iid)
         raw_inq_status = str(inq.get('status') or 'draft').strip().lower()
         is_cancelled = (
-            raw_inq_status == 'cancelled'
+            raw_inq_status in ('cancelled', 'withdrawn')
             or (linked_deal is not None and str(linked_deal.get('status') or '') in ('withdrawn', 'cancelled'))
         )
 
@@ -570,11 +663,13 @@ def build_repo_mq_messages(
         amt_val = float(amt_raw) if isinstance(amt_raw, (int, float)) and not isinstance(amt_raw, bool) else prev_snap.get('amountWan')
         rate_raw = inf.get('rate_pct')
         rate_val = float(rate_raw) if isinstance(rate_raw, (int, float)) and not isinstance(rate_raw, bool) else prev_snap.get('ratePct')
+        if invalid_price and not is_cancelled:
+            rate_val = None
 
         our_prod_raw = str(inf.get('our_account_raw') or '').strip()
         our_prod_std, our_prod_pk, _ = _resolve_entity_alignment(
             our_prod_raw,
-            our_acc_slot if our_prod_raw else None,
+            account_binding(es_info, 'our_account', our_prod_raw) or None,
             fuzzy_service,
             ('product', 'plan', 'institution'),
         )
@@ -585,7 +680,7 @@ def build_repo_mq_messages(
         cp_prod_raw = str(inf.get('counterparty_account_raw') or '').strip()
         cp_prod_std, cp_prod_pk, _ = _resolve_entity_alignment(
             cp_prod_raw,
-            cp_acc_slot if cp_prod_raw else None,
+            account_binding(es_info, 'counterparty_account', cp_prod_raw) or None,
             fuzzy_service,
             ('plan', 'product', 'institution'),
         )
@@ -598,7 +693,7 @@ def build_repo_mq_messages(
             cp_inst_raw = ''
         cp_inst_std, cp_inst_pk, _ = _resolve_entity_alignment(
             cp_inst_raw,
-            cp_inst_slot,
+            account_binding(es_info, 'counterparty_institution', cp_inst_raw) or None,
             fuzzy_service,
             ('institution',),
         )
@@ -700,71 +795,84 @@ def build_repo_mq_messages(
             id_scope=id_scope,
         ))
 
-    # 获取当前会话最新活跃的外部 inquiryId 供对券/验券自动关联
-    active_ext_inq_id = ''
-    for internal_iid in reversed(list(merged_inqs_map.keys())):
-        meta = inq_ledger.get(internal_iid)
-        if meta and (meta.get('last_snapshot') or {}).get('status') != 'cancelled':
-            active_ext_inq_id = str(meta['inquiry_id'])
-            break
-
     # =========================================================================
     # 3. 对券 (`huaxia.repo.collateral.match`) 与 验券 (`huaxia.repo.collateral.verify`)
     # =========================================================================
     col_ledger: dict[str, dict[str, Any]] = ledger.setdefault('collaterals', {})
-    raw_collaterals = [c for c in (enriched_result.get('collateral_results') or []) if isinstance(c, dict)]
+    if raw_collaterals and (reply_to_id or message.get('reply_reference')) and am_reference(message)[2]:
+        return mq_items
     for c_idx, c_rec in enumerate(raw_collaterals):
-        # 仅处理本轮触发/更新的券单记录
+        # 历史来源中有该消息不等于本轮更新。引用回复也必须先锁定唯一原单。
         src_mids = list(c_rec.get('source_message_ids') or [])
-        is_touched = (str(c_rec.get('source_message_id') or '') == msg_id) or (msg_id in src_mids)
-        if not is_touched:
+        last_mid = c_rec.get('source_message_id') or (src_mids[-1] if src_mids else '')
+        if (not msg_id or str(last_mid) != msg_id or not is_collateral_action(c_rec, message)
+                or c_rec.get('kind') not in ('COLLATERAL_RESULT', 'COLLATERAL_REQUEST', 'BOND_LIST')):
             continue
         bond_items_in = [b for b in (c_rec.get('bond_items') or []) if isinstance(b, dict)]
-        if not bond_items_in:
+        if not bond_items_in or len(bond_items_in) != len(c_rec.get('bond_items') or []):
             continue
-
+        ref = c_rec.get('record_id') or f'collateral-{c_idx + 1}'
         rec_key = str(c_rec.get('record_id') or '')
         if not rec_key and reply_to_id:
-            for k_c, v_c in col_ledger.items():
-                if msg_id in (v_c.get('message_ids') or []) or reply_to_id in (v_c.get('message_ids') or []):
-                    rec_key = k_c
-                    break
+            candidates = [key for key, entry in col_ledger.items()
+                          if reply_to_id in (entry.get('message_ids') or [])]
+            if len(candidates) > 1:
+                continue
+            if candidates:
+                rec_key = candidates[0]
+                if c_rec.get('kind') == 'COLLATERAL_RESULT':
+                    # 无内部单号的旧快照还需逐券核对，不能单凭引用号给不相干的券写结论。
+                    previous = [{'bond_code': b.get('bondCode'), 'bond_name_raw': b.get('bondName'),
+                                 'face_amount_wan': b.get('faceAmountWan')}
+                                for b in col_ledger[rec_key].get('last_match_snap') or []]
+                    hits = [cc_positions(previous, b) for b in bond_items_in]
+                    if any(len(p) != 1 for p in hits) or len({p[0] for p in hits}) != len(hits):
+                        continue
         if not rec_key:
-            # 若同一会话已有活跃对券单且本条为验券回复（COLLATERAL_RESULT），自动挂接最新对券单
-            if c_rec.get('kind') == 'COLLATERAL_RESULT' and col_ledger:
-                rec_key = next(reversed(col_ledger.keys()))
-            else:
-                rec_key = f'col-{c_idx}'
-
-        c_entry = col_ledger.get(rec_key)
-        if c_entry is None:
-            c_entry = {
-                'match_id': '',
-                'verify_id': '',
-                'inquiry_id': active_ext_inq_id,
-                'message_ids': [],
-                'last_match_snap': None,
-                'last_verify_snap': None,
-            }
-            col_ledger[rec_key] = c_entry
-        elif active_ext_inq_id and not c_entry.get('inquiry_id'):
-            c_entry['inquiry_id'] = active_ext_inq_id
-        if msg_id and msg_id not in c_entry['message_ids']:
-            c_entry['message_ids'].append(msg_id)
+            rec_key = f'col-{msg_id}-{c_idx}'
+        internal, issue = checked_collateral_inquiry(message, state, enriched_result, c_rec, record_key=rec_key)
+        active_ext_inq_id = str((inq_ledger.get(internal) or {}).get('inquiry_id') or '')
+        if issue or (internal and not active_ext_inq_id):
+            mark_inquiry_review(enriched_result, message, c_rec, issue or INQUIRY_INACTIVE)
+            continue
+        if not c_rec.get('record_id') and reply_to_id and rec_key not in col_ledger and not internal:
+            continue
 
         match_bonds: list[dict[str, Any]] = []
         verify_bonds: list[dict[str, Any]] = []
-        has_any_verify_conclusion = (c_rec.get('kind') == 'COLLATERAL_RESULT')
+        verify_values = []
+        has_any_verify_conclusion = False
+        # 只送名单的对券可保留主数据排名首选项，原风险仍随识别结果展示。
+        # 既有券单的更新、验券结论和码名冲突均不得使用这个例外。
+        listing = (c_rec.get('kind') in ('COLLATERAL_REQUEST', 'BOND_LIST') and not reply_to_id
+                   and not col_ledger.get(rec_key) and not c_rec.get('operation')
+                   and all(not b.get('eligibility') and b.get('discount_ratio') is None
+                           and not b.get('discount_raw') for b in bond_items_in))
 
-        for b in bond_items_in:
+        for position, b in enumerate(bond_items_in, 1):
+            target_ref = f'{ref}#{position}'
+            flags = [f for f in es_info.get('risk_flags') or [] if f.get('target_ref') == target_ref]
+            if listing and flags:
+                chosen = bound_bond_entity(b, bond_lookup)
+                if chosen:
+                    flags = [f for f in flags if f.get('code') != 'BOND_MULTIPLE_MATCHES'
+                             or not f.get('selected_code') or f['selected_code'] != chosen.get('code')]
+            if flags and explicit_bond_result(c_rec, b, message):
+                flags = [f for f in flags if f.get('code') != 'BOND_IDENTITY_UNRESOLVED']
+            if collateral_warnings(c_rec, b, message, flags, target_ref):
+                break
             raw_bcode = str(b.get('bond_code') or '').strip()
             raw_bmkt = str(b.get('market') or '').strip()
-            raw_bname = str(b.get('bond_name_raw') or '').strip()
+            raw_bname = str(b.get('bond_name_raw') or b.get('bond_name') or '').strip()
             comb_code = bond_code_display(raw_bcode, raw_bmkt)
+            if not comb_code and not raw_bname:
+                break
             b_ent = bound_bond_entity(b, bond_lookup)
             if b_ent is None and 'bond_lookup' not in es_info:
                 # 单独跑批构造报文时没有解析服务的逐券绑定。已有绑定时沿用其未命中或歧义结论。
-                b_ent = lookup_bond_entity(fuzzy_service, raw_bcode, raw_bmkt, raw_bname)
+                b_ent, risk = resolve_bond_identity(fuzzy_service, raw_bcode, raw_bmkt, raw_bname)
+                if risk and not (listing and risk.get('code') == 'BOND_MULTIPLE_MATCHES' and b_ent):
+                    break
 
             if isinstance(b_ent, dict) and b_ent.get('match_status') != 'ambiguous' and _bond_code_consistent(comb_code, b_ent):
                 std_bcode = str(b_ent.get('code') or comb_code).strip()
@@ -778,8 +886,9 @@ def build_repo_mq_messages(
             face_raw = b.get('face_amount_wan')
             face_val = float(face_raw) if isinstance(face_raw, (int, float)) and not isinstance(face_raw, bool) else None
             elig_bool = _parse_collateral_eligibility(b.get('eligibility'))
-            disc_str = _format_discount_str(b)
-            if elig_bool is not None or disc_str != '':
+            ratio = _discount_value(b)
+            disc_str = _format_discount_str(b) if ratio is not None else ''
+            if elig_bool is not None or ratio is not None:
                 has_any_verify_conclusion = True
 
             match_bonds.append({
@@ -795,56 +904,70 @@ def build_repo_mq_messages(
                 'eligible': elig_bool,
                 'discount': disc_str,
             })
+            verify_values.append([std_bcode or std_bname, elig_bool, ratio])
+
+        if len(match_bonds) != len(bond_items_in) or (
+                c_rec.get('kind') == 'COLLATERAL_RESULT' and not has_any_verify_conclusion):
+            continue
+        c_entry = col_ledger.setdefault(rec_key, {
+            'match_id': '', 'verify_id': '', 'inquiry_id': active_ext_inq_id,
+            'message_ids': [], 'last_match_snap': None, 'last_verify_snap': None,
+        })
+        c_entry['inquiry_id'] = active_ext_inq_id
+        if msg_id not in c_entry['message_ids']:
+            c_entry['message_ids'].append(msg_id)
 
         # 3a. 若是新提交券单或券单面额/列表有增删变化 -> 写对券 Topic `huaxia.repo.collateral.match`
-        is_pure_verify_reply = (c_rec.get('kind') == 'COLLATERAL_RESULT' and bool(c_entry.get('match_id')))
-        if not is_pure_verify_reply or c_entry.get('last_match_snap') != match_bonds:
+        list_changed = c_rec.get('list_changed', c_rec.get('kind') != 'COLLATERAL_RESULT')
+        if not c_entry.get('match_id') or (list_changed and c_entry.get('last_match_snap') != match_bonds):
             is_new_match = not bool(c_entry.get('match_id'))
             if is_new_match:
                 c_entry['match_id'] = _alloc_prefixed_id(ledger, 'collateral_match', 'CM', date_tag)
-            if is_new_match or (not is_pure_verify_reply and c_entry.get('last_match_snap') != match_bonds):
-                c_entry['last_match_snap'] = copy.deepcopy(match_bonds)
-                m_version = int(c_entry.get('match_version') or 0) + 1
-                c_entry['match_version'] = m_version
-                cm_data = {
-                    'matchId': str(c_entry['match_id']),
-                    'inquiryId': str(c_entry.get('inquiry_id') or ''),
-                    'version': m_version,
-                    'bonds': match_bonds,
-                }
-                ev_seq = int(ledger.setdefault('counters', {}).get('event', 0)) + 1
-                ledger['counters']['event'] = ev_seq
-                mq_items.append(_make_repo_mq_envelope_item(
-                    topic=topics['collateral_match'],
-                    route='repo_collateral_match',
-                    event_type='collateral.match.created' if is_new_match else 'collateral.match.updated',
-                    session_id=session_id,
-                    session_epoch=session_epoch,
-                    message_id=wire_msg_id,
-                    reply_to_message_id=wire_reply_id,
-                    send_time_iso=send_time_iso,
-                    send_time_ms=send_time_ms,
-                    date_tag=date_tag,
-                    sub_key=f"cm-{c_idx}-{c_entry['match_id']}",
-                    data=cm_data,
-                    event_seq_hint=ev_seq,
-                    id_scope=id_scope,
-                ))
+            c_entry['last_match_snap'] = copy.deepcopy(match_bonds)
+            m_version = int(c_entry.get('match_version') or 0) + 1
+            c_entry['match_version'] = m_version
+            cm_data = {
+                'matchId': str(c_entry['match_id']),
+                'inquiryId': active_ext_inq_id,
+                'version': m_version,
+                'bonds': match_bonds,
+            }
+            ev_seq = int(ledger.setdefault('counters', {}).get('event', 0)) + 1
+            ledger['counters']['event'] = ev_seq
+            mq_items.append(_make_repo_mq_envelope_item(
+                topic=topics['collateral_match'],
+                route='repo_collateral_match',
+                event_type='collateral.match.created' if is_new_match else 'collateral.match.updated',
+                session_id=session_id,
+                session_epoch=session_epoch,
+                message_id=wire_msg_id,
+                reply_to_message_id=wire_reply_id,
+                send_time_iso=send_time_iso,
+                send_time_ms=send_time_ms,
+                date_tag=date_tag,
+                sub_key=f"cm-{c_idx}-{c_entry['match_id']}",
+                data=cm_data,
+                event_seq_hint=ev_seq,
+                id_scope=id_scope,
+            ))
 
         # 3b. 若包含可押结论或折扣 -> 写验券 Topic `huaxia.repo.collateral.verify`
-        if has_any_verify_conclusion and c_entry.get('last_verify_snap') != verify_bonds:
-            if not c_entry.get('match_id'):
-                c_entry['match_id'] = _alloc_prefixed_id(ledger, 'collateral_match', 'CM', date_tag)
+        changed = (c_entry['last_verify_values'] != verify_values if 'last_verify_values' in c_entry
+                   else c_entry.get('last_verify_snap') != verify_bonds)
+        # 换券、补券的整单仍带有其他券的历史结论。本轮仅变更名单时只发 CM。
+        updating_list = list_changed and c_rec.get('kind') != 'COLLATERAL_RESULT' and c_entry.get('verify_id')
+        if has_any_verify_conclusion and changed and not updating_list:
             is_new_verify = not bool(c_entry.get('verify_id'))
             if is_new_verify:
                 c_entry['verify_id'] = _alloc_prefixed_id(ledger, 'collateral_verify', 'CV', date_tag)
             c_entry['last_verify_snap'] = copy.deepcopy(verify_bonds)
+            c_entry['last_verify_values'] = verify_values
             v_version = int(c_entry.get('verify_version') or 0) + 1
             c_entry['verify_version'] = v_version
             cv_data = {
                 'verifyId': str(c_entry['verify_id']),
                 'matchId': str(c_entry['match_id']),
-                'inquiryId': str(c_entry.get('inquiry_id') or ''),
+                'inquiryId': active_ext_inq_id,
                 'version': v_version,
                 'bonds': verify_bonds,
             }
@@ -918,13 +1041,13 @@ def build_repo_raw_message_mq_item(
         raw_input.get('message_time') if raw_input.get('message_time') is not None else raw_input.get('sendTime')
     )
     raw_st_ms = raw_input.get('send_time_ms')
-    # 支持采集端传 Unix 秒级整数 time (如 1765330211) 或毫秒或 ISO-8601
-    if isinstance(raw_time, (int, float)) and not isinstance(raw_time, bool):
-        ts_num = int(raw_time)
-        send_time_ms = ts_num * 1000 if 0 < ts_num < 10_000_000_000 else ts_num
-    else:
-        send_time_ms = format_epoch_ms(raw_st_ms if raw_st_ms is not None else raw_time)
-    time_iso = format_iso8601_cn(raw_time if isinstance(raw_time, str) else None, fallback_ms=send_time_ms)
+    # 与采集入口共用精度和时区口径，兼容旧调用传入的不带时区的本地时间。
+    time_source = raw_st_ms if raw_st_ms is not None else raw_time
+    try:
+        send_time_ms = parse_time_ms(time_source)
+    except ValueError:
+        send_time_ms = format_epoch_ms(time_source)
+    time_iso = format_iso8601_cn(None, fallback_ms=send_time_ms)
     date_tag = format_trade_date_yyyymmdd(send_time_ms) or datetime.now(_CN_TZ).strftime('%Y%m%d')
 
     user_id = str(
@@ -955,6 +1078,10 @@ def build_repo_raw_message_mq_item(
 
     # 1) 若输入已是 OneBot `message` 消息段数组，清洗附件仅留 `file_id` 并提取 `reply`
     raw_segs = raw_input.get('message')
+    if raw_segs is None:
+        raw_segs = raw_input.get('raw_message')
+    if isinstance(raw_segs, str) and ('[CQ:' in raw_segs or not raw_input.get('raw_text')):
+        raw_segs = parse_cq_string(raw_segs)
     if isinstance(raw_segs, list):
         for seg in raw_segs:
             if not isinstance(seg, dict):
@@ -988,7 +1115,7 @@ def build_repo_raw_message_mq_item(
             elif stype in ('image', 'record', 'video', 'file'):
                 fid = str(sdata.get('file_id') or sdata.get('id') or sdata.get('sha256') or sdata.get('file') or '').strip()
                 # 严禁保留 base64:// 或原始字节
-                if fid.startswith('base64://'):
+                if fid.lower().startswith(('base64://', 'data:', 'http://', 'https://')):
                     fid = 'attachment-' + hashlib.sha256(fid.encode('utf-8')).hexdigest()[:16]
                 segments_out.append({
                     'type': stype,
@@ -1003,7 +1130,7 @@ def build_repo_raw_message_mq_item(
             reply_to_id = rid
             r_time_val = ref_obj.get('message_time') or ref_obj.get('time') or nat_ref.get('time')
             if isinstance(r_time_val, (int, float)) and not isinstance(r_time_val, bool) and r_time_val > 0:
-                r_ms = int(r_time_val) * 1000 if int(r_time_val) < 10_000_000_000 else int(r_time_val)
+                r_ms = format_epoch_ms(r_time_val)
                 r_time_iso = format_iso8601_cn(None, fallback_ms=r_ms)
             elif isinstance(r_time_val, str) and r_time_val.strip():
                 r_time_iso = format_iso8601_cn(r_time_val)

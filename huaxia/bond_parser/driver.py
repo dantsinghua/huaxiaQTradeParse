@@ -19,6 +19,7 @@ from huaxia.es_sync_fuzzy import EsFuzzyService
 from huaxia.msg_parser.config import ParserConfig
 from huaxia.msg_parser.driver import DriverRunResult
 from huaxia.msg_parser.errors import MsgParserUnavailable
+from huaxia.parser_images import encode_images
 
 _UNSET = object()
 
@@ -158,6 +159,7 @@ class HttpBondParserDriver(BondParserDriver):
         reason: str,
     ) -> BondParseResponse:
         fb_opts = dict(options or {})
+        fb_opts['llm_enabled'] = False
         fb_opts['llm_policy'] = {
             'residual_slots': 'off',
             'speech_act': 'off',
@@ -173,7 +175,7 @@ class HttpBondParserDriver(BondParserDriver):
             image_paths=image_paths,
             fuzzy_service=fuzzy_service,
             dify_client_override=dify_client_override,
-            spot_mode_override=spot_mode_override or 'dsl',
+            spot_mode_override='dsl',
         )
         fb_resp.parser_trace.setdefault('fallbacks', []).append(f'http_fallback:{reason}')
         fb_resp.review_pending = False
@@ -199,6 +201,8 @@ class HttpBondParserDriver(BondParserDriver):
             'history': list(history or [])[-16:],
             'options': opts,
         }
+        if image_paths and opts.get('llm_enabled') is not False and message.get('vision') != 'off':
+            payload['original_images'] = encode_images(image_paths)
         raw = json.dumps(payload, ensure_ascii=False).encode('utf-8')
         headers = {'Content-Type': 'application/json; charset=utf-8'}
         if self.api_key:

@@ -104,6 +104,7 @@ SPOT_VOL_UNITS = {
     'w': Decimal('1'),
     '万': Decimal('1'),
     '万元': Decimal('1'),
+    '元': Decimal('0.0001'),
 }
 
 
@@ -376,7 +377,7 @@ def parse_volume_expr(expr: str) -> tuple[float | None, list[float]]:
                 parts.append(val)
         if parts:
             # 处理简写如 "2+2" / "2+1" / "3+5"（每份代表1000万）
-            if all(p < 50 for p in parts):
+            if all(p < 50 for p in parts) and all(p.isdigit() for p in raw_parts):
                 parts = [p * 1000.0 for p in parts]
             return float(sum(parts)), parts
         return None, []
@@ -391,7 +392,7 @@ def parse_single_volume(token: str) -> float | None:
     s = token.strip().replace(',', '')
     if not s or s in ('-', '--'):
         return None
-    m = re.fullmatch(r'(\d+(?:\.\d+)?)\s*(kw|k|ed|e|w|千万|亿元|万元|亿|万)?\+?', s, re.I)
+    m = re.fullmatch(r'(\d+(?:\.\d+)?)\s*(kw|k|ed|e|w|千万|亿元|万元|亿|万|元)?\+?', s, re.I)
     if not m:
         return None
     num = Decimal(m.group(1))
@@ -930,12 +931,11 @@ def parse_deal_tickets(text: str) -> tuple[list[dict], str]:
         eff_end = line_start + len(effective_line)
 
         has_chugei = '出给' in effective_line
-        # 中介名不参与判断：先剥掉中介名再看是否有「编号)」单腿前缀（「信唐 1)」与「1)」结论相同，「【国利】」本身不再使一行成为成交单候选）
-        decision_line = strip_broker_decor(effective_line, drop_leg_no=False)
-        broker_head = re.match(r'^\s*\d{1,2}\s*[)）]', decision_line)
+        # 编号只能区分明细，不能成为成交证据。保留原行供展示及取腿号。
+        decision_line = _LEADING_LEG_NO_RE.sub('', strip_broker_decor(effective_line))
         broker_disp_m = re.match(r'^\s*(?:【(国利|平安|上田|信唐|利顺|国际)】|(信唐|国利|平安|上田|利顺)\s+\d+\))', effective_line)
-        numbered_deal = re.match(r'^\s*\d+\)\s*(?:买入|卖出)', decision_line)
-        if not (has_chugei or broker_head or numbered_deal):
+        directional_ticket = re.match(r'^\s*(?:买入|卖出)', decision_line)
+        if not (has_chugei or directional_ticket):
             continue
         # 任何贴格式化行情报价的行（无『出给』且带中债/中证/估值/票面/久期/双边斜杠盘口）绝不可能是正式成交单
         if not has_chugei and re.search(r'中债|中证|估值|票面|久期|发行量|发行规模|债券余额|--\s*/|/\s*--', effective_line):
@@ -978,6 +978,15 @@ def parse_deal_tickets(text: str) -> tuple[list[dict], str]:
         if prefixed_date_m:
             settle_m = prefixed_date_m
             settlement_raw = re.sub(r'\s+', '', prefixed_date_m.group(1)).upper()
+            # 同一腿的两段清算约定明确并列时，取末段写明的落地清算。
+            # 两个日期都要从价量证据中拿掉，不能把另一张单据上的日期并入。
+            if settlement_raw.endswith('+1'):
+                sep = re.match(r'\s*/\s*', rest[settle_m.end():])
+                if sep:
+                    end_leg = SETTLEMENT_DATE_TOKEN_RE.match(rest, settle_m.end() + sep.end())
+                    if end_leg and end_leg[0].endswith('+0'):
+                        settlement_raw = re.sub(r'\s+', '', end_leg[0])
+                        rest = rest[:settle_m.end()] + ' ' * (end_leg.end() - settle_m.end()) + rest[end_leg.end():]
         else:
             settle_m = SETTLEMENT_TOKEN_RE.search(rest)
             settlement_raw = re.sub(r'\s+', '', settle_m.group(0)).upper() if settle_m else None
@@ -1011,12 +1020,16 @@ def parse_deal_tickets(text: str) -> tuple[list[dict], str]:
         after_price_no_net = rest_for_pv[price_m.end():] if price_m else rest_for_pv
         vol_wan = None
         last_vol_end = 0
-        for vol_m in re.finditer(
-            r'(?<![0-9.])(\d{1,3}(?:,\d{3})+(?:\.\d+)?|\d+(?:\.\d+)?)\s*(kw|k|ed|e|w|千万|亿元|万元|亿|万)?(?![A-Za-z0-9.%])',
-            after_price_no_net,
-            re.I,
-        ):
-            cand_v, _ = parse_volume_expr(vol_m.group(0))
+        for vol_m in _TICKET_QUANTITY.finditer(after_price_no_net):
+            token = vol_m[0].strip()
+            # 复合数量按整段消费。负号、斜杠歧义和无法识别的分项都不能退化到首个正数。
+            pieces = re.split(r'\s*\+\s*', token)
+            if ('-' in token or '/' in token or re.match(r'\s*(?:[+/—~～至]|-\s*\d)', after_price_no_net[vol_m.end():])
+                    or len(pieces) > 1 and not all(p.strip('* ').isdigit() for p in pieces)
+                    and any(not parse_single_volume(p.strip('* ')) for p in pieces)):
+                vol_wan = 0.0
+                break
+            cand_v, _ = parse_volume_expr(token)
             if cand_v is not None:
                 vol_wan = cand_v
                 last_vol_end = vol_m.end()
@@ -1053,7 +1066,7 @@ def parse_deal_tickets(text: str) -> tuple[list[dict], str]:
             our_dir = 'ofr'
 
         if (yield_pct is not None or net_price is not None or full_price is not None) and vol_wan is not None and (
-            has_chugei or numbered_deal or (broker_head and settlement_raw is not None)
+            has_chugei or (directional_ticket and settlement_raw is not None)
         ):
             cp_name = _resolve_deal_counterparty(seller_raw, buyer_raw, our_dir, broker_raw=None)
             p_form, _p_val, p_disp = format_deal_price_display(yield_pct, net_price=net_price, full_price=full_price)
@@ -1098,6 +1111,8 @@ def parse_deal_tickets(text: str) -> tuple[list[dict], str]:
 _SIDE_WORD_RE = re.compile(r'(?<![a-z])(ofr|offer|bid)(?![a-z])', re.I)
 _TABLE_CODE_RE = re.compile(r'(\d{6,9})(?:\.(IB|SH|SZ|BJ))?', re.I)
 _MARKET_AMOUNT = r'(?:\d{1,3}(?:,\d{3})+|\d+)(?:\.\d+)?(?:kw?|ed?|w|千万|亿元?|万元?)?'
+_TICKET_PART = r'(?:-\s*)?(?:\d{1,3}(?:,\d{3})+|\d+)(?:\.\d+)?(?:\s*(?:kw?|ed?|w|千万|亿元?|万元?|元))?\*?'
+_TICKET_QUANTITY = re.compile(rf'(?<![0-9.]){_TICKET_PART}(?:\s*[+/]\s*{_TICKET_PART})*(?![A-Za-z0-9.%])', re.I)
 _DIRECTED_PROPOSAL_RE = re.compile(
     rf'(?:^|[\s,;、。])(?P<proposal>(?P<price>\d{{1,2}}\.\d+)%?\s*给[你我]\s*'
     rf'(?P<amount>{_MARKET_AMOUNT}))\s*[!。~]*$', re.I,
@@ -1680,6 +1695,9 @@ def _independent_market_lines(text: str) -> tuple[list[str], str | None] | None:
         if heading or decorated or (code and (
             (TENOR_TOKEN_RE.search(line) and re.search(r'(?:卖出|买入)\s*\d', line))
             or _size_first_quote(line, code)
+            # 每行自带券码及双边价格时，不能把第二行吞作第一行的元数据。
+            or (not TENOR_TOKEN_RE.search(line)
+                and re.search(r'(?<![\d.])\d{1,3}\.\d+[%*]?\s*/\s*\d{1,3}\.\d+(?![\d.])', line[code.end():]))
             or (_ONLY_AMOUNT_RE.search(line) and re.search(r'发行规模|票面利率|债券余额', line))
             or (timed_book and TENOR_TOKEN_RE.search(line) and '/' in line)
         )):

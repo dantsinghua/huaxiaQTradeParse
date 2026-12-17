@@ -5,13 +5,106 @@
 """
 from __future__ import annotations
 
+import re
 import unittest
+
+from huaxia.spot_bond_parser import parse_market_quotes
 
 from . import _support as S
 
 RULE_DATA = S.load_json('rule_layer_cases.json')
 FMT_DATA = S.load_json('formatted_quote_samples.json')
 SAMPLES = {s['id']: s for s in FMT_DATA['samples']}
+
+
+def _check_sent_bonds(tc, text, prev_state, resp, expect):
+    """同一原始输入的对方行情是逐券对照，本方只能输出券身份。"""
+    result = resp["result"]
+    ma = result["message_analysis"]
+    state = resp.get("state") or result.get("state") or {}
+    tc.assertEqual(result["message_intents"], ["BOND_INFO"])
+    tc.assertEqual(ma["intents"], ["BOND_INFO"])
+    tc.assertEqual(result["quote_results"], [])
+    tc.assertEqual(ma["target_quote_ids"], [])
+    tc.assertEqual(ma["target_inquiry_ids"], [])
+    tc.assertEqual(state.get("quotes", []), prev_state.get("quotes", []))
+    tc.assertEqual(S.inquiries(state), S.inquiries(prev_state))
+    tc.assertFalse(result.get("deal_results"))
+
+    received = S.run_turns(tc.pipeline, [("received", text)], conv="opposite").responses[-1]
+    quotes = received["result"]["quote_results"]
+    tc.assertEqual(len(quotes), expect["quote_count"])
+    mentions = ma["bond_mentions"]
+    tc.assertEqual(len(mentions), len(quotes))
+    for i, (mention, quote) in enumerate(zip(mentions, quotes)):
+        fields = quote["fields"]
+        tc.assertEqual(set(mention), {"bond_name", "bond_code", "market"})
+        tc.assertTrue(mention.get("bond_name") or mention.get("bond_code"))
+        for key in mention:
+            tc.assertTrue((mention[key] or "") == (fields.get(key) or ""), f"券序号 {i} 的 {key} 不一致")
+        if expect.get("quote_yields_all_null"):
+            for key in ("bid_yield_pct", "ofr_yield_pct", "yield_pct"):
+                tc.assertIsNone(fields.get(key))
+
+
+def _counter_from_sent_only(messages, item):
+    """仅迁移首轮本方转发后自行下指令、历史把同一档价量同时记给双方的断言。"""
+    fields = item["fields"]
+    if not messages or messages[0]["direction"] != "sent":
+        return False
+    side = {"bid": "ofr", "ofr": "bid"}.get(fields.get("our_direction"))
+    quotes, instruction = parse_market_quotes(messages[0]["raw_text"])
+    if not side or not instruction or len(quotes) != 1:
+        return False
+    quote = quotes[0]
+    if item["bond"] != quote.get("bond_name") or not quote.get("bond_code"):
+        return False
+    for key in ("yield_pct", "volume_wan"):
+        value = quote.get(f"{side}_{key}")
+        if value is None or not all(S.num_eq(fields.get(k), value) for k in (key, "counter_" + key)):
+            return False
+    for message in messages[1:]:
+        if message["direction"] != "received":
+            continue
+        text = message["raw_text"]
+        if quote["bond_code"] in text or quote["bond_name"] in text:
+            return False
+        # 匿名数字跟进可能是独立报价，除非原人工标注明确要求价格保持不变。
+        _, tail = parse_market_quotes(text)
+        if re.search(r"\d", tail or ""):
+            cell = (message.get("human_expected") or {}).get("counter_yield_pct")
+            if S.eval_api()._static_spec("counter_yield_pct", cell) != ("keep", None):
+                return False
+    return True
+
+
+def _replay_expectations(tc, case, prev_state, resp):
+    expect = case["expect"]
+    if case.get("bench_id"):
+        message = S.bench_turn_message(case["bench_id"])
+        if expect.get("inquiries"):
+            segment, turn = S.locate_turn(case["bench_id"])
+            messages = S.benchmark_segments()[segment][:turn + 1]
+            items = []
+            for item in expect["inquiries"]:
+                if _counter_from_sent_only(messages, item):
+                    before = S.find_inquiry(prev_state, item["bond"])
+                    tc.assertIsNotNone(before)
+                    tc.assertEqual(S.find_inquiry(resp["state"], item["bond"]), before)
+                    for key in ("counter_yield_pct", "counter_volume_wan", "counter_market_quote_id"):
+                        tc.assertIsNone(before["fields"].get(key))
+                    item = {**item, "fields": {**item["fields"], "counter_yield_pct": None,
+                                               "counter_volume_wan": None}}
+                items.append(item)
+            expect = {**expect, "inquiries": items}
+    elif case.get("sample"):
+        message = {"message_direction": case["role"], "raw_text": SAMPLES[case["sample"]]["raw_text"]}
+    else:
+        return expect
+    if message["message_direction"] == "sent" and expect.get("quote_count"):
+        _check_sent_bonds(tc, message["raw_text"], prev_state, resp, expect)
+        expect = {**expect, "quote_count": 0}
+    return expect
 
 
 def _slots(state: dict) -> dict:
@@ -133,11 +226,46 @@ class _PipelineMixin:
 class RuleLayerTests(_PipelineMixin, unittest.TestCase):
     """RL-R1-* … RL-R8-*：每个修复点取基准集 Bad Case 与 S/B 样例的逐字段期望。"""
 
+    def test_sent_forward_cannot_replace_a_received_price(self):
+        quote = "2.5Y 250211.IB 25国开11 2.375/2.380 3200/3500"
+        sent = {"direction": "sent", "raw_text": quote + "\n2.380收3500"}
+        item = {"bond": "25国开11", "fields": {
+            "our_direction": "bid", "yield_pct": 2.38, "volume_wan": 3500,
+            "counter_yield_pct": 2.38, "counter_volume_wan": 3500,
+        }}
+        self.assertTrue(_counter_from_sent_only([sent], item))
+        self.assertFalse(_counter_from_sent_only([sent, {"direction": "received", "raw_text": quote}], item))
+        self.assertFalse(_counter_from_sent_only([sent, {"direction": "received", "raw_text": "2.388"}], item))
+        changed = {**item, "fields": {**item["fields"], "counter_volume_wan": 3600}}
+        self.assertFalse(_counter_from_sent_only([sent], changed))
+
+    def test_sent_forward_preserves_own_order_and_received_quote(self):
+        quote = "2.5Y 250211.IB 25国开11 2.375/2.380 3200/3500"
+        turns = [("sent", quote + "\n2.380收3500"), ("received", quote)]
+        before, after = S.run_turns(self.pipeline, turns, conv="forward-reply").responses
+        self.assertEqual(before["result"]["quote_results"], [])
+        self.assertIn("NEW_INQUIRY", before["result"]["message_intents"])
+        (order,) = S.inquiries(before["state"])
+        self.assertEqual(order["fields"]["our_direction"], "bid")
+        self.assertEqual(order["fields"]["yield_pct"], 2.38)
+        self.assertEqual(order["fields"]["volume_wan"], 3500)
+        self.assertIsNone(order["fields"].get("counter_yield_pct"))
+        self.assertIsNone(order["fields"].get("counter_volume_wan"))
+        (received,) = after["result"]["quote_results"]
+        self.assertEqual(received["fields"]["bond_code"], "250211")
+        self.assertEqual(received["fields"]["ofr_yield_pct"], 2.38)
+        self.assertEqual(received["fields"]["ofr_volume_wan"], 3500)
+        (updated,) = S.inquiries(after["state"])
+        self.assertEqual(updated["inquiry_id"], order["inquiry_id"])
+        self.assertEqual(updated["fields"]["counter_yield_pct"], 2.38)
+        self.assertEqual(updated["fields"]["counter_volume_wan"], 3500)
+
 
 def _make_rule_test(case: dict):
     def _test(self: RuleLayerTests) -> None:
         prev, resp = self.run_case(case)
-        check_expect(self, case['expect'], prev, resp, label=f'{case["id"]}[{case.get("bench_id") or case.get("sample") or "synthetic"}] {case["purpose"]}')
+        expect = _replay_expectations(self, case, prev, resp)
+        check_expect(self, expect, prev, resp, label=f'{case["id"]}[{case.get("bench_id") or case.get("sample") or "synthetic"}] {case["purpose"]}')
     _test.__doc__ = f'{case["id"]} {case["fix"]} {"/".join(case["fr"])}：{case["purpose"]}'
     return _test
 
@@ -161,7 +289,10 @@ def _make_sample_test(sample: dict, role: str):
         result = resp['result']
         state = resp.get('state') or result.get('state') or {}
         label = f'{sample["id"]}({sample["template"]}) as {role}'
-        self.assertEqual(len(result.get('quote_results') or []), exp['quote_count'], f'{label}: 行情切分条数')
+        if role == "sent":
+            _check_sent_bonds(self, sample["raw_text"], {}, resp, exp)
+        else:
+            self.assertEqual(len(result.get('quote_results') or []), exp['quote_count'], f'{label}: 行情切分条数')
         if 'new_inquiry_count' in exp:
             self.assertEqual(len(S.inquiries(state)), exp['new_inquiry_count'], f'{label}: 纯行情不得建询价 {[i["fields"].get("bond_name") for i in S.inquiries(state)]}')
         if exp.get('quote_yields_all_null'):

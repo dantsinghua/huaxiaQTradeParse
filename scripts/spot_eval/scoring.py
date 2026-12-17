@@ -6,6 +6,7 @@ import json
 from collections import Counter
 from pathlib import Path
 
+from .bank_review import adjudicate, is_bank_feedback
 from .project import assign, eval_rows, evaluate, fields_to_check
 
 
@@ -57,20 +58,23 @@ def _sources(flags, used):
     return '、'.join(dict.fromkeys(sources.values())) or base, sources
 
 
-def score_message(m, event, parts=None, review=None):
-    """每档同时返回原值、核对取值和分数。仅有实测的行没有标注明细编号。"""
+def score_message(m, event, parts=None, review=None, *, include_bank=True):
+    """每档保留原字段结论。三类反馈属于消息核对，不能用作整档排除理由。"""
     gold = m.get('gold', [])
     mid = m['mid']
     review = review or {}
-    ignored = {i for i, g in enumerate(gold) if f'{mid}/{i + 1}' in review or not fields_to_check(g)}
+    reasons = [review.get(f'{mid}/{i + 1}', '') for i in range(len(gold))]
+    ignored = {i for i, g in enumerate(gold)
+               if not fields_to_check(g) or (reasons[i] and not is_bank_feedback(reasons[i]))}
     pairs = assign(gold, eval_rows(m, event, parts), unscored=ignored)
     rows = []
     for index, (g, a) in enumerate(pairs or [(None, None)], 1):
         key = f'{mid}/{index}' if g is not None else None
         reason = review.get(key, '')
-        flags, used = evaluate(g, a or {}) if g is not None and not reason else ({}, {})
+        excluded = reason and not is_bank_feedback(reason)
+        flags, used = evaluate(g, a or {}) if g is not None and not excluded else ({}, {})
         bad = [k for k, ok in flags.items() if not ok]
-        if reason:
+        if excluded:
             status = 'excluded'
         elif not flags:
             status = 'empty' if g is not None else 'extra'
@@ -95,19 +99,42 @@ def score_message(m, event, parts=None, review=None):
                 'counted': bool(flags),
             }
         )
+    if include_bank and (
+        'bank_feedback' in m
+        or any('bank_feedback' in g or is_bank_feedback(g.get('reason')) for g in gold)
+        or any(is_bank_feedback(reason) for reason in reasons)
+    ):
+        from .original import business_rows
+
+        marks = [{**g, 'reason': r or g.get('reason', '')} for g, r in zip(gold, reasons, strict=True)]
+        if 'bank_feedback' in m:
+            if not marks:
+                marks = [{}]
+            marks[0].setdefault('bank_feedback', m['bank_feedback'])
+        decision = adjudicate(marks, business_rows(event), direction=m.get('direction'),
+                              failed=event.get('status') in ('failed', 'security_blocked'))
+        if decision is not None:
+            for row in rows:
+                row['bank_review'] = decision
     return rows
 
 
-def score_rows(items, actual, parts=None, review=None):
+def score_rows(items, actual, parts=None, review=None, *, bank_feedback=None):
+    """行方反馈单独按消息键传入。空反馈行计正确，不向普通批次扩散。"""
     if review is not None:
         validate_review(review, items)
+    if bank_feedback is not None:
+        mids = {m['mid'] for m in items}
+        if len(mids) != len(items) or not bank_feedback.keys() <= mids:
+            raise ValueError('unmatched_bank_feedback')
+        items = [{**m, 'bank_feedback': bank_feedback.get(m['mid'], '')} for m in items]
     parts = parts or {}
     return [row for m in items for row in score_message(m, actual[m['mid']], parts.get(m['mid']), review)]
 
 
 def summary(rows):
     counts = Counter(row['status'] for row in rows)
-    return {
+    stats = {
         'details': len(rows) - counts['extra'],
         'excluded': counts['excluded'],
         'empty': counts['empty'],
@@ -119,3 +146,9 @@ def summary(rows):
         'graded_messages': len({row['mid'] for row in rows if row['counted']}),
         'failed_messages': len({row['mid'] for row in rows if row['bad']}),
     }
+    decisions = {row['mid']: row['bank_review'] for row in rows if row.get('bank_review')}
+    if decisions:
+        passed = sum(d['status'] == 'passed' for d in decisions.values())
+        stats.update(bank_counted=len(decisions), bank_passed=passed,
+                     bank_failed=len(decisions) - passed, bank_accuracy=passed / len(decisions))
+    return stats

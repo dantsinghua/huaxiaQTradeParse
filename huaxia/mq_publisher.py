@@ -497,6 +497,7 @@ class MqQueuePublisher:
         execution_engine: str,
         collector_id: str | None = None,
         route_decision: dict[str, Any] | None = None,
+        draft_only: bool = False,
     ) -> dict[str, Any]:
         """构造 `mq-staging-1.0` 信封并暂存至内存及 `hx_mq_outbox`（`route='staging'`，严格不发往 `kafka_producer` 或 `ws_hub`）。"""
         envelope = build_mq_staging_envelope(
@@ -548,6 +549,8 @@ class MqQueuePublisher:
             'updated_at': envelope['staged_at'],
         }
 
+        if draft_only:
+            return rec
         if self.db_store is not None and hasattr(self.db_store, 'save_mq_outbox_record'):
             self.db_store.save_mq_outbox_record(rec)
 
@@ -601,6 +604,7 @@ class MqQueuePublisher:
         session_epoch: str,
         turn_no: int,
         mq_messages: list[dict[str, Any]],
+        draft_only: bool = False,
     ) -> list[dict[str, Any]]:
         """按 `sendTime` 升序将 `bond_parser` 或 `repo_parser` 构造完毕的 `mq_messages` 原样写入 Kafka / Outbox（零数据篡改）。"""
         records: list[dict[str, Any]] = []
@@ -629,9 +633,9 @@ class MqQueuePublisher:
 
             # 0. 持久/内存幂等拦截：若该 mq_message_id 已落库或已投递成功，绝不重复向 Kafka 发送第二次
             existing_rec: dict[str, Any] | None = None
-            if self.db_store is not None and hasattr(self.db_store, 'get_mq_outbox_record'):
+            if not draft_only and self.db_store is not None and hasattr(self.db_store, 'get_mq_outbox_record'):
                 existing_rec = self.db_store.get_mq_outbox_record(mq_id)
-            elif self.db_store is None:
+            elif not draft_only and self.db_store is None:
                 with self._lock:
                     cached = self._by_id.get(mq_id)
                     existing_rec = copy.deepcopy(cached) if cached is not None else None
@@ -640,8 +644,8 @@ class MqQueuePublisher:
                 continue
 
             # 1. 标准 Outbox 先落库后投递：先写入 hx_mq_outbox (pending + 租约 / staged)，落库若失败则不发 Kafka、不写内存缓存
-            initial_status = 'pending' if has_active_transport else 'staged'
-            claim_token = uuid.uuid4().hex if has_active_transport else None
+            claim_token = uuid.uuid4().hex if has_active_transport and not draft_only else None
+            initial_status = 'pending' if claim_token else 'staged'
             rec = {
                 'mq_message_id': mq_id,
                 'event_id': mq_id,
@@ -672,6 +676,10 @@ class MqQueuePublisher:
                 'claim_token': claim_token,
             }
 
+            if draft_only:
+                # 业务事务统一插入，提交后首投和恢复线程走同一领取路径。
+                records.append(rec)
+                continue
             if self.db_store is not None and hasattr(self.db_store, 'insert_mq_outbox_record_if_absent'):
                 # 并发入队同一 mq_message_id：只有插入成功的一方持有租约并发送，另一方按已存在记录处理
                 if not self.db_store.insert_mq_outbox_record_if_absent(rec):
@@ -714,24 +722,48 @@ class MqQueuePublisher:
             else:
                 status = initial_status
 
-            if self.spool_path is not None:
-                with self._lock:
-                    self.spool_path.parent.mkdir(parents=True, exist_ok=True)
-                    with self.spool_path.open('a', encoding='utf-8') as sf:
-                        sf.write(json.dumps({k: v for k, v in rec.items() if k != 'payload'}, ensure_ascii=False) + '\n')
+            self._remember_enqueued(rec)
+            records.append(copy.deepcopy(rec))
+        return records
 
+    def _remember_enqueued(self, rec: dict[str, Any], *, notify: bool = True) -> None:
+        mq_id, topic, status = rec['mq_message_id'], rec['topic'], rec['status']
+        if self.spool_path is not None:
             with self._lock:
-                self._recent.appendleft(rec)
-                self._by_id[mq_id] = rec
-                while len(self._by_id) > self._recent.maxlen * 3:
-                    oldest_k = next(iter(self._by_id))
-                    self._by_id.pop(oldest_k, None)
-                self._counts['total'] = self._counts.get('total', 0) + 1
+                self.spool_path.parent.mkdir(parents=True, exist_ok=True)
+                with self.spool_path.open('a', encoding='utf-8') as sf:
+                    sf.write(json.dumps({k: v for k, v in rec.items() if k != 'payload'}, ensure_ascii=False) + '\n')
+
+        with self._lock:
+            self._recent.appendleft(rec)
+            self._by_id[mq_id] = rec
+            while len(self._by_id) > self._recent.maxlen * 3:
+                oldest_k = next(iter(self._by_id))
+                self._by_id.pop(oldest_k, None)
+            self._counts['total'] = self._counts.get('total', 0) + 1
+            if notify:
                 self._counts[f'{topic}:{status}'] = self._counts.get(f'{topic}:{status}', 0) + 1
 
-            if self.ws_hub is not None and hasattr(self.ws_hub, 'ingest_local_record'):
-                self.ws_hub.ingest_local_record(rec)
+        if notify and self.ws_hub is not None and hasattr(self.ws_hub, 'ingest_local_record'):
+            self.ws_hub.ingest_local_record(rec)
 
+    def publish_committed_messages(
+        self, drafts: list[dict[str, Any]], inserted: set[str],
+    ) -> list[dict[str, Any]]:
+        """仅处理已提交的记录。新记录按租约竞争首次发送，重复入队读取原有投递状态。"""
+        records = []
+        active = self.kafka_producer is not None or callable(self.transport)
+        for draft in drafts:
+            mid = draft['mq_message_id']
+            if mid not in inserted:
+                records.append(self._current_view(mid, draft))
+                continue
+            inserted.remove(mid)
+            if active:
+                rec = self.publish_existing_record(draft, force=False)
+            else:
+                rec = draft
+            self._remember_enqueued(rec, notify=not active)
             records.append(copy.deepcopy(rec))
         return records
 

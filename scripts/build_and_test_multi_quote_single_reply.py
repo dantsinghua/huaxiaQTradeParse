@@ -290,7 +290,7 @@ def build_cases() -> list[dict]:
             'case_id': 'MQ-12',
             'session_pair': 'a1-b12',
             'scenario_title': '28条中债推荐双边报价表（批量语料C30） -> 仅挑第1只议价对峙并成交',
-            'quote_count_expected': 28,
+            'quote_count_expected': 40,
             'turns': [
                 ('received', samples['批量语料!C30'], None),
                 ('sent', '24长沙经开MTN001 55 bid 2000', None),

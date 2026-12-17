@@ -145,7 +145,7 @@ def prepare_reference(message, previous, service=None, history=(), *, prior_tick
         return previous, None
     sid = message.get('conversation_id')
     state = previous or {}
-    if state.get('conversation_id') not in (None, sid) or message.get('message_id') in state.get(
+    if spot._party_conflict(state, message) or state.get('conversation_id') not in (None, sid) or message.get('message_id') in state.get(
         'seen_message_ids', ()
     ):
         return previous, None
@@ -171,7 +171,7 @@ def prepare_reference(message, previous, service=None, history=(), *, prior_tick
         rows = [hit]
     result = spot.load_spot_state(state, message)
     for row in rows:
-        key = spot._find_anchor_key(result, row.get('bond_code'), row.get('bond_name'))
+        key = spot._field_anchor_key(result, row)
         if key is not None:
             anchor = result['bond_anchors'][key]
             if anchor.get('last_yield_pct') is None and row.get('last_yield_pct') is not None:

@@ -4,6 +4,7 @@
   "volume_unit": "万元",
   "yield_unit": "percentage_points",
   "intents": [
+    "BOND_INFO",
     "NEW_QUOTE",
     "NEW_INQUIRY",
     "FUZZY_INQUIRY",

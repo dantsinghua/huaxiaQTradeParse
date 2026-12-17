@@ -1245,10 +1245,18 @@ _YIELD_KEYS = ('yield_pct', 'bid_yield_pct', 'ofr_yield_pct')
 
 
 def evaluate_formatted(driver: Driver, samples: list[dict]) -> dict:
+    from huaxia.spot_bond_parser import parse_market_quotes
+
+    identity_keys = ("bond_code", "bond_name", "market")
+
+    def identity(record):
+        return tuple(record.get(k) or "" for k in identity_keys)
+
     rows = []
     for s in samples:
         for role in ('sent', 'received'):
-            row = {'id': s['id'], 'role': role, 'template': s['template'], 'expected_quotes': s['expected_quotes']}
+            expected_quotes = 0 if role == "sent" else s["expected_quotes"]
+            row = {"id": s["id"], "role": role, "template": s["template"], "expected_quotes": expected_quotes}
             try:
                 res, st = _run_single(driver, s['text'], role, f"fmt-{s['id']}-{role}", f"{s['id']}-{role}")
             except Exception as exc:  # noqa: BLE001
@@ -1265,7 +1273,25 @@ def evaluate_formatted(driver: Driver, samples: list[dict]) -> dict:
                 violations.append('SENT_FALSE_INQUIRY')
             if role == 'received' and inqs and s['id'] != 'S14':
                 violations.append('RECEIVED_FALSE_INQUIRY')
-            if s['expected_quotes'] is not None and len(quotes) != s['expected_quotes']:
+            if role == "sent":
+                # 原表中的条数约束逐券身份，不能再作为本方建行情的依据。
+                parsed, _ = parse_market_quotes(s["text"])
+                expected = [identity(q) for q in parsed]
+                ma = res.get("message_analysis") or {}
+                mentions = ma.get("bond_mentions") or []
+                row["expected_bonds"] = s["expected_quotes"]
+                row["bond_count"] = len(mentions)
+                if (not expected or len(expected) != row["expected_bonds"]
+                        or any(not (code or name) for code, name, _ in expected)
+                        or any(set(m) != set(identity_keys) for m in mentions)
+                        or [identity(m) for m in mentions] != expected):
+                    violations.append("SENT_BOND_IDENTITY_MISMATCH")
+                if (row["intents"] != ["BOND_INFO"] or ma.get("intents") != ["BOND_INFO"]
+                        or ma.get("target_quote_ids") or ma.get("target_inquiry_ids")
+                        or st.get("quotes") or st.get("inquiries") or res.get("current_results")
+                        or res.get("deal_results")):
+                    violations.append("SENT_NOT_BOND_ONLY")
+            if expected_quotes is not None and len(quotes) != expected_quotes:
                 violations.append('QUOTE_COUNT_MISMATCH')
             if s['id'] == 'S15':
                 vals = [((q.get('fields') or {}).get(k)) for q in quotes for k in _YIELD_KEYS]
@@ -1294,6 +1320,8 @@ def evaluate_formatted(driver: Driver, samples: list[dict]) -> dict:
         's14_counter_extracted': any(r.get('s14_counter_extracted') for r in recv),
         'received_quote_count_ok': sum(1 for r in recv if 'QUOTE_COUNT_MISMATCH' not in r['violations']),
         'sent_quote_count_ok': sum(1 for r in sent if 'QUOTE_COUNT_MISMATCH' not in r['violations']),
+        "sent_bond_identity_ok": sum(1 for r in sent if "SENT_BOND_IDENTITY_MISMATCH" not in r["violations"]),
+        "sent_bond_only_ok": sum(1 for r in sent if r["ok"]),
         'samples': len(samples),
         'errors': sum(1 for r in rows if 'error' in r),
     }
@@ -1809,16 +1837,21 @@ def render_markdown(report: dict) -> str:
         lines.append(f"- 我方(sent)误建询价：**{g['sent_false_inquiry_samples']}/{g['samples']}** 段（共误建 {g['sent_false_inquiry_total_inquiries']} 张询价单；目标 0）")
         lines.append(f"- S15 估值冒充报价：**{g['s15_valuation_as_quote_roles']}** 个角色违规（目标 0）")
         lines.append(f"- S14 同行对峙提取（received，bid 1.82 / 对手 1.75）：**{'通过' if g['s14_counter_extracted'] else '未通过'}**")
-        lines.append(f"- 行情切分条数正确：received {g['received_quote_count_ok']}/{g['samples']}，sent {g['sent_quote_count_ok']}/{g['samples']}")
-        lines += ['', '| 样例 | 模板 | 期望券数 | sent 行情/询价 | received 行情/询价 | 违规 |', '| --- | --- | ---: | --- | --- | --- |']
+        lines.append(f"- 对方行情条数正确 {g['received_quote_count_ok']}/{g['samples']}，"
+                     f"本方零行情 {g['sent_quote_count_ok']}/{g['samples']}，"
+                     f"本方逐券身份正确 {g['sent_bond_identity_ok']}/{g['samples']}，"
+                     f"仅券信息 {g['sent_bond_only_ok']}/{g['samples']}")
+        lines += ["", "| 编号 | 模板 | 预期券数 | 本方券数 | 本方行情 | 本方询价 | 对方行情 | 对方询价 | 异常 |",
+                  "|---|---|---:|---:|---:|---:|---:|---:|---|"]
         rows = defaultdict(dict)
         for r in fm['rows']:
             rows[r['id']][r['role']] = r
         for sid in sorted(rows):
             a, b = rows[sid].get('sent', {}), rows[sid].get('received', {})
             viol = sorted(set(a.get('violations', [])) | set(b.get('violations', [])))
-            lines.append(f"| {sid} | {a.get('template') or b.get('template')} | {a.get('expected_quotes')} | "
-                         f"{a.get('quotes', a.get('error'))}/{a.get('inquiries', '')} | {b.get('quotes', b.get('error'))}/{b.get('inquiries', '')} | {', '.join(viol) or '—'} |")
+            lines.append(f"| {sid} | {a.get('template') or b.get('template')} | {b.get('expected_quotes')} "
+                         f"| {a.get('bond_count')} | {a.get('quotes')} | {a.get('inquiries')} | {b.get('quotes')} "
+                         f"| {b.get('inquiries')} | {viol or a.get('error') or b.get('error') or ''} |")
     bt = report.get('batch')
     if bt:
         g = bt['gates']
@@ -1907,7 +1940,10 @@ def _print_summary(report: dict) -> None:
     if fm:
         g = fm['gates']
         print(f"  formatted: sent_false_inquiry {g['sent_false_inquiry_samples']}/{g['samples']}, S15 violations {g['s15_valuation_as_quote_roles']}, "
-              f"S14 extracted {g['s14_counter_extracted']}, recv quote count ok {g['received_quote_count_ok']}/{g['samples']}")
+              f"S14 extracted {g['s14_counter_extracted']}, recv quote count ok {g['received_quote_count_ok']}/{g['samples']}"
+              f" sent_zero_quotes={g['sent_quote_count_ok']}/{g['samples']}"
+              f" sent_bond_identity={g['sent_bond_identity_ok']}/{g['samples']}"
+              f" sent_bond_only={g['sent_bond_only_ok']}/{g['samples']}")
     bt = report.get('batch')
     if bt:
         print(f"  batch: parser ok {bt['gates']['parser_count_ok']}/{bt['gates']['corpus']}, engine ok {bt['gates']['engine_count_ok']}/{bt['gates']['corpus']}")

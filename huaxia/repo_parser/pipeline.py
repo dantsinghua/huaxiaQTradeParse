@@ -2,7 +2,6 @@
 from __future__ import annotations
 
 import copy
-import math
 import os
 from pathlib import Path
 import threading
@@ -10,18 +9,21 @@ import time
 import urllib.error
 from typing import Any, Mapping
 
-from huaxia.context_engine import CORE_FIELDS, _amounts, _rates, _source_tenors
+from huaxia.context_client import workflow_used_model
+from huaxia.context_engine import CORE_FIELDS, _amounts, _exact_money_terms, _rates, _source_tenors
+from huaxia.context_guards import cg_is_single_term_ack, cg_nonassertive_instruction
 from huaxia.es_sync_fuzzy import EsFuzzyService
 from huaxia.repo_parser.business_view import build_repo_business_rows
 from huaxia.repo_parser.contracts import (
     REPO_PARSER_SCHEMA_VERSION,
+    RepoContractError,
     RepoParseRequest,
     RepoParseResponse,
     RepoParserError,
     parse_repo_request,
 )
 from huaxia.repo_parser.fuzzy_enrichment import enrich_repo_result_with_fuzzy_entities
-from huaxia.repo_parser.targets import reconcile_money_target
+from huaxia.repo_parser.targets import money_effect_blocked, pending_amendment, reconcile_money_target
 from huaxia.repo_parser.mq_format import build_repo_mq_messages
 from huaxia.repo_parser.rules import RepoRuleEngine, RepoRuleOutcome, _num_same, sync_repo_deals
 
@@ -174,6 +176,16 @@ class RepoPipeline:
         text_rates = [float(r[0] if isinstance(r, (tuple, list)) else r) for r in _rates(raw_txt)]
         text_amounts = [float(a[0] if isinstance(a, (tuple, list)) else a) for a in _amounts(raw_txt)]
         text_tenors = set(_source_tenors(raw_txt))
+        analysis = base_res.get('message_analysis') or {}
+        # 强制调用模型只用于获取候选。观察、验券、应答、未明确选择的多组数字不能填入已有资金单。
+        protected = (money_effect_blocked(base_res) or analysis.get('collateral_only')
+                     or analysis.get('pending_proposal') or message.get('source_text_complete') is False
+                     or cg_is_single_term_ack(raw_txt) or cg_nonassertive_instruction(raw_txt)
+                     or len(set(text_amounts)) > 1 or len(set(text_rates)) > 1 or len(text_tenors) > 1
+                     or not _exact_money_terms(raw_txt, text_amounts, text_rates))
+        if protected:
+            decisions.append({'accepted': False, 'applied': False, 'reject_code': 'G3_PROTECTED_TURN'})
+            return base_res, base_state, decisions, risk_flags, None
 
         llm_inqs = list(((llm_parsed.get('state') or {}).get('inquiries')) or llm_parsed.get('current_results') or [])
         if not llm_inqs and isinstance(llm_parsed.get('events'), list):
@@ -200,13 +212,21 @@ class RepoPipeline:
             if isinstance(i, dict) and i.get('inquiry_id')
         }
 
-        for l_idx, l_inq in enumerate(llm_inqs):
+        for l_inq in llm_inqs:
             if not isinstance(l_inq, dict):
                 continue
             lf = l_inq.get('fields') or {}
             lid = str(l_inq.get('inquiry_id') or '')
-            r_inq = rule_by_id.get(lid) if lid in rule_by_id else (rule_inqs[l_idx] if l_idx < len(rule_inqs) else None)
+            r_inq = rule_by_id.get(lid) if lid else (rule_inqs[0] if len(rule_inqs) == len(llm_inqs) == 1 else None)
             if r_inq is None:
+                if lf:
+                    decisions.append({'target_ref': lid, 'accepted': False, 'applied': False,
+                                      'reject_code': 'G2_TARGET_UNRESOLVED'})
+                    risk_flags.append({'code': 'RISK_RULE_LLM_CONFLICT:G2_TARGET_UNRESOLVED',
+                                       'target_ref': lid, 'reason': '资金模型提议无法唯一定位已有询价', 'source': 'repo-llm'})
+                continue
+            if (r_inq.get('status') in ('cancelled', 'needs_clarification') or pending_amendment(r_inq, base_state)
+                    or r_inq.get('inquiry_id') in (base_state.get('blocked_inquiries') or {})):
                 continue
             rf = r_inq.setdefault('fields', {})
             tref = str(r_inq.get('inquiry_id') or lid)
@@ -245,14 +265,14 @@ class RepoPipeline:
                 grounded_ok = True
                 reject_reason = ''
                 if field == 'rate_pct':
-                    if not isinstance(l_val, (int, float)) or not math.isfinite(float(l_val)) or not (0.05 <= float(l_val) <= 20.0):
+                    if type(l_val) not in (int, float) or not 0.05 <= l_val <= 20.0:
                         grounded_ok, reject_reason = False, 'G4_RATE_OUT_OF_RANGE'
                     elif text_rates and not any(abs(float(l_val) - x) < 1e-6 for x in text_rates):
                         grounded_ok, reject_reason = False, 'G3_RATE_NOT_GROUNDED'
                     elif not text_rates:
                         grounded_ok, reject_reason = False, 'G3_NO_RATE_EVIDENCE'
                 elif field == 'amount_wan':
-                    if not isinstance(l_val, (int, float)) or not math.isfinite(float(l_val)) or not (10.0 <= float(l_val) <= 50_000_000.0):
+                    if type(l_val) not in (int, float) or not 10.0 <= l_val <= 50_000_000.0:
                         grounded_ok, reject_reason = False, 'G4_AMOUNT_OUT_OF_RANGE'
                     elif text_amounts and not any(abs(float(l_val) - x) < 1e-6 for x in text_amounts):
                         grounded_ok, reject_reason = False, 'G3_AMOUNT_NOT_GROUNDED'
@@ -350,6 +370,17 @@ class RepoPipeline:
         money_mode_override: str | None = None,
     ) -> RepoParseResponse:
         req = parse_repo_request(req_or_payload)
+        if image_paths is None and isinstance(req_or_payload, dict) and 'original_images' in req_or_payload:
+            from huaxia.parser_images import decode_images
+            try:
+                image_paths = decode_images(req_or_payload['original_images'])
+            except ValueError as exc:
+                raise RepoContractError('INVALID_ORIGINAL_IMAGES', str(exc)) from exc
+        if image_paths:
+            req = copy.copy(req)
+            req.message = {**req.message, 'images_present': True}
+            if req.message.get('content_type') not in ('image', 'mixed'):
+                req.message['content_type'] = 'mixed' if req.message.get('raw_text') else 'image'
         if not self._inflight_sem.acquire(blocking=False):
             raise RepoParserError('PARSER_BUSY', 'repo_parser inflight limit reached', status=429)
 
@@ -359,8 +390,6 @@ class RepoPipeline:
             eff_fuzzy = fuzzy_service or self._get_fuzzy_service()
             eff_mm_mode = str(money_mode_override or self.money_mode or 'auto').strip().lower()
             client = dify_client_override if dify_client_override is not None else self.llm_client
-            if req.options.llm_enabled is False:
-                client = None
             eff_llm, eff_mode = self._effective_mode(req, client=client)
 
             prev_deals = copy.deepcopy((req.state or {}).get('deals') or [])
@@ -379,6 +408,7 @@ class RepoPipeline:
             # 兼容现网完整 Dify 1.18 资金工作流直连模式（mode=='dify' 或 auto+client 且未启用规则仲裁策略）
             if (
                 eff_mm_mode != 'dsl'
+                and eff_llm
                 and client is not None
                 and hasattr(client, 'parse')
                 and self.policy_mode == 'off'
@@ -389,14 +419,18 @@ class RepoPipeline:
                     parsed, proof = client.parse(req.message, req.state or {}, req.history[-16:], image_paths=image_paths)
                     llm_ms = (time.perf_counter() - t_llm0) * 1000.0
                     exec_tag = f"dify-http:{(proof or {}).get('workflow_run_id', '')}"
+                    fast_flag = not workflow_used_model(parsed, proof)
+                    if not fast_flag:
+                        llm_calls.append({'flow': 'DIFY_HTTP_WORKFLOW', 'status': 'ok', 'run_id': (proof or {}).get('workflow_run_id', ''), 'latency_ms': round(llm_ms, 2)})
                     final_res = reconcile_money_target(req.message, req.state, copy.deepcopy(parsed))
                     final_state = final_res.get('state') if isinstance(final_res.get('state'), dict) else {}
                     sync_repo_deals(final_state, final_res, req.message, prev_deals=prev_deals, prev_deal_seq=prev_deal_seq)
                     final_res['state'] = final_state
-                    fast_flag = False
-                    fast_reason = 'DIFY_HTTP_WORKFLOW'
+                    fast_reason = 'DIFY_HTTP_RULES' if fast_flag else 'DIFY_HTTP_WORKFLOW'
                     rule_ms = 0.0
                 except (urllib.error.URLError, TimeoutError, ConnectionError, RuntimeError) as exc:
+                    llm_ms = (time.perf_counter() - t_llm0) * 1000.0
+                    llm_calls.append({'flow': 'DIFY_HTTP_WORKFLOW', 'status': 'error', 'error': type(exc).__name__, 'latency_ms': round(llm_ms, 2)})
                     if eff_mm_mode == 'dify':
                         raise
                     fallbacks.append(f'DIFY_HTTP_FALLBACK:{type(exc).__name__}')
@@ -444,6 +478,8 @@ class RepoPipeline:
                                     image_paths=image_paths,
                                 )
                             except TypeError:
+                                if image_paths:
+                                    raise
                                 llm_parsed, proof = client.parse(req.message, rule_out.state_before, req.history[-16:])
                             run_id = str((proof or {}).get('workflow_run_id') or 'dify-repo-llm')
                         llm_ms = (time.perf_counter() - t_llm0) * 1000.0
@@ -479,6 +515,19 @@ class RepoPipeline:
             )
             final_state = enriched_res.get('state') if isinstance(enriched_res.get('state'), dict) else final_state
             risk_flags.extend(es_resolved.get('risk_flags') or [])
+            # 逐券身份冲突已经是具体待核依据，避免再追加一条泛化的重复风险。
+            identity_conflict = any(f.get('code') == 'BOND_IDENTITY_CONFLICT' for f in risk_flags)
+            if enriched_res.get('processing_status') == 'needs_clarification' and not identity_conflict:
+                risk_flags.append({'source': 'repo-rules', 'code': 'NEEDS_CLARIFICATION',
+                                   'reason': '资金解析存在待核对项', 'target_ref': req.message['message_id']})
+            for record in enriched_res.get('collateral_results') or []:
+                if (record.get('source_message_id') == req.message['message_id'] and record.get('inquiry_id')
+                        and record.get('kind') == 'COLLATERAL_REQUEST'
+                        and record.get('request_kind', 'request') == 'request' and not record.get('reply_complete')
+                        and not record.get('issues')):
+                    risk_flags.append({'source': 'repo-rules', 'code': 'COLLATERAL_REPLY_PENDING',
+                                       'reason': '已关联资金询价，待对方答复是否可押',
+                                       'target_ref': record.get('record_id')})
             fz_ms = (time.perf_counter() - t_fz0) * 1000.0
 
             total_ms = (time.perf_counter() - t0) * 1000.0

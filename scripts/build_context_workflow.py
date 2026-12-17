@@ -32,6 +32,7 @@ def build():
     core=(ROOT/'huaxia/context_engine.py').read_text()
     adapters=(ROOT/'huaxia/context_workflow.py').read_text()
     guards=(ROOT/'huaxia/context_guards.py').read_text()
+    guards+='\n'+(ROOT/'huaxia/funding_blocks.py').read_text()
     # OCR synonym normalisation (shared with spot); a mid-file __future__ import is not valid when inlined.
     ocr_code=re.sub(r'^from __future__ import annotations[ \t]*$','',(ROOT/'huaxia/ocr_normalize.py').read_text(),flags=re.M)
     engine=core+repo_factory+collateral_factory+validator_factory+'\n'+quote_code+'\n'+collateral_code+'\n'+(ROOT/'huaxia/context_fast_rules.py').read_text()+'\n'+guards+'\n'+ocr_code+'\n'+amendment_code+'\n'+matching_code+'\n'+adapters
@@ -148,6 +149,7 @@ def main():
     target_118=build_dify_118_main(quiet=True)
     manifest={f.relative_to(ROOT).as_posix():hashlib.sha256(f.read_bytes()).hexdigest() for f in [p,target_118,ROOT/'huaxia/context_engine.py',ROOT/'huaxia/context_fast_rules.py',ROOT/'huaxia/repo_rules.py',ROOT/'huaxia/quote_conditions.py',ROOT/'huaxia/context_amendments.py',ROOT/'huaxia/context_guards.py',ROOT/'huaxia/ocr_normalize.py',ROOT/'huaxia/entity_resolution.py',ROOT/'huaxia/source_evidence.py',ROOT/'huaxia/release_policy.py',ROOT/'huaxia/context_matching.py',ROOT/'huaxia/collateral_rules.py',ROOT/'huaxia/context_collateral.py',ROOT/'huaxia/guard.py',ROOT/'schemas/contract.json',ROOT/'huaxia/context_workflow.py',ROOT/'prompts/context-events.txt',ROOT/'prompts/context-collateral-events.txt',ROOT/'schemas/context-contract.json',ROOT/'schemas/quote-conditions.json']}
     manifest['huaxia/prompt_injection.py']=hashlib.sha256((ROOT/'huaxia/prompt_injection.py').read_bytes()).hexdigest()
+    manifest['huaxia/funding_blocks.py']=hashlib.sha256((ROOT/'huaxia/funding_blocks.py').read_bytes()).hexdigest()
     (ROOT/'dify/context-manifest.json').write_text(json.dumps(manifest,ensure_ascii=False,indent=2));print(json.dumps({'dsl':str(p),'sha256':manifest[p.relative_to(ROOT).as_posix()],'dsl_118':str(target_118),'sha256_118':manifest[target_118.relative_to(ROOT).as_posix()]},ensure_ascii=False))
 
 

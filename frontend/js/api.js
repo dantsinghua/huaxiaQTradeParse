@@ -5,12 +5,21 @@ const STORAGE_URL_KEY = 'huaxia.apiBaseUrl';
 const STORAGE_TOKEN_KEY = 'huaxia.apiKey';
 
 export class BackendApiClient {
-  constructor() {
+  constructor(connection = null) {
+    if (connection) {
+      this.baseUrl = this._normalizeBaseUrl(connection.baseUrl);
+      this.apiKey = String(connection.apiKey || '').trim();
+      return;
+    }
     const runtimeCfg = window.HUAXIA_FRONTEND_CONFIG || {};
-    const savedUrl = window.localStorage?.getItem(STORAGE_URL_KEY);
-    const savedKey = window.localStorage?.getItem(STORAGE_TOKEN_KEY);
-    this.baseUrl = this._normalizeBaseUrl(savedUrl !== null ? savedUrl : (runtimeCfg.apiBaseUrl ?? 'http://127.0.0.1:18181'));
-    this.apiKey = (savedKey !== null ? savedKey : (runtimeCfg.apiKey ?? '')).trim();
+    this.baseUrl = this._normalizeBaseUrl(runtimeCfg.apiBaseUrl ?? 'http://127.0.0.1:18181');
+    this.apiKey = String(runtimeCfg.apiKey ?? '').trim();
+    try {
+      this.baseUrl = this._normalizeBaseUrl(window.localStorage.getItem(STORAGE_URL_KEY) ?? this.baseUrl);
+      this.apiKey = (window.localStorage.getItem(STORAGE_TOKEN_KEY) ?? this.apiKey).trim();
+    } catch {
+      // 隐私模式可能禁止本地存储，仍可使用站点配置。
+    }
   }
 
   _normalizeBaseUrl(url) {
@@ -19,14 +28,17 @@ export class BackendApiClient {
   }
 
   setConnection(baseUrl, apiKey) {
-    this.baseUrl = this._normalizeBaseUrl(baseUrl);
-    this.apiKey = String(apiKey || '').trim();
+    const nextUrl = this._normalizeBaseUrl(baseUrl);
+    const nextKey = String(apiKey || '').trim();
     try {
-      window.localStorage?.setItem(STORAGE_URL_KEY, this.baseUrl);
-      window.localStorage?.setItem(STORAGE_TOKEN_KEY, this.apiKey);
-    } catch (_e) {
-      // ignore storage quota errors
+      window.localStorage.setItem(STORAGE_URL_KEY, nextUrl);
+      window.localStorage.setItem(STORAGE_TOKEN_KEY, nextKey);
+    } catch {
+      return false;
     }
+    this.baseUrl = nextUrl;
+    this.apiKey = nextKey;
+    return true;
   }
 
   buildUrl(path) {
@@ -68,37 +80,43 @@ export class BackendApiClient {
     return h;
   }
 
-  async requestJson(method, path, body = undefined) {
-    const opts = {
-      method,
-      headers: this._headers(body !== undefined ? { 'Content-Type': 'application/json; charset=utf-8' } : {}),
-    };
-    if (body !== undefined) {
-      opts.body = JSON.stringify(body);
-    }
-    const resp = await fetch(this.buildUrl(path), opts);
-    let data = {};
+  async _request(method, path, body, contentType, externalSignal = undefined) {
+    const route = path.split('?')[0].replace(/^(\/v1\/(?:inquiries|deliveries|sessions))\/.+$/, '$1/:id');
+    const started = performance.now();
+    const controller = new AbortController();
+    const timer = externalSignal ? null : setTimeout(() => controller.abort(), method === 'GET' ? 15000 : 150000);
+    const signal = externalSignal || controller.signal;
+    let status = 0;
+    let requestId = null;
     try {
-      data = await resp.json();
-    } catch (_e) {
-      data = { error: `HTTP_${resp.status}` };
+      const resp = await fetch(this.buildUrl(path), {
+        method, body, signal, cache: 'no-store',
+        headers: this._headers(body === undefined ? {} : { 'Content-Type': contentType }),
+      });
+      status = resp.status;
+      requestId = resp.headers.get('X-Request-ID');
+      const data = await resp.json().catch(() => null);
+      if (!data || typeof data !== 'object') return { ok: false, status, data: { error: 'INVALID_RESPONSE' } };
+      return { ok: resp.ok, status, data };
+    } catch (err) {
+      if (externalSignal && externalSignal.aborted) throw err;
+      const error = err.name === 'AbortError' ? 'REQUEST_TIMEOUT' : status ? 'INVALID_RESPONSE' : 'NETWORK_ERROR';
+      return { ok: false, status, data: { error } };
+    } finally {
+      if (timer) clearTimeout(timer);
+      // 不打印请求体、URL 参数、认证信息及会话标识。
+      console.debug('[huaxia.http]', JSON.stringify({
+        method, route, status, requestId, ms: Math.round(performance.now() - started),
+      }));
     }
-    return { ok: resp.ok, status: resp.status, data };
   }
 
-  async requestBinary(method, path, arrayBuffer, contentType = 'application/octet-stream') {
-    const resp = await fetch(this.buildUrl(path), {
-      method,
-      headers: this._headers({ 'Content-Type': contentType }),
-      body: arrayBuffer,
-    });
-    let data = {};
-    try {
-      data = await resp.json();
-    } catch (_e) {
-      data = { error: `HTTP_${resp.status}` };
-    }
-    return { ok: resp.ok, status: resp.status, data };
+  requestJson(method, path, body = undefined, signal = undefined) {
+    return this._request(method, path, body === undefined ? undefined : JSON.stringify(body), 'application/json; charset=utf-8', signal);
+  }
+
+  requestBinary(method, path, arrayBuffer, contentType = 'application/octet-stream') {
+    return this._request(method, path, arrayBuffer, contentType);
   }
 
   // 健康与元信息
@@ -120,8 +138,28 @@ export class BackendApiClient {
     return this.requestJson('GET', `/v1/presets${q}`);
   }
 
-  parseMessage(payload) {
-    return this.requestJson('POST', '/v1/messages/parse', payload);
+  async parseMessage(payload) {
+    const { domain, session_id } = payload;
+    const message_id = payload.message_id || 'static-' + Array.from(crypto.getRandomValues(new Uint8Array(16)),
+      n => n.toString(16).padStart(2, '0')).join('');
+    const ticket = { domain, session_id, message_id };
+    const query = '/v1/messages/parse/status?' + new URLSearchParams(ticket);
+    let response = await this.requestJson('POST', '/v1/messages/parse', { ...payload, ...ticket });
+    // 写入成功但回执丢失时只查原任务，绝不自动重发。
+    for (let attempt = 0; ; attempt++) {
+      const { ok, status, data } = response;
+      const turn = data.turn || data;
+      if (ok && status === 200 && turn.domain === domain && turn.session_id === session_id &&
+          turn.message?.message_id === message_id && turn.ui_view) {
+        return { ok: true, status, data: turn };
+      }
+      if (data.status === 'failed' || (attempt === 0 && status >= 400 && status < 500)) return response;
+      if (attempt >= 5 || data.error === 'PARSE_OUTCOME_UNKNOWN') {
+        return { ok: false, status, data: { error: '结果未确认，请核对会话，勿重复发送。消息号 ' + message_id } };
+      }
+      if (attempt) await new Promise(resolve => setTimeout(resolve, attempt * 200));
+      response = await this.requestJson('GET', query);
+    }
   }
 
   listSessions(domain = '', limit = 100) {
@@ -232,8 +270,20 @@ export class BackendApiClient {
     return this.requestBinary('POST', `/v1/entities/es-sync-upload?${q}`, arrayBuffer);
   }
 
-  fuzzyMatch(payload) {
-    return this.requestJson('POST', '/v1/entities/fuzzy-match', payload);
+  async fuzzyMatch(payload, timeoutSeconds) {
+    const path = '/v1/entities/fuzzy-match';
+    if (!(timeoutSeconds > 0)) return this.requestJson('POST', path, payload);
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), (timeoutSeconds + 5) * 1000);
+    try {
+      const response = await this.requestJson('POST', path, payload, controller.signal);
+      if (!controller.signal.aborted) return response;
+    } catch (err) {
+      if (!controller.signal.aborted) throw err;
+    } finally {
+      clearTimeout(timer);
+    }
+    return { ok: false, status: 504, data: { error: 'BROWSER_TIMEOUT', retryable: true } };
   }
 
   // 标准采集端原始消息上报接口（即收即写入 huaxia.repo.message）

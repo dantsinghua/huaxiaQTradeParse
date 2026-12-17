@@ -81,6 +81,8 @@ def _ensure_state_under_limit(state: dict, current_mid: str | None = None, max_c
     if compactor is not None:
         compactor(state, current_mid=current_mid, max_chars=min(max_chars, 70000))
         s_json = _compact_spot_json(state)
+    if len(s_json) > max_chars:
+        raise ValueError('SPOT_ACTIVE_STATE_TOO_LARGE')
     return s_json
 
 
@@ -115,6 +117,14 @@ def _spot_output_pack(result_with_state: dict) -> dict:
         quotes_br = [r for r in res['business_records'] if r.get('entity_type') != 'inquiry'][-15:]
         res['business_records'] = [*inqs_br, *quotes_br]
         result_json_str = _compact_spot_json(res)
+
+    if len(result_json_str) >= 75000:
+        for key in ('current_results', 'final_results', 'quote_results', 'deal_results'):
+            if res.get(key):
+                res[key] = _strip_empty_item_fields(res[key])
+        result_json_str = _compact_spot_json(res)
+    if len(result_json_str) >= 75000:
+        raise ValueError('SPOT_RESULT_TOO_LARGE')
 
     quote_results_list = res.get('quote_results', [])
     quote_results_str = _compact_spot_json(quote_results_list)
@@ -276,6 +286,8 @@ def _enrich_with_master_data(result_with_state: dict, master_data_json: str | li
     for arr_key in ('quote_results', 'current_results', 'final_results', 'deal_results', 'business_records', 'message_items'):
         for item in result_with_state.get(arr_key, []):
             fill_fields(item.get('fields', {}))
+    for bond in (result_with_state.get('message_analysis') or {}).get('bond_mentions') or ():
+        fill_fields(bond)
     for am in result_with_state.get('amendment_results', []):
         if isinstance(am, dict) and not am.get('bond_code'):
             am_n = norm_name(am.get('bond_name'))

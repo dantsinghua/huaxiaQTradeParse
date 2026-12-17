@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import argparse
 from collections import deque
+from contextvars import ContextVar
 import csv
 import http.client
 import http.server
@@ -26,9 +27,11 @@ import socketserver
 import sys
 import tempfile
 import threading
+import time
 import urllib.error
 import urllib.parse
 import urllib.request
+import uuid
 import xml.etree.ElementTree as ET
 import zipfile
 
@@ -50,6 +53,8 @@ from huaxia.corpus_io import (
     read_es_sample_bytes,
     rows_to_batch_messages as _rows_to_batch_messages,
 )
+from huaxia.fuzzy_errors import fuzzy_error_response, log_fuzzy_error, receiver_fuzzy_response
+from huaxia.fuzzy_http import SearchBudget, SearchHandler, SearchRedirectHandler
 from huaxia.msg_receiver_service import load_env_file
 from huaxia.bond_identity import bond_lookup_key
 from huaxia.money_fields import MONEY_DOMAIN, money_view_rows
@@ -70,6 +75,26 @@ LIVE_JS_PATH = Path(__file__).with_name('tester_live.js')
 MONEY_JS_PATH = Path(__file__).with_name('tester_money.js')
 UI_HTML_PATH = Path(__file__).with_name('tester_ui.html')
 BATCH_UI_PATH = Path(__file__).with_name('tester_batch_ui.html')
+_REQUEST_ID = ContextVar('tester_request_id', default='')
+_LOG = logging.getLogger('huaxia.tester.web')
+
+
+def _operation(path):
+    """日志只含路由类别。会话号、文件名、查询参数和用户上传内容不能进入访问日志。"""
+    path = path.partition('?')[0]
+    if path.startswith('/api/sessions/') and path != '/api/sessions/reset':
+        return 'sessions/history'
+    if path.startswith('/api/batch/'):
+        domain = 'money' if path.startswith('/api/batch/money/') else 'spot'
+        action = path.rsplit('/', 1)[-1]
+        if action not in ('import', 'template.xlsx', 'labels', 'start', 'export.xlsx'):
+            action = 'detail' if '/rows/' in path else 'status'
+        return f'batch/{domain}/{action}'
+    if path.startswith('/api/mq/messages/'):
+        return 'mq/retry'
+    if path.startswith('/api/') and re.fullmatch(r'[a-z/-]{1,60}(?:[.](?:xlsx|csv))?', path[5:]):
+        return path[5:]
+    return 'page' if path in ('/', '/index.html', '/batch', '/batch/') else 'asset'
 
 
 def restore_money_display(turn):
@@ -77,7 +102,7 @@ def restore_money_display(turn):
     if not isinstance(turn, dict) or turn.get('domain') != MONEY_DOMAIN:
         return
     view = turn.get('ui_view')
-    if not isinstance(view, dict) or 'money_rows' in view:
+    if not isinstance(view, dict) or 'money_row_links' in view:
         return
     msg = {**view, **(turn.get('message') or {})}
     result = turn.get('engine_result') or {}
@@ -97,8 +122,14 @@ def restore_money_display(turn):
                     else:
                         lookup[key] = entity
     es = {**(result.get('es_entity_recognitions') or {}), 'bond_lookup': lookup}
-    records = project_money_rows(msg, result, es_resolved=es, business_rows=turn.get('business_rows'))
-    view['money_rows'] = money_view_rows(msg, records, turn.get('turn_no') or msg.get('step_no', ''))
+    links = []
+    records = project_money_rows(msg, result, es_resolved=es, business_rows=turn.get('business_rows'), row_links=links)
+    rows = money_view_rows(msg, records, turn.get('turn_no') or msg.get('step_no', ''))
+    if 'money_rows' not in view:
+        view['money_rows'] = rows
+    # 旧快照可能缺少历史上下文。只有可证实一一对应的行才能补关联，不替换已经落库的显示值。
+    if rows == view['money_rows']:
+        view['money_row_links'] = links
 
 
 class MockDownstreamStore:
@@ -148,10 +179,14 @@ class ReceiverGatewayClient:
         self.base_url = base_url.rstrip('/')
         self.api_key = (api_key or '').strip() or None
         self.timeout = int(timeout)
-        self._opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+        self._opener = urllib.request.build_opener(
+            urllib.request.ProxyHandler({}), SearchHandler(), SearchRedirectHandler()
+        )
 
     def call(self, method: str, path: str, body: dict | None = None) -> tuple[int, dict]:
         headers = {'Accept': 'application/json'}
+        if _REQUEST_ID.get():
+            headers['X-Request-ID'] = _REQUEST_ID.get()
         data = None
         if self.api_key:
             headers['Authorization'] = f'Bearer {self.api_key}'
@@ -159,6 +194,25 @@ class ReceiverGatewayClient:
             data = json.dumps(body, ensure_ascii=False).encode('utf-8')
             headers['Content-Type'] = 'application/json; charset=utf-8'
         req = urllib.request.Request(self.base_url + path, data=data, headers=headers, method=method)
+        if path not in ('/v1/entities/fuzzy-match', '/v1/es/fuzzy-match'):
+            return self._call_json(req)
+        rid = uuid.uuid4().hex
+        req.add_header('X-Request-ID', rid)
+        budget = SearchBudget(self.timeout)
+        req.search_budget = budget
+        try:
+            code, result = self._call_json(req)
+            budget.remaining()
+            return receiver_fuzzy_response(code, result, rid)
+        except Exception as exc:
+            error = TimeoutError() if time.monotonic() >= budget.deadline else exc
+            code, result = fuzzy_error_response(error, gateway=True, request_id=rid)
+            log_fuzzy_error(logging.getLogger(__name__), exc, result)
+            return code, result
+        finally:
+            budget.close()
+
+    def _call_json(self, req):
         try:
             with self._opener.open(req, timeout=self.timeout) as resp:
                 return resp.status, json.loads(resp.read().decode('utf-8'))
@@ -171,6 +225,8 @@ class ReceiverGatewayClient:
 
     def call_raw(self, method: str, path: str, raw_bytes: bytes, content_type: str = 'application/octet-stream') -> tuple[int, dict]:
         headers = {'Accept': 'application/json', 'Content-Type': content_type}
+        if _REQUEST_ID.get():
+            headers['X-Request-ID'] = _REQUEST_ID.get()
         if self.api_key:
             headers['Authorization'] = f'Bearer {self.api_key}'
         req = urllib.request.Request(self.base_url + path, data=raw_bytes, headers=headers, method=method)
@@ -250,6 +306,7 @@ def make_tester_handler(
         'MSG_TESTER_LIVE_CONTROL_IPS', '127.0.0.1,::1').split(',') if v.strip())
     viewer_ips = frozenset(v.strip() for v in os.getenv(
         'MSG_TESTER_LIVE_VIEW_IPS', '').split(',') if v.strip())
+    trace_polling = os.getenv('MSG_TESTER_TRACE_POLLING') == '1'
 
     class Handler(http.server.BaseHTTPRequestHandler):
         server_version = 'HuaxiaMsgTesterWeb/1.18'
@@ -258,17 +315,52 @@ def make_tester_handler(
         def log_message(self, fmt, *args):
             return
 
+        def handle_one_request(self):
+            token = _REQUEST_ID.set(uuid.uuid4().hex)
+            self._started = time.monotonic()
+            self._responded = False
+            try:
+                super().handle_one_request()
+            except Exception as exc:  # noqa: BLE001 - 统一化未捕获异常，不回传源文本。
+                self.close_connection = True
+                if self._responded and isinstance(exc, (BrokenPipeError, ConnectionResetError, ConnectionAbortedError)):
+                    return
+                _LOG.error('[TESTER] request_id=%s operation=%s exception=%s', _REQUEST_ID.get(),
+                           _operation(getattr(self, 'path', '')), type(exc).__name__)
+                if not self._responded and hasattr(self, 'headers'):
+                    if isinstance(exc, (OSError, http.client.HTTPException)):
+                        self._send_json(503, {'error': 'RECEIVER_UNAVAILABLE'})
+                    else:
+                        self._send_json(500, {'error': 'TESTER_INTERNAL_ERROR'})
+            finally:
+                _REQUEST_ID.reset(token)
+
+        def log_request(self, code='-', size='-'):
+            self._responded = True
+            operation = _operation(getattr(self, 'path', ''))
+            level = logging.WARNING if isinstance(code, int) and code >= 400 else logging.INFO
+            if not trace_polling and level == logging.INFO and operation in ('live/events', 'health', 'asset'):
+                level = logging.DEBUG
+            _LOG.log(level, '[TESTER] request_id=%s method=%s operation=%s status=%s ms=%.1f',
+                     _REQUEST_ID.get(), self.command, operation, code, (time.monotonic()-self._started)*1000)
+
         def _send_bytes(self, code: int, content_type: str, data: bytes, extra_headers: dict | None = None) -> None:
             self.send_response(code)
             self.send_header('Content-Type', content_type)
             self.send_header('Content-Length', str(len(data)))
+            self.send_header('X-Request-ID', _REQUEST_ID.get())
             if content_type.startswith(('text/html', 'application/javascript')) and 'Cache-Control' not in (extra_headers or {}):
                 self.send_header('Cache-Control', 'no-cache')
             if extra_headers:
                 for hk, hv in extra_headers.items():
                     self.send_header(hk, hv)
-            self.end_headers()
-            self.wfile.write(data)
+            try:
+                self.end_headers()
+                self.wfile.write(data)
+            except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError):
+                # 浏览器切页后不能再次写入错误回包，原来已记录的 HTTP 状态仍有效。
+                self.close_connection = True
+                _LOG.debug('[TESTER] request_id=%s client_disconnected', _REQUEST_ID.get())
 
         def _send_json(self, code: int, obj: dict, extra_headers: dict | None = None) -> None:
             self._send_bytes(
@@ -340,16 +432,22 @@ def make_tester_handler(
                     raise BatchError(400, '每次只允许上传一份工作簿。')
                 return values[0]
 
-            def workbook(data, name):
+            def headers(version=None):
+                out = {'Cache-Control': 'no-store'}
+                if version is not None:
+                    out['X-Batch-Version'] = str(version)
+                return out
+
+            def workbook(data, name, version=None):
                 return self._send_bytes(
                     200, 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet', data,
-                    {'Content-Disposition': f'attachment; filename="{name}.xlsx"', 'Cache-Control': 'no-store'},
+                    {'Content-Disposition': f'attachment; filename="{name}.xlsx"', **headers(version)},
                 )
 
-            def reply(code, data):
+            def reply(code, data, version=None):
                 return self._send_bytes(code, 'application/json; charset=utf-8',
                                         json.dumps(data, ensure_ascii=False, allow_nan=False).encode(),
-                                        {'Cache-Control': 'no-store'})
+                                        headers(version))
 
             try:
                 is_get = self.command == 'GET'
@@ -397,13 +495,15 @@ def make_tester_handler(
                     version = param('since')
                     return reply(200, job.snapshot(int(version) if version else None))
                 if is_get and key:
-                    return reply(200, job.detail(key))
+                    with job.lock:
+                        detail, version = job.detail(key), job.version
+                    return reply(200, detail, version)
                 if is_get and action == 'export.xlsx':
                     with job.lock:
                         if job.phase != 'completed':
                             raise BatchError(409, '本批尚未完成。')
-                        data = export_batch(job)
-                    return workbook(data, prefix + '-batch-' + job.id[:8])
+                        data, version = export_batch(job), job.version
+                    return workbook(data, prefix + '-batch-' + job.id[:8], version)
                 if not is_get and action == 'start':
                     return reply(200, batches.start(ident))
                 raise BatchError(405, '此操作不适用于本批次。')
@@ -411,9 +511,11 @@ def make_tester_handler(
                 return reply(exc.status, {'error': str(exc)})
             except (ValueError, TypeError):
                 return reply(400, {'error': '参数或工作簿内容无效。'})
-            except (BrokenPipeError, ConnectionResetError):
+            except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError):
                 return
-            except Exception:
+            except Exception as exc:
+                _LOG.error('[BATCH] request_id=%s domain=%s operation=%s exception=%s',
+                           _REQUEST_ID.get(), domain, _operation(self.path), type(exc).__name__)
                 return reply(500, {'error': '跑批服务异常，请重新获取任务状态。'})
 
         def do_GET(self):
@@ -474,8 +576,8 @@ def make_tester_handler(
             if path == '/api/workflows/config':
                 try:
                     code, wf_cfg = gateway.call('GET', '/v1/workflows/config')
-                except Exception as exc:
-                    code, wf_cfg = 503, {'error': str(exc)}
+                except (OSError, http.client.HTTPException):
+                    code, wf_cfg = 503, {'error': 'RECEIVER_UNAVAILABLE'}
                 return self._send_json(code, {
                     'tester_web_config': {
                         'receiver_url': gateway.base_url,
@@ -489,8 +591,8 @@ def make_tester_handler(
                 ds_snap = mock_ds.snapshot()
                 try:
                     code, rec_health = gateway.call('GET', '/healthz')
-                except Exception as exc:
-                    code, rec_health = 503, {'status': 'offline', 'error': str(exc)}
+                except (OSError, http.client.HTTPException):
+                    code, rec_health = 503, {'status': 'offline', 'error': 'RECEIVER_UNAVAILABLE'}
                 return self._send_json(200, {
                     'tester_web': 'ok',
                     'receiver_url': gateway.base_url,
@@ -505,8 +607,8 @@ def make_tester_handler(
                 q_suffix = f'?{parsed.query}' if parsed.query else ''
                 try:
                     code, res = gateway.call('GET', f'/v1/mq/messages{q_suffix}')
-                except Exception as exc:
-                    code, res = 503, {'error': str(exc)}
+                except (OSError, http.client.HTTPException):
+                    code, res = 503, {'error': 'RECEIVER_UNAVAILABLE'}
                 return self._send_json(code, res)
             if path == '/api/mock-downstream/records':
                 return self._send_json(200, mock_ds.snapshot())
@@ -514,15 +616,15 @@ def make_tester_handler(
                 preview = urllib.parse.quote(str((qs.get('preview') or ['12'])[0]), safe='')
                 try:
                     code, res = gateway.call('GET', f'/v1/entities/es-status?preview={preview}')
-                except Exception as exc:
-                    code, res = 503, {'error': str(exc)}
+                except (OSError, http.client.HTTPException):
+                    code, res = 503, {'error': 'RECEIVER_UNAVAILABLE'}
                 return self._send_json(code, res)
             if path == '/api/entities/by-pk':
                 q_suffix = f'?{parsed.query}' if parsed.query else ''
                 try:
                     code, res = gateway.call('GET', f'/v1/entities/by-pk{q_suffix}')
-                except Exception as exc:
-                    code, res = 503, {'error': str(exc)}
+                except (OSError, http.client.HTTPException):
+                    code, res = 503, {'error': 'RECEIVER_UNAVAILABLE'}
                 return self._send_json(code, res)
             if path.startswith('/api/es/sample/'):
                 kind = path[len('/api/es/sample/'):].strip().lower()
@@ -553,6 +655,9 @@ def make_tester_handler(
                     code, res = gateway.call('GET', '/v1' + suffix)
                 except (OSError, ValueError, http.client.HTTPException):
                     code, res = 503, {'error': 'RECEIVER_UNAVAILABLE'}
+                if code == 404 and res.get('error') == 'SESSION_NOT_FOUND':
+                    # 测试台以空列表展示尚未写过的会话。其余 404 仍是后端路由错误。
+                    return self._send_json(200, {'turns': [], 'exists': False})
                 if code == 200:
                     for turn in res.get('turns') or []:
                         restore_money_display(turn)
@@ -575,16 +680,24 @@ def make_tester_handler(
             ):
                 return self._send_json(403, {'error': 'TESTER_CONFIG_FORBIDDEN'})
 
+            if path not in ('/api/es/sync-upload', '/api/parse-import-file', '/api/import-file'):
+                try:
+                    body = json.loads(raw.decode('utf-8')) if raw else {}
+                except (ValueError, UnicodeError):
+                    return self._send_json(422, {'error': 'INVALID_JSON'})
+                if not isinstance(body, dict):
+                    return self._send_json(422, {'error': 'JSON_OBJECT_REQUIRED'})
+                if path in ('/api/parse-import-text', '/api/import-text') and not isinstance(body.get('text'), str):
+                    return self._send_json(422, {'error': 'IMPORT_TEXT_REQUIRED'})
+
             # 【现券专属】三路下游接口真实 HTTP 接收回调端点（供独立 msg_receiver 推送调用）
             if path in ('/mock-downstream/v1/inquiry', '/mock-downstream/v1/deal', '/mock-downstream/v1/batch-quote'):
                 route = path.rsplit('/', 1)[-1].replace('-', '_')
-                payload = json.loads(raw.decode('utf-8')) if raw else {}
-                ack = mock_ds.record(route, payload)
+                ack = mock_ds.record(route, body)
                 return self._send_json(200, ack)
 
             try:
                 if path == '/api/messages/parse':
-                    body = json.loads(raw.decode('utf-8'))
                     route = '/v1/messages/parse' + ('?async=1' if qs.get('async') == ['1'] else '')
                     try:
                         code, res = gateway.call('POST', route, body)
@@ -596,44 +709,45 @@ def make_tester_handler(
                     return self._send_json(code, res)
 
                 if path == '/api/sessions/reset':
-                    body = json.loads(raw.decode('utf-8'))
                     code, res = gateway.call('POST', '/v1/sessions/reset', body)
                     return self._send_json(code, res)
 
                 if path == '/api/workflows/config':
-                    body = json.loads(raw.decode('utf-8'))
-                    if 'demo_step_delay_ms' in body and body['demo_step_delay_ms'] is not None:
-                        ui_cfg['demo_step_delay_ms'] = max(0, min(5000, int(body['demo_step_delay_ms'])))
+                    delay = body.get('demo_step_delay_ms')
+                    if delay is not None and (type(delay) is not int or not 0 <= delay <= 10000):
+                        return self._send_json(422, {'error': 'DEMO_STEP_DELAY_INVALID'})
                     code, res = gateway.call('POST', '/v1/workflows/config', body)
+                    if code == 200 and delay is not None:
+                        ui_cfg['demo_step_delay_ms'] = delay
                     return self._send_json(code, {'tester_web_config': ui_cfg, 'receiver_workflows': res})
 
                 if path == '/api/workflows/probe':
-                    body = json.loads(raw.decode('utf-8'))
                     code, res = gateway.call('POST', '/v1/workflows/probe', body)
                     return self._send_json(code, res)
 
                 if path == '/api/router/config':
-                    body = json.loads(raw.decode('utf-8'))
                     code, res = gateway.call('POST', '/v1/router/config', body)
                     return self._send_json(code, res)
 
                 if path == '/api/router/decide':
-                    body = json.loads(raw.decode('utf-8'))
                     code, res = gateway.call('POST', '/v1/router/decide', body)
                     return self._send_json(code, res)
 
                 if path == '/api/collectors/messages':
-                    body = json.loads(raw.decode('utf-8'))
                     code, res = gateway.call('POST', '/v1/collectors/messages', body)
                     return self._send_json(code, res)
 
                 if path in ('/api/es/fuzzy-match', '/api/entities/fuzzy-match'):
-                    body = json.loads(raw.decode('utf-8'))
-                    code, res = gateway.call('POST', '/v1/entities/fuzzy-match', body)
-                    return self._send_json(code, res)
+                    try:
+                        code, res = gateway.call('POST', '/v1/entities/fuzzy-match', body)
+                    except Exception as exc:
+                        code, res = fuzzy_error_response(exc, gateway=True)
+                        log_fuzzy_error(logging.getLogger(__name__), exc, res)
+                    rid = res.get('request_id') if code >= 400 and isinstance(res, dict) else None
+                    headers = {'X-Request-ID': rid} if isinstance(rid, str) and re.fullmatch(r'[a-f0-9]{32}', rid) else None
+                    return self._send_json(code, res, headers)
 
                 if path == '/api/mq/drain':
-                    body = json.loads(raw.decode('utf-8')) if raw else {}
                     code, res = gateway.call('POST', '/v1/mq/drain', body)
                     return self._send_json(code, res)
 
@@ -643,12 +757,10 @@ def make_tester_handler(
                     return self._send_json(code, res)
 
                 if path == '/api/es/sync':
-                    body = json.loads(raw.decode('utf-8')) if raw else {}
                     code, res = gateway.call('POST', '/v1/entities/es-sync', body)
                     return self._send_json(code, res)
 
                 if path in ('/api/es/db-probe', '/api/entities/db-probe'):
-                    body = json.loads(raw.decode('utf-8')) if raw else {}
                     code, res = gateway.call('POST', '/v1/entities/db-probe', body)
                     return self._send_json(code, res)
 
@@ -666,24 +778,21 @@ def make_tester_handler(
                     return self._send_json(code, res)
 
                 if path == '/api/es/config':
-                    body = json.loads(raw.decode('utf-8'))
                     code, res = gateway.call('POST', '/v1/entities/es-config', body)
                     return self._send_json(code, res)
 
                 # 仅拆解 4 列导入文件/文本为原始消息序列（供前端逐条发送实时调用 Dify 解析）
                 if path == '/api/parse-import-text':
-                    body = json.loads(raw.decode('utf-8'))
                     msgs = parse_four_column_text(body.get('text') or '')
                     return self._send_json(200, {'messages': msgs, 'count': len(msgs)})
 
                 if path == '/api/parse-import-file':
                     fname = (qs.get('filename') or [''])[0]
-                    msgs = decode_uploaded_messages(fname, raw)
+                    msgs = self._import_messages(fname, raw)
                     return self._send_json(200, {'messages': msgs, 'count': len(msgs)})
 
                 # 保留兼容后端批量顺序解析接口
                 if path == '/api/import-text':
-                    body = json.loads(raw.decode('utf-8'))
                     msgs = parse_four_column_text(body.get('text') or '')
                     code, res = gateway.call('POST', '/v1/sessions/batch-parse', {
                         'domain': body.get('domain') or 'spot_bond',
@@ -696,7 +805,7 @@ def make_tester_handler(
                     fname = (qs.get('filename') or [''])[0]
                     dom = (qs.get('domain') or ['spot_bond'])[0]
                     reset_before = ((qs.get('reset') or ['1'])[0]) == '1'
-                    msgs = decode_uploaded_messages(fname, raw)
+                    msgs = self._import_messages(fname, raw)
                     code, res = gateway.call('POST', '/v1/sessions/batch-parse', {
                         'domain': dom,
                         'reset_before': reset_before,
@@ -705,7 +814,6 @@ def make_tester_handler(
                     return self._send_json(code, res)
 
                 if path == '/api/presets/run':
-                    body = json.loads(raw.decode('utf-8'))
                     pid = body.get('preset_id') or ''
                     if pid not in presets:
                         return self._send_json(404, {'error': f'UNKNOWN_PRESET:{pid}'})
@@ -719,10 +827,16 @@ def make_tester_handler(
 
             except ValueError as ve:
                 return self._send_json(422, {'error': str(ve)})
-            except Exception as exc:
-                return self._send_json(500, {'error': f'{type(exc).__name__}:{exc}'})
 
             return self._send_json(404, {'error': 'NOT_FOUND'})
+
+        def _import_messages(self, name, raw):
+            try:
+                return decode_uploaded_messages(name, raw)
+            except (zipfile.BadZipFile, ET.ParseError, KeyError) as exc:
+                _LOG.warning('[TESTER] request_id=%s operation=import exception=%s',
+                             _REQUEST_ID.get(), type(exc).__name__)
+                raise ValueError('工作簿损坏或格式不正确，请重新导出 Excel 文件。') from None
 
         def _relay_mq_websocket(self, raw_query: str) -> None:
             """将浏览器 `/api/mq/ws` 升级为 RFC 6455 WebSocket 并实时双向桥接至独立后端 `msg_receiver` `/v1/mq/ws`。"""
@@ -735,8 +849,10 @@ def make_tester_handler(
             ws_headers = {'Authorization': f'Bearer {gateway.api_key}'} if gateway.api_key else {}
             try:
                 upstream = SimpleWebSocketClient(gateway.ws_url(upstream_path), headers=ws_headers, timeout_s=8.0)
-            except Exception as exc:
-                return self._send_json(503, {'error': f'UPSTREAM_WS_UNAVAILABLE:{exc}'})
+            except (OSError, ValueError, http.client.HTTPException) as exc:
+                _LOG.warning('[TESTER] request_id=%s operation=mq/ws exception=%s',
+                             _REQUEST_ID.get(), type(exc).__name__)
+                return self._send_json(503, {'error': 'UPSTREAM_WS_UNAVAILABLE'})
 
             accept_val = compute_ws_accept(sec_key)
             client_sock = self.connection

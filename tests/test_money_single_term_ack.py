@@ -52,17 +52,56 @@ class SingleTermAckTests(unittest.TestCase):
                 self.assertFalse(cg_is_single_term_ack(t))
 
     def test_does_not_accept_pending_proposal(self):
+        from copy import deepcopy
+
         st = opened()
-        _, st = step(m('p', '1.52行吗', 'received', 1), st)
+        proposal = m('p', '1.52行吗', 'received', 1)
+        _, st = step(proposal, st)
         for i, t in enumerate(self.TEXTS):
             with self.subTest(t=t):
                 res, _ = step(m(f'a{i}', t, 'sent', 2), st, [{'event_type': 'update', 'target_id': st['inquiries'][0]['inquiry_id'], 'fields': {'rate_pct': 1.52}}])
                 self.assertEqual(row(res)['fields']['rate_pct'], 1.5)
                 self.assertFalse((res.get('message_analysis') or {}).get('ack_resolution'))
-        # still pending: a real acknowledgement afterwards accepts it (single-term acks are transparent)
-        _, st2 = step(m('a', '利率OK', 'sent', 3), st)
-        res, _ = step(m('ok', '好的', 'sent', 4), st2)
-        self.assertEqual(row(res)['fields']['rate_pct'], 1.52)
+        # 单要素答复是最近上文，后续无引用短答不能追认此前的提议。
+        before = st['inquiries'][0]
+        partial_ack = m('a', '利率OK', 'sent', 3)
+        final_ack = m('ok', '好的', 'sent', 4)
+        partial_result, intermediate = step(partial_ack, deepcopy(st))
+        final_result, final_state = step(final_ack, intermediate)
+        for result in (partial_result, final_result):
+            self.assertFalse(result['changes'])
+            self.assertFalse(result['message_intents'])
+            self.assertFalse(result.get('deal_results'))
+            self.assertEqual(len(result['current_results']), 1)
+            inquiry = result['current_results'][0]
+            for field in ('inquiry_id', 'status', 'version', 'fields', 'history'):
+                self.assertEqual(inquiry.get(field), before.get(field))
+        self.assertEqual(len(final_state['inquiries']), 1)
+        for field in ('inquiry_id', 'status', 'version', 'fields', 'history'):
+            self.assertEqual(final_state['inquiries'][0].get(field), before.get(field))
+        self.assertFalse(final_state.get('deals'))
+
+        # 同一提议直接收到答复，或仅隔着请对方考虑的消息，均应只修改一次。
+        requested_rate = 1.52
+        self.assertNotEqual(before['fields']['rate_pct'], requested_rate)
+        prompt = dict(partial_ack, sender_id=proposal['sender_id'],
+                      message_direction=proposal['message_direction'], raw_text='你看看')
+        for bridge in (None, prompt):
+            pending = deepcopy(st)
+            if bridge is not None:
+                reminder, pending = step(bridge, pending)
+                self.assertFalse(reminder['changes'])
+            accepted, updated = step(final_ack, pending)
+            self.assertEqual(len(accepted['changes']), 1)
+            self.assertEqual(accepted['changes'][0]['inquiry_id'], before['inquiry_id'])
+            self.assertNotIn('DEAL_CONFIRMED', accepted['message_intents'])
+            self.assertEqual(len(updated['inquiries']), 1)
+            self.assertFalse(updated.get('deals'))
+            for inquiry in (accepted['current_results'][0], updated['inquiries'][0]):
+                self.assertEqual(inquiry['inquiry_id'], before['inquiry_id'])
+                self.assertEqual(inquiry['version'], before['version'] + 1)
+                self.assertEqual(inquiry['fields']['rate_pct'], requested_rate)
+                self.assertEqual(inquiry['fields']['amount_wan'], before['fields']['amount_wan'])
 
     def test_does_not_release_review(self):
         st = opened()

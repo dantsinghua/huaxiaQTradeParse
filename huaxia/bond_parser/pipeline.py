@@ -15,15 +15,17 @@ from huaxia.bond_parser.quebee import (
     build_quebee_mq_messages,
     enrich_spot_result_with_quebee_fields,
 )
+from huaxia.context_client import workflow_used_model
 from huaxia.es_sync_fuzzy import EsFuzzyService
 from huaxia.msg_parser.config import ParserConfig
 from huaxia.msg_parser.contracts import ParseRequest, ParserTrace
 from huaxia.msg_parser.errors import ContractError, MsgParserError
 from huaxia.msg_parser.llm.executor import FlowExecutor
 from huaxia.msg_parser.pipeline import SpotPipeline
-from huaxia.msg_parser.policy import PolicyStore
+from huaxia.msg_parser.policy import LlmPolicy, PolicyStore
 from huaxia.msg_parser.review import ReviewQueue
 from huaxia.msg_parser.rules.engine import RuleEngine
+from huaxia.parser_images import decode_images
 from huaxia.spot_reference import add_reference_risk, prepare_reference
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -109,6 +111,18 @@ def _default_fuzzy_service() -> EsFuzzyService:
     )
 
 
+def _bond_config(env: Mapping[str, Any]) -> ParserConfig:
+    cfg = ParserConfig.from_env(env)
+    if str(env.get('LLM_ENABLED', '')).strip().lower() in ('0', 'false', 'no', 'off', 'disabled'):
+        return dataclasses.replace(cfg, kill_switch=True)
+    # 单工作流原本按消息 vision 处理原图。独立 F-E 仍用原有缺省 off，
+    # 服务端显式策略、持久化策略及运行时更新均优先于单工作流缺省值。
+    if (not cfg.kill_switch and not cfg.flows['F-E'].enabled
+            and not any(str(env.get(k) or '').strip() for k in ('LLM_POLICY_ALL', 'LLM_POLICY_VISION'))):
+        cfg = dataclasses.replace(cfg, initial_policy=dataclasses.replace(cfg.initial_policy, vision='assist'))
+    return cfg
+
+
 class BondPipeline(SpotPipeline):
     """现券专用解析总流水线（bond_parser）：
     - 完整保留 SpotPipeline 规则快路径、F-A..F-E 五路受控流程、G1–G8 合并门禁、ReviewQueue、PolicyStore 与 429 并发限流；
@@ -138,7 +152,7 @@ class BondPipeline(SpotPipeline):
             eff_cfg = (
                 ParserConfig.from_env({'LLM_POLICY_ALL': 'off'})
                 if str(spot_mode or 'auto').strip().lower() == 'dsl'
-                else ParserConfig.from_env()
+                else _bond_config(os.environ)
             )
         else:
             eff_cfg = config
@@ -166,7 +180,7 @@ class BondPipeline(SpotPipeline):
         driver_mode: str = 'embedded',
     ) -> 'BondPipeline':
         src = os.environ if env is None else env
-        cfg = ParserConfig.from_env(src)
+        cfg = _bond_config(src)
         dsl_p = str(src.get('DIFY_SPOT_BOND_DSL_PATH') or 'dify/huaxia-spot-bond-context.yml').strip()
         resolved_dsl = Path(dsl_p) if Path(dsl_p).is_absolute() else (ROOT / dsl_p)
         mode = str(src.get('DIFY_SPOT_BOND_MODE') or src.get('ENGINE_MODE') or 'auto').strip().lower()
@@ -242,6 +256,8 @@ class BondPipeline(SpotPipeline):
         if not isinstance(options_raw, Mapping):
             raise BondParserError('INVALID_OPTIONS', 'options must be an object', status=422)
         opts = dict(options_raw)
+        if opts.get('llm_enabled') is not None and not isinstance(opts['llm_enabled'], bool):
+            raise BondParserError('INVALID_OPTIONS', 'options.llm_enabled must be a boolean')
 
         norm_msg = copy.deepcopy(dict(msg))
         raw_dir = norm_msg.get('message_direction')
@@ -296,14 +312,8 @@ class BondPipeline(SpotPipeline):
         for k in ('llm_policy', 'deadline_ms', 'trace_level', 'review', 'session_epoch'):
             if k in opts and opts[k] is not None:
                 spot_opts[k] = opts[k]
-        if opts.get('llm_enabled') is False and 'llm_policy' not in spot_opts:
-            spot_opts['llm_policy'] = {
-                'residual_slots': 'off',
-                'speech_act': 'off',
-                'quote_residual': 'off',
-                'vision': 'off',
-                'review': 'off',
-            }
+        if opts.get('llm_enabled') is False:
+            spot_opts['llm_policy'] = LlmPolicy.all_off().to_dict()
 
         prepared_dict: dict[str, Any] = {
             'message': norm_msg,
@@ -327,6 +337,17 @@ class BondPipeline(SpotPipeline):
     ) -> BondParseResponse:
         t0 = time.perf_counter()
         prepared, msg, prev_state, history, opts = self._prepare_payload(req_or_payload)
+        if image_paths is None and isinstance(req_or_payload, Mapping) and 'original_images' in req_or_payload:
+            try:
+                image_paths = decode_images(req_or_payload['original_images'])
+            except ValueError as exc:
+                raise BondParserError(str(exc), status=422) from exc
+        if image_paths:
+            msg['images_present'] = True
+            if msg.get('content_type') not in ('image', 'mixed'):
+                msg['content_type'] = 'mixed' if msg.get('raw_text') else 'image'
+            if isinstance(prepared, ParseRequest):
+                prepared = dataclasses.replace(prepared, message=msg)
         eff_fuzzy = fuzzy_service or self._get_fuzzy_service()
         enriched_state, reference_risk = prepare_reference(msg, prev_state, eff_fuzzy, history)
         if enriched_state is not prev_state:
@@ -336,11 +357,24 @@ class BondPipeline(SpotPipeline):
         driver = driver_override or self.driver_mode
         eff_mode = str(spot_mode_override or self.spot_mode or 'auto').strip().lower()
         client = dify_client_override if dify_client_override is not None else self.dify_client
-        if opts.get('llm_enabled') is False:
+        policy = opts.get('llm_policy') or {}
+        try:
+            effective_policy = self.policy_store.snapshot().apply_request_override(policy)
+        except ContractError as exc:
+            raise BondParserError(exc.code, exc.message, status=exc.status, details=exc.details) from exc
+        if opts.get('llm_enabled') is False or self.config.kill_switch or effective_policy == LlmPolicy.all_off():
             client = None
+            image_paths = None
+        # 单工作流直接采用转录，不能把 shadow 的观察结果送进业务判断。
+        if str(msg.get('vision') or '').strip().lower() == 'off' or effective_policy.vision != 'assist':
+            image_paths = None
+            if msg.get('content_type') in ('image', 'mixed') or msg.get('images_present'):
+                msg['vision'] = 'off'
+                msg['images_present'] = False
 
         t_eng0 = time.perf_counter()
         raw_out: dict[str, Any] | None = None
+        proof = None
         exec_tag = ''
         spot_resp = None
         dify_fallbacks: list[str] = []
@@ -361,16 +395,10 @@ class BondPipeline(SpotPipeline):
             else:
                 if eff_mode == 'dsl' and isinstance(prepared, dict):
                     prepared_opts = dict(prepared.get('options') or {})
-                    prepared_opts['llm_policy'] = {
-                        'residual_slots': 'off',
-                        'speech_act': 'off',
-                        'quote_residual': 'off',
-                        'vision': 'off',
-                        'review': 'off',
-                    }
+                    prepared_opts['llm_policy'] = LlmPolicy.all_off().to_dict()
                     prepared = {**prepared, 'options': prepared_opts}
                 try:
-                    spot_resp = super().parse(prepared, driver_override=driver)
+                    spot_resp = super().parse(prepared, driver_override=driver, image_paths=image_paths)
                 except ContractError as exc:
                     raise BondParserError(exc.code, exc.message, status=exc.status, details=exc.details) from exc
                 except MsgParserError as exc:
@@ -434,7 +462,7 @@ class BondPipeline(SpotPipeline):
             review_pending = bool(spot_resp.review_pending)
             req_id = spot_resp.request_id
         else:
-            fast_path = not exec_tag.startswith('dify-http:')
+            fast_path = not exec_tag.startswith('dify-http:') or not workflow_used_model(raw_out, proof)
             trace = BondTraceDict({
                 'parser_service': 'bond_parser',
                 'schema_version': BOND_PARSER_SCHEMA_VERSION,

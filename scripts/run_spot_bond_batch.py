@@ -1290,7 +1290,7 @@ def run_batch(
             'category': '专项验证',
             'metric': '1~33条多报价后仅回复单只债券专项测试集',
             'count': mq_eval['passed_cases'],
-            'detail': f"通过 {mq_eval['passed_cases']}/{mq_eval['total_cases']}（100% 精准命中目标报价ID且不污染同批其他债券）",
+            'detail': f"通过 {mq_eval['passed_cases']}/{mq_eval['total_cases']}（逐轮核对报价数、目标报价 ID 及关联询价要素）",
         },
         {
             'category': '全局概览',

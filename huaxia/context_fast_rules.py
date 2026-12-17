@@ -208,6 +208,7 @@ def fast_market_move(raw, message, state, engine):
         return None
     tenor = engine['_tenor'](move[1]) if move[1] else None
     candidates = [q for q in state.get('quotes', []) if isinstance(q, dict)
+                  and q.get('status') not in ('withdrawn', 'cancelled') and not q.get('superseded_by_quote_id')
                   and q.get('sender_id') == message.get('sender_id')
                   and q.get('message_direction') == message.get('message_direction')
                   and q.get('fields', {}).get('funding_direction') in ('借', '出')

@@ -9,19 +9,22 @@ from huaxia.bond_identity import (
     bond_code_display,
     bond_code_parts,
     bond_name_key,
-    bond_risk_text,
     bound_bond_entity,
     resolve_bond_identity,
 )
+from huaxia.context_collateral import cc_positions
 from huaxia.context_engine import ContextError, _scope_date
 from huaxia.es_sync_fuzzy import KNOWN_COMPOUND_MANAGER_PREFIXES, decompose_institution_name
 from huaxia.guard import discount_to_ratio
 from huaxia.money_brokers import broker_label_id
 from huaxia.money_fields import MONEY_LABELS
 from huaxia.persistence import inquiry_turn_status, merge_inquiry_results
-from huaxia.repo_parser.collateral_binding import UNRESOLVED
+from huaxia.repo_parser.business_view import fill_price_sides
+from huaxia.repo_parser.collateral_binding import (
+    UNRESOLVED, collateral_inquiry_id, collateral_warnings, is_collateral_action,
+)
 from huaxia.repo_parser.mq_format import _parse_collateral_eligibility
-from huaxia.repo_parser.targets import source_quote_id
+from huaxia.repo_parser.targets import money_effect_blocked, pending_amendment
 
 
 def _fields(record):
@@ -38,7 +41,7 @@ def _row(intent, fields):
     names = '/'.join(str(v) for v in types if v) if isinstance(types, list) else str(types)
     hints = (names, fields.get('rating_requirement_raw'), fields.get('other_requirements_raw'))
     row.update(
-        intent='询价' if intent == '行情' else intent, our_direction=direction, repo_direction=repo,
+        intent=intent, our_direction=direction, repo_direction=repo,
         tenor=fields.get('tenor') or ','.join(fields.get('tenor_options') or []),
         our_account=fields.get('our_account_raw') or fields.get('our_account'),
         counter_account=fields.get('counterparty_account_raw') or fields.get('counter_account'),
@@ -48,7 +51,7 @@ def _row(intent, fields):
     return row
 
 
-def _check_accounts(rows, message, es):
+def _check_accounts(rows, message, es, *, allocated_slot=None):
     """只保留结构化的账户字段。机构、管理人、聊天昵称不能替代账户。"""
     contacts = {str(message.get(k) or '').strip() for k in (
         'our_trader_name', 'sender_name', 'counterparty_name', 'our_party', 'counterparty',
@@ -67,72 +70,12 @@ def _check_accounts(rows, message, es):
             if (value in contacts or broker_label_id(value)
                     or value in ('我方', '本方', '对方', '对手', '本方户', '对方户', '交易员', '管理人', '机构',
                                  '银行', '理财', '证券', '资管', '基金', '信托', '保险')
-                    or value in KNOWN_COMPOUND_MANAGER_PREFIXES
-                    or (decompose_institution_name(value)['license']
-                        and not value.endswith(('投资基金', '债券基金', '货币基金', '混合基金', '指数基金')))):
+                    or (slot != allocated_slot and (
+                        value in KNOWN_COMPOUND_MANAGER_PREFIXES
+                        or (decompose_institution_name(value)['license']
+                            and not value.endswith(('投资基金', '债券基金', '货币基金', '混合基金', '指数基金')))))):
                 row[key] = None
     return rows
-
-
-def _source(proof, state, message):
-    if proof.get('kind') == 'matched_quote' and proof.get('quote_id'):
-        for quote in state.get('quotes') or []:
-            if proof['quote_id'] in (quote.get('quote_id'), quote.get('business_quote_id')):
-                if quote.get('message_direction'):
-                    return quote['message_direction']
-    for key in reversed(proof.get('message_ids') or []):
-        if key == message.get('message_id'):
-            return message.get('message_direction')
-        source = (state.get('sources') or {}).get(key)
-        if source:
-            return source.get('message_direction')
-    return None
-
-
-def _prices(row, item, state, message, *, deal=False):
-    """逐字段找原发言方。改价时只看同一询价的相反侧历史，不从成交金额回填两方。"""
-    fields = _fields(item)
-    for key, suffix in (('rate_pct', 'rate'), ('amount_wan', 'amount')):
-        if fields.get(key) is None:
-            continue
-        proof = (item.get('field_sources') or {}).get(key)
-        if proof:
-            side = _source(proof, state, message)
-        elif not deal and item.get('created_message_id') in (None, '', message.get('message_id')):
-            side = item.get('message_direction') or message.get('message_direction')
-        else:
-            continue
-        if side not in ('sent', 'received'):
-            continue
-        own, other = ('our_', 'counter_') if side == 'sent' else ('counter_', 'our_')
-        row[own + suffix] = fields[key]
-        for revision in reversed(item.get('history') or []):
-            old = revision.get('fields') or {}
-            if old.get(key) is None or any(
-                old.get(k) and fields.get(k) and old[k] != fields[k] for k in ('tenor', 'funding_direction')
-            ):
-                break
-            previous = (revision.get('field_sources') or {}).get(key) or {}
-            source = _source(previous, state, message)
-            if source in ('sent', 'received') and source != side:
-                row[other + suffix] = old[key]
-                break
-    # 对面只承接部分数量时，原报价方报过的总量和利率仍是事实。
-    # 只画在有证据的一侧，绝不把未达成的报价当作成交条件。
-    ref = source_quote_id(item)
-    if not ref:
-        return
-    quote = next((q for q in state.get('quotes') or [] if q.get('quote_id') == ref), None)
-    if not quote or quote.get('source_text_complete') is False or quote.get('condition_evaluation_required'):
-        return
-    prior = quote.get('fields') or {}
-    if any(not fields.get(k) or fields[k] != prior.get(k) for k in ('tenor', 'funding_direction')):
-        return
-    side = {'sent': 'our_', 'received': 'counter_'}.get(quote.get('message_direction'))
-    if side:
-        for key, suffix in (('rate_pct', 'rate'), ('amount_wan', 'amount')):
-            if row[side + suffix] is None and prior.get(key) is not None:
-                row[side + suffix] = prior[key]
 
 
 def _remember_prices(row, item, state, message, memory, updates, *, cancelled=False):
@@ -217,7 +160,7 @@ def _bond_key(bond):
     return code or bond_name_key(bond.get('bond_name_raw') or bond.get('bond_name'))
 
 
-def _collaterals(result, mid):
+def collateral_turn_records(result, mid):
     # message_items 是本次证据；collateral_results 可能是合并了多轮的整张券单。
     items = [c for c in result.get('message_items') or []
              if c.get('kind') in ('COLLATERAL_REQUEST', 'BOND_LIST', 'COLLATERAL_RESULT')]
@@ -227,45 +170,95 @@ def _collaterals(result, mid):
         last = c.get('source_message_id') or (sources[-1] if sources else None)
         if not last or last == mid:
             records.append({**c, '_ref': c.get('record_id') or f'collateral-{index}'})
-    if not any(c.get('bond_items') for c in items):
+    if not items:
+        return records
+    if not any(c.get('bond_items') or c.get('issues') for c in items):
         return records or items
     # 券单快照按建单顺序保存，本轮回复可以乱序或只列其中一只。
     # 不以逐行位置关联，无法唯一定位时宁可保留回复自身的字段。
-    owners = [(c, {_bond_key(b) for b in c.get('bond_items') or []}) for c in records]
     answer = []
     for item in items:
+        if UNRESOLVED in (item.get('issues') or []):
+            # 归属待核不能再凭部分券码把本轮事实挂回任意一张整单。
+            ref = next((c['_ref'] for c in records if {**item, '_ref': c['_ref']} == c), None)
+            answer.append({**item, '_ref': ref})
+            continue
         keys = {_bond_key(b) for b in item.get('bond_items') or []} - {''}
         rid = item.get('record_id')
-        matches = [c for c, seen in owners
-                   if (c.get('record_id') == rid if rid else bool(keys) and keys <= seen)]
+        matches = [c for c in records if (c.get('record_id') == rid if rid else
+                   bool(keys) and keys <= {_bond_key(b) for b in c.get('bond_items') or []})]
         if len(matches) == 1:
             parent = matches[0]
-            # 风险编号属于整张券单。按原券码和出现次数把局部回复映射回原位置。
+            # 风险编号属于整张券单。重复持仓的局部回复还要核对面额、数量等行标识。
             positions = defaultdict(deque)
             for n, bond in enumerate(parent.get('bond_items') or [], 1):
                 positions[_bond_key(bond)].append(n)
+            complete = item.get('bond_items') == parent.get('bond_items')
             indexes = []
+            merged = []
             for bond in item.get('bond_items') or []:
                 candidates = positions[_bond_key(bond)]
-                indexes.append(candidates.popleft() if candidates else None)
-            item = {**parent, **{k: v for k, v in item.items() if v not in ('', None)}, '_indexes': indexes}
+                index = candidates.popleft() if candidates and (complete or len(candidates) == 1) else None
+                if index is None:
+                    possible = cc_positions(parent.get('bond_items') or [], bond)
+                    if len(possible) == 1 and possible[0] + 1 not in indexes:
+                        index = possible[0] + 1
+                    elif len(possible) > 1:
+                        bond = {**bond, 'issues': [*(bond.get('issues') or []), 'COLLATERAL_BOND_AMBIGUOUS']}
+                indexes.append(index)
+                old = parent['bond_items'][index - 1] if index else {}
+                merged.append({**old, **{k: v for k, v in bond.items() if v not in ('', None)},
+                               'issues': [*(old.get('issues') or []), *(bond.get('issues') or [])]})
+            item = {**parent, **{k: v for k, v in item.items() if v not in ('', None)}, '_indexes': indexes,
+                    'bond_items': merged, 'issues': [*(parent.get('issues') or []), *(item.get('issues') or [])]}
         answer.append(item)
     return answer
 
 
-def _collateral_rows(message, result, es, service, inquiries):
+def _link(links, record, *, inquiry_id=None):
+    """与宽表同一次投影记录主键，不增加 Excel 字段，也不根据期限、价量或行序猜测归属。"""
+    if links is not None:
+        links.append({
+            'inquiry_id': inquiry_id or record.get('inquiry_id') or '',
+            'quote_id': record.get('quote_id') or '',
+            'deal_id': record.get('deal_id') or '',
+            'collateral_id': record.get('record_id') or record.get('collateral_id') or '',
+        })
+
+
+def displayed_bond(col, bond, message):
+    """归属待核的完整原表仍可供查阅，返回展示副本，不改业务资格。"""
+    table = col.get('table') or {}
+    if (UNRESOLVED in (col.get('issues') or []) and table.get('status_column')
+            and (table.get('header') or table.get('headerless'))
+            and not table.get('issues') and message.get('source_text_complete') is not False
+            and col.get('source_text_complete') is not False
+            and bond.get('reported_eligibility') in ('通过', '不通过')):
+        return {**bond, 'eligibility': bond['reported_eligibility'],
+                'discount_raw': bond.get('reported_discount_raw'),
+                'discount_ratio': bond.get('reported_discount_ratio')}
+    return bond
+
+
+def _collateral_rows(message, result, es, service, inquiries, links=None):
     lookup = {k: _combined(v) for k, v in (es.get('bond_lookup') or {}).items()}
     resolver = _BondSearch(service) if hasattr(service, 'fuzzy_match') else service
-    for i, col in enumerate(_collaterals(result, message.get('message_id')), 1):
-        linked = inquiries.get(col.get('inquiry_id'))
+    records = collateral_turn_records(result, message.get('message_id'))
+    state = result.get('state') or {}
+    for i, col in enumerate(records, 1):
+        # 仅供本轮展示的问句保留明示券码和名称，不挂询价、不生成结论。
+        observation = col.get('request_kind') == 'consultation' and col.get('evidence_text') and not col.get('record_id')
+        if not observation and not is_collateral_action(col, message):
+            continue
+        target = collateral_inquiry_id(message, state, result, col)
+        linked = inquiries.get(target)
         context = _fields(linked) if linked else {}
         data = {**context, **{k: v for k, v in _fields(col).items() if v not in (None, '')}}
-        if col.get('request_kind') in ('negation', 'future'):
-            continue
         borrower, lender = data.get('borrower_account_raw'), data.get('lender_account_raw')
-        for j, bond in enumerate(col.get('bond_items') or [{}], 1):
-            eligible = _parse_collateral_eligibility(bond.get('eligibility'))
-            discount = _discount(bond)
+        for j, raw_bond in enumerate(col.get('bond_items') or [{}], 1):
+            bond = displayed_bond(col, raw_bond, message)
+            eligible = None if observation else _parse_collateral_eligibility(bond.get('eligibility'))
+            discount = None if observation else _discount(bond)
             verify = (eligible is not None or discount is not None or col.get('kind') == 'COLLATERAL_RESULT'
                       or '验券' in str(col.get('evidence_text') or message.get('raw_text') or ''))
             row = _row('验券' if verify else '对券', data)
@@ -276,27 +269,29 @@ def _collateral_rows(message, result, es, service, inquiries):
             code = str(bond.get('bond_code') or '').strip()
             market = str(bond.get('market') or '').strip()
             name = str(bond.get('bond_name_raw') or bond.get('bond_name') or '').strip()
-            entity = bound_bond_entity({**bond, 'es_entity': _combined(bond.get('es_entity'))}, lookup)
+            ambiguous = any('COLLATERAL_BOND_AMBIGUOUS' in (source.get('issues') or []) for source in (col, bond))
+            entity = None if ambiguous else bound_bond_entity(
+                {**bond, 'es_entity': _combined(bond.get('es_entity'))}, lookup)
             ref = col.get('_ref') or col.get('record_id') or f'collateral-{i}'
             position = col['_indexes'][j - 1] if col.get('_indexes') else j
-            risk = bond_risk_text(es.get('risk_flags') or [], f'{ref}#{position}')
-            if UNRESOLVED in (col.get('issues') or []):
-                risk = risk or '无法唯一确定所回复的券单，请核对'
-            if not entity and 'bond_lookup' not in es and resolver:
+            risks = collateral_warnings(col, bond, message, es.get('risk_flags') or [], f'{ref}#{position}')
+            if not entity and not ambiguous and 'bond_lookup' not in es and resolver:
                 entity, warning = resolve_bond_identity(resolver, code, market, name)
-                risk = risk or (warning or {}).get('reason')
-            if risk:
-                row['_risk'] = risk
+                if warning and warning.get('reason') and warning['reason'] not in risks:
+                    risks.append(warning['reason'])
+            if risks:
+                row['_risk'] = ' / '.join(risks)
             row.update(
                 bond_code=(entity or {}).get('code') or bond_code_display(code, market),
                 bond_name=name or (entity or {}).get('short_name'),
                 eligible={True: '通过', False: '不通过'}.get(eligible),
                 discount=discount,
             )
+            _link(links, {**col, 'inquiry_id': target})
             yield row
 
 
-def _stored_rows(records):
+def _stored_rows(records, links=None):
     # 旧历史仅有业务明细时沿用其原值，不重算历史，也不将成交值重新分配给双方。
     upgraded = {r.get('inquiry_id') for r in records if r.get('intent_category') == '成交' and r.get('inquiry_id')}
     for item in records:
@@ -305,7 +300,8 @@ def _stored_rows(records):
             continue
         if intent not in ('行情', '询价', '成交'):
             continue
-        row = _row(intent, item)
+        # 旧版业务快照没有独立发布标记，保持原展示口径。
+        row = _row('询价' if intent == '行情' and not item.get('publication') else intent, item)
         if intent == '成交':
             if item.get('sub_intent') == '撤销成交':
                 row['_risk'] = '已撤销成交'
@@ -317,23 +313,57 @@ def _stored_rows(records):
                 # 老版会把同一询价的值同时写入双方，缺少来源时不能认定为双方都报过。
                 if own != peer:
                     row['our_' + key], row['counter_' + key] = own, peer
+        _link(links, item)
         yield row
 
 
 def project_money_rows(message: dict, result: dict, *, es_resolved=None,
-                       fuzzy_service=None, business_rows=None, price_memory: dict | None = None) -> list[dict]:
+                       fuzzy_service=None, business_rows=None, price_memory: dict | None = None,
+                       row_links: list[dict] | None = None) -> list[dict]:
     """合并本轮五类业务事实。可选价量快照由调用端按会话维护，独立于解析状态。"""
     if result.get('processing_status') in ('duplicate', 'security_blocked') or result.get('privacy_filtered'):
         return []
     mid = message.get('message_id') or result.get('message_id')
-    warning = (result.get('message_analysis') or {}).get('target_warning')
+    analysis = result.get('message_analysis') or {}
+    if analysis.get('observation_only'):
+        # 展示层可以展示分户、重列和待核资料，不能给它们分配并不存在的业务编号。
+        observed = []
+        for fact in analysis.get('fact_rows') or []:
+            fields = fact['fields']
+            row = _row(fact['intent'], fields)
+            side = 'our_' if message.get('message_direction') == 'sent' else 'counter_'
+            row[side + 'amount'] = fields.get('amount_wan')
+            source = next((q for q in (result.get('state') or {}).get('quotes', [])
+                           if fact.get('rate_source') and q.get('quote_id') == fact['rate_source']), None)
+            price_side = 'our_' if (source or message).get('message_direction') == 'sent' else 'counter_'
+            row[price_side + 'rate'] = fields.get('rate_pct')
+            if analysis.get('fact_warning'):
+                row['_risk'] = analysis['fact_warning']
+            _link(row_links, fact)
+            observed.append(row)
+        if analysis.get('fact_kind') == 'ALLOCATION_MIXED':
+            for row in _collateral_rows(message, result, es_resolved or {}, fuzzy_service, {}, row_links):
+                row['_risk'] = ' / '.join(filter(None, (analysis.get('fact_warning'), row.get('_risk'))))
+                observed.append(row)
+        if not observed and analysis.get('fact_warning'):
+            _link(row_links, {})
+            observed.append({**_row(None, {}), '_risk': analysis['fact_warning']})
+        # 逐行发单对象是有总分校验的显式账户字段，可与管理人同名。
+        slot = None
+        if analysis.get('allocation'):
+            slot = 'counterparty_account' if message.get('message_direction') == 'sent' else 'our_account'
+        return _check_accounts(observed, message, es_resolved or {}, allocated_slot=slot)
+    warning = analysis.get('target_warning')
     if warning:
+        _link(row_links, {})
         return [{**_row('询价', {}), '_risk': warning}]
+    if money_effect_blocked(result):
+        return []
     es = es_resolved if es_resolved is not None else result.get('es_entity_recognitions') or {}
     if business_rows and not any(k in result for k in (
         'state', 'current_results', 'final_results', 'quote_results', 'deal_results', 'collateral_results',
     )):
-        return _check_accounts(list(_stored_rows(business_rows)), message, es)
+        return _check_accounts(list(_stored_rows(business_rows, row_links)), message, es)
     state = result.get('state') or {}
     current = merge_inquiry_results(result.get('current_results'), result.get('final_results'))
     inquiries = merge_inquiry_results(state.get('inquiries'), current.values())
@@ -341,15 +371,25 @@ def project_money_rows(message: dict, result: dict, *, es_resolved=None,
     updates = {}
     for quote in result.get('quote_results') or []:
         fields = _fields(quote)
-        row = _row('行情', fields)
-        _prices(row, quote, state, message)
+        row = _row('行情' if quote.get('publication') else '询价', fields)
+        if quote.get('status') in ('withdrawn', 'cancelled'):
+            row['_risk'] = '已撤回报价'
+        else:
+            fill_price_sides(row, quote, state, message)
         if quote.get('review_status') == 'needs_clarification':
             row['_risk'] = '报价修改待确认'
+        if any(i.get('code') == 'COLLATERAL_FOOTER_UNRESOLVED' and i.get('message_id') == mid
+               for i in result.get('issues') or []):
+            row['_risk'] = '对券附注缺少明确的券单信息，请核对'
+        _link(row_links, quote)
         rows.append(row)
 
     deals = result.get('deal_results') or [
         d for d in state.get('deals') or [] if mid and (d.get('updated_message_id') or d.get('source_message_id')) == mid
     ]
+    first_business = len(rows)
+    if row_links is None and deals and len(inquiries) > 1:
+        row_links = [{} for _ in rows]
     upgraded = set()
     for deal in deals:
         fields = _fields(deal)
@@ -362,9 +402,10 @@ def project_money_rows(message: dict, result: dict, *, es_resolved=None,
         else:
             row.update(deal_rate=fields.get('rate_pct'), deal_amount=fields.get('amount_wan'))
             if iid in inquiries:
-                _prices(row, inquiries[iid], state, message, deal=True)
+                fill_price_sides(row, inquiries[iid], state, message, deal=True)
         if iid in inquiries:
             _remember_prices(row, inquiries[iid], state, message, price_memory, updates, cancelled=cancelled)
+        _link(row_links, deal)
         rows.append(row)
 
     for iid, item in inquiries.items():
@@ -374,12 +415,25 @@ def project_money_rows(message: dict, result: dict, *, es_resolved=None,
         if touched is False or (touched is None and (iid not in current or item.get('created_message_id'))):
             continue
         row = _row('询价', _fields(item))
-        _prices(row, item, state, message)
-        _remember_prices(row, item, state, message, price_memory, updates)
+        fill_price_sides(row, item, state, message)
+        if item.get('inherited_price_invalid') or 'QUOTE_CONDITIONS_UNMET' in (item.get('issues') or []):
+            row['_risk'] = '未满足原报价条件，利率需重新确认'
+        elif pending_amendment(item, state):
+            row['_risk'] = '询价修改待确认'
+        else:
+            _remember_prices(row, item, state, message, price_memory, updates)
         if item.get('status') == 'cancelled':
             row['_risk'] = '已撤销询价'
+        _link(row_links, item)
         rows.append(row)
-    rows.extend(_collateral_rows(message, result, es, fuzzy_service, inquiries))
+    if deals and len(inquiries) > 1 and row_links:
+        # 一条内既有成交又有询价时保留询价原顺序，避免把后面的一笔移到首档。
+        order = {iid: n for n, iid in enumerate(inquiries)}
+        paired = list(zip(rows[first_business:], row_links[first_business:], strict=True))
+        paired.sort(key=lambda pair: order.get(pair[1]['inquiry_id'], len(order)))
+        rows[first_business:] = [row for row, _ in paired]
+        row_links[first_business:] = [link for _, link in paired]
+    rows.extend(_collateral_rows(message, result, es, fuzzy_service, inquiries, row_links))
     _check_accounts(rows, message, es)
     if price_memory is not None:
         for key, snapshot in updates.items():

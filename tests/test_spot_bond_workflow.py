@@ -116,8 +116,20 @@ class SpotBondWorkflowTest(unittest.TestCase):
         }
         r1 = process_spot_message(m1)
         st = r1['state']
-        self.assertEqual(len(r1['quote_results']), 1)
-        # K1: 我方纯格式化行情只写行情簿，不直接建询价；后续我方口语引用锚点才建单
+        self.assertEqual(r1['message_intents'], ['BOND_INFO'])
+        self.assertEqual(r1['quote_results'], [])
+        self.assertEqual(r1['message_analysis']['target_quote_ids'], [])
+        mentions = r1['message_analysis']['bond_mentions']
+        self.assertEqual(len(mentions), 1)
+        for bond in mentions:
+            self.assertTrue(bond.get('bond_name') or bond.get('bond_code'))
+            self.assertEqual(set(bond), {'bond_name', 'bond_code', 'market'})
+        self.assertEqual(r1['state']['quotes'], [])
+        received = process_spot_message({**m1, 'message_direction': 'received'})
+        self.assertEqual(len(received['quote_results']), 1)
+        fields = received['quote_results'][0]['fields']
+        self.assertEqual(mentions[0], {k: fields.get(k) for k in mentions[0]})
+        # 本方转发只登记券信息，不预建任何询价或行情。
         self.assertEqual(len(st['inquiries']), 0)
 
         m1_inq = {

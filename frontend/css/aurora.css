@@ -190,7 +190,8 @@ body {
   display: flex;
   align-items: center;
   gap: 9px;
-  flex-shrink: 0;
+  flex-wrap: wrap;
+  max-width: 100%;
 }
 
 .status-pill {
@@ -1243,7 +1244,7 @@ table.glass-tbl tr:hover td {
 
 /* 底部 JSON 流观测台 */
 .stream-card {
-  flex: 1;
+  flex: 1 0 auto;
   min-height: 230px;
 }
 
@@ -1471,7 +1472,7 @@ table.glass-tbl tr:hover td {
 
 .es-sync-grid {
   display: grid;
-  grid-template-columns: 1fr 1fr;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
   gap: 9px;
   padding: 10px 14px 6px;
 }
@@ -1568,6 +1569,17 @@ table.glass-tbl tr:hover td {
 
 .es-cfg-collapse.open {
   display: flex;
+}
+/* 保持配置面板、检索表单的自然高度。低分辨率桌面允许左栏独立滚动。 */
+#es-workspace .chat-column {
+  overflow-y: auto;
+}
+#es-workspace .chat-column > *,
+#es-cfg-panel > * {
+  flex-shrink: 0;
+}
+#es-sync-files-input, .es-file-card {
+  min-width: 0;
 }
 
 .es-type-bar {
@@ -1677,7 +1689,18 @@ mark.es-mark.product {
   body { height: auto; overflow: auto; }
   .workspace { grid-template-columns: 1fr; overflow: visible; }
   .chat-column { min-height: 580px; }
-  .five-grid, .wf-grid, .es-sync-grid, .es-four-stats { grid-template-columns: 1fr 1fr; }
+  .five-grid, .wf-grid, .es-four-stats { grid-template-columns: 1fr 1fr; }
+}
+@media (max-width: 620px) {
+  .topbar, .workspace { padding: 10px; }
+  .composer-footer, .send-actions, .playback-bar, .session-bar, .card-header > div { flex-wrap: wrap; }
+  .telemetry-note { width: 100%; }
+  .send-actions { margin-left: auto; }
+  .brand-title, .status-pill, .ws-pill { white-space: normal; overflow-wrap: anywhere; }
+  .domain-btn { padding: 6px; }
+  .es-sync-grid, .wf-grid { grid-template-columns: minmax(0, 1fr); }
+  #es-sync-files-input { min-width: 100%; }
+  .modal-box { max-width: 100%; padding: 12px; }
 }
 
 /* ================= 前后端分离：数据库持久化与上下游接入监控台扩展样式 ================= */
@@ -2069,6 +2092,7 @@ mark.es-mark.product {
 .mq-stream-list {
   display: flex;
   flex-direction: column;
+  flex-shrink: 0;
   gap: 6px;
   max-height: 220px;
   overflow-y: auto;
@@ -2093,4 +2117,75 @@ mark.es-mark.product {
 }
 @media (max-width: 1060px) {
   .deal-core-grid { grid-template-columns: 1fr 1fr; }
+}
+
+/* 资金询价表保持整笔可选。卡片按右栏实际宽度自适应。 */
+#mm-inquiry-detail, #mm-biz-card {
+  container-type: inline-size;
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+#mm-inquiry-detail .card-title, .mm-inquiry-tools, #mm-inquiry-detail .acct-ent-line {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+#mm-inquiry-source {
+  color: #a7f3d0;
+  font-size: 12px;
+  margin-bottom: 10px;
+  line-height: 1.55;
+}
+#mm-inquiry-source:empty, #mm-fastpath-badge[hidden] { display: none; }
+.mm-inquiry-tools { justify-content: space-between; margin: 0 0 7px; font-size: 12px; }
+#mm-inquiries-count { color: #93c5fd; margin-left: 4px; }
+#mm-inquiries-wrap .table-scroll { max-height: 310px; }
+#mm-inquiries-wrap th { white-space: nowrap; }
+#mm-inquiries-tbody tr:has(button:enabled) { cursor: pointer; }
+#mm-inquiries-tbody tr.focused td { background: rgba(16,185,129,.18); }
+#mm-inquiries-tbody tr.focused td:first-child { box-shadow: inset 3px 0 #34d399; }
+#mm-inquiries-tbody .mini-badge { white-space: normal; }
+.mm-inquiry-link {
+  color: #bfdbfe;
+  background: transparent;
+  border: 0;
+  padding: 4px 0;
+  font-size: 11.5px;
+  text-align: left;
+  cursor: pointer;
+  text-decoration: underline;
+  text-underline-offset: 3px;
+  overflow-wrap: anywhere;
+}
+.mm-inquiry-link[aria-pressed="true"] { color: #6ee7b7; }
+.mm-inquiry-link:focus-visible { outline: 2px solid #93c5fd; outline-offset: 2px; }
+.mm-version { color: #94a3b8; margin-left: 3px; font-size: 11px; }
+.mm-empty td { padding: 14px; color: var(--text-secondary); }
+.msg-row.money-source .msg-bubble { box-shadow: 0 0 0 2px #34d399; }
+#mm-mq-summary { overflow-wrap: anywhere; }
+#mm-biz-tbody td:nth-child(5) { width: 170px; font-size: 11px; }
+#mm-biz-tbody td:nth-child(7) { font-size: 11px; }
+@container (max-width: 720px) {
+  #mm-inquiries-wrap thead, #mm-biz-card thead { position: absolute; clip-path: inset(50%); width: 1px; height: 1px; overflow: hidden; }
+  #mm-inquiries-wrap table, #mm-inquiries-tbody, #mm-biz-card table, #mm-biz-tbody { display: block; }
+  #mm-biz-card .table-scroll { max-height: 340px; }
+  #mm-inquiries-tbody tr, #mm-biz-tbody tr {
+    display: grid;
+    grid-template-columns: repeat(2,minmax(0,1fr));
+    border-bottom: 1px solid var(--border-highlight);
+  }
+  #mm-inquiries-tbody td, #mm-biz-tbody td { padding: 5px 10px; border: none; }
+  #mm-inquiries-tbody td:nth-child(1)::before { content: '第 '; }
+  #mm-inquiries-tbody td:nth-child(1)::after { content: ' 笔'; }
+  #mm-inquiries-tbody td:nth-child(2), #mm-inquiries-tbody td:nth-child(7) { grid-column: 1/-1; }
+  #mm-inquiries-tbody td:last-child { grid-column: 2; grid-row: 1; text-align: right; }
+  #mm-inquiries-tbody td[data-label]::before { content: attr(data-label); color: #94a3b8; margin-right: 8px; }
+  #mm-biz-tbody td[data-label]::before { display: block; content: attr(data-label); color: #94a3b8; font-size: 11px; }
+  #mm-biz-tbody td:nth-child(5), #mm-biz-tbody td:nth-child(6), #mm-biz-tbody td:nth-child(7),
+  #mm-biz-tbody .mm-empty td { grid-column: 1/-1; width: auto; }
+}
+@container (max-width: 420px) {
+  #mm-inquiry-detail .mm-metrics-grid, #mm-inquiry-detail .meta-grid { grid-template-columns: 1fr; }
+  #mm-inquiry-detail .mm-metric-box { padding: 8px 12px; }
 }

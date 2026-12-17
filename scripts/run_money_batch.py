@@ -53,6 +53,7 @@ from huaxia.repo_parser import (
     build_repo_parser_driver,
 )
 from huaxia.repo_parser.rules import sync_repo_deals
+from huaxia.repo_parser.targets import reconcile_money_target
 from scripts.export_excel_results import NS, Workbook, sanitize_xml_text, scalar
 from scripts.export_money_kafka_excel import (
     DEFAULT_FILE_NAME as KAFKA_XLSX_NAME,
@@ -754,6 +755,7 @@ def run_batch(
         prev_deal_seq = int((prev_state or {}).get('deal_seq') or 0) if isinstance(prev_state, dict) else 0
         if effective_mode == 'dify' and dify_client is not None:
             result, proof = dify_client.parse(message, state=_state_for_engine(prev_state), history=history[-16:])
+            result = reconcile_money_target(message, prev_state, result)
             if isinstance(result.get('state'), dict):
                 sync_repo_deals(result['state'], result, message, prev_deals=prev_deals, prev_deal_seq=prev_deal_seq)
             elapsed_ms = round((time.perf_counter() - t0) * 1000.0, 3)

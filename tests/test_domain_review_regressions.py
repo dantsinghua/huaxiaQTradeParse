@@ -28,12 +28,54 @@ class CollateralGuards(unittest.TestCase):
         return json.loads(p['result_json']), p['state_json']
 
     def test_first_group_respondent_is_bound(self):
-        _, s = self._run(self._msg('request', '对券\n240205.IB 24国开05'))
-        r, s = self._run(self._msg('b', '240205.IB 24国开05 通过 95折', 'B', 'received'), s)
-        self.assertEqual(r['collateral_results'][0]['counterparty_sender_id'], 'B')
-        r, _ = self._run(self._msg('c', '240205.IB 24国开05 不通过', 'C', 'received'), s)
-        self.assertEqual(len(r['collateral_results']), 2)
-        self.assertEqual(r['collateral_results'][0]['bond_items'][0]['eligibility'], '通过')
+        from huaxia.repo_parser.mq_format import build_repo_mq_messages
+
+        request = self._msg('request', '对券\n240205.IB 24国开05')
+        first_reply = self._msg('b', '240205.IB 24国开05 通过 95折', 'B', 'received')
+        third_party = self._msg('c', '240205.IB 24国开05 不通过', 'C', 'received')
+        result, state = self._run(request)
+        original = result['collateral_results']
+        self.assertEqual(len(original), 1)
+        self.assertIsNone(original[0]['counterparty_sender_id'])
+
+        # 群内仅凭首位发言者和券码不能确认授权。保留本轮待核事实，原请求不变。
+        pending, pending_state = self._run(first_reply, state)
+        self.assertEqual(pending['processing_status'], 'needs_clarification')
+        self.assertTrue(pending['issues'])
+        self.assertEqual(json.loads(pending_state)['collateral_records'], original)
+        self.assertEqual(pending['collateral_results'][0], original[0])
+        self.assertTrue(pending['message_items'])
+        self.assertEqual(build_repo_mq_messages(
+            dict(pending, state=json.loads(pending_state)), message=first_reply,
+            session_id=request['conversation_id'],
+        ), [])
+        for item in pending['message_items']:
+            self.assertEqual(item['extraction_status'], 'needs_review')
+            self.assertFalse(item.get('record_id'))
+            self.assertFalse(any(bond.get('eligibility') for bond in item['bond_items']))
+
+        # 同一答复明确引用请求后，可将独立、唯一的券单与发言人绑定。
+        referenced = dict(first_reply, reply_to_message_id=request['message_id'])
+        confirmed, bound_state = self._run(referenced, state)
+        bound = confirmed['collateral_results']
+        self.assertEqual(len(bound), 1)
+        self.assertEqual(bound[0]['record_id'], original[0]['record_id'])
+        self.assertEqual(bound[0]['counterparty_sender_id'], first_reply['sender_id'])
+        self.assertEqual(bound[0]['bond_items'][0]['eligibility'], '通过')
+        self.assertEqual(json.loads(bound_state)['collateral_records'], bound)
+
+        # 其他群成员的相反结论只能另列为待核，先前结论及其版本保持不变。
+        other, next_state = self._run(third_party, bound_state)
+        self.assertEqual(len(other['collateral_results']), 2)
+        self.assertEqual(other['collateral_results'][0], bound[0])
+        self.assertEqual(other['collateral_results'][0]['bond_items'][0]['eligibility'], '通过')
+        self.assertEqual(other['collateral_results'][1]['extraction_status'], 'needs_review')
+        self.assertEqual(other['processing_status'], 'needs_clarification')
+        self.assertEqual(json.loads(next_state)['collateral_records'], bound)
+        self.assertEqual(build_repo_mq_messages(
+            dict(other, state=json.loads(next_state)), message=third_party,
+            session_id=request['conversation_id'],
+        ), [])
 
     def test_other_market_does_not_update_requested_bond(self):
         _, s = self._run(self._msg('request', '对券\n123456.SH 24示例债'))
