@@ -1,6 +1,7 @@
 """bond_parser 进程内嵌入式驱动与独立 HTTP 客户端驱动。"""
 from __future__ import annotations
 
+import http.client
 import json
 import os
 import socket
@@ -87,6 +88,15 @@ class EmbeddedBondParserDriver(BondParserDriver):
             dify_client_override=dify_client_override,
             spot_mode_override=spot_mode_override,
         )
+
+    def get_policy(self) -> dict[str, Any]:
+        return self.pipeline.get_policy()
+
+    def set_policy(self, changes: Mapping[str, Any], *, actor: str = 'admin', reason: str = '') -> dict[str, Any]:
+        return self.pipeline.set_policy(changes, actor=actor, reason=reason)
+
+    get_llm_policy = get_policy
+    set_llm_policy = set_policy
 
     def close(self) -> None:
         self.pipeline.close()
@@ -242,7 +252,7 @@ class HttpBondParserDriver(BondParserDriver):
             except ValueError:
                 pass
             raise BondParserError('HTTP_ERROR', raw_err[:200], status=exc.code) from exc
-        except (urllib.error.URLError, TimeoutError, socket.timeout, ConnectionError, OSError, ValueError) as exc:
+        except (urllib.error.URLError, http.client.HTTPException, TimeoutError, socket.timeout, ConnectionError, OSError, ValueError) as exc:
             if self._can_fallback():
                 return self._fallback_parse(
                     message,

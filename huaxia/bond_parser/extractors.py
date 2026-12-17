@@ -20,17 +20,19 @@ from decimal import Decimal, InvalidOperation
 import re
 from typing import Any
 
-from huaxia.money_brokers import extract_broker_comp_id as extract_broker_comp_id
-from huaxia.spot_bond_parser import (
-    BOND_CODE_FULL_RE,
-    RATING_TOKEN_RE,
-    SETTLEMENT_DATE_TOKEN_RE,
-    SETTLEMENT_TOKEN_RE,
-    TENOR_TOKEN_RE,
-    norm_spot_text,
-    resolve_delivery_date,
-    split_code_market,
-)
+if 'extract_broker_comp_id' not in globals():
+    from huaxia.money_brokers import extract_broker_comp_id as extract_broker_comp_id
+if 'norm_spot_text' not in globals():
+    from huaxia.spot_bond_parser import (
+        BOND_CODE_FULL_RE,
+        RATING_TOKEN_RE,
+        SETTLEMENT_DATE_TOKEN_RE,
+        SETTLEMENT_TOKEN_RE,
+        TENOR_TOKEN_RE,
+        norm_spot_text,
+        resolve_delivery_date,
+        split_code_market,
+    )
 
 _CN_TZ = timezone(timedelta(hours=8))
 

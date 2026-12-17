@@ -153,7 +153,9 @@ def rebuild_from_runs(
         raw_result = rec.get('result') if isinstance(rec.get('result'), dict) else {}
         parser_meta = raw_result.get('_parser_meta') or {}
         result = {k: v for k, v in raw_result.items() if k not in ('_dify_proof', '_parser_meta')}
-        p_trace = parser_meta.get('parser_trace') or {'fast_path': (execution_mode or 'local') != 'dify'}
+        used_llm_val = rec.get('used_llm')
+        default_fast = (not bool(used_llm_val)) if used_llm_val is not None else ((execution_mode or 'local') != 'dify')
+        p_trace = parser_meta.get('parser_trace') or {'fast_path': default_fast}
         r_flags = parser_meta.get('review_flags') or []
         inq_map: dict[str, dict[str, Any]] = {}
         for it in [*(result.get('final_results') or []), *(result.get('current_results') or [])]:

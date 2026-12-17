@@ -16,10 +16,15 @@ class MoneyPackaging(TestCase):
         self.assertTrue((root / 'huaxia/tester_money.js').is_file())
         self.assertTrue((root / 'dify/huaxia-context.yml').is_file())
         code = """import sys;sys.path.insert(0,'.')
-from huaxia.tester_batch import configured_parser
+from huaxia.tester_batch import BatchError, MoneyWorkflowParser, _LocalDslClient, configured_parser
 from huaxia.tester_batch_io import template_bytes
 from scripts.spot_eval.fields import message
-p=configured_parser(domain='money_market')
+try:
+    configured_parser(domain='money_market')
+    raise AssertionError('dsl mode must be forbidden')
+except BatchError as exc:
+    assert exc.status == 503
+p=MoneyWorkflowParser(_LocalDslClient('money_market'))
 rows,run=p(message('one','s','我方','我方','对方','sent','','借隔夜1000万',1))
 assert not run and rows and rows[0]['intent']=='询价'
 inquiries,_=p(message('two','s','对方','我方','对方','received','','再借隔夜3000万',2))

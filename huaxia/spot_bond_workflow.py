@@ -86,16 +86,426 @@ def _ensure_state_under_limit(state: dict, current_mid: str | None = None, max_c
     return s_json
 
 
+def _spot_extractors():
+    if 'extract_bilateral_side_flags' in globals() and 'broker_id' in globals():
+        return globals()
+    from huaxia import money_brokers
+    from huaxia.bond_parser import extractors
+    merged = {}
+    merged.update(vars(money_brokers))
+    merged.update(vars(extractors))
+    return merged
+
+
+_SPOT_P_VOL_CLEAN_RE = re.compile(r'(?<=[0-9万亿千万kwKWeeEdD])[Pp]+(?=$|[\s*+/])')
+_SPOT_SINGLE_P_VOL_RE = re.compile(
+    r'(?<![0-9A-Za-z.])(\d{1,3}(?:,\d{3})+(?:\.\d+)?|\d+(?:\.\d+)?)\s*(kw|k|ed|e|w|千万|亿元|万元|亿|万)?[Pp]+\*?(?![A-Za-z0-9.])',
+    re.I,
+)
+_SPOT_PLAN_NUM_RE = re.compile(
+    r'[\u4e00-\u9fff]{2,}.*(?:(?:\d+|[零〇一二两三四五六七八九十百千万]+)\s*号|第?\s*(?:\d+|[零〇一二两三四五六七八九十]+)\s*期|'
+    r'资管计划|信托计划|理财产品|持有期|定开|\d{1,4}[A-Za-z]?$)'
+)
+_SPOT_CORP_INST_RE = re.compile(
+    r'(?:股份有限公司|有限责任公司|有限公司|证券|银行|理财|信托|资产管理|基金管理|期货|保险|产险|寿险|财务)$'
+)
+
+
+def _spot_extract_p_divided_volumes(
+    ev_text: str,
+    *,
+    bond_code: str | None = None,
+    bond_name: str | None = None,
+) -> tuple[float | None, float | None, float | None]:
+    """在 Dify 工作流内部统一提取带 `P` 拆分后缀的数量（如 `3000P/5000`、`2kP`），消除宿主重复正则。"""
+    work = str(ev_text or '')
+    if not work or ('p' not in work.lower()):
+        return None, None, None
+    e = _spot_engine()
+    parse_vol = e.get('parse_volume_expr')
+    if parse_vol is None:
+        return None, None, None
+    work = re.sub(r'(?:中债|中证|估值|行权/到期)[^\s]*', ' ', work)
+    work = re.sub(r'\b\d{6,9}\.(?:IB|SH|SZ|BJ)\b', ' ', work, flags=re.I)
+    if bond_code:
+        work = work.replace(str(bond_code), ' ')
+    if bond_name:
+        work = work.replace(str(bond_name), ' ')
+
+    def _clean_p(tok: str) -> str:
+        return _SPOT_P_VOL_CLEAN_RE.sub('', str(tok or '').strip())
+
+    for pm in re.finditer(r'([^\s/]+)\s*/\s*([^\s/]+)', work):
+        raw_l, raw_r = pm.group(1), pm.group(2)
+        if 'p' not in raw_l.lower() and 'p' not in raw_r.lower():
+            continue
+        lv, _ = parse_vol(_clean_p(raw_l))
+        rv, _ = parse_vol(_clean_p(raw_r))
+        if lv is not None or rv is not None:
+            return lv, rv, (rv if rv is not None else lv)
+
+    if work.count('/') == 1:
+        left_seg, right_seg = work.split('/', 1)
+        lm = _SPOT_SINGLE_P_VOL_RE.search(left_seg)
+        rm = _SPOT_SINGLE_P_VOL_RE.search(right_seg)
+        lv = parse_vol(_clean_p(lm.group(0)))[0] if lm else None
+        rv = parse_vol(_clean_p(rm.group(0)))[0] if rm else None
+        if lv is not None or rv is not None:
+            return lv, rv, (rv if rv is not None else lv)
+
+    sm = _SPOT_SINGLE_P_VOL_RE.search(work)
+    if sm:
+        sv, _ = parse_vol(_clean_p(sm.group(0)))
+        if sv is not None:
+            return None, None, sv
+    return None, None, None
+
+
+def _classify_spot_account_types(raw_name: str, *, prefer_inst: bool = False) -> list[str]:
+    s = str(raw_name or '').strip()
+    if not s:
+        return []
+    if _SPOT_PLAN_NUM_RE.search(s):
+        return ['plan', 'product'] if prefer_inst else ['product', 'plan']
+    if _SPOT_CORP_INST_RE.search(s):
+        return ['institution']
+    return ['institution', 'plan', 'product'] if prefer_inst else ['product', 'plan', 'institution']
+
+
+def _build_spot_entity_lookup_requests(
+    result_with_state: dict,
+    message: dict | None = None,
+    llm_hints: list[dict] | None = None,
+) -> list[dict]:
+    """在 Dify 现券工作流内部生成按业务阶段和形态裁剪后的 ES 批量查询请求清单。"""
+    ext = _spot_extractors()
+    broker_label_fn = ext.get('broker_label_id')
+    reqs: list[dict] = []
+    seen: set[tuple] = set()
+
+    def _add_bond(ref: str, role: str, fields: dict) -> None:
+        if not isinstance(fields, dict):
+            return
+        code = str(fields.get('bond_code') or '').strip()
+        market = str(fields.get('market') or '').strip()
+        name = str(fields.get('bond_name') or fields.get('bond_name_raw') or '').strip()
+        if not code and not name:
+            return
+        dkey = ('bond', code, market, name, role)
+        if dkey in seen:
+            return
+        seen.add(dkey)
+        reqs.append({
+            'ref': ref,
+            'role': role,
+            'raw_text': (f'{code}.{market}' if code and market and '.' not in code else code) or name,
+            'code': code,
+            'market': market,
+            'name': name,
+            'entity_types': ['bond'],
+        })
+
+    def _add_party(ref: str, role: str, raw_val: str, *, prefer_inst: bool = False) -> None:
+        s = str(raw_val or '').strip()
+        if not s or (broker_label_fn and broker_label_fn(s)):
+            return
+        etypes = _classify_spot_account_types(s, prefer_inst=prefer_inst)
+        if not etypes:
+            return
+        dkey = ('party', role, s, tuple(etypes))
+        if dkey in seen:
+            return
+        seen.add(dkey)
+        reqs.append({
+            'ref': ref,
+            'role': role,
+            'raw_text': s,
+            'entity_types': etypes,
+        })
+
+    analysis = result_with_state.get('message_analysis') or {}
+    if analysis.get('primary_intent') == 'BOND_INFO':
+        for idx, mf in enumerate(analysis.get('bond_mentions') or [], 1):
+            _add_bond(f'bond-{idx}', 'mentioned_bond', mf)
+    else:
+        for idx, q in enumerate(result_with_state.get('quote_results') or [], 1):
+            if isinstance(q, dict):
+                _add_bond(str(q.get('quote_id') or f'sq-{idx}'), 'quote_bond', q.get('fields') or {})
+        for idx, inq in enumerate(result_with_state.get('current_results') or [], 1):
+            if isinstance(inq, dict):
+                inf = inq.get('fields') or {}
+                iid = str(inq.get('inquiry_id') or f'inquiry-{idx}')
+                _add_bond(iid, 'inquiry_bond', inf)
+                if inf.get('our_account_raw'):
+                    _add_party(f'{iid}#our_account', 'our_account', str(inf['our_account_raw']), prefer_inst=False)
+        for idx, d in enumerate(result_with_state.get('deal_results') or [], 1):
+            if isinstance(d, dict):
+                df = d.get('fields') or {}
+                did = str(d.get('deal_id') or f'deal-{idx}')
+                _add_bond(did, 'deal_bond', df)
+                if df.get('counterparty_name'):
+                    _add_party(f'{did}#counterparty', 'counterparty_institution', str(df['counterparty_name']), prefer_inst=True)
+                if df.get('our_party_name'):
+                    _add_party(f'{did}#our_party', 'our_account', str(df['our_party_name']), prefer_inst=False)
+
+    raw_text = str((message or {}).get('raw_text') or '')
+    valid_types = {'institution', 'bond', 'plan', 'product'}
+    for idx, hint in enumerate(llm_hints or [], 1):
+        if not isinstance(hint, dict):
+            continue
+        htxt = str(hint.get('text') or '').strip()
+        htypes = [t for t in (hint.get('entity_types') or []) if t in valid_types]
+        if not htxt or not htypes or (raw_text and htxt not in raw_text):
+            continue
+        if broker_label_fn and broker_label_fn(htxt):
+            continue
+        dkey = ('hint', htxt, tuple(sorted(htypes)))
+        if dkey in seen:
+            continue
+        seen.add(dkey)
+        reqs.append({
+            'ref': f'llm-hint-{idx}',
+            'role': 'llm_hint',
+            'raw_text': htxt,
+            'entity_types': htypes,
+        })
+    return reqs
+
+
+def _apply_spot_canonical_enrichment(result_with_state: dict, message: dict) -> dict:
+    """在现券 Dify 工作流内部完成统一语义字段抽取（星标、P 拆分与量、OCO、暗盘、行权、价格类型、清算速度、经纪商码），
+    确保所有解析规则收敛于 Dify 工作流，宿主仅做 ES 主数据补齐与只读序列化。"""
+    if result_with_state.get('processing_status') == 'security_blocked':
+        return result_with_state
+    ext = _spot_extractors()
+    raw_text = str(message.get('raw_text') or '')
+    msg_time = message.get('message_time')
+    msg_dir = str(message.get('message_direction') or 'sent').strip().lower()
+    cp_name = str(message.get('counterparty_name') or '')
+    sender_name = str(message.get('sender_name') or '')
+    intents = list(result_with_state.get('message_intents') or [])
+    state = result_with_state.get('state') if isinstance(result_with_state.get('state'), dict) else {}
+
+    global_oco = ext['extract_oco_flag'](raw_text)
+    q_list = result_with_state.get('quote_results') or []
+    if global_oco != '0' and len(q_list) > 1:
+        first_line = raw_text.strip().split('\n', 1)[0]
+        if any(ext['extract_oco_flag'](q.get('evidence_text')) != '0' for q in q_list if isinstance(q, dict)):
+            global_oco = ext['extract_oco_flag'](first_line) if not re.search(r'\d', first_line) else '0'
+    global_private = ext['extract_private_quote_flag'](raw_text)
+    global_conds = ext['extract_trade_conditions'](raw_text)
+    global_broker_id = ext['extract_broker_comp_id'](raw_text, counterparty_name=cp_name, sender_name=sender_name)
+
+    for q in q_list:
+        if not isinstance(q, dict):
+            continue
+        qf = q.setdefault('fields', {})
+        ev_text = str(q.get('evidence_text') or qf.get('evidence_text') or raw_text)
+        side_flags = ext['extract_bilateral_side_flags'](ev_text, quote_side=qf.get('quote_side'))
+        p_bid_vol, p_ofr_vol, p_single_vol = _spot_extract_p_divided_volumes(
+            ev_text, bond_code=qf.get('bond_code'), bond_name=qf.get('bond_name'),
+        )
+        if qf.get('bid_volume_wan') is None and p_bid_vol is not None:
+            qf['bid_volume_wan'] = p_bid_vol
+            qf['bid_volume_parts_wan'] = [p_bid_vol]
+        if qf.get('ofr_volume_wan') is None and p_ofr_vol is not None:
+            qf['ofr_volume_wan'] = p_ofr_vol
+            qf['ofr_volume_parts_wan'] = [p_ofr_vol]
+        if p_single_vol is not None and qf.get('bid_volume_wan') is None and qf.get('ofr_volume_wan') is None:
+            if qf.get('quote_side') == 'bid':
+                qf['bid_volume_wan'] = p_single_vol
+                qf['bid_volume_parts_wan'] = [p_single_vol]
+            elif qf.get('quote_side') == 'ofr':
+                qf['ofr_volume_wan'] = p_single_vol
+                qf['ofr_volume_parts_wan'] = [p_single_vol]
+        if qf.get('volume_wan') is None:
+            qf['volume_wan'] = (
+                qf.get('ofr_volume_wan') if qf.get('ofr_volume_wan') is not None
+                else (qf.get('bid_volume_wan') if qf.get('bid_volume_wan') is not None else p_single_vol)
+            )
+        seg_oco = ext['extract_oco_flag'](ev_text)
+        oco_val = seg_oco if seg_oco != '0' else global_oco
+        seg_priv = ext['extract_private_quote_flag'](ev_text)
+        priv_val = 'Y' if (seg_priv == 'Y' or global_private == 'Y' or '暗盘' in (qf.get('tags') or ())) else 'N'
+
+        typed = qf.get('market_prices') or {}
+        if typed:
+            one = next(iter(typed.values())) if len(typed) == 1 else {}
+            p_type = {'N': '1', 'F': '2', 'Y': '3'}.get(one.get('kind'), '')
+            p_str = ext['format_quebee_number'](one.get('value')) if p_type else ''
+        else:
+            p_type, p_str, _ = ext['extract_price_type_and_value'](
+                ev_text,
+                yield_pct=qf.get('yield_pct')
+                if qf.get('yield_pct') is not None
+                else (qf.get('ofr_yield_pct') if qf.get('ofr_yield_pct') is not None else qf.get('bid_yield_pct')),
+                net_price=qf.get('net_price'),
+                full_price=qf.get('full_price'),
+            )
+        y_type = ext['extract_yield_type'](ev_text, price_type=p_type)
+        settl = ext['extract_settlement_quebee'](qf.get('settlement_raw'), ev_text, msg_time)
+        conds = ext['extract_trade_conditions'](ev_text)
+        for ck, cv in global_conds.items():
+            if not conds.get(ck) and cv:
+                conds[ck] = cv
+        b_id = ext['broker_id'](qf, ev_text, raw_text) or global_broker_id
+        qf.update({
+            'on_behalf_of_comp_id': b_id,
+            'price_type': p_type,
+            'price_str': p_str,
+            'yield_type': y_type,
+            'bargain_flag': side_flags['bargain_flag'],
+            'bid_bargain_flag': side_flags['bid_bargain_flag'],
+            'ofr_bargain_flag': side_flags['ofr_bargain_flag'],
+            'quote_divided_flag': side_flags['quote_divided_flag'],
+            'bid_quote_divided_flag': side_flags['bid_quote_divided_flag'],
+            'ofr_quote_divided_flag': side_flags['ofr_quote_divided_flag'],
+            'oco_flag': oco_val,
+            'private_quote': priv_val,
+            'trade_date': settl['trade_date'],
+            'settl_type': settl['settl_type'],
+            'settl_date': settl['settl_date'],
+            'clear_speed': settl['clear_speed'],
+            'exchange': conds['exchange'],
+            'whole': conds['whole'],
+            'continuation': conds['continuation'],
+            'refund': conds['refund'],
+            'refund_num': conds['refund_num'],
+            'market_maker': conds['market'],
+        })
+
+    mid = str(message.get('message_id') or '')
+    t_inqs = set((result_with_state.get('message_analysis') or {}).get('target_inquiry_ids') or [])
+
+    def _enrich_inq(inq_obj: dict, *, compact_state: bool = False) -> None:
+        iid = str(inq_obj.get('inquiry_id') or '')
+        inf = inq_obj.setdefault('fields', {})
+        is_touched = (
+            iid in t_inqs
+            or str(inq_obj.get('updated_message_id') or '') == mid
+            or str(inq_obj.get('created_message_id') or '') == mid
+        )
+        src_text = raw_text if is_touched else ''
+        if is_touched and inf.get('volume_wan') is None:
+            _, _, p_inq_vol = _spot_extract_p_divided_volumes(
+                src_text, bond_code=inf.get('bond_code'), bond_name=inf.get('bond_name'),
+            )
+            if p_inq_vol is not None:
+                inf['volume_wan'] = p_inq_vol
+                if inf.get('orig_volume_wan') is None:
+                    inf['orig_volume_wan'] = p_inq_vol
+        p_type, p_str, _ = ext['extract_price_type_and_value'](
+            src_text,
+            yield_pct=inf.get('yield_pct'),
+            net_price=inf.get('net_price'),
+            full_price=inf.get('full_price'),
+            price_form=inf.get('our_price_form'),
+        )
+        if is_touched or 'yield_type' not in inf:
+            if is_touched:
+                inf['yield_type'] = ext['extract_yield_type'](raw_text, price_type=p_type)
+            else:
+                inf['yield_type'] = 'EXERCISE' if inf.get('exercise_flag') == '行权' else ('MATURITY' if p_type == '3' else '')
+        if is_touched or 'bargain_flag' not in inf:
+            inf['bargain_flag'] = ext['extract_bargain_flag'](raw_text) if is_touched else inf.get('bargain_flag', '0')
+        if is_touched or 'quote_divided_flag' not in inf:
+            inf['quote_divided_flag'] = ext['extract_quote_divided_flag'](raw_text) if is_touched else inf.get('quote_divided_flag', 'N')
+        if is_touched or 'oco_flag' not in inf:
+            new_oco = global_oco if is_touched else '0'
+            inf['oco_flag'] = new_oco if (is_touched and (new_oco != '0' or 'oco_flag' not in inf)) else inf.get('oco_flag', '0')
+        if is_touched or 'private_quote' not in inf:
+            if is_touched and global_private == 'Y':
+                inf['private_quote'] = 'Y'
+            else:
+                inf.setdefault('private_quote', 'N')
+        b_id = inf.get('on_behalf_of_comp_id', '')
+        if is_touched:
+            b_id = ext['extract_broker_comp_id'](
+                src_text, counterparty_name=cp_name, sender_name=sender_name, broker_raw=inf.get('broker_raw'),
+            ) or b_id
+        inf['on_behalf_of_comp_id'] = b_id
+        if compact_state:
+            return
+        settl = ext['extract_settlement_quebee'](inf.get('settlement_raw'), src_text, msg_time)
+        conds = ext['extract_trade_conditions'](src_text)
+        for ck in ('exchange', 'whole', 'continuation', 'refund', 'refund_num', 'market'):
+            if conds.get(ck):
+                inf[f'quebee_{ck}'] = conds[ck]
+            else:
+                inf.setdefault(f'quebee_{ck}', '')
+        side_code = ext['extract_quebee_side'](
+            inf.get('our_direction'), src_text, intents=intents if is_touched else (),
+            message_direction=msg_dir, is_market_quote=False, is_deal=False,
+        )
+        inf.update({
+            'price_type': p_type,
+            'our_price_str': p_str,
+            'side_code': side_code,
+            'trade_date': settl['trade_date'],
+            'settl_type': settl['settl_type'],
+            'settl_date': settl['settl_date'],
+            'clear_speed': settl['clear_speed'],
+        })
+
+    for lst_key in ('current_results', 'final_results'):
+        for inq in result_with_state.get(lst_key) or []:
+            if isinstance(inq, dict) and inq.get('inquiry_id'):
+                _enrich_inq(inq, compact_state=False)
+    for inq in (state.get('inquiries') or []):
+        if isinstance(inq, dict) and inq.get('inquiry_id'):
+            _enrich_inq(inq, compact_state=True)
+
+    for d in result_with_state.get('deal_results') or []:
+        if not isinstance(d, dict):
+            continue
+        df = d.setdefault('fields', {})
+        ev_text = str(d.get('evidence_text') or df.get('evidence_text') or raw_text)
+        p_type, p_str, y_str = ext['extract_price_type_and_value'](
+            ev_text,
+            yield_pct=df.get('yield_pct'),
+            net_price=df.get('net_price'),
+            full_price=df.get('full_price'),
+            price_form=df.get('price_form'),
+        )
+        y_type = ext['extract_yield_type'](ev_text, price_type=p_type)
+        settl = ext['extract_settlement_quebee'](df.get('settlement_raw') or df.get('clearing_time'), ev_text, msg_time)
+        side_code = ext['extract_quebee_side'](
+            df.get('our_direction'), ev_text, intents=intents, message_direction=msg_dir, is_deal=True,
+        )
+        df.update({
+            'price_type': p_type,
+            'price_str': p_str,
+            'yield_str': y_str,
+            'yield_type': y_type,
+            'side_code': side_code,
+            'trade_date': settl['trade_date'],
+            'settl_type': settl['settl_type'],
+            'settl_date': settl['settl_date'],
+            'transact_time': ext['format_transact_time_ms'](msg_time),
+            'bargain_flag': ext['extract_bargain_flag'](ev_text),
+            'quote_divided_flag': ext['extract_quote_divided_flag'](ev_text),
+            'oco_flag': ext['extract_oco_flag'](ev_text),
+            'private_quote': ext['extract_private_quote_flag'](ev_text),
+        })
+
+    result_with_state['quebee_fields_canonical'] = True
+    return result_with_state
+
+
 def _spot_output_pack(result_with_state: dict) -> dict:
     res = {k: v for k, v in result_with_state.items() if k != 'state'}
     state = result_with_state.get('state', {})
     mid_str = str(res.get('message_id') or '')
+    if 'entity_lookup_requests' not in res:
+        res['entity_lookup_requests'] = _build_spot_entity_lookup_requests(result_with_state)
+    entity_lookup_requests_list = res.get('entity_lookup_requests') or []
     state_json_str = _ensure_state_under_limit(state, current_mid=mid_str, max_chars=72000)
 
     result_json_str = _compact_spot_json(res)
     if len(result_json_str) >= 75000:
-        # 第一级无损减重：仅精简冗余视图 message_items / business_records 中的 None/空数组键，绝不删改 quote_results / current_results / deal_results 核心业务字段
+        # 第一级无损减重：entity_lookup_requests 已有独立输出变量 entity_lookup_requests_json；同时精简冗余视图空字段
         res = copy.deepcopy(res)
+        res.pop('entity_lookup_requests', None)
         if isinstance(res.get('message_items'), list):
             res['message_items'] = _strip_empty_item_fields(res['message_items'], cap_evidence=80)
         if isinstance(res.get('business_records'), list):
@@ -121,7 +531,22 @@ def _spot_output_pack(result_with_state: dict) -> dict:
     if len(result_json_str) >= 75000:
         for key in ('current_results', 'final_results', 'quote_results', 'deal_results'):
             if res.get(key):
-                res[key] = _strip_empty_item_fields(res[key])
+                res[key] = _strip_empty_item_fields(res[key], cap_evidence=80)
+                for it in res[key]:
+                    if isinstance(it, dict) and isinstance(it.get('history'), list) and len(it['history']) > 2:
+                        it['history'] = it['history'][-2:]
+        result_json_str = _compact_spot_json(res)
+
+    if len(result_json_str) >= 75000:
+        # 第五级长会话兜底（如 200+ 轮连续会话）：保留当前聚焦与最新记录，裁剪冗余历史副本，确保严守 Dify 80KB 上限
+        if isinstance(res.get('business_records'), list) and len(res['business_records']) > 20:
+            res['business_records'] = res['business_records'][-20:]
+        if isinstance(res.get('final_results'), list) and len(res['final_results']) > 30:
+            target_ids = set((res.get('message_analysis') or {}).get('target_inquiry_ids') or ())
+            kept = [x for x in res['final_results'] if isinstance(x, dict) and x.get('inquiry_id') in target_ids]
+            kept_ids = {x.get('inquiry_id') for x in kept}
+            tail = [x for x in res['final_results'] if isinstance(x, dict) and x.get('inquiry_id') not in kept_ids][-25:]
+            res['final_results'] = [*tail, *kept]
         result_json_str = _compact_spot_json(res)
     if len(result_json_str) >= 75000:
         raise ValueError('SPOT_RESULT_TOO_LARGE')
@@ -146,6 +571,7 @@ def _spot_output_pack(result_with_state: dict) -> dict:
         'deal_results_json': _compact_spot_json(res.get('deal_results', [])),
         'business_records_json': business_records_str,
         'message_analysis_json': _compact_spot_json(res.get('message_analysis', {})),
+        'entity_lookup_requests_json': _compact_spot_json(entity_lookup_requests_list),
     }
 
 
@@ -622,6 +1048,8 @@ def prepare_spot_context(
 
     def _pack_fast(out_obj: dict) -> dict:
         out_obj = _enrich_with_master_data(out_obj, master_data_json)
+        out_obj = _apply_spot_canonical_enrichment(out_obj, message)
+        out_obj['entity_lookup_requests'] = _build_spot_entity_lookup_requests(out_obj, message)
         packed_obj = _spot_output_pack(out_obj)
         return dict(
             packed_obj,
@@ -645,6 +1073,9 @@ def prepare_spot_context(
         _add_notice(out, 'IMAGE_SKIPPED', message)
         out = _enrich_with_master_data(out, master_data_json)
         needs_llm = bool(llm_enabled and out.get('message_analysis', {}).get('needs_llm_fallback'))
+        if not needs_llm:
+            out = _apply_spot_canonical_enrichment(out, message)
+            out['entity_lookup_requests'] = _build_spot_entity_lookup_requests(out, message)
         packed = _spot_output_pack(out)
         return dict(
             packed,
@@ -674,6 +1105,7 @@ def prepare_spot_context(
             'deal_results_json': '[]',
             'business_records_json': '[]',
             'message_analysis_json': '{}',
+            'entity_lookup_requests_json': '[]',
         }
 
     # 图文类型或含图片占位符但缺失原图字节时，对齐 context_workflow 显式标记 IMAGE_ORIGINAL_MISSING + needs_clarification，禁止静默当 CHAT 放行
@@ -686,6 +1118,9 @@ def prepare_spot_context(
     out = e['process_spot_message'](message, copy.deepcopy(pre_turn_state))
     out = _enrich_with_master_data(out, master_data_json)
     needs_llm = bool(llm_enabled and out.get('message_analysis', {}).get('needs_llm_fallback'))
+    if not needs_llm:
+        out = _apply_spot_canonical_enrichment(out, message)
+        out['entity_lookup_requests'] = _build_spot_entity_lookup_requests(out, message)
     packed = _spot_output_pack(out)
     return dict(
         packed,
@@ -820,6 +1255,7 @@ def prepare_spot_prompt(
         'deal_results_json',
         'business_records_json',
         'message_analysis_json',
+        'entity_lookup_requests_json',
     )
     payload_json_str = _compact_spot_json(payload)
     if len(payload_json_str) >= 76000:
@@ -981,7 +1417,7 @@ def finalize_spot_context(
                         continue
                     # 发言方单侧写槽硬门控（G2）：对手发言严禁写入我方量/我方户名/交割；我方发言严禁改写对手价量
                     if msg_dir == 'received':
-                        if fk in ('volume_wan', 'our_account_raw', 'settlement_raw'):
+                        if fk in ('volume_wan', 'our_account_raw', 'settlement_raw', 'delivery_date', 'delivery_date_cn'):
                             continue
                         if fk == 'yield_pct' and not _has_second_person_yield_recap(
                             raw_text,
@@ -1002,6 +1438,35 @@ def finalize_spot_context(
                     elif fk == 'exercise_flag' and fv in ('行权', '到期') and fv in raw_text:
                         inq['fields'][fk] = fv
                         mutated = True
+                    elif fk == 'our_direction' and fv in ('bid', 'ofr'):
+                        # 仅当原文明确含对应我方方向线索时补齐缺失的 our_direction
+                        bid_cue = bool(re.search(r'(?:bid|买|收|点|要|拿|tkn|给我)', raw_text, re.I))
+                        ofr_cue = bool(re.search(r'(?:ofr|offer|卖|出|给|gvn|给你)', raw_text, re.I))
+                        if (fv == 'bid' and bid_cue and not ofr_cue) or (fv == 'ofr' and ofr_cue and not bid_cue):
+                            inq['fields'][fk] = fv
+                            mutated = True
+                    elif fk == 'market' and isinstance(fv, str) and fv.strip().upper() in ('IB', 'SH', 'SZ', 'BJ'):
+                        mkt_u = fv.strip().upper()
+                        mkt_cues = {
+                            'IB': r'\.IB\b|银行间',
+                            'SH': r'\.SH\b|上交所|沪市',
+                            'SZ': r'\.SZ\b|深交所|深市',
+                            'BJ': r'\.BJ\b|北交所',
+                        }
+                        if re.search(mkt_cues[mkt_u], raw_text, re.I):
+                            inq['fields'][fk] = mkt_u
+                            mutated = True
+                    elif fk == 'bond_name' and isinstance(fv, str) and len(fv.strip()) >= 2 and fv.strip() in raw_text:
+                        inq['fields'][fk] = fv.strip()
+                        mutated = True
+                    elif fk == 'delivery_date' and isinstance(fv, str) and re.fullmatch(r'\d{4}-\d{2}-\d{2}', fv.strip()):
+                        if inq['fields'].get('settlement_raw'):
+                            inq['fields'][fk] = fv.strip()
+                            mutated = True
+                    elif fk == 'delivery_date_cn' and isinstance(fv, str) and fv.strip():
+                        if inq['fields'].get('settlement_raw'):
+                            inq['fields'][fk] = fv.strip()
+                            mutated = True
                     elif (
                         fk == 'bond_code' and isinstance(fv, str)
                         and re.fullmatch(r'\d{6,9}(?:\.(?:IB|SH|SZ|BJ))?', fv.strip(), re.I)
@@ -1067,5 +1532,12 @@ def finalize_spot_context(
         out['processing_status'] = 'needs_clarification'
     elif _is_image_message(message) and _effective_vision(message) == 'off':
         _add_notice(out, 'IMAGE_SKIPPED', message)
+    llm_entity_hints = (
+        parsed_model.get('entity_type_hints')
+        if isinstance(parsed_model, dict) and isinstance(parsed_model.get('entity_type_hints'), list)
+        else []
+    )
     out = _enrich_with_master_data(out, master_data_json)
+    out = _apply_spot_canonical_enrichment(out, message)
+    out['entity_lookup_requests'] = _build_spot_entity_lookup_requests(out, message, llm_hints=llm_entity_hints)
     return _spot_output_pack(out)

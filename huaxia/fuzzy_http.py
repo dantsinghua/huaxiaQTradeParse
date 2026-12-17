@@ -13,14 +13,29 @@ from huaxia.fuzzy_errors import MatchDeadline
 
 
 # getaddrinfo 无单次超时参数。系统解析器卡住时，等待中的连接任务不能无限积累。
-_CONNECT_SLOTS = threading.BoundedSemaphore(16)
+# ES 直连与测试台转发各自独立连接槽池，防止一方拥堵拖死另一方。
+_CONNECT_POOLS: dict[str, threading.BoundedSemaphore] = {
+    'es': threading.BoundedSemaphore(16),
+    'gateway': threading.BoundedSemaphore(16),
+}
+_CONNECT_SLOTS = _CONNECT_POOLS['es']
+
+
+def _safe_close_conn(conn) -> None:
+    try:
+        conn.close()
+    except OSError:
+        logging.getLogger(__name__).warning('[ES_FUZZY] late connection close failed')
 
 
 class SearchBudget:
     """一轮共用一个截止时间，只中断该轮当前连接。"""
 
-    def __init__(self, seconds: float):
+    def __init__(self, seconds: float, *, pool: str = 'es'):
         self.deadline = time.monotonic() + seconds
+        self._pool = _CONNECT_POOLS.get(pool, _CONNECT_SLOTS)
+        self._lock = threading.Lock()
+        self._closed = False
         self.timer = None
         self.sock = None
 
@@ -32,7 +47,7 @@ class SearchBudget:
 
     def connect(self, conn, connect):
         # 在调用线程里等待 DNS、多地址连接与 TLS，仅待连接成功且未超时才发送请求。
-        if not _CONNECT_SLOTS.acquire(timeout=self.remaining()):
+        if not self._pool.acquire(timeout=self.remaining()):
             raise MatchDeadline()
         ready = threading.Event()
         errors = []
@@ -44,34 +59,46 @@ class SearchBudget:
                 errors.append(exc)
             finally:
                 try:
-                    if time.monotonic() >= self.deadline:
-                        conn.close()
-                except OSError:
-                    logging.getLogger(__name__).warning('[ES_FUZZY] late connection close failed')
+                    with self._lock:
+                        closed = self._closed
+                    if closed or time.monotonic() >= self.deadline:
+                        _safe_close_conn(conn)
                 finally:
-                    _CONNECT_SLOTS.release()
+                    self._pool.release()
                     ready.set()
 
         try:
             threading.Thread(target=establish, daemon=True, name='fuzzy-connect').start()
         except Exception:
-            _CONNECT_SLOTS.release()
+            self._pool.release()
             raise
         if not ready.wait(self.remaining()):
             raise MatchDeadline()
-        seconds = self.remaining()
+        try:
+            seconds = self.remaining()
+        except MatchDeadline:
+            # 恰好在 ready 返回与超时检查之间跨过截止时间：立刻关闭已建好的底层 socket 防止泄漏。
+            _safe_close_conn(conn)
+            raise
         if errors:
+            _safe_close_conn(conn)
             raise errors[0]
-        self.sock = conn.sock
-        self.sock.settimeout(seconds)
-        # socket 超时只约束单次 I/O。即使持续返回少量字节也必须执行总时限。
-        if self.timer is None:
-            self.timer = threading.Timer(seconds, self._interrupt)
-            self.timer.daemon = True
-            self.timer.start()
+        with self._lock:
+            if self._closed:
+                _safe_close_conn(conn)
+                raise MatchDeadline()
+            self.sock = conn.sock
+            if self.sock is not None:
+                self.sock.settimeout(seconds)
+            # socket 超时只约束单次 I/O。即使持续返回少量字节也必须执行总时限。
+            if self.timer is None:
+                self.timer = threading.Timer(seconds, self._interrupt)
+                self.timer.daemon = True
+                self.timer.start()
 
     def _interrupt(self):
-        sock = self.sock
+        with self._lock:
+            sock = self.sock
         if sock is not None:
             try:
                 sock.shutdown(socket.SHUT_RDWR)
@@ -79,9 +106,13 @@ class SearchBudget:
                 pass  # 此时连接可能已关闭。
 
     def close(self):
-        if self.timer is not None:
-            self.timer.cancel()
-        self.sock = None
+        with self._lock:
+            self._closed = True
+            timer = self.timer
+            self.timer = None
+            self.sock = None
+        if timer is not None:
+            timer.cancel()
 
 
 class SearchHandler(urllib.request.HTTPSHandler):

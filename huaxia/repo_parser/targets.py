@@ -4,15 +4,29 @@ from __future__ import annotations
 from copy import deepcopy
 import re
 
-from huaxia import context_engine as engine
-from huaxia.context_amendments import (
-    am_finalize, am_instruction_issue, am_intent, am_new_inquiry_accounts, am_reference, am_special,
-)
-from huaxia.context_guards import (
-    CG_ORDINAL as _ORD, cg_account_shape_ok, cg_action_clauses, cg_deal_intent, cg_is_ack, cg_nonassertive_instruction,
-    cg_ordinal as _ordinal, cg_strip_broker, cg_target_selector as _selector,
-)
-from huaxia.funding_blocks import FB_ACCOUNT
+if 'apply_events' in globals():
+    class _InlinedContextEngineProxy:
+        def __getattr__(self, name):
+            return globals()[name]
+
+    engine = _InlinedContextEngineProxy()
+else:
+    from huaxia import context_engine as engine
+if 'am_finalize' not in globals():
+    from huaxia.context_amendments import (
+        am_finalize, am_instruction_issue, am_intent, am_new_inquiry_accounts, am_reference, am_special,
+    )
+if 'cg_strip_broker' not in globals():
+    from huaxia.context_guards import (
+        CG_ORDINAL as _ORD, cg_account_shape_ok, cg_action_clauses, cg_deal_intent, cg_is_ack, cg_nonassertive_instruction,
+        cg_ordinal as _ordinal, cg_strip_broker, cg_target_selector as _selector,
+    )
+else:
+    _ORD = CG_ORDINAL  # type: ignore[name-defined]
+    _ordinal = cg_ordinal  # type: ignore[name-defined]
+    _selector = cg_target_selector  # type: ignore[name-defined]
+if 'FB_ACCOUNT' not in globals():
+    from huaxia.funding_blocks import FB_ACCOUNT
 
 _TENOR = re.compile(r'隔夜|O/N|(?<![A-Z])ON(?![A-Z])|[1-9]\d*\s*(?:个月|[DM天日月])', re.I)
 _TAKE = re.compile(r'(?:我(?:方|们)?)?(?:要|来|借|拿|给我|收|接|融入|融出|出)\s*\d+(?:\.\d+)?\s*(?:kw|k|w|e|亿元|万元|亿|万|元)', re.I)
@@ -130,7 +144,7 @@ def _reference_ids(message, before):
     return (before.get('message_quote_links') or {}).get(ref, []), ''
 
 
-def _select(message, before, text, *, modifying, taking):
+def _target_select(message, before, text, *, modifying, taking):
     """先限定来源组，再相交档位、期限和报价编号。原始顺序不随承接顺序变化。"""
     registry = before.get('business_quotes') or {}
     quotes = {q['quote_id']: q for q in before.get('quotes') or [] if q.get('quote_id')}
@@ -322,6 +336,8 @@ def _held(message, before, reason):
     if reason == 'UNLINKED_AMOUNT_SOURCE':
         out['message_analysis']['target_warning'] = '历史报量未关联到当前询价，请核实金额和对方户'
     out['message_intents'] = []
+    out.setdefault('business_records', list((state.get('business_quotes') or {}).values()))
+    out.setdefault('amendment_results', [])
     return out
 
 
@@ -394,7 +410,8 @@ def _resolve_modify(result, message, before, target):
     selected.pop('reply_to_message_id', None)
     selected.pop('reply_reference', None)
     ordinal_target = target['entity_id'] if target['entity_type'] == 'inquiry' else None
-    out = am_special(selected, before, vars(engine), ordinal_target=ordinal_target)
+    eng_dict = globals() if 'apply_events' in globals() else vars(engine)
+    out = am_special(selected, before, eng_dict, ordinal_target=ordinal_target)
     if not out or out.get('message_analysis', {}).get('target_quote_id') != qid:
         return _held(message, before, 'TARGET_NOT_FOUND')
     mid = message['message_id']
@@ -437,8 +454,10 @@ def _bind_content(result, message, before, target):
     return result
 
 
-def reconcile_money_target(message, before, result):
+def reconcile_money_target(message, before, result, *, force=False):
     """本地和远端工作流共用。核对多档选择、显式引用和历史报量归属，不改独立报价。"""
+    if isinstance(result, dict) and result.get('targets_reconciled') and not force:
+        return result
     if (not before or not before.get('business_quotes') or not isinstance(result, dict)
             or result.get('processing_status') in ('duplicate', 'security_blocked')
             or result.get('privacy_filtered') or result.get('message_id') != message.get('message_id')
@@ -461,7 +480,8 @@ def reconcile_money_target(message, before, result):
         return result
     if _unlinked_amount(message, before, result):
         return _held(message, before, 'UNLINKED_AMOUNT_SOURCE')
-    issue = am_instruction_issue(message, before, vars(engine))
+    eng_dict = globals() if 'apply_events' in globals() else vars(engine)
+    issue = am_instruction_issue(message, before, eng_dict)
     if issue:
         return _held(message, before, issue)
     if (result.get('message_analysis') or {}).get('target_resolution') == 'explicit_all':
@@ -473,7 +493,7 @@ def reconcile_money_target(message, before, result):
     if not text:
         return result
     if re.search(r'(?:撤销|作废|取消)\s*成交|成交\s*(?:撤销|作废|取消)', text) and (ref or _ORD.search(text)):
-        target, failure = _select(message, before, text, modifying=False, taking=False)
+        target, failure = _target_select(message, before, text, modifying=False, taking=False)
         if failure or not target or target['entity_type'] != 'inquiry':
             return _held(message, before, failure or 'TARGET_NOT_FOUND')
         analysis = result.setdefault('message_analysis', {})
@@ -496,7 +516,7 @@ def reconcile_money_target(message, before, result):
                 and ack.get('effect') in ('proposal_applied', 'deal_confirmed', 'already_applied')
                 and ack.get('inquiry_id') and ack['inquiry_id'] == previous.get('inquiry_id')):
             return result
-        target, failure = _select(message, before, text, modifying=False, taking=False)
+        target, failure = _target_select(message, before, text, modifying=False, taking=False)
         if failure or not target:
             return _held(message, before, failure or 'REFERENCE_UNRESOLVED')
         entry = before.get('last_content') or {}
@@ -530,7 +550,7 @@ def reconcile_money_target(message, before, result):
                 and live[0]['business_quote_id'] == analysis.get('target_quote_id')
                 and inquiry_targets(message, before, {}) == {live[0]['inquiry_id']}):
             return result
-    target, failure = _select(message, before, text, modifying=modifying, taking=taking)
+    target, failure = _target_select(message, before, text, modifying=modifying, taking=taking)
     if failure:
         return _held(message, before, failure)
     if not target:

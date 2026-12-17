@@ -48,7 +48,7 @@ from huaxia.bond_parser import (
     build_bond_parser_driver,
 )
 from huaxia.bond_parser.business_sheets import SpotBusinessSheetBuilder
-from huaxia.context_client import DifyContextClient, DifyRunError
+from huaxia.context_client import DifyContextClient, DifyRunError, workflow_used_model
 from huaxia.es_sync_fuzzy import EsFuzzyService
 from huaxia.session_dispatcher import derive_session_key, make_spot_bond_step_handler, run_spot_bond_sessions
 from scripts.build_and_test_multi_quote_single_reply import build_cases as build_mq_cases, evaluate_cases as evaluate_mq_cases
@@ -146,7 +146,7 @@ def _load_simple_env(env_path: Path) -> None:
 
 
 class SpotBondDifyClient(DifyContextClient):
-    """线程安全的 Dify 1.18 Workflow HTTP 客户端（支持直接传入 API Key、私有 CA 证书与应用名核验）。"""
+    """线程安全的 Dify 1.18 Workflow HTTP 客户端（复用 DifyContextClient 熔断、单层退避重试、防重定向与真实 run_id 校验）。"""
 
     def __init__(
         self,
@@ -158,35 +158,19 @@ class SpotBondDifyClient(DifyContextClient):
         timeout: int = 120,
         ca_file: str | None = None,
     ) -> None:
-        self.base_url = base_url.rstrip('/')
-        self.key = api_key.strip()
-        if not self.key:
+        key_clean = api_key.strip()
+        if not key_clean:
             raise ValueError('DIFY_SPOT_BOND_API_KEY_EMPTY')
+        super().__init__(
+            base_url,
+            api_key=key_clean,
+            timeout=int(timeout),
+            ca_file=(ca_file or '').strip() or None,
+            require_run_id=True,
+            circuit_breaker=True,
+        )
         self.workflow_name = (workflow_name or '').strip() or None
         self.strict_workflow_name = bool(strict_workflow_name)
-        self.timeout = int(timeout)
-        self.ca_file = (ca_file or '').strip() or None
-        self._local = threading.local()
-
-    def _opener(self):
-        op = getattr(self._local, 'opener', None)
-        if op is None:
-            ctx = ssl.create_default_context(cafile=self.ca_file)
-            op = urllib.request.build_opener(
-                urllib.request.ProxyHandler({}),
-                urllib.request.HTTPSHandler(context=ctx),
-            )
-            self._local.opener = op
-        return op
-
-    def _request(self, route, data, content_type='application/json'):
-        req = urllib.request.Request(
-            self.base_url + route,
-            data=data,
-            headers={'Authorization': 'Bearer ' + self.key, 'Content-Type': content_type},
-        )
-        with self._opener().open(req, timeout=self.timeout) as resp:
-            return json.load(resp)
 
     def verify_app(self) -> dict:
         info = self._request('/info', None)
@@ -196,28 +180,6 @@ class SpotBondDifyClient(DifyContextClient):
                 raise ValueError(f'DIFY_WORKFLOW_NAME_MISMATCH: expected={self.workflow_name!r}, actual={actual_name!r}')
             info['_workflow_name_notice'] = f'configured={self.workflow_name!r}, actual={actual_name!r}'
         return info
-
-    # 上游大模型临时不可用（本地测试经 ibquote shim 转调 dify-test 大模型，shim 只允许 2 个并发，超出即 503 SHIM_BUSY）：
-    # 只对“工作流已运行但 LLM 节点上游临时失败”（DifyRunError）按退避重试；HTTP 传输层错误由基类自己的 3 次上限处理，不叠加。
-    _TRANSIENT_MARKERS = ('SHIM_BUSY', 'status code 502', 'status code 503', 'status code 504', 'status code 429')
-
-    def parse(self, message, state=None, history=None, image_paths=None, master_data=None):
-        attempts = int(os.environ.get('SPOT_BATCH_DIFY_RETRIES') or 8)
-        delay = 2.0
-        for i in range(attempts):
-            try:
-                return super().parse(
-                    message,
-                    state=state,
-                    history=history,
-                    image_paths=image_paths,
-                    master_data=master_data,
-                )
-            except DifyRunError as exc:
-                if i == attempts - 1 or not any(mk in str(exc) for mk in self._TRANSIENT_MARKERS):
-                    raise
-                time.sleep(delay)
-                delay = min(30.0, delay * 2)
 
 
 def _setup_batch_logger(output_dir: Path) -> logging.Logger:
@@ -559,7 +521,7 @@ def run_batch(
     output_dir: Path,
     max_workers: int = 8,
     *,
-    mode: str = 'auto',
+    mode: str = 'dify',
     dify_base_url: str | None = None,
     dify_api_key: str | None = None,
     dify_workflow_name: str | None = None,
@@ -592,31 +554,23 @@ def run_batch(
     strict_wf = bool(strict_workflow_name or (os.environ.get('DIFY_STRICT_WORKFLOW_NAME') or '').strip().lower() in ('1', 'true', 'yes'))
     ca_file = os.environ.get('HTTP_CA_FILE', '').strip() or None
 
-    raw_mode = mode
+    raw_mode = str(mode or 'dify').strip().lower()
+    if raw_mode in ('local', 'dsl'):
+        raise ValueError('LOCAL_DSL_BATCH_FORBIDDEN: 现券跑批统一要求真实 Dify 工作流（--mode dify），禁止使用本地 DSL 模式')
     if raw_mode == 'auto':
-        env_m = (os.environ.get('DIFY_SPOT_BOND_MODE') or os.environ.get('SPOT_ENGINE_DRIVER') or os.environ.get('ENGINE_MODE') or 'auto').strip().lower()
-        if env_m == 'dsl':
-            env_m = 'local'
-        elif env_m == 'msg_parser':
-            env_m = 'bond_parser'
-        if env_m in ('dify', 'local', 'bond_parser'):
-            raw_mode = env_m
-    if raw_mode == 'dsl':
-        raw_mode = 'local'
-
-    if raw_mode == 'auto':
-        effective_mode = 'dify' if (resolved_url and resolved_key) else 'local'
-    else:
-        effective_mode = raw_mode
+        raw_mode = 'dify'
+    if raw_mode not in ('dify', 'bond_parser'):
+        raise ValueError(f'UNSUPPORTED_SPOT_BATCH_MODE:{raw_mode}')
+    effective_mode = raw_mode
     if effective_mode == 'dify' and not (resolved_url and resolved_key):
-        raise ValueError('DIFY_MODE_REQUIRES_URL_AND_KEY: 请传入 --dify-base-url 与 --dify-api-key，或在 spot-bond.env 中配置 DIFY_SPOT_BOND_BASE_URL 与 DIFY_SPOT_BOND_API_KEY')
+        raise ValueError('DIFY_MODE_REQUIRES_URL_AND_KEY: 请传入 --dify-base-url 与 --dify-api-key，或在 spot-bond.env 中配置 DIFY_SPOT_BOND_BASE_URL 与 DIFY_SPOT_BOND_API_KEY（已禁止静默降级至本地 DSL）')
 
     dify_client = None
     dify_pre_main = None
     dify_app_info = None
     bond_driver = None
     bond_step_handler = None
-    _, dsl_sha256 = _compile_dify_pre_node(dsl_path)
+    dsl_sha256 = hashlib.sha256(dsl_path.read_bytes()).hexdigest() if dsl_path.is_file() else 'missing'
     if effective_mode == 'dify':
         dify_client = SpotBondDifyClient(
             resolved_url,
@@ -850,7 +804,12 @@ def run_batch(
         dify_proof = raw_result.get('_dify_proof') if isinstance(raw_result, dict) else None
         parser_meta = raw_result.get('_parser_meta') if isinstance(raw_result, dict) else None
         result = {k: v for k, v in raw_result.items() if k not in ('_dify_proof', '_parser_meta')}
-        p_trace = (parser_meta or {}).get('parser_trace') or {'fast_path': effective_mode != 'dify'}
+        used_llm_flag = (
+            dify_proof.get('used_llm')
+            if isinstance(dify_proof, dict) and 'used_llm' in dify_proof
+            else (workflow_used_model(result, dify_proof) if isinstance(dify_proof, dict) else False)
+        )
+        p_trace = (parser_meta or {}).get('parser_trace') or {'fast_path': not bool(used_llm_flag)}
         r_flags = (parser_meta or {}).get('review_flags') or []
         if bool(p_trace.get('fast_path', True)):
             fast_path_msg_count += 1
@@ -930,6 +889,8 @@ def run_batch(
             'execution': exec_display,
             'error': step_err,
             'workflow_run_id': dify_proof.get('workflow_run_id') if dify_proof else None,
+            'workflow_id': dify_proof.get('workflow_id') if dify_proof else None,
+            'used_llm': bool(used_llm_flag),
             'elapsed_ms': elapsed_ms,
             'result': result,
         }
@@ -1109,7 +1070,7 @@ def run_batch(
             for (ent_id, b_code, b_mkt, b_name, our_d, y_val, cy_val, v_val, cv_val, fv_val, st_val, acc_val, set_val) in walk_specs:
                 walk_row = {
                     'source_sheet': 'case2.0-0410 (对应case2.0-0401)' if sh_name == 'case2.0-0410' else sh_name,
-                    'source_cell': msg['source_cell'],
+                    'source_cell': msg.get('source_cell', ''),
                     'session_pair': sess_pair,
                     'session_seq': sess_seq,
                     'case_id': msg.get('case_id'),
@@ -1146,7 +1107,7 @@ def run_batch(
             qf = q['fields']
             quote_detail_rows.append({
                 'source_sheet': sh_name,
-                'source_cell': msg['source_cell'],
+                'source_cell': msg.get('source_cell', ''),
                 'case_id': msg.get('case_id'),
                 'message_id': msg['message_id'],
                 'item_no': idx,
@@ -1224,7 +1185,7 @@ def run_batch(
             df = d['fields']
             deal_detail_rows.append({
                 'source_sheet': sh_name,
-                'source_cell': msg['source_cell'],
+                'source_cell': msg.get('source_cell', ''),
                 'case_id': msg.get('case_id'),
                 'message_id': msg['message_id'],
                 'deal_id': d['deal_id'],
@@ -1725,9 +1686,9 @@ def main(argv=None) -> int:
     parser.add_argument('--env-file', type=Path, help='可选环境变量配置文件（如 spot-bond.env 或 msg_receiver.env）')
     parser.add_argument(
         '--mode',
-        choices=('auto', 'dify', 'local', 'dsl', 'bond_parser'),
-        default='auto',
-        help='执行模式：bond_parser=独立现券解析引擎；dify=调用已发布的 Dify 1.18 工作流接口；local/dsl=执行本地 Dify DSL 节点；auto=自动选择',
+        choices=('dify', 'bond_parser'),
+        default='dify',
+        help='执行模式：dify=调用已发布的 Dify 1.18 工作流接口（默认，已禁止本地 DSL 降级）；bond_parser=独立现券解析引擎',
     )
     parser.add_argument('--dify-base-url', help='已发布现券 Dify 1.18 应用 API 地址（含 /v1，如 http://127.0.0.1:8080/v1）')
     parser.add_argument('--dify-api-key', help='已发布现券 Dify 1.18 应用 API Key（app-...，可灵活指向任意现券工作流）')

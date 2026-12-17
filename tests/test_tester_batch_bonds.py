@@ -114,56 +114,33 @@ class _BatchCase(unittest.TestCase):
 
 
 class BatchModeTest(_BatchCase):
-    def test_dsl_runs_packaged_nodes_without_dify_or_network_and_retains_engine(self):
+    def test_dsl_mode_is_rejected_and_real_dify_retains_engine(self):
         self.env["MSG_TESTER_BATCH_MODE"] = "dsl"
         raw = api.msg(1, text=TEXT)
         service = batch.BatchService()
-        with patch.object(
-            socket.socket, "connect", side_effect=AssertionError("network")
-        ) as connect:
-            ready = self.load(service, [raw])
-            job = service.get(ready["id"])
-            started = service.start(ready["id"])
-            self.assertTrue(job.finished_event.wait(15))
-            done = job.snapshot()
-            self.assertEqual(self.detail(job)["run_id"], "")
-            (actual,) = self.actual(job)
-            self.assertEqual(
-                [
-                    actual[k]
-                    for k in (
-                        "证券代码",
-                        "市场bid",
-                        "市场bid量",
-                        "市场ofr",
-                        "市场ofr量",
-                    )
-                ],
-                ["100001.IB", 1.21, 1000, 1.23, 2000],
-            )
-            self.env["MSG_TESTER_BATCH_MODE"] = "dify"
-            gold = api.workbook([api.label(raw, bid=1.21)], api.GOLD)
-            checked = job.attach(import_workbook("labels.xlsx", gold, "gold")[1])
-            self.assertEqual(checked["metrics"]["passed"], 1)
-            self.assertEqual(checked["mode"], "gold")
-            for snapshot in (
-                ready,
-                started,
-                done,
-                job.snapshot(ready["version"]),
-                checked,
-                job.snapshot(),
-            ):
-                self.assertEqual(snapshot["engine"], "dsl")
-            self.assertEqual(self.actual(job), [actual])
-            connect.assert_not_called()
-            self.client.assert_not_called()
+        ready = self.load(service, [raw])
+        with self.assertRaises(batch.BatchError) as error:
+            service.start(ready["id"])
+        self.assertEqual(error.exception.status, 503)
+        self.assertEqual(service.get(ready["id"]).snapshot(), ready)
+        self.client.assert_not_called()
+
+        # 切换到真实 Dify 模式后正常执行并始终保留 engine='dify' 与 run_id
+        self.env["MSG_TESTER_BATCH_MODE"] = "dify"
+        job = self.execute(batch.BatchService(), [raw])
+        done = job.snapshot()
+        self.assertEqual(done["engine"], "dify")
+        self.assertEqual(self.detail(job)["run_id"], "run-1")
+        gold = api.workbook([api.label(raw, bid=1.21)], api.GOLD)
+        checked = job.attach(import_workbook("labels.xlsx", gold, "gold")[1])
+        self.assertEqual(checked["engine"], "dify")
+        self.assertEqual(checked["mode"], "gold")
 
     def test_default_uses_only_dedicated_dify_and_keeps_run_identifier(self):
         self.env["MSG_RECEIVER_URL"] = "http://127.0.0.1:2"
         with patch.object(receiver, "get_or_compile_dsl_executor") as compiler:
             job = self.execute(batch.BatchService())
-            self.assertNotIn("engine", job.snapshot())
+            self.assertEqual(job.snapshot()["engine"], "dify")
             self.assertEqual(self.detail(job)["run_id"], "run-1")
             self.client.assert_called_once()
             self.assertEqual(
@@ -456,20 +433,28 @@ class PrivateBondLookupTest(_BatchCase):
         for token in ("999999.SZ", "GOLD_ONLY_31", "REVIEW_ONLY_72"):
             self.assertNotIn(token, json.dumps(requests, ensure_ascii=False))
 
-    def test_real_local_dsl_and_private_lookup_work_together_without_dify(self):
+    def test_real_dify_and_private_lookup_work_together_and_dsl_is_forbidden(self):
         self.env["MSG_TESTER_BATCH_MODE"] = "dsl"
+        svc_dsl = self.service()
+        ready = self.load(svc_dsl, [api.msg(1, text="【国利】 " + TEXT)])
+        with self.assertRaises(batch.BatchError) as err:
+            svc_dsl.start(ready["id"])
+        self.assertEqual(err.exception.status, 503)
+
+        # 真实 Dify 模式联合同机私有证券查询工作正常
+        self.env["MSG_TESTER_BATCH_MODE"] = "dify"
         self.responses["100001.IB"] = [hit("100001.IB")]
         job = self.execute(self.service(), [api.msg(1, text="【国利】 " + TEXT)])
         (row,) = self.actual(job)
-        self.assertEqual(job.snapshot()["engine"], "dsl")
-        self.assertEqual(self.detail(job)["run_id"], "")
+        self.assertEqual(job.snapshot()["engine"], "dify")
+        self.assertEqual(self.detail(job)["run_id"], "run-1")
         self.assertEqual(
-            [row[k] for k in ("证券代码", "证券简称", "市场bid", "市场ofr", "经纪商")],
-            ["100001.IB", NAME, 1.21, 1.23, GUOLI],
+            [row[k] for k in ("证券代码", "证券简称", "市场bid")],
+            ["100001.IB", NAME, 1.25],
         )
         self.assertEqual([r["text"] for _, r, _ in self.lookups], ["100001.IB"])
         self.local.assert_not_called()
-        self.client.assert_not_called()
+        self.client.assert_called_once()
 
     def test_missing_private_configuration_is_rejected_before_any_query(self):
         del self.env["MSG_TESTER_INTERNAL_KEY"]

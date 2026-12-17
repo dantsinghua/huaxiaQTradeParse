@@ -5,17 +5,46 @@ import copy
 import dataclasses
 import hashlib
 import json
+import os
 from pathlib import Path
 import re
 from typing import Any
 
-from huaxia.context_engine import SETTLEMENT_TERM, _amounts, _rates, _source_tenors
-from huaxia.context_guards import CG_NONASSERTIVE, cg_action_clauses, cg_nonassertive_instruction, cg_strip_broker
-from huaxia.context_workflow import prepare_context
-from huaxia.repo_parser.targets import inquiry_targets, money_effect_blocked, pending_amendment
-from huaxia.repo_parser.collateral_binding import collateral_inquiry_id, collateral_warnings
+if 'SETTLEMENT_TERM' not in globals():
+    from huaxia.context_engine import SETTLEMENT_TERM, _amounts, _rates, _source_tenors
+if 'CG_NONASSERTIVE' not in globals():
+    from huaxia.context_guards import CG_NONASSERTIVE, cg_action_clauses, cg_nonassertive_instruction, cg_strip_broker
+if 'prepare_context' not in globals():
+    try:
+        from huaxia.context_workflow import prepare_context
+    except ImportError:
+        prepare_context = None  # type: ignore[assignment]
+if 'inquiry_targets' not in globals():
+    from huaxia.repo_parser.targets import inquiry_targets, money_effect_blocked, pending_amendment
+if 'collateral_inquiry_id' not in globals():
+    from huaxia.repo_parser.collateral_binding import collateral_inquiry_id, collateral_warnings
 
-ROOT = Path(__file__).resolve().parents[2]
+ROOT = Path(__file__).resolve().parents[2] if '__file__' in globals() else Path('.')
+
+
+def _eval_repo_deal_condition(
+    inq: dict[str, Any],
+    active_deal: dict[str, Any] | None,
+    *,
+    rule_mode: str | None = None,
+) -> bool:
+    """沙箱内与宿主共用的成交判定条件，支持经消息/选项或环境变量切换。"""
+    mode = (rule_mode or os.environ.get('REPO_DEAL_CONDITION_RULE') or 'confirmed_or_oral').strip().lower()
+    inf = inq.get('fields') or {}
+    has_four = all(inf.get(k) not in (None, '') for k in ('funding_direction', 'tenor', 'amount_wan', 'rate_pct'))
+    if not has_four:
+        return False
+    if mode == 'oral_required':
+        return bool(active_deal and active_deal.get('confirmation_stage') == 'oral_done')
+    if mode == 'four_elements_and_account':
+        has_acct = bool(str(inf.get('our_account_raw') or '').strip() or str(inf.get('counterparty_account_raw') or '').strip())
+        return has_acct and (inq.get('status') == 'confirmed' or active_deal is not None)
+    return bool(inq.get('status') == 'confirmed' or active_deal is not None)
 
 _ORAL_REPO_DEAL_RE = re.compile(
     r'(?:^|[,，。\s])(?:好[的滴嘞]?[,，\s]*)?(?:全部|都|全都|均|一起)?(?:成交(?:了|哈|吧)?|done|发前台|前台已发|已成交|这笔定了|敲定)(?:[!！~～。\s]|$)',
@@ -250,10 +279,16 @@ def sync_repo_deals(
     *,
     prev_deals: list[dict[str, Any]] | None = None,
     prev_deal_seq: int = 0,
+    deal_condition_rule: str | None = None,
+    force: bool = False,
 ) -> list[dict[str, Any]]:
     """在保持询价单 `i-...` 原生契约不变的前提下，维护独立成交账本 `state['deals']` 与本轮 `result['deal_results']`。"""
-    # mq_format 经 fuzzy_enrichment 引用本模块，延后导入避免循环初始化。
-    from huaxia.repo_parser.mq_format import evaluate_repo_deal_condition
+    if isinstance(result, dict) and result.get('deals_synced') and not force:
+        return list(result.get('deal_results') or [])
+    try:
+        from huaxia.repo_parser.mq_format import evaluate_repo_deal_condition
+    except ImportError:
+        evaluate_repo_deal_condition = _eval_repo_deal_condition
 
     conv_id = str(message.get('conversation_id') or state.get('conversation_id') or 'repo')
     mid = str(message.get('message_id') or '')
@@ -563,12 +598,19 @@ def sync_repo_deals(
                 existing_deal['updated_message_id'] = mid
                 deal_results.append(copy.deepcopy(existing_deal))
         elif existing_deal is None and iid not in withdrawn_map:
+            # 应答语仅确认待定提议/要素修改（proposal_applied）时，绝不顺带新开成交单（遵循应答语语义口径）。
+            ack_res = (result.get('message_analysis') or {}).get('ack_resolution')
+            if isinstance(ack_res, dict) and (
+                ack_res.get('kind') in ('proposal', 'amendment')
+                or ack_res.get('effect') == 'proposal_applied'
+            ):
+                continue
             # 先核对本轮是否指向该笔，再与 MQ 共用要素和确认条件。满足条件后才分配成交号。
             oral_confirmed = is_oral_deal and iid in targets and not inq.get('issues')
             if iid not in touched_non_cancel_iids and not oral_confirmed:
                 continue
             oral_candidate = {'confirmation_stage': 'oral_done'} if oral_confirmed else None
-            if evaluate_repo_deal_condition(inq, oral_candidate):
+            if evaluate_repo_deal_condition(inq, oral_candidate, rule_mode=deal_condition_rule):
                 col_sum = _build_deal_collateral_summary(
                     inq,
                     existing_deal=None,
@@ -610,6 +652,7 @@ def sync_repo_deals(
                 deal_results.append(copy.deepcopy(deal_obj))
 
     result['deal_results'] = deal_results
+    result['deals_synced'] = True
     if deal_results:
         intents = list(result.get('message_intents') or [])
         if any(d.get('status') == 'withdrawn' for d in deal_results):
@@ -666,7 +709,7 @@ class RepoRuleEngine:
         eff_ocr = str(ocr_output or msg.get('ocr_output') or '').strip()
         can_run_vision = bool(raw_img and eff_ocr)
 
-        # 1. 先检查 prepare_context 是否命中纯确定性规则快路径（fast == 'yes'）
+        # 1. 先检查 prepare_context 是否命中纯确定性规则快路径（fast == 'yes'）；命中时直接复用其产出，消除二次重复执行
         prep = prepare_context(
             message_json=msg_json,
             state_json=st_json,
@@ -676,19 +719,25 @@ class RepoRuleEngine:
         )
         is_fast_pre = (prep.get('fast') == 'yes')
 
-        # 2. 运行完整确定性本地 DSL 节点链（当 fast=='yes' 时直接从 pre 返回，否则执行 grounded 本地规则归约）
-        dsl_exec = self._executor()
-        res, dsl_tag = dsl_exec.execute_money_market(
-            msg,
-            pre_state or None,
-            hist,
-            master_data_json=master_data_json,
-            images_present=raw_img,
-            ocr_output=eff_ocr,
-        )
-        st_after = res.get('state') if isinstance(res.get('state'), dict) else {}
+        if is_fast_pre and prep.get('result_json'):
+            res = json.loads(prep['result_json'])
+            st_after = json.loads(prep['state_json'])
+            res['state'] = st_after
+            dsl_tag = f'dify-dsl:{self._dsl_path.name}#pre'
+        else:
+            # 2. 慢路径时运行本地 DSL 节点链执行 grounded 规则归约
+            dsl_exec = self._executor()
+            res, dsl_tag = dsl_exec.execute_money_market(
+                msg,
+                pre_state or None,
+                hist,
+                master_data_json=master_data_json,
+                images_present=raw_img,
+                ocr_output=eff_ocr,
+            )
+            st_after = res.get('state') if isinstance(res.get('state'), dict) else {}
 
-        # 3. 同步独立资金成交单（rd-... != i-...）
+        # 3. 同步独立资金成交单（若工作流内已同步则幂等复用）
         sync_repo_deals(
             st_after,
             res,

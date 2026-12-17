@@ -4,13 +4,18 @@ from __future__ import annotations
 from copy import deepcopy
 import re
 
-from huaxia.bond_identity import bond_code_parts, bound_bond_entity
-from huaxia.collateral_rules import _request_kind, collateral_conclusion
-from huaxia.context_amendments import am_reference
-from huaxia.context_collateral import (
-    CC_KINDS, cc_apply_item, cc_positions, cc_previous_id, cc_review, cc_select_parent, cc_short_reply,
-)
-from huaxia.repo_parser.targets import inquiry_targets, money_effect_blocked, pending_amendment
+if 'bond_code_parts' not in globals():
+    from huaxia.bond_identity import bond_code_parts, bound_bond_entity
+if '_request_kind' not in globals():
+    from huaxia.collateral_rules import _request_kind, collateral_conclusion
+if 'am_reference' not in globals():
+    from huaxia.context_amendments import am_reference
+if 'cc_apply_item' not in globals():
+    from huaxia.context_collateral import (
+        CC_KINDS, cc_apply_item, cc_positions, cc_previous_id, cc_review, cc_select_parent, cc_short_reply,
+    )
+if 'inquiry_targets' not in globals():
+    from huaxia.repo_parser.targets import inquiry_targets, money_effect_blocked, pending_amendment
 
 UNRESOLVED = 'COLLATERAL_REPLY_TARGET_UNRESOLVED'
 INQUIRY_INACTIVE = 'COLLATERAL_INQUIRY_INACTIVE'

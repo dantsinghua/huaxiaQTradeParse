@@ -27,7 +27,7 @@ class EsResponseError(RuntimeError):
             reason = 'ES_SEARCH_TIMEOUT'
         elif self.status == 429:
             reason = 'ES_REJECTED'
-        elif self.status == 503:
+        elif self.status == 503 and reason != 'ES_CIRCUIT_OPEN':
             reason = 'ES_SERVICE_UNAVAILABLE'
         self.reason = reason
         suffix = {'ES_SEARCH_TIMEOUT': 'TIMEOUT', 'ES_INVALID_RESPONSE': 'INVALID'}.get(reason, 'FAILED')
@@ -46,6 +46,7 @@ _FAILURES = {
     'ES_SEARCH_TIMEOUT': (504, 'ES_TIMEOUT', 'elasticsearch', True),
     'ES_REJECTED': (503, 'ES_BUSY', 'elasticsearch', True),
     'ES_SERVICE_UNAVAILABLE': (503, 'ES_UNAVAILABLE', 'elasticsearch', True),
+    'ES_CIRCUIT_OPEN': (503, 'ES_UNAVAILABLE', 'matcher', True),
     'ES_CONNECTION_FAILED': (503, 'ES_UNAVAILABLE', 'es_transport', True),
     'ES_HTTP_ERROR': (502, 'ES_QUERY_FAILED', 'elasticsearch', False),
     'ES_ITEM_ERROR': (502, 'ES_QUERY_FAILED', 'elasticsearch', False),

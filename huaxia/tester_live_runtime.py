@@ -211,9 +211,14 @@ class LiveChannel:
             if result.get('stage') and result['stage'] != stage:
                 stage = result['stage']
                 self.inbox.progress(mid, stage)
-            if self._stop.wait(.1):
+            if self._stop.is_set():
                 return
-            code, result = jobs.status(mode, sid, mid)
+            if hasattr(jobs, 'wait_update'):
+                code, result = jobs.wait_update(mode, sid, mid, last_stage=stage, timeout=0.5)
+            else:
+                if self._stop.wait(0.1):
+                    return
+                code, result = jobs.status(mode, sid, mid)
         status = 'succeeded' if code == 200 else ('unknown' if code == 504 else 'failed')
         finish(status, error=result.get('error', ''), turn=result.get('turn'),
                stage=result.get('stage', ''), timings_ms=result.get('timings_ms'))

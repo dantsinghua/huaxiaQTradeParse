@@ -1,6 +1,6 @@
 {
-  "dify/huaxia-context.yml": "eb561a0845d0423c68324c593426c1167f6eed6f0a44b7cb7805b532b2b4d552",
-  "examples/dify/huaxia-context-dify-1.18.yml": "dc7ea6571a5cae673d4d2d614744629165340dcb27e0a8f579b9ff1a62ccaf92",
+  "dify/huaxia-context.yml": "52528a2d6cc6aa4aa267d6e498775715f47f5a7ec91462bcdf1039d1d0138075",
+  "examples/dify/huaxia-context-dify-1.18.yml": "2f8125da9da9b99b30328533f0a328f7465c0d2bf1a12766102ff18b58e77807",
   "huaxia/context_engine.py": "becd9f1f2c9dfc153ef9b3908d33c93d14ccd244c870ef2ccced51ddc8d12f47",
   "huaxia/context_fast_rules.py": "3cc11bd87b9b64fd58e464fd28b4a7d5b19fcb2d75b27d8b494777de46e54ec3",
   "huaxia/repo_rules.py": "fdbe25e2a480d9587c1877667e61976bf98d47e80d6db6b553b20dbcb2954f24",
@@ -16,11 +16,16 @@
   "huaxia/context_collateral.py": "882da8a3635b45dc86442c1f6b6de97c66baee3b333a0f239604d5ac41ec5946",
   "huaxia/guard.py": "769bb820609129cd2d6421f8591cd6a969b1527fc546f70082ae8a3219d0d4ff",
   "schemas/contract.json": "b6a6e7677fe331c197013ba8fb3526d5a8a2cd9f4629e6bf80ac8c80b2c48c00",
-  "huaxia/context_workflow.py": "5c04abe3cf9509ddd9f5be22a29c37fe4b818326b9e87da77d48af238532fd7a",
+  "huaxia/context_workflow.py": "2e1842b184058d57bbb3937a9e6cbd13dda3ab5dc6bc1adeac09e1615c96c3c3",
   "prompts/context-events.txt": "a25c1e2a9762343e4222921a852f2758fbeeed3e50d4d31385ad90ab9f2e9f13",
   "prompts/context-collateral-events.txt": "9760a8a562b341e4dcbec4fc7cebc8e6154a444987d97b5d2337b7cba7ca844a",
   "schemas/context-contract.json": "308db754840edce219dfbef4c03f58dc896d879b5b12ec99a4b2002af0aba343",
   "schemas/quote-conditions.json": "0032400c10b1292c8423d176475c47a1f3c2be50a1f192cb260beb2b2d3f7195",
   "huaxia/prompt_injection.py": "b0cfdba4af9eca3a4769a3a6629c8c86ed8429f6dddc4c0b0da4043cbd4ebaf1",
-  "huaxia/funding_blocks.py": "e1de25949e3609556882a298b4e3a8fdcc6ab99b88ef90025a590beea1280b57"
+  "huaxia/funding_blocks.py": "e1de25949e3609556882a298b4e3a8fdcc6ab99b88ef90025a590beea1280b57",
+  "huaxia/money_brokers.py": "f5e3fdaa159b791646388e507c264f8c33d6fc8c0b13fc1daaf7ebb34d72a41a",
+  "huaxia/bond_identity.py": "87cc8672e995901af82dcc75d07a5f2c697dcd276010e176db2380f931e061fa",
+  "huaxia/repo_parser/targets.py": "98681778f71596cffe0e777f459270849b45788895984f8aa0a80f42ffbb0f41",
+  "huaxia/repo_parser/collateral_binding.py": "01527413e902bd837708171fde873905be6294f490aa92eacdafccfac1bb0ef1",
+  "huaxia/repo_parser/rules.py": "aaee7c1b105cfbea1bdaf0a1f29fe6857ca2d196753686637d5be00efa19d7b7"
 }

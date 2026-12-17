@@ -24,6 +24,8 @@ OUTPUT_NAMES = (
     "business_records_json",
     "amendment_results_json",
     "message_analysis_json",
+    "deal_results_json",
+    "entity_lookup_requests_json",
 )
 # Later branch results must be listed before 验证会话与来源. That node always
 # runs and its result_json is "{}" on the slow path; the aggregator keeps the

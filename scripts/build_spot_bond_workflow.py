@@ -25,7 +25,10 @@ OUTPUT_NAMES = (
     'deal_results_json',
     'business_records_json',
     'message_analysis_json',
+    'entity_lookup_requests_json',
 )
+
+CODE_RETRY_CONFIG = {'retry_enabled': True, 'max_retries': 2, 'retry_interval': 500}
 
 
 def _strip_future(code: str) -> str:
@@ -40,16 +43,41 @@ def _assemble_code(*paths: Path, tail: str) -> str:
     return compiled_src
 
 
+def _verify_sandbox_bundle(compiled_src: str, smoke_args: tuple) -> None:
+    """构建期沙箱自检：模拟 Dify 隔离环境（屏蔽 huaxia 包导入）验证内联代码可编译且 main 可直接执行。"""
+    class _BlockHuaxia:
+        def find_spec(self, fullname, path=None, target=None):
+            if fullname == 'huaxia' or fullname.startswith('huaxia.'):
+                raise ModuleNotFoundError(f'Blocked in Dify sandbox check: {fullname}')
+            return None
+
+    blocker = _BlockHuaxia()
+    ns: dict = {'__name__': '__dify_sandbox__'}
+    sys.meta_path.insert(0, blocker)
+    try:
+        exec(compile(compiled_src, '<dify-spot-sandbox-check>', 'exec'), ns)
+        res = ns['main'](*smoke_args)
+        if not isinstance(res, dict):
+            raise RuntimeError('Dify code node main() must return dict')
+    finally:
+        if blocker in sys.meta_path:
+            sys.meta_path.remove(blocker)
+
+
 def build_015() -> dict:
     security_path = ROOT / 'huaxia/prompt_injection.py'
+    brokers_path = ROOT / 'huaxia/money_brokers.py'
     parser_path = ROOT / 'huaxia/spot_bond_parser.py'
+    extractors_path = ROOT / 'huaxia/bond_parser/extractors.py'
     context_path = ROOT / 'huaxia/spot_bond_context.py'
     adapter_path = ROOT / 'huaxia/spot_bond_workflow.py'
     ocr_norm_path = ROOT / 'huaxia/ocr_normalize.py'
 
     pre_code = _assemble_code(
         security_path,
+        brokers_path,
         parser_path,
+        extractors_path,
         context_path,
         adapter_path,
         tail=(
@@ -60,8 +88,10 @@ def build_015() -> dict:
     )
     prompt_code = _assemble_code(
         security_path,
+        brokers_path,
         ocr_norm_path,
         parser_path,
+        extractors_path,
         context_path,
         adapter_path,
         tail=(
@@ -71,7 +101,9 @@ def build_015() -> dict:
     )
     finish_code = _assemble_code(
         security_path,
+        brokers_path,
         parser_path,
+        extractors_path,
         context_path,
         adapter_path,
         tail=(
@@ -79,6 +111,17 @@ def build_015() -> dict:
             '    return finalize_spot_context(model_output, message_json, state_json, master_data_json, security_base_state_json)'
         ),
     )
+
+    smoke_msg = json.dumps({
+        'message_id': 'smoke-1',
+        'conversation_id': 'smoke-conv',
+        'message_direction': 'received',
+        'message_time': '2026-12-17T10:00:00+08:00',
+        'raw_text': '256250.SH 24湖产06 1.72*出2200',
+    }, ensure_ascii=False)
+    _verify_sandbox_bundle(pre_code, (smoke_msg, '{}', '[]', 'no', '[]'))
+    _verify_sandbox_bundle(prompt_code, (smoke_msg, '{}', '[]', '{"transcription":"0fr 1.72"}', '{}'))
+    _verify_sandbox_bundle(finish_code, ('{"events":[]}', smoke_msg, '{}', '[]', '{}'))
 
     prompt = (ROOT / 'prompts/spot-bond-context.txt').read_text(encoding='utf-8')
     contract = json.loads((ROOT / 'schemas/spot-bond-contract.json').read_text(encoding='utf-8'))
@@ -98,8 +141,10 @@ def build_015() -> dict:
                     'bond_name': {'type': ['string', 'null']},
                     'our_direction': {'type': ['string', 'null'], 'enum': ['bid', 'ofr', None]},
                     'yield_pct': {'type': ['number', 'null']},
+                    'counter_yield_pct': {'type': ['number', 'null']},
                     'exercise_flag': {'type': ['string', 'null']},
                     'volume_wan': {'type': ['number', 'null']},
+                    'counter_volume_wan': {'type': ['number', 'null']},
                     'settlement_raw': {'type': ['string', 'null']},
                     'delivery_date': {'type': ['string', 'null']},
                     'delivery_date_cn': {'type': ['string', 'null']},
@@ -111,9 +156,24 @@ def build_015() -> dict:
         'required': ['intent'],
         'additionalProperties': False,
     }
+    hint_schema = {
+        'type': 'object',
+        'properties': {
+            'text': {'type': 'string'},
+            'entity_types': {
+                'type': 'array',
+                'items': {'type': 'string', 'enum': ['bond', 'plan', 'product', 'institution']},
+            },
+        },
+        'required': ['text', 'entity_types'],
+        'additionalProperties': False,
+    }
     llm_schema = {
         'type': 'object',
-        'properties': {'events': {'type': 'array', 'items': event_schema}},
+        'properties': {
+            'events': {'type': 'array', 'items': event_schema},
+            'entity_type_hints': {'type': 'array', 'items': hint_schema},
+        },
         'required': ['events'],
         'additionalProperties': False,
     }
@@ -199,6 +259,7 @@ def build_015() -> dict:
                 'variables': [selector(k, 'start', k) for k in ('message_json', 'state_json', 'history_json', 'master_data_json')]
                 + [selector('images_present', 'imgflag', 'output', 'string')],
                 'outputs': outputs(pre_outputs),
+                'retry_config': dict(CODE_RETRY_CONFIG),
             },
             860,
         ),
@@ -251,7 +312,13 @@ def build_015() -> dict:
                 prep,
                 'code',
                 '构建现券因果锚点与安全检查',
-                {'code_language': 'python3', 'code': prompt_code, 'variables': args, 'outputs': outputs(prompt_outputs)},
+                {
+                    'code_language': 'python3',
+                    'code': prompt_code,
+                    'variables': args,
+                    'outputs': outputs(prompt_outputs),
+                    'retry_config': dict(CODE_RETRY_CONFIG),
+                },
                 1600,
                 y,
             )
@@ -301,6 +368,7 @@ def build_015() -> dict:
                         selector('security_base_state_json', 'pre', 'security_base_state_json'),
                     ],
                     'outputs': outputs(OUTPUT_NAMES),
+                    'retry_config': dict(CODE_RETRY_CONFIG),
                 },
                 2500,
                 y,
@@ -540,7 +608,9 @@ def main() -> None:
         dsl_015_path,
         dsl_118_path,
         ROOT / 'huaxia/prompt_injection.py',
+        ROOT / 'huaxia/money_brokers.py',
         ROOT / 'huaxia/spot_bond_parser.py',
+        ROOT / 'huaxia/bond_parser/extractors.py',
         ROOT / 'huaxia/spot_bond_context.py',
         ROOT / 'huaxia/spot_bond_workflow.py',
         ROOT / 'huaxia/ocr_normalize.py',

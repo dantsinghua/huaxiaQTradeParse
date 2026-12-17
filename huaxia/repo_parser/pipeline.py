@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import copy
+import http.client
 import os
 from pathlib import Path
 import threading
@@ -40,9 +41,16 @@ def _env_bool(env: Mapping[str, Any], key: str, default: bool) -> bool:
 def _default_fuzzy_service() -> EsFuzzyService:
     samples = ROOT / 'datasets' / 'es_sync_samples'
     schema_p = ROOT / 'deploy' / 'intranet' / 'runtime' / 'entity_index.json'
+    es_url = (os.environ.get('ES_BASE_URL') or '').strip()
+    es_index = (os.environ.get('ES_INDEX') or 'huaxia_entity_master').strip()
+    es_api_key = (os.environ.get('ES_API_KEY') or '').strip() or None
     return EsFuzzyService(
-        sync_dir=samples if samples.is_dir() else None,
+        es_base_url=es_url or None,
+        es_index=es_index,
+        es_api_key=es_api_key,
+        sync_dir=None if es_url else (samples if samples.is_dir() else None),
         index_schema_path=schema_p if schema_p.is_file() else None,
+        use_env_credentials=bool(es_url),
     )
 
 
@@ -102,7 +110,7 @@ class RepoPipeline:
                 llm_client = LiveDify118Client(
                     base_url,
                     api_key,
-                    workflow_name=str(e.get('DIFY_MONEY_WORKFLOW_NAME') or '华夏资金多笔上下文识别').strip(),
+                    workflow_name=str(e.get('DIFY_MONEY_WORKFLOW_NAME') or '华夏资金上下文识别').strip(),
                     timeout=int(e.get('DIFY_MONEY_TIMEOUT_SECONDS') or 60),
                 )
         return cls(
@@ -124,13 +132,27 @@ class RepoPipeline:
                 self.fuzzy_service = _default_fuzzy_service()
             return self.fuzzy_service
 
-    def set_policy(self, *, llm_enabled: bool | None = None, policy_mode: str | None = None) -> dict[str, Any]:
+    def get_policy(self) -> dict[str, Any]:
+        with self._policy_lock:
+            return {'llm_enabled': self.llm_enabled, 'policy_mode': self.policy_mode}
+
+    def set_policy(self, policy: Any = None, *, llm_enabled: bool | None = None, policy_mode: str | None = None, actor: str = '', reason: str = '') -> dict[str, Any]:
+        if isinstance(policy, str) and policy_mode is None:
+            policy_mode = policy.strip().lower()
+        elif isinstance(policy, dict):
+            if llm_enabled is None and 'llm_enabled' in policy:
+                llm_enabled = bool(policy['llm_enabled'])
+            if policy_mode is None and isinstance(policy.get('policy_mode'), str):
+                policy_mode = policy['policy_mode'].strip().lower()
         with self._policy_lock:
             if llm_enabled is not None:
                 self.llm_enabled = bool(llm_enabled)
             if policy_mode is not None and policy_mode in ('off', 'shadow', 'assist'):
                 self.policy_mode = policy_mode
             return {'llm_enabled': self.llm_enabled, 'policy_mode': self.policy_mode}
+
+    get_llm_policy = get_policy
+    set_llm_policy = set_policy
 
     def health_snapshot(self) -> dict[str, Any]:
         with self._policy_lock:
@@ -395,6 +417,11 @@ class RepoPipeline:
             prev_deals = copy.deepcopy((req.state or {}).get('deals') or [])
             prev_deal_seq = int((req.state or {}).get('deal_seq') or 0)
             prev_mq_ledger = copy.deepcopy((req.state or {}).get('_repo_mq_ledger'))
+            dify_state_in = (
+                {k: v for k, v in req.state.items() if k != '_repo_mq_ledger'}
+                if isinstance(req.state, dict)
+                else {}
+            )
 
             t_rule0 = time.perf_counter()
             decisions: list[dict[str, Any]] = []
@@ -416,7 +443,7 @@ class RepoPipeline:
             ):
                 t_llm0 = time.perf_counter()
                 try:
-                    parsed, proof = client.parse(req.message, req.state or {}, req.history[-16:], image_paths=image_paths)
+                    parsed, proof = client.parse(req.message, dify_state_in, req.history[-16:], image_paths=image_paths)
                     llm_ms = (time.perf_counter() - t_llm0) * 1000.0
                     exec_tag = f"dify-http:{(proof or {}).get('workflow_run_id', '')}"
                     fast_flag = not workflow_used_model(parsed, proof)
@@ -428,7 +455,7 @@ class RepoPipeline:
                     final_res['state'] = final_state
                     fast_reason = 'DIFY_HTTP_RULES' if fast_flag else 'DIFY_HTTP_WORKFLOW'
                     rule_ms = 0.0
-                except (urllib.error.URLError, TimeoutError, ConnectionError, RuntimeError) as exc:
+                except (urllib.error.URLError, http.client.HTTPException, TimeoutError, ConnectionError, RuntimeError) as exc:
                     llm_ms = (time.perf_counter() - t_llm0) * 1000.0
                     llm_calls.append({'flow': 'DIFY_HTTP_WORKFLOW', 'status': 'error', 'error': type(exc).__name__, 'latency_ms': round(llm_ms, 2)})
                     if eff_mm_mode == 'dify':
@@ -467,32 +494,48 @@ class RepoPipeline:
                     t_llm0 = time.perf_counter()
                     try:
                         if callable(client) and not hasattr(client, 'parse'):
-                            llm_parsed = client(req.message, rule_out.state_before, req.history)
+                            llm_parsed = client(req.message, dify_state_in, req.history)
                             run_id = 'callable-repo-llm'
                         else:
                             try:
                                 llm_parsed, proof = client.parse(
                                     req.message,
-                                    rule_out.state_before,
+                                    dify_state_in,
                                     req.history[-16:],
                                     image_paths=image_paths,
                                 )
                             except TypeError:
                                 if image_paths:
                                     raise
-                                llm_parsed, proof = client.parse(req.message, rule_out.state_before, req.history[-16:])
+                                llm_parsed, proof = client.parse(req.message, dify_state_in, req.history[-16:])
                             run_id = str((proof or {}).get('workflow_run_id') or 'dify-repo-llm')
                         llm_ms = (time.perf_counter() - t_llm0) * 1000.0
                         llm_calls.append({'flow': 'REPO-LLM', 'status': 'ok', 'run_id': run_id, 'latency_ms': round(llm_ms, 2)})
 
-                        t_mrg0 = time.perf_counter()
-                        final_res, final_state, decisions, risk_flags, shadow_res = self._arbitrate_llm_result(
-                            req.message,
-                            rule_out,
-                            llm_parsed if isinstance(llm_parsed, dict) else {},
-                            policy_mode=eff_mode,
-                        )
-                        merge_ms = (time.perf_counter() - t_mrg0) * 1000.0
+                        # 带原图经 Dify Vision OCR 返回的完整工作流结果直接采信（避免 _arbitrate_llm_result 丢弃 OCR 转录/押券/行情）
+                        if (
+                            eff_mode == 'assist'
+                            and image_paths
+                            and isinstance(llm_parsed, dict)
+                            and isinstance(llm_parsed.get('state'), dict)
+                            and llm_parsed.get('processing_status') != 'security_blocked'
+                        ):
+                            final_res = reconcile_money_target(req.message, req.state, copy.deepcopy(llm_parsed))
+                            final_state = final_res.get('state') if isinstance(final_res.get('state'), dict) else {}
+                            sync_repo_deals(final_state, final_res, req.message, prev_deals=prev_deals, prev_deal_seq=prev_deal_seq)
+                            final_res['state'] = final_state
+                            exec_tag = f'dify-http:{run_id}'
+                            fast_flag = False
+                            fast_reason = 'DIFY_VISION_WORKFLOW'
+                        else:
+                            t_mrg0 = time.perf_counter()
+                            final_res, final_state, decisions, risk_flags, shadow_res = self._arbitrate_llm_result(
+                                req.message,
+                                rule_out,
+                                llm_parsed if isinstance(llm_parsed, dict) else {},
+                                policy_mode=eff_mode,
+                            )
+                            merge_ms = (time.perf_counter() - t_mrg0) * 1000.0
                     except Exception as exc:  # noqa: BLE001
                         llm_ms = (time.perf_counter() - t_llm0) * 1000.0
                         llm_calls.append({

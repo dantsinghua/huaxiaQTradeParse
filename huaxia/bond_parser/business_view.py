@@ -297,6 +297,7 @@ def build_bond_business_rows(
     parser_trace: dict[str, Any] | None = None,
     review_flags: list[dict[str, Any]] | None = None,
     fuzzy_service: Any | None = None,
+    es_resolved: dict[str, Any] | None = None,
 ) -> list[dict[str, Any]]:
     """将单轮现券解析结果整理为行情、询价、成交及独立的券信息行。"""
     msg = message or {}
@@ -327,6 +328,9 @@ def build_bond_business_rows(
             if c_str and c_str not in seen_fcodes:
                 seen_fcodes.append(c_str)
 
+    resolved_bond_lookup = (es_resolved or {}).get('bond_lookup') if isinstance(es_resolved, dict) else None
+    row_id_cache: dict[tuple[str, str, str, str], tuple[str | None, str | None, list[str]]] = {}
+
     def row_identity(fields: dict, ref: str):
         flags = []
         code = fields.get('bond_code')
@@ -341,10 +345,28 @@ def build_bond_business_rows(
         saved = bond_risk_text([f for f in all_flags if isinstance(f, dict)], ref)
         if saved:
             flags.append(saved)
+        ckey = (str(code or ''), str(market or ''), str(name or ''), saved)
+        if ckey in row_id_cache:
+            c_full, c_short, c_flags = row_id_cache[ckey]
+            return c_full, c_short, list(c_flags)
+        if isinstance(resolved_bond_lookup, dict) and resolved_bond_lookup:
+            from huaxia.bond_identity import bound_bond_entity as _bound_bond_entity
+            hit = _bound_bond_entity({'bond_code': code, 'market': market, 'bond_name': name}, resolved_bond_lookup)
+            if isinstance(hit, dict):
+                h_code = hit.get('code') or hit.get('bond_code') or hit.get('entity_code')
+                h_short = hit.get('short_name') or hit.get('name') or hit.get('bond_name') or hit.get('full_name')
+                parts = bond_code_parts(h_code)
+                full = bond_code_display(h_code, parts[1] or infer_market(parts[0]))
+                short = (str(name or '').strip() or h_short or None)
+                out_flags = list(dict.fromkeys([*flags, *seen_fcodes]))
+                row_id_cache[ckey] = (full, short, out_flags)
+                return full, short, out_flags
         full, short = complete_bond_identity(
             code, name, market=market, state=state, fuzzy_service=fuzzy_service, risks=flags,
         )
-        return full, short, list(dict.fromkeys([*flags, *seen_fcodes]))
+        out_flags = list(dict.fromkeys([*flags, *seen_fcodes]))
+        row_id_cache[ckey] = (full, short, out_flags)
+        return full, short, out_flags
 
     raw_msg_text = str(msg.get('raw_text') or engine_result.get('raw_text') or '')
     if raw_msg_text.lstrip().lower().startswith('[withdraw msg]'):

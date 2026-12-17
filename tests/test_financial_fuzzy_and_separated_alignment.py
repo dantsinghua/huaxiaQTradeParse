@@ -189,10 +189,11 @@ class FinancialFuzzyAndSeparatedAlignmentTests(unittest.TestCase):
                     self.assertEqual((m_rem['start'], m_rem['end']), (0, len(q)))
                     self.assertAlmostEqual(m_rem['score'], m_loc['score'], places=5)
 
-                    # 对具有“中粮”前缀的查询，验证 Pass 1 单次前缀锚定 _msearch 即直接命中（未触发 Pass 2），绝不发送任何前导 * 名称慢查询
+                    # 对具有“中粮”前缀的编号资管计划查询，验证 Pass 1 前缀锚定 _msearch 即直接命中（裁剪后不再发送 bond 全扫，且绝无前导 * 慢查询）
                     if q.startswith('中粮'):
                         if ' ' not in q:
-                            self.assertEqual(len(self.sim.msearch_queries), 4, f'Expected single 4-type Pass 1 _msearch for {q!r}')
+                            self.assertGreaterEqual(len(self.sim.msearch_queries), 2, f'Expected pruned Pass 1 _msearch for {q!r}')
+                            self.assertLessEqual(len(self.sim.msearch_queries), 4, f'Expected single Pass 1 _msearch for {q!r}')
                         else:
                             self.assertLessEqual(len(self.sim.msearch_queries), 40, f'Expected single Pass 1 batch for {q!r}')
                         for qb in self.sim.msearch_queries:

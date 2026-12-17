@@ -5,9 +5,11 @@ import json
 import os
 from pathlib import Path
 import re
+import ssl
+import threading
 import time
-import urllib.request
 import urllib.error
+import urllib.request
 import uuid
 
 # M5: Dify sandbox start-up failures ("operation not permitted") and runs that end with
@@ -15,14 +17,36 @@ import uuid
 DIFY_MAX_ATTEMPTS = max(1, min(8, int(os.environ.get('HUAXIA_DIFY_MAX_ATTEMPTS') or 3)))
 DIFY_RETRY_BASE_SECONDS = max(0.0, min(10.0, float(os.environ.get('HUAXIA_DIFY_RETRY_BASE_SECONDS') or 0.2)))
 DIFY_RETRY_MAX_SECONDS = 8.0
-_TRANSIENT_RUN_MARKERS = ('upstream connection failed', '502 bad gateway', '503 service unavailable', '504 gateway',
-                          'response ended prematurely', 'incompleteread', 'incomplete read', 'connection reset',
-                          'remote end closed', 'operation not permitted', 'workflow_not_succeeded')
+DIFY_CB_FAILURES = max(2, int(os.environ.get('HUAXIA_DIFY_CB_FAILURES') or 5))
+DIFY_CB_OPEN_SECONDS = max(1.0, float(os.environ.get('HUAXIA_DIFY_CB_OPEN_SECONDS') or 15.0))
+_TRANSIENT_HTTP_CODES = (408, 502, 503, 504)
+_TRANSIENT_RUN_MARKERS = (
+    'upstream connection failed',
+    '500 internal server error',
+    '502 bad gateway',
+    '503 service unavailable',
+    '504 gateway',
+    'status code 429',
+    'status code 500',
+    'status code 502',
+    'status code 503',
+    'status code 504',
+    'shim_busy',
+    'timed out',
+    'timeout',
+    'response ended prematurely',
+    'incompleteread',
+    'incomplete read',
+    'connection reset',
+    'remote end closed',
+    'operation not permitted',
+    'workflow_not_succeeded',
+)
 
 
 def workflow_used_model(result, evidence):
     """工作流可在规则节点直接结束。优先使用明确的模型调用标记和 Dify 用量。"""
-    invoked = (result.get('message_analysis') or {}).get('llm_invoked')
+    invoked = (result.get('message_analysis') or {}).get('llm_invoked') if isinstance(result, dict) else None
     tokens = (evidence or {}).get('total_tokens')
     if invoked is True:
         return True
@@ -54,82 +78,318 @@ def _model_output_invalid(outputs):
     issues = result.get('issues') if isinstance(result, dict) else None
     return any(isinstance(i, dict) and i.get('code') in _MODEL_OUTPUT_INVALID_CODES for i in (issues or []))
 
-class DifyContextClient:
-    def __init__(self,base_url,key_file,timeout=120):
-        self.base_url=base_url.rstrip('/');self.key=Path(key_file).read_text().strip();self.timeout=timeout
-        if not self.key:raise ValueError('DIFY_KEY_EMPTY')
 
-    def _request(self,route,data,content_type='application/json'):
-        request=urllib.request.Request(self.base_url+route,data=data,headers={'Authorization':'Bearer '+self.key,'Content-Type':content_type})
-        with urllib.request.urlopen(request,timeout=self.timeout) as r:return json.load(r)
+class _NoRedirectHandler(urllib.request.HTTPRedirectHandler):
+    """禁止跟随 3xx 重定向，避免 Bearer API Key 被带到非预期主机。"""
 
-    def upload(self,path):
-        if isinstance(path,dict):
-            raw=path['bytes']
-            digest=hashlib.sha256(raw).hexdigest() if isinstance(raw,bytes) else None
-            if not isinstance(raw,bytes) or digest!=path['sha256']:
-                raise ValueError('UPLOAD_IMAGE_IDENTITY_MISMATCH')
-        else:
-            raw=Path(path).read_bytes()
-            digest=hashlib.sha256(raw).hexdigest()
-        if raw.startswith(b'\x89PNG\r\n\x1a\n'):ext,mime='png','image/png'
-        elif raw.startswith(b'\xff\xd8\xff'):ext,mime='jpg','image/jpeg'
-        elif raw[:4]==b'RIFF' and raw[8:12]==b'WEBP':ext,mime='webp','image/webp'
-        elif raw[:6] in (b'GIF87a',b'GIF89a'):ext,mime='gif','image/gif'
-        else:raise ValueError('ORIGINAL_IMAGE_FORMAT_UNSUPPORTED')
-        boundary='hx-'+uuid.uuid4().hex
-        header=(f'--{boundary}\r\nContent-Disposition: form-data; name="user"\r\n\r\nhuaxia-native-context\r\n'
-                f'--{boundary}\r\nContent-Disposition: form-data; name="file"; filename="original.{ext}"\r\nContent-Type: {mime}\r\n\r\n').encode()
-        response=self._request('/files/upload',header+raw+f'\r\n--{boundary}--\r\n'.encode(),'multipart/form-data; boundary='+boundary)
-        return {'type':'image','transfer_method':'local_file','upload_file_id':response['id']}, {'sha256':digest,'bytes':len(raw),'resized':False}
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        raise urllib.error.HTTPError(req.full_url, code, f'REDIRECT_BLOCKED: {msg}', headers, fp)
 
-    def parse(self,message,state=None,history=None,image_paths=None,master_data=None):
-        started=time.monotonic();files=[];evidence=[]
-        for path in image_paths or []:
-            file,proof=self.upload(path);files.append(file);evidence.append(proof)
-        inputs={'message_json':json.dumps(message,ensure_ascii=False),'state_json':json.dumps(state or {},ensure_ascii=False),
-                'history_json':json.dumps(history or [],ensure_ascii=False),'images':files}
-        if master_data is not None:inputs['master_data_json']=json.dumps(master_data,ensure_ascii=False)
-        payload=json.dumps({'inputs':inputs,'response_mode':'blocking','user':'huaxia-native-context'},ensure_ascii=False).encode()
-        attempts=[]
-        model_retries=DIFY_MODEL_OUTPUT_RETRIES
-        attempt=0
-        while True:
-            try:
-                body=self._request('/workflows/run',payload);data=body.get('data',{})
-                if data.get('status')!='succeeded':
-                    raise DifyRunError(data.get('error') or 'WORKFLOW_NOT_SUCCEEDED',body.get('workflow_run_id'),status=data.get('status'))
-                attempts.append({'attempt':len(attempts)+1,'status':'succeeded','workflow_run_id':body.get('workflow_run_id') or data.get('id')})
-                # A run that succeeded but whose model output could not be parsed is re-run once (stateless input).
-                if model_retries>0 and _model_output_invalid(data.get('outputs') or {}):
-                    model_retries-=1
-                    attempts[-1]['status']='model_output_invalid';attempts[-1]['retried']=True
-                    continue
-                break
-            except (urllib.error.HTTPError,DifyRunError,TimeoutError,urllib.error.URLError,http.client.HTTPException,ConnectionError) as exc:
-                transient=(
-                    (isinstance(exc,urllib.error.HTTPError) and exc.code in (502,503,504))
-                    or (isinstance(exc,urllib.error.URLError) and not isinstance(exc,urllib.error.HTTPError))
-                    or isinstance(exc,(http.client.IncompleteRead,http.client.RemoteDisconnected,ConnectionError))
-                    or (isinstance(exc,DifyRunError) and (any(x in str(exc).lower() for x in _TRANSIENT_RUN_MARKERS)
-                        or (exc.status=='failed' and not _business_error_code(str(exc)))))
-                )
-                attempts.append({'attempt':len(attempts)+1,'status':'failed','error_type':type(exc).__name__,'http_status':getattr(exc,'code',None),
-                                 'workflow_run_id':getattr(exc,'run_id',None),'transient':transient,
-                                 'server_outcome':'unknown' if isinstance(exc,(TimeoutError,urllib.error.URLError,http.client.HTTPException,ConnectionError)) and not isinstance(exc,urllib.error.HTTPError) else 'responded'})
-                if not transient or attempt>=DIFY_MAX_ATTEMPTS-1:
-                    exc.attempts=list(attempts)
-                    exc.elapsed_seconds=time.monotonic()-started
-                    raise
-                time.sleep(_retry_delay(attempt))
-                attempt+=1
-        out=data['outputs'];result=json.loads(out['result_json']);result['state']=json.loads(out['state_json'])
-        evidence={'workflow_run_id':body.get('workflow_run_id') or data.get('id'),'workflow_id':data.get('workflow_id'),
-                  'workflow_status':data['status'],'dify_elapsed_seconds':data.get('elapsed_time'),'elapsed_seconds':time.monotonic()-started,
-                  'created_at':data.get('created_at'),'finished_at':data.get('finished_at'),'images':evidence,'attempts':attempts}
-        if 'total_tokens' in data:
-            evidence['total_tokens'] = data['total_tokens']
-        return result,evidence
 
 class DifyRunError(RuntimeError):
-    def __init__(self,message,run_id=None,status=None):super().__init__(message);self.run_id=run_id;self.status=status
+    def __init__(self, message, run_id=None, status=None):
+        super().__init__(message)
+        self.run_id = run_id
+        self.status = status
+
+
+class DifyCircuitOpenError(DifyRunError):
+    """Dify 远端连续故障触发熔断，避免阻塞线程池和队列。"""
+
+    def __init__(self, message='DIFY_CIRCUIT_OPEN'):
+        super().__init__(message, run_id=None, status='circuit_open')
+
+
+class DifyCircuitBreaker:
+    """线程安全 Dify 传输层熔断器：连续 N 次远端传输/5xx 失败熔断 T 秒，半开单探针恢复。"""
+
+    def __init__(self, failure_threshold: int = DIFY_CB_FAILURES, open_seconds: float = DIFY_CB_OPEN_SECONDS):
+        self.failure_threshold = max(2, int(failure_threshold))
+        self.open_seconds = max(1.0, float(open_seconds))
+        self._lock = threading.Lock()
+        self._failures = 0
+        self._opened_until = 0.0
+        self._half_open_probe = False
+
+    def before_call(self) -> bool:
+        """允许放行时返回是否处于半开探针态；熔断中直接抛 DifyCircuitOpenError。"""
+        now = time.monotonic()
+        with self._lock:
+            if self._opened_until <= 0.0:
+                return False
+            if now < self._opened_until:
+                raise DifyCircuitOpenError('DIFY_CIRCUIT_OPEN')
+            if self._half_open_probe:
+                raise DifyCircuitOpenError('DIFY_CIRCUIT_HALF_OPEN_BUSY')
+            self._half_open_probe = True
+            return True
+
+    def record_success(self) -> None:
+        with self._lock:
+            self._failures = 0
+            self._opened_until = 0.0
+            self._half_open_probe = False
+
+    def record_failure(self, *, is_transport_failure: bool) -> None:
+        now = time.monotonic()
+        with self._lock:
+            if not is_transport_failure:
+                if self._half_open_probe:
+                    self._half_open_probe = False
+                    self._opened_until = 0.0
+                    self._failures = 0
+                return
+            if self._half_open_probe:
+                self._half_open_probe = False
+                self._opened_until = now + self.open_seconds
+                return
+            self._failures += 1
+            if self._failures >= self.failure_threshold:
+                self._opened_until = now + self.open_seconds
+
+    def reset(self) -> None:
+        self.record_success()
+
+    def snapshot(self) -> dict:
+        now = time.monotonic()
+        with self._lock:
+            remaining = max(0.0, self._opened_until - now) if self._opened_until > 0.0 else 0.0
+            return {
+                'state': 'open' if remaining > 0 else ('half_open' if self._half_open_probe else 'closed'),
+                'consecutive_failures': self._failures,
+                'remaining_open_seconds': round(remaining, 2),
+            }
+
+
+def _is_transient_transport_error(exc: Exception) -> bool:
+    return (
+        isinstance(exc, TimeoutError)
+        or (isinstance(exc, urllib.error.HTTPError) and exc.code in _TRANSIENT_HTTP_CODES)
+        or (isinstance(exc, urllib.error.URLError) and not isinstance(exc, urllib.error.HTTPError))
+        or isinstance(exc, (http.client.IncompleteRead, http.client.RemoteDisconnected, http.client.HTTPException, ConnectionError))
+    )
+
+
+def _is_transient_parse_error(exc: Exception) -> bool:
+    if _is_transient_transport_error(exc):
+        return True
+    if isinstance(exc, DifyRunError) and not isinstance(exc, DifyCircuitOpenError):
+        msg = str(exc).lower()
+        if any(marker in msg for marker in _TRANSIENT_RUN_MARKERS):
+            return True
+        if exc.status == 'failed' and not _business_error_code(str(exc)):
+            return True
+    return False
+
+
+class DifyContextClient:
+    def __init__(
+        self,
+        base_url,
+        key_file=None,
+        timeout=120,
+        *,
+        api_key=None,
+        ca_file=None,
+        require_run_id=True,
+        circuit_breaker=True,
+    ):
+        self.base_url = str(base_url).rstrip('/')
+        if api_key is not None:
+            self.key = str(api_key).strip()
+        elif key_file is not None:
+            self.key = Path(key_file).read_text().strip()
+        else:
+            self.key = ''
+        self.timeout = int(timeout)
+        if not self.key:
+            raise ValueError('DIFY_KEY_EMPTY')
+        env_ca = (os.environ.get('HTTP_CA_FILE') or '').strip()
+        self.ca_file = (str(ca_file).strip() if ca_file else '') or env_ca or None
+        self.require_run_id = bool(require_run_id)
+        self._local = threading.local()
+        self._circuit_breaker = DifyCircuitBreaker() if circuit_breaker else None
+
+    def _opener(self):
+        local = getattr(self, '_local', None)
+        if local is None:
+            local = threading.local()
+            self._local = local
+        op = getattr(local, 'opener', None)
+        if op is None:
+            ca_file = getattr(self, 'ca_file', None) or (os.environ.get('HTTP_CA_FILE') or '').strip() or None
+            ctx = ssl.create_default_context(cafile=ca_file)
+            op = urllib.request.build_opener(
+                urllib.request.ProxyHandler({}),
+                _NoRedirectHandler(),
+                urllib.request.HTTPSHandler(context=ctx),
+            )
+            local.opener = op
+        return op
+
+    def _request(self, route, data, content_type='application/json'):
+        headers = {'Authorization': 'Bearer ' + self.key, 'Accept': 'application/json'}
+        if data is not None:
+            headers['Content-Type'] = content_type
+        request = urllib.request.Request(
+            self.base_url + route,
+            data=data,
+            headers=headers,
+            method='POST' if data is not None else 'GET',
+        )
+        with self._opener().open(request, timeout=self.timeout) as r:
+            return json.load(r)
+
+    def upload(self, path):
+        if isinstance(path, dict):
+            raw = path['bytes']
+            digest = hashlib.sha256(raw).hexdigest() if isinstance(raw, bytes) else None
+            if not isinstance(raw, bytes) or digest != path['sha256']:
+                raise ValueError('UPLOAD_IMAGE_IDENTITY_MISMATCH')
+        else:
+            raw = Path(path).read_bytes()
+            digest = hashlib.sha256(raw).hexdigest()
+        if raw.startswith(b'\x89PNG\r\n\x1a\n'):
+            ext, mime = 'png', 'image/png'
+        elif raw.startswith(b'\xff\xd8\xff'):
+            ext, mime = 'jpg', 'image/jpeg'
+        elif raw[:4] == b'RIFF' and raw[8:12] == b'WEBP':
+            ext, mime = 'webp', 'image/webp'
+        elif raw[:6] in (b'GIF87a', b'GIF89a'):
+            ext, mime = 'gif', 'image/gif'
+        else:
+            raise ValueError('ORIGINAL_IMAGE_FORMAT_UNSUPPORTED')
+        boundary = 'hx-' + uuid.uuid4().hex
+        header = (
+            f'--{boundary}\r\nContent-Disposition: form-data; name="user"\r\n\r\nhuaxia-native-context\r\n'
+            f'--{boundary}\r\nContent-Disposition: form-data; name="file"; filename="original.{ext}"\r\nContent-Type: {mime}\r\n\r\n'
+        ).encode()
+        body_bytes = header + raw + f'\r\n--{boundary}--\r\n'.encode()
+        cb = getattr(self, '_circuit_breaker', None)
+        if cb is not None:
+            cb.before_call()
+        response = None
+        for attempt in range(DIFY_MAX_ATTEMPTS):
+            try:
+                response = self._request('/files/upload', body_bytes, 'multipart/form-data; boundary=' + boundary)
+                if cb is not None:
+                    cb.record_success()
+                break
+            except (urllib.error.HTTPError, TimeoutError, urllib.error.URLError, http.client.HTTPException, ConnectionError) as exc:
+                transient = _is_transient_transport_error(exc)
+                if not transient or attempt >= DIFY_MAX_ATTEMPTS - 1:
+                    if cb is not None:
+                        cb.record_failure(is_transport_failure=transient)
+                    raise
+                time.sleep(_retry_delay(attempt))
+        return (
+            {'type': 'image', 'transfer_method': 'local_file', 'upload_file_id': response['id']},
+            {'sha256': digest, 'bytes': len(raw), 'resized': False},
+        )
+
+    def parse(self, message, state=None, history=None, image_paths=None, master_data=None):
+        started = time.monotonic()
+        cb = getattr(self, '_circuit_breaker', None)
+        if cb is not None:
+            cb.before_call()
+        files = []
+        image_evidence = []
+        for path in image_paths or []:
+            file_item, proof = self.upload(path)
+            files.append(file_item)
+            image_evidence.append(proof)
+        # 宿主专用 _repo_mq_ledger 绝不送入 Dify 工作流输入，避免扩大 state_json 与泄露内部账本。
+        clean_state = (
+            {k: v for k, v in state.items() if k != '_repo_mq_ledger'}
+            if isinstance(state, dict)
+            else {}
+        )
+        inputs = {
+            'message_json': json.dumps(message, ensure_ascii=False),
+            'state_json': json.dumps(clean_state, ensure_ascii=False),
+            'history_json': json.dumps(history or [], ensure_ascii=False),
+            'images': files,
+        }
+        if master_data is not None:
+            inputs['master_data_json'] = json.dumps(master_data, ensure_ascii=False)
+        payload = json.dumps({'inputs': inputs, 'response_mode': 'blocking', 'user': 'huaxia-native-context'}, ensure_ascii=False).encode()
+        attempts = []
+        model_retries = DIFY_MODEL_OUTPUT_RETRIES
+        attempt = 0
+        while True:
+            try:
+                body = self._request('/workflows/run', payload)
+                data = body.get('data', {})
+                if data.get('status') != 'succeeded':
+                    raise DifyRunError(data.get('error') or 'WORKFLOW_NOT_SUCCEEDED', body.get('workflow_run_id'), status=data.get('status'))
+                run_id = body.get('workflow_run_id') or data.get('id')
+                if getattr(self, 'require_run_id', False) and not str(run_id or '').strip():
+                    raise DifyRunError('DIFY_RUN_ID_MISSING', run_id=None, status='failed')
+                attempts.append({'attempt': len(attempts) + 1, 'status': 'succeeded', 'workflow_run_id': run_id})
+                # A run that succeeded but whose model output could not be parsed is re-run once (stateless input).
+                if model_retries > 0 and _model_output_invalid(data.get('outputs') or {}):
+                    model_retries -= 1
+                    attempts[-1]['status'] = 'model_output_invalid'
+                    attempts[-1]['retried'] = True
+                    continue
+                if cb is not None:
+                    cb.record_success()
+                break
+            except (urllib.error.HTTPError, DifyRunError, TimeoutError, urllib.error.URLError, http.client.HTTPException, ConnectionError) as exc:
+                transient = _is_transient_parse_error(exc)
+                is_transport = _is_transient_transport_error(exc)
+                attempts.append({
+                    'attempt': len(attempts) + 1,
+                    'status': 'failed',
+                    'error_type': type(exc).__name__,
+                    'http_status': getattr(exc, 'code', None),
+                    'workflow_run_id': getattr(exc, 'run_id', None),
+                    'transient': transient,
+                    'server_outcome': (
+                        'unknown'
+                        if isinstance(exc, (TimeoutError, urllib.error.URLError, http.client.HTTPException, ConnectionError))
+                        and not isinstance(exc, urllib.error.HTTPError)
+                        else 'responded'
+                    ),
+                })
+                if not transient or attempt >= DIFY_MAX_ATTEMPTS - 1:
+                    if cb is not None:
+                        cb.record_failure(is_transport_failure=is_transport)
+                    exc.attempts = list(attempts)
+                    exc.elapsed_seconds = time.monotonic() - started
+                    raise
+                time.sleep(_retry_delay(attempt))
+                attempt += 1
+        out = data['outputs']
+        result = json.loads(out['result_json'])
+        result['state'] = json.loads(out['state_json'])
+        # 透传工作流显式输出的裁剪 ES 请求与独立成交记录（若有），避免宿主再次正则推导
+        if 'entity_lookup_requests' not in result and out.get('entity_lookup_requests_json'):
+            try:
+                parsed_reqs = json.loads(out['entity_lookup_requests_json'])
+                if isinstance(parsed_reqs, list):
+                    result['entity_lookup_requests'] = parsed_reqs
+            except (TypeError, ValueError):
+                pass
+        if 'deal_results' not in result and out.get('deal_results_json'):
+            try:
+                parsed_deals = json.loads(out['deal_results_json'])
+                if isinstance(parsed_deals, list):
+                    result['deal_results'] = parsed_deals
+            except (TypeError, ValueError):
+                pass
+        evidence = {
+            'workflow_run_id': body.get('workflow_run_id') or data.get('id'),
+            'workflow_id': data.get('workflow_id'),
+            'workflow_status': data['status'],
+            'dify_elapsed_seconds': data.get('elapsed_time'),
+            'elapsed_seconds': time.monotonic() - started,
+            'created_at': data.get('created_at'),
+            'finished_at': data.get('finished_at'),
+            'images': image_evidence,
+            'attempts': attempts,
+        }
+        if 'total_tokens' in data:
+            evidence['total_tokens'] = data['total_tokens']
+        evidence['used_llm'] = workflow_used_model(result, evidence)
+        return result, evidence

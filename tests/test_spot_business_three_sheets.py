@@ -443,7 +443,9 @@ def _read_sheet(path: Path, name: str) -> list[tuple]:
 
 
 class InBatchVsOfflineTests(unittest.TestCase):
-    def test_h_local_batch_export_equals_offline_rebuild(self) -> None:
+    def test_h_dify_batch_export_equals_offline_rebuild(self) -> None:
+        from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+        import threading
         from huaxia.spot_bond_workflow import prepare_spot_context
         from scripts import export_spot_business_excel as exporter
         from scripts import run_spot_bond_batch as spot_batch
@@ -453,18 +455,55 @@ class InBatchVsOfflineTests(unittest.TestCase):
         msgs = [m for m in msgs if m['case_id'] in wanted]
         self.assertGreater(len(msgs), 40)
 
-        def pre_main(message_json, state_json, history_json, has_images, master_json):
-            return prepare_spot_context(message_json, state_json, history_json, has_images, master_json)
+        class _SpotMock(BaseHTTPRequestHandler):
+            def log_message(self, *args):
+                return
+
+            def _send(self, obj, code=200):
+                body = json.dumps(obj, ensure_ascii=False).encode('utf-8')
+                self.send_response(code)
+                self.send_header('Content-Type', 'application/json')
+                self.send_header('Content-Length', str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+
+            def do_GET(self):
+                if self.path == '/v1/info':
+                    return self._send({'name': '华夏现券多券上下文识别'})
+                return self._send({}, 404)
+
+            def do_POST(self):
+                length = int(self.headers.get('Content-Length', '0'))
+                inp = (json.loads(self.rfile.read(length).decode('utf-8')) or {}).get('inputs') or {}
+                mid = json.loads(inp['message_json']).get('message_id', 'm')
+                out = prepare_spot_context(inp['message_json'], inp.get('state_json') or '{}', inp.get('history_json') or '[]', False, '[]')
+                return self._send({
+                    'workflow_run_id': f'run-{mid}',
+                    'data': {
+                        'id': f'run-{mid}',
+                        'workflow_id': 'wf-spot-3sheets',
+                        'status': 'succeeded',
+                        'total_tokens': 0,
+                        'outputs': {'result_json': out['result_json'], 'state_json': out['state_json']},
+                    },
+                })
+
+        srv = ThreadingHTTPServer(('127.0.0.1', 0), _SpotMock)
+        threading.Thread(target=srv.serve_forever, daemon=True).start()
+        self.addCleanup(srv.server_close)
+        self.addCleanup(srv.shutdown)
+        dify_url = f'http://127.0.0.1:{srv.server_port}/v1'
 
         with tempfile.TemporaryDirectory() as tmp:
             td = Path(tmp)
             mf = td / 'msgs.jsonl'
             mf.write_text('\n'.join(json.dumps(m, ensure_ascii=False) for m in msgs) + '\n', encoding='utf-8')
             od = td / 'out'
-            with patch.object(spot_batch, '_compile_dify_pre_node', return_value=(pre_main, 'a' * 64)), \
-                    patch.dict('os.environ', {'HUAXIA_ENGLISH_OUTPUT': ''}):
-                summary = spot_batch.run_batch(od, max_workers=2, mode='local', messages_file=mf,
-                                               run_multi_quote_eval=False, batch_corpus_file=None)
+            with patch.dict('os.environ', {'HUAXIA_ENGLISH_OUTPUT': ''}):
+                summary = spot_batch.run_batch(
+                    od, max_workers=2, mode='dify', dify_base_url=dify_url, dify_api_key='app-spot-test',
+                    messages_file=mf, run_multi_quote_eval=False, batch_corpus_file=None,
+                )
             self.assertEqual(summary['failed_messages'], 0)
             stats = summary['business_three_sheet_stats']
             self.assertEqual(stats['mismatches'], 0, summary.get('business_three_sheet_mismatch_samples'))

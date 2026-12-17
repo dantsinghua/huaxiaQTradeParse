@@ -20,22 +20,58 @@ from scripts.build_workflow import (
 )
 
 
+def _strip_future(code: str) -> str:
+    return re.sub(r'^\s*from __future__ import annotations[ \t]*$', '', code, flags=re.M)
+
+
+def _verify_money_sandbox_bundle(label: str, compiled_src: str, smoke_args: tuple, check_fn=None) -> None:
+    """构建期沙箱自检：模拟 Dify 隔离环境（彻底屏蔽 huaxia 导入）验证所有资金代码节点无缺失全局符号。"""
+    class _BlockHuaxia:
+        def find_spec(self, fullname, path=None, target=None):
+            if fullname == 'huaxia' or fullname.startswith('huaxia.'):
+                raise ModuleNotFoundError(f'Blocked in Dify sandbox check ({label}): {fullname}')
+            return None
+
+    blocker = _BlockHuaxia()
+    ns: dict = {'__name__': '__dify_sandbox__'}
+    sys.meta_path.insert(0, blocker)
+    try:
+        exec(compile(compiled_src, f'<dify-money-{label}>', 'exec'), ns)
+        out = ns['main'](*smoke_args)
+        if not isinstance(out, dict):
+            raise RuntimeError(f'{label}: main() must return dict')
+        if check_fn is not None:
+            check_fn(out)
+    finally:
+        if blocker in sys.meta_path:
+            sys.meta_path.remove(blocker)
+
+
 def build():
-    repo_factory='\ndef _make_context_repo_parser():\n'+textwrap.indent((ROOT/'huaxia/repo_rules.py').read_text(),'    ')+'\n    return parse_repo, _metadata\n_CONTEXT_REPO_PARSE, _CONTEXT_REPO_METADATA = _make_context_repo_parser()\n'
-    collateral_factory='\ndef _make_context_collateral_parser():\n'+textwrap.indent((ROOT/'huaxia/collateral_rules.py').read_text(),'    ')+'\n    return parse_collateral\n_CONTEXT_COLLATERAL_PARSE = _make_context_collateral_parser()\n'
+    repo_factory='\ndef _make_context_repo_parser():\n'+textwrap.indent(_strip_future((ROOT/'huaxia/repo_rules.py').read_text()),'    ')+'\n    return parse_repo, _metadata\n_CONTEXT_REPO_PARSE, _CONTEXT_REPO_METADATA = _make_context_repo_parser()\n'
+    collateral_factory='\ndef _make_context_collateral_parser():\n'+textwrap.indent(_strip_future((ROOT/'huaxia/collateral_rules.py').read_text()),'    ')+'\n    return parse_collateral, _request_kind, collateral_conclusion\n_CONTEXT_COLLATERAL_PARSE, _request_kind, collateral_conclusion = _make_context_collateral_parser()\n'
     single_contract=json.loads((ROOT/'schemas/contract.json').read_text())
-    validator_factory='\ndef _make_context_collateral_validator():\n    global CONTRACT\n    CONTRACT = '+repr(single_contract)+'\n'+textwrap.indent((ROOT/'huaxia/guard.py').read_text(),'    ')+'\n    return validate, amount_to_wan\n_CONTEXT_COLLATERAL_VALIDATE, _CONTEXT_AMOUNT_TO_WAN = _make_context_collateral_validator()\n'
-    collateral_code=(ROOT/'huaxia/context_collateral.py').read_text()
-    quote_code=(ROOT/'huaxia/quote_conditions.py').read_text()
-    amendment_code=(ROOT/'huaxia/context_amendments.py').read_text()
-    matching_code='\n'.join((ROOT/('huaxia/'+name+'.py')).read_text() for name in ('prompt_injection','source_evidence','entity_resolution','release_policy','context_matching'))
-    core=(ROOT/'huaxia/context_engine.py').read_text()
-    adapters=(ROOT/'huaxia/context_workflow.py').read_text()
-    guards=(ROOT/'huaxia/context_guards.py').read_text()
-    guards+='\n'+(ROOT/'huaxia/funding_blocks.py').read_text()
-    # OCR synonym normalisation (shared with spot); a mid-file __future__ import is not valid when inlined.
-    ocr_code=re.sub(r'^from __future__ import annotations[ \t]*$','',(ROOT/'huaxia/ocr_normalize.py').read_text(),flags=re.M)
-    engine=core+repo_factory+collateral_factory+validator_factory+'\n'+quote_code+'\n'+collateral_code+'\n'+(ROOT/'huaxia/context_fast_rules.py').read_text()+'\n'+guards+'\n'+ocr_code+'\n'+amendment_code+'\n'+matching_code+'\n'+adapters
+    validator_factory='\ndef _make_context_collateral_validator():\n    global CONTRACT\n    CONTRACT = '+repr(single_contract)+'\n'+textwrap.indent(_strip_future((ROOT/'huaxia/guard.py').read_text()),'    ')+'\n    return validate, amount_to_wan\n_CONTEXT_COLLATERAL_VALIDATE, _CONTEXT_AMOUNT_TO_WAN = _make_context_collateral_validator()\n'
+    collateral_code=_strip_future((ROOT/'huaxia/context_collateral.py').read_text())
+    quote_code=_strip_future((ROOT/'huaxia/quote_conditions.py').read_text())
+    amendment_code=_strip_future((ROOT/'huaxia/context_amendments.py').read_text())
+    security_code=_strip_future((ROOT/'huaxia/prompt_injection.py').read_text())
+    brokers_code=_strip_future((ROOT/'huaxia/money_brokers.py').read_text())
+    matching_code='\n'.join(_strip_future((ROOT/('huaxia/'+name+'.py')).read_text()) for name in ('prompt_injection','source_evidence','entity_resolution','release_policy','context_matching'))
+    core=_strip_future((ROOT/'huaxia/context_engine.py').read_text())
+    adapters=_strip_future((ROOT/'huaxia/context_workflow.py').read_text())
+    guards=_strip_future((ROOT/'huaxia/context_guards.py').read_text())
+    guards+='\n'+_strip_future((ROOT/'huaxia/funding_blocks.py').read_text())
+    ocr_code=_strip_future((ROOT/'huaxia/ocr_normalize.py').read_text())
+    # 收敛资金多档归属核验与独立成交账本进入工作流（彻底消除宿主二道改写）
+    rules_src = _strip_future((ROOT/'huaxia/repo_parser/rules.py').read_text()).split('\n@dataclasses.dataclass\nclass RepoRuleOutcome:', 1)[0]
+    converged_repo_code='\n'.join([
+        _strip_future((ROOT/'huaxia/bond_identity.py').read_text()),
+        _strip_future((ROOT/'huaxia/repo_parser/targets.py').read_text()),
+        _strip_future((ROOT/'huaxia/repo_parser/collateral_binding.py').read_text()),
+        rules_src,
+    ])
+    engine='from __future__ import annotations\n\n'+core+repo_factory+collateral_factory+validator_factory+'\n'+quote_code+'\n'+collateral_code+'\n'+_strip_future((ROOT/'huaxia/context_fast_rules.py').read_text())+'\n'+guards+'\n'+brokers_code+'\n'+ocr_code+'\n'+amendment_code+'\n'+matching_code+'\n'+converged_repo_code+'\n'+adapters
     prompt=(ROOT/'prompts/context-events.txt').read_text()
     collateral_prompt=(ROOT/'prompts/context-collateral-events.txt').read_text()
     contract=json.loads((ROOT/'schemas/context-contract.json').read_text())
@@ -65,9 +101,17 @@ def build():
     pre_body=engine+'\ndef _pre_main(message_json,state_json,history_json,has_img,master_data_json,images_present=None):\n    if images_present is not None:\n        has_img = images_present in (True, "yes", "true", "1") if not isinstance(images_present, list) else bool(images_present)\n    return prepare_context(message_json,state_json,history_json,has_img,master_data_json)\n'
     pre_code=pre_body+'def main(message_json,state_json="{}",history_json="[]",master_data_json="[]",images_present=None):\n    return _pre_main(message_json,state_json,history_json,False,master_data_json,images_present)\n'
     preimg_code=pre_body+'def main(message_json,state_json="{}",history_json="[]",master_data_json="[]",images_present=None):\n    return _pre_main(message_json,state_json,history_json,True,master_data_json,images_present)\n'
-    prompt_code=core+'\n'+amendment_code+'\n'+matching_code+'\n'+adapters+'\ndef main(message_json,state_json,history_json="[]",ocr_output="",security_base_state_json=""):\n    return prepare_prompt(message_json,state_json,history_json,ocr_output,security_base_state_json)\n'
-    finish_code=core+repo_factory+collateral_factory+validator_factory+'\n'+quote_code+'\n'+collateral_code+'\n'+guards+'\n'+amendment_code+'\n'+matching_code+'\n'+adapters+'\ndef main(model_output,message_json,state_json,master_data_json="[]",security_base_state_json=""):\n    return contextual_result(model_output,message_json,state_json,master_data_json,security_base_state_json)\n'
-    end_keys=('result_json','state_json','processing_status','collateral_results_json','quote_results_json','business_records_json','amendment_results_json','message_analysis_json')
+    # 修复 D3：prompt_code 必须包含 ocr_code/guards/brokers_code，同时剔除用不到的 entity_resolution/context_matching 瘦身
+    prompt_code='from __future__ import annotations\n\n'+core+'\n'+guards+'\n'+brokers_code+'\n'+ocr_code+'\n'+amendment_code+'\n'+security_code+'\n'+adapters+'\ndef main(message_json,state_json,history_json="[]",ocr_output="",security_base_state_json=""):\n    return prepare_prompt(message_json,state_json,history_json,ocr_output,security_base_state_json)\n'
+    finish_code='from __future__ import annotations\n\n'+core+repo_factory+collateral_factory+validator_factory+'\n'+quote_code+'\n'+collateral_code+'\n'+guards+'\n'+brokers_code+'\n'+amendment_code+'\n'+matching_code+'\n'+converged_repo_code+'\n'+adapters+'\ndef main(model_output,message_json,state_json,master_data_json="[]",security_base_state_json=""):\n    return contextual_result(model_output,message_json,state_json,master_data_json,security_base_state_json)\n'
+    end_keys=('result_json','state_json','processing_status','collateral_results_json','quote_results_json','business_records_json','amendment_results_json','message_analysis_json','deal_results_json','entity_lookup_requests_json')
+
+    # 构建期纯沙箱自检（屏蔽 huaxia 导入，强制验证 OCR 归一化与工作流内成交/实体请求产出）
+    _smoke_msg=json.dumps({'message_id':'smoke-m1','conversation_id':'smoke-c1','source_account_id':'desk','sender_id':'ours','message_direction':'sent','message_time':'2026-12-17T10:00:00+08:00','raw_text':'华夏合盈46号借7D 5000万 1.85%'},ensure_ascii=False)
+    _smoke_img_msg=json.dumps({'message_id':'smoke-m2','conversation_id':'smoke-c1','source_account_id':'desk','sender_id':'ours','message_direction':'sent','message_time':'2026-12-17T10:01:00+08:00','content_type':'image','raw_text':''},ensure_ascii=False)
+    _verify_money_sandbox_bundle('pre',pre_code,(_smoke_msg,'{}','[]','[]'),lambda o: (_ for _ in ()).throw(RuntimeError('pre missing deal/entity outputs')) if not ('deal_results_json' in o and 'entity_lookup_requests_json' in o) else None)
+    _verify_money_sandbox_bundle('imageprompt',prompt_code,(_smoke_img_msg,'{}','[]','{"transcription":"0fr 7D 1.85"}','{}'),lambda o: (_ for _ in ()).throw(RuntimeError('imageprompt OCR normalize failed')) if 'ofr' not in json.loads(o['message_json']).get('ocr_text_normalized','').lower() else None)
+    _verify_money_sandbox_bundle('finish',finish_code,('{"events":[]}',_smoke_msg,'{}','[]','{}'),lambda o: (_ for _ in ()).throw(RuntimeError('finish missing deal/entity outputs')) if not ('deal_results_json' in o and 'entity_lookup_requests_json' in o) else None)
     pre_keys=['fast','image_mode','security_base_state_json','message_json','history_json','master_data_json',*end_keys]
     code_retry={'retry_enabled':True,'max_retries':2,'retry_interval':500}
     def pre_sel(variable,key):
@@ -150,6 +194,8 @@ def main():
     manifest={f.relative_to(ROOT).as_posix():hashlib.sha256(f.read_bytes()).hexdigest() for f in [p,target_118,ROOT/'huaxia/context_engine.py',ROOT/'huaxia/context_fast_rules.py',ROOT/'huaxia/repo_rules.py',ROOT/'huaxia/quote_conditions.py',ROOT/'huaxia/context_amendments.py',ROOT/'huaxia/context_guards.py',ROOT/'huaxia/ocr_normalize.py',ROOT/'huaxia/entity_resolution.py',ROOT/'huaxia/source_evidence.py',ROOT/'huaxia/release_policy.py',ROOT/'huaxia/context_matching.py',ROOT/'huaxia/collateral_rules.py',ROOT/'huaxia/context_collateral.py',ROOT/'huaxia/guard.py',ROOT/'schemas/contract.json',ROOT/'huaxia/context_workflow.py',ROOT/'prompts/context-events.txt',ROOT/'prompts/context-collateral-events.txt',ROOT/'schemas/context-contract.json',ROOT/'schemas/quote-conditions.json']}
     manifest['huaxia/prompt_injection.py']=hashlib.sha256((ROOT/'huaxia/prompt_injection.py').read_bytes()).hexdigest()
     manifest['huaxia/funding_blocks.py']=hashlib.sha256((ROOT/'huaxia/funding_blocks.py').read_bytes()).hexdigest()
+    for extra_rel in ('huaxia/money_brokers.py','huaxia/bond_identity.py','huaxia/repo_parser/targets.py','huaxia/repo_parser/collateral_binding.py','huaxia/repo_parser/rules.py'):
+        manifest[extra_rel]=hashlib.sha256((ROOT/extra_rel).read_bytes()).hexdigest()
     (ROOT/'dify/context-manifest.json').write_text(json.dumps(manifest,ensure_ascii=False,indent=2));print(json.dumps({'dsl':str(p),'sha256':manifest[p.relative_to(ROOT).as_posix()],'dsl_118':str(target_118),'sha256_118':manifest[target_118.relative_to(ROOT).as_posix()]},ensure_ascii=False))
 
 

@@ -821,20 +821,60 @@ class Batch6PackagingAndBatchReviewTests(unittest.TestCase):
         self.assertEqual(stats['failed_messages'], 1)
         self.assertEqual(stats['blocked_messages'], 1)
 
-        # Also verify run_spot_bond_batch with halt_session_on_error, >35k text chunking, control chars, & resume=True
+        # Also verify run_spot_bond_batch in real dify mode with halt_session_on_error, >35k text chunking, control chars, & resume=True
         fault_active = [True]
         spot_calls: list[str] = []
 
-        def fake_pre_main(message_json: str, state_json: str, history_json: str, has_images: bool, master_json: str):
-            m = json.loads(message_json)
-            mid = m['message_id']
-            with lock:
-                spot_calls.append(mid)
-            if fault_active[0] and mid == 'sA-1':
-                raise ValueError('Spot turn fault')
-            from huaxia.spot_bond_workflow import prepare_spot_context
+        from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+        from huaxia.spot_bond_workflow import prepare_spot_context
 
-            return prepare_spot_context(message_json, state_json, history_json, has_images, master_json)
+        class _SpotMockHandler(BaseHTTPRequestHandler):
+            def log_message(self, *args):
+                return
+
+            def _send(self, obj, code=200):
+                body = json.dumps(obj, ensure_ascii=False).encode('utf-8')
+                self.send_response(code)
+                self.send_header('Content-Type', 'application/json')
+                self.send_header('Content-Length', str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+
+            def do_GET(self):
+                if self.path == '/v1/info':
+                    return self._send({'name': '华夏现券多券上下文识别'})
+                return self._send({}, 404)
+
+            def do_POST(self):
+                length = int(self.headers.get('Content-Length', '0'))
+                req = json.loads(self.rfile.read(length).decode('utf-8'))
+                inp = req.get('inputs') or {}
+                m = json.loads(inp['message_json'])
+                mid = m['message_id']
+                with lock:
+                    spot_calls.append(mid)
+                if fault_active[0] and mid == 'sA-1':
+                    return self._send({
+                        'workflow_run_id': f'run-fail-{mid}',
+                        'data': {'id': f'run-fail-{mid}', 'status': 'failed', 'error': 'INVALID_BUSINESS_INPUT'},
+                    })
+                out = prepare_spot_context(inp['message_json'], inp.get('state_json') or '{}', inp.get('history_json') or '[]', False, '[]')
+                return self._send({
+                    'workflow_run_id': f'run-{mid}',
+                    'data': {
+                        'id': f'run-{mid}',
+                        'workflow_id': 'wf-spot-test',
+                        'status': 'succeeded',
+                        'total_tokens': 0,
+                        'outputs': {'result_json': out['result_json'], 'state_json': out['state_json']},
+                    },
+                })
+
+        spot_srv = ThreadingHTTPServer(('127.0.0.1', 0), _SpotMockHandler)
+        threading.Thread(target=spot_srv.serve_forever, daemon=True).start()
+        self.addCleanup(spot_srv.server_close)
+        self.addCleanup(spot_srv.shutdown)
+        spot_url = f'http://127.0.0.1:{spot_srv.server_port}/v1'
 
         spot_msgs = [
             {
@@ -872,28 +912,32 @@ class Batch6PackagingAndBatchReviewTests(unittest.TestCase):
             mf.write_text('\n'.join(json.dumps(x, ensure_ascii=False) for x in spot_msgs) + '\n', encoding='utf-8')
             od = td / 'spot_out'
 
-            with patch.object(spot_batch, '_compile_dify_pre_node', return_value=(fake_pre_main, 'a' * 64)):
-                sum1 = spot_batch.run_batch(od, max_workers=2, mode='local', messages_file=mf, run_multi_quote_eval=False)
-                self.assertEqual(sum1['succeeded_messages'], 1)
-                self.assertEqual(sum1['failed_messages'], 2)
-                self.assertEqual(sum1['blocked_messages'], 1)
-                self.assertNotIn(str(td), (od / 'summary.json').read_text(encoding='utf-8'))
+            sum1 = spot_batch.run_batch(
+                od, max_workers=2, mode='dify', dify_base_url=spot_url, dify_api_key='app-spot-test',
+                messages_file=mf, run_multi_quote_eval=False,
+            )
+            self.assertEqual(sum1['succeeded_messages'], 1)
+            self.assertEqual(sum1['failed_messages'], 2)
+            self.assertEqual(sum1['blocked_messages'], 1)
+            self.assertNotIn(str(td), (od / 'summary.json').read_text(encoding='utf-8'))
 
-                fault_active[0] = False
-                spot_calls.clear()
-                sum2 = spot_batch.run_batch(
-                    od,
-                    max_workers=2,
-                    mode='local',
-                    messages_file=mf,
-                    run_multi_quote_eval=False,
-                    resume=True,
-                )
-                self.assertNotIn('sB-1', spot_calls, 'Completed healthy session sB must not be re-run on --resume')
-                self.assertCountEqual(spot_calls, ['sA-1', 'sA-2'])
-                self.assertEqual(sum2['resumed_messages'], 1)
-                self.assertEqual(sum2['succeeded_messages'], 3)
-                self.assertEqual(sum2['failed_messages'], 0)
+            fault_active[0] = False
+            spot_calls.clear()
+            sum2 = spot_batch.run_batch(
+                od,
+                max_workers=2,
+                mode='dify',
+                dify_base_url=spot_url,
+                dify_api_key='app-spot-test',
+                messages_file=mf,
+                run_multi_quote_eval=False,
+                resume=True,
+            )
+            self.assertNotIn('sB-1', spot_calls, 'Completed healthy session sB must not be re-run on --resume')
+            self.assertCountEqual(spot_calls, ['sA-1', 'sA-2'])
+            self.assertEqual(sum2['resumed_messages'], 1)
+            self.assertEqual(sum2['succeeded_messages'], 3)
+            self.assertEqual(sum2['failed_messages'], 0)
 
     def test_10_excel_control_chars_monotonic_ooxml_rows_and_stdlib_yaml_multi_quote(self):
         with tempfile.TemporaryDirectory() as tmp:

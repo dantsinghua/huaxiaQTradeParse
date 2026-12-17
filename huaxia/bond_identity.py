@@ -2,12 +2,34 @@
 
 from __future__ import annotations
 
+import logging
 import math
 import re
 import unicodedata
 from typing import Any
 
+try:
+    from huaxia.fuzzy_errors import EsResponseError, MasterRefreshError, MatchDeadline
+except ImportError:  # Dify Python3 隔离沙箱内不访问远端 ES
+    class MatchDeadline(TimeoutError):  # type: ignore[no-redef]
+        reason = 'MATCH_DEADLINE'
+
+    class EsResponseError(RuntimeError):  # type: ignore[no-redef]
+        reason = 'ES_HTTP_ERROR'
+
+    class MasterRefreshError(RuntimeError):  # type: ignore[no-redef]
+        pass
+
+_LOG = logging.getLogger(__name__)
 _CODE = re.compile(r'([0-9]{6,12})(?:\.([A-Z]{2,4}))?')
+
+
+class _BondSearchAborted(Exception):
+    """ES 传输/熔断/超时异常时中止同一债券的剩余回退查询，避免 3×10s 级联卡死。"""
+
+    def __init__(self, cause: Exception) -> None:
+        self.cause = cause
+        super().__init__(str(cause))
 
 
 def bond_code_parts(code: str | None, market: str | None = None) -> tuple[str, str]:
@@ -112,11 +134,17 @@ def bond_span_matches(hit: dict) -> bool:
     return bond_hit_matches(hit, name=token)
 
 
-def _search(service: Any, query: str) -> list[dict]:
+def _search(service: Any, query: str, *, abort_on_transport_error: bool = False) -> list[dict]:
     if not query or service is None:
         return []
     try:
-        if hasattr(service, 'fuzzy_match'):
+        if callable(getattr(type(service), 'fuzzy_match_cached', None)):
+            res = service.fuzzy_match_cached(
+                {'text': query, 'entity_types': ['bond'], 'size': 100},
+                respect_circuit_breaker=True,
+            )
+            hits = res.get('matches') if isinstance(res, dict) else []
+        elif hasattr(service, 'fuzzy_match'):
             hits = service.fuzzy_match({'text': query, 'entity_types': ['bond'], 'size': 100}).get('matches')
         elif hasattr(service, 'lookup_best_entity'):
             hits = [service.lookup_best_entity(query, ('bond',))]
@@ -128,6 +156,11 @@ def _search(service: Any, query: str) -> list[dict]:
         else:
             return []
         return [h for h in hits or [] if isinstance(h, dict) and h.get('match_status') != 'ambiguous']
+    except (MatchDeadline, EsResponseError, MasterRefreshError) as exc:
+        if abort_on_transport_error:
+            raise _BondSearchAborted(exc) from exc
+        _LOG.warning('[BOND_IDENTITY] search failed for %s: %s', query, getattr(exc, 'reason', type(exc).__name__))
+        return []
     except Exception:  # noqa: BLE001 - 检索后端可插拔，查询失败时保留原值。
         return []
 
@@ -144,7 +177,7 @@ def _risk(field: str, original: str, master: str, reason: str) -> dict:
     }
 
 
-def _select(hits: list[dict], market: str, name: str, code: str) -> tuple[dict | None, dict | None]:
+def _bond_select(hits: list[dict], market: str, name: str, code: str) -> tuple[dict | None, dict | None]:
     # 同一只券的多个词片只计一次。同分时保留服务顺序。
     unique: dict[str, dict] = {}
     for hit in hits:
@@ -178,8 +211,16 @@ def _select(hits: list[dict], market: str, name: str, code: str) -> tuple[dict |
     return chosen, risk
 
 
+_select = _bond_select
+
+
 def resolve_bond_identity(
-    service: Any, code: str = '', market: str = '', name: str = ''
+    service: Any,
+    code: str = '',
+    market: str = '',
+    name: str = '',
+    *,
+    warnings: list[dict] | None = None,
 ) -> tuple[dict | None, dict | None]:
     """先限制原文明示条件，再消歧。仅独立可验证的码名冲突才标记为主数据冲突。"""
     name = str(name or '').strip()
@@ -190,19 +231,33 @@ def resolve_bond_identity(
     if market and str(market).strip().upper().lstrip('.') != suffix:
         return None, _risk('market', str(market), suffix, f'券码 {combined} 的市场与所填市场 {market} 不一致')
 
-    code_hits = [h for h in _search(service, combined) if bond_hit_matches(h, digits)]
-    if suffix and digits and not code_hits:
-        code_hits = [h for h in _search(service, digits) if bond_hit_matches(h, digits)]
-    exact_code = [h for h in code_hits if bond_hit_matches(h, digits, suffix)]
-    if exact_code and not name:
-        return _select(exact_code, suffix, name, combined)
-    compatible = [h for h in exact_code if _name_matches(name, h)]
-    if compatible:
-        return _select(compatible, suffix, name, combined)
-    name_hits = [h for h in _search(service, name) if bond_hit_matches(h, name=name)]
+    try:
+        code_hits = [h for h in _search(service, combined, abort_on_transport_error=True) if bond_hit_matches(h, digits)]
+        if suffix and digits and not code_hits:
+            code_hits = [h for h in _search(service, digits, abort_on_transport_error=True) if bond_hit_matches(h, digits)]
+        exact_code = [h for h in code_hits if bond_hit_matches(h, digits, suffix)]
+        if exact_code and not name:
+            return _bond_select(exact_code, suffix, name, combined)
+        compatible = [h for h in exact_code if _name_matches(name, h)]
+        if compatible:
+            return _bond_select(compatible, suffix, name, combined)
+        name_hits = [h for h in _search(service, name, abort_on_transport_error=True) if bond_hit_matches(h, name=name)]
+    except _BondSearchAborted as aborted:
+        cause = aborted.cause
+        reason = getattr(cause, 'reason', None) or type(cause).__name__
+        if warnings is not None:
+            warnings.append({
+                'source': 'bond_identity',
+                'code': str(reason),
+                'query': combined or name,
+                'reason': f'债券主数据查询失败（{reason}），保留原值未核实',
+            })
+        else:
+            _LOG.warning('[BOND_IDENTITY] aborted fallback queries for %s: %s', combined or name, reason)
+        return None, None
     compatible = [h for h in name_hits if bond_hit_matches(h, digits, suffix, name)]
     if compatible:
-        return _select(compatible, suffix, name, combined)
+        return _bond_select(compatible, suffix, name, combined)
 
     if suffix and ((code_hits and not exact_code) or (not digits and name_hits)):
         other = bond_code_parts((code_hits or name_hits)[0].get('code'))[1]
@@ -212,7 +267,7 @@ def resolve_bond_identity(
             )
     if name_hits and digits:
         same_digits = [h for h in name_hits if bond_code_parts(h.get('code'))[0] == digits]
-        best, _ = _select(same_digits or name_hits, '', name, combined)
+        best, _ = _bond_select(same_digits or name_hits, '', name, combined)
         other = str((best or {}).get('code') or '')
         if same_digits and suffix and bond_code_parts(other)[1]:
             return None, _risk(

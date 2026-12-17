@@ -13,6 +13,7 @@ from huaxia.spot_bond_context import (
     process_spot_message,
 )
 from huaxia.spot_bond_workflow import (
+    _apply_spot_canonical_enrichment,
     _enrich_with_master_data,
     _image_issue_output,
     _is_image_message,
@@ -100,9 +101,10 @@ class RuleEngine:
         )
         explicit_img_envelope = (msg.get('content_type') in ('image', 'mixed')) or ('images_present' in msg)
         if _is_image_message(msg) and explicit_img_envelope and not has_real_image and mid_str not in (pre_state.get('seen_message_ids') or []):
-            vision_opt = str(msg.get('vision_policy') or 'off').strip().lower()
+            raw_vision = msg.get('vision') if msg.get('vision') is not None else msg.get('vision_policy')
+            vision_opt = str(raw_vision or 'off').strip().lower()
             if not _strip_image_placeholders(raw_txt):
-                code = 'IMAGE_SKIPPED' if vision_opt == 'off' and msg.get('vision_policy') is not None else 'IMAGE_ORIGINAL_MISSING'
+                code = 'IMAGE_SKIPPED' if vision_opt == 'off' and raw_vision is not None else 'IMAGE_ORIGINAL_MISSING'
                 desc = (
                     '视觉识别已关闭（vision=off），图片未进入 OCR，需人工查看原图'
                     if code == 'IMAGE_SKIPPED'
@@ -142,6 +144,7 @@ class RuleEngine:
             SEGMENT_SINK.reset(tok_sink)
 
         enriched = _enrich_with_master_data(raw_out, master_data_json)
+        enriched = _apply_spot_canonical_enrichment(enriched, msg)
         packed = _spot_output_pack(enriched)
         res = json.loads(packed['result_json'])
         st_after = json.loads(packed['state_json'])

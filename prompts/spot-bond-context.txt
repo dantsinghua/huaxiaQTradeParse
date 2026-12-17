@@ -33,5 +33,8 @@
 
 【严格输出格式】
 只输出一个合法 JSON 对象，不要输出任何解释文字、思考过程或 Markdown 代码块围栏：
-{"events":[{"intent":"NEW_INQUIRY","target_inquiry_id":null,"target_quote_id":null,"attribution_level":"L1_EXPLICIT_BOND","fields":{"bond_code":null,"market":null,"bond_name":null,"our_direction":"bid","yield_pct":null,"exercise_flag":null,"volume_wan":null,"settlement_raw":null,"delivery_date":null,"delivery_date_cn":null,"our_account_raw":null}}]}
+- 当 `message_direction == "sent"`（我方发言）时，我方价量写入 `yield_pct` / `volume_wan`（严禁填写 `counter_yield_pct` / `counter_volume_wan`）；
+- 当 `message_direction == "received"`（对手方发言）时，对手价量写入 `counter_yield_pct` / `counter_volume_wan`（严禁填写 `volume_wan` / `our_account_raw` / `settlement_raw`）；
+- 若原文出现难以按字面区分类型的非标名称，可在可选字段 `entity_type_hints` 中标注 `[{"text":"原文片段","entity_types":["plan","product"]}]`（取值限 `bond`、`plan`、`product`、`institution`），辅助下游 ES 缩小查询范围。
+{"events":[{"intent":"NEW_INQUIRY","target_inquiry_id":null,"target_quote_id":null,"attribution_level":"L1_EXPLICIT_BOND","fields":{"bond_code":null,"market":null,"bond_name":null,"our_direction":"bid","yield_pct":null,"counter_yield_pct":null,"exercise_flag":null,"volume_wan":null,"counter_volume_wan":null,"settlement_raw":null,"delivery_date":null,"delivery_date_cn":null,"our_account_raw":null}}]}
 （intent 枚举：NEW_INQUIRY、FUZZY_INQUIRY、COUNTER_QUOTE、MODIFY、SUPPLEMENT、MATCH_CONFIRM、DEAL_REPORT、CANCEL、ACK、CHAT；若为纯寒暄无交易动作，可输出 {"events":[{"intent":"CHAT","target_inquiry_id":null,"target_quote_id":null,"attribution_level":"NONE","fields":{}}]}）

@@ -120,6 +120,63 @@ class MoneyBatchAcceptance(unittest.TestCase):
             '合成乙债券\t25海舟示范03\t359918\tSH\n', encoding='utf-8')
         (tester / 'tester.env').write_text(f'ES_SYNC_DIR={samples.as_posix()}\nLLM_ENABLED=0\n', encoding='utf-8')
         cls.databases = (root / 'normal/huaxia_parse.sqlite3', tester / 'local/huaxia_parse.sqlite3')
+        from huaxia.msg_receiver_service import get_or_compile_dsl_executor
+
+        money_exec = get_or_compile_dsl_executor((ROOT / 'dify' / 'huaxia-context.yml').resolve(), domain='money_market')
+        spot_exec = get_or_compile_dsl_executor((ROOT / 'dify' / 'huaxia-spot-bond-context.yml').resolve(), domain='spot_bond')
+        dify_lock = threading.Lock()
+        dify_seq = [0]
+
+        class _DifyMock(BaseHTTPRequestHandler):
+            def log_message(self, *args):
+                return
+
+            def do_POST(self):
+                length = int(self.headers.get('Content-Length', '0'))
+                req = json.loads(self.rfile.read(length).decode('utf-8'))
+                inputs = req.get('inputs') or {}
+                msg = json.loads(inputs['message_json'])
+                st = json.loads(inputs.get('state_json') or '{}')
+                hist = json.loads(inputs.get('history_json') or '[]')
+                is_spot = self.headers.get('Authorization', '').endswith('spot-token')
+                with dify_lock:
+                    dify_seq[0] += 1
+                    rid = f'run-acc-{dify_seq[0]}'
+                    res, _ = (
+                        spot_exec.execute_spot_bond(msg, st, hist)
+                        if is_spot
+                        else money_exec.execute_money_market(msg, st, hist)
+                    )
+                after = res.pop('state', {})
+                raw = json.dumps({
+                    'workflow_run_id': rid,
+                    'data': {
+                        'id': rid,
+                        'workflow_id': 'acc-wf',
+                        'status': 'succeeded',
+                        'total_tokens': 0,
+                        'outputs': {
+                            'result_json': json.dumps(res, ensure_ascii=False),
+                            'state_json': json.dumps(after, ensure_ascii=False),
+                        },
+                    },
+                }, ensure_ascii=False).encode('utf-8')
+                self.send_response(200)
+                self.send_header('Content-Type', 'application/json')
+                self.send_header('Content-Length', str(len(raw)))
+                self.end_headers()
+                self.wfile.write(raw)
+
+        dify_srv = ThreadingHTTPServer(('127.0.0.1', 0), _DifyMock)
+        cls.addClassCleanup(dify_srv.server_close)
+        threading.Thread(target=dify_srv.serve_forever, daemon=True).start()
+        cls.addClassCleanup(dify_srv.shutdown)
+        spot_key = root / 'spot.key'
+        money_key = root / 'money.key'
+        spot_key.write_text('spot-token', encoding='ascii')
+        money_key.write_text('money-token', encoding='ascii')
+        dify_url = f'http://127.0.0.1:{dify_srv.server_port}/v1'
+
         env = {k: v for k, v in os.environ.items() if k in (
             'PATH', 'SYSTEMROOT', 'SystemRoot', 'TEMP', 'TMP', 'LD_LIBRARY_PATH', 'LANG')}
         env.update({
@@ -128,7 +185,11 @@ class MoneyBatchAcceptance(unittest.TestCase):
             'MSG_RECEIVER_MEDIA_DIR': str(root / 'normal/media'), 'DB_BACKEND': 'sqlite',
             'MSG_RECEIVER_PUBLIC_ONLY': '1', 'MSG_TESTER_DATA_DIR': str(tester), 'ES_SYNC_DIR': str(samples),
             'MSG_TESTER_INTERNAL_PORT': str(private), 'MSG_TESTER_INTERNAL_KEY': secrets.token_hex(24),
-            'MSG_TESTER_BATCH_MODE': 'dsl', 'KAFKA_BOOTSTRAP_SERVERS': '', 'MQ_OUTBOX_RETRY_INTERVAL_S': '0',
+            'MSG_TESTER_BATCH_MODE': 'dify', 'MSG_TESTER_BATCH_DIFY_URL': dify_url,
+            'MSG_TESTER_BATCH_KEY_FILE': str(spot_key),
+            'MSG_TESTER_MONEY_BATCH_MODE': 'dify', 'MSG_TESTER_MONEY_BATCH_DIFY_URL': dify_url,
+            'MSG_TESTER_MONEY_BATCH_KEY_FILE': str(money_key),
+            'KAFKA_BOOTSTRAP_SERVERS': '', 'MQ_OUTBOX_RETRY_INTERVAL_S': '0',
         })
         cls.temp, cls.env = root, env
         cls.addClassCleanup(cls._stop, cls._launch('msg_receiver_service.py', receiver, env))
@@ -192,7 +253,7 @@ class MoneyBatchAcceptance(unittest.TestCase):
         preview = self.call(API + '/import?mode=' + mode + '&filename=qa.xlsx', _book(*tables, merged=merged))
         self.assertEqual(preview['phase'], 'ready')
         self.assertEqual(preview['domain'], 'money_market')
-        self.assertEqual(preview['engine'], 'dsl')
+        self.assertEqual(preview['engine'], 'dify')
         self.assertIsNone(preview['metrics']['average_ms'])
         self.assertTrue(all(r['state'] == 'pending' and r['seconds'] is None for r in preview['rows']))
         return preview

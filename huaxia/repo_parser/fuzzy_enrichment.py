@@ -17,7 +17,8 @@ from huaxia.collateral_rules import _request_kind, collateral_conclusion, collat
 from huaxia.context_amendments import am_reference
 from huaxia.context_collateral import cc_inquiry_anchor, cc_same_peer
 from huaxia.context_engine import CORE_FIELDS
-from huaxia.es_sync_fuzzy import EsFuzzyService
+from huaxia.es_sync_fuzzy import EsFuzzyService, is_generic_boilerplate_span
+from huaxia.fuzzy_errors import EsResponseError, MasterRefreshError, MatchDeadline
 from huaxia.guard import discount_to_ratio
 from huaxia.money_brokers import mask_broker_mentions
 from huaxia.repo_parser.collateral_binding import (
@@ -131,7 +132,15 @@ def _classify_repo_entity_role(raw_text: str, match: dict[str, Any], *, message_
     return 'mentioned'
 
 
-def _collateral_mentions(text: str, hits: list[dict], service: EsFuzzyService, parents: list[dict]) -> list[dict]:
+def _collateral_mentions(
+    text: str,
+    hits: list[dict],
+    service: EsFuzzyService,
+    parents: list[dict],
+    *,
+    bond_cache: dict[tuple[str, str, str], tuple[dict | None, dict | None]] | None = None,
+    warnings: list[dict] | None = None,
+) -> list[dict]:
     """相邻券码与简称作为一条。显式码未入库或市场冲突时，不能只用旁边的简称另起一条。"""
     spans = {(hit['start'], hit['end']) for hit in hits if hit.get('repo_role') == 'collateral_bond'}
     names = {(hit['start'], hit['end']) for hit in hits
@@ -186,12 +195,21 @@ def _collateral_mentions(text: str, hits: list[dict], service: EsFuzzyService, p
             # 原单同码多市场或同名多券时，主数据即使只收录一只也不能替对话消歧。
             result.append({'code': code, 'short_name': name, 'start': start, 'end': end})
             continue
-        hit, risk = resolve_bond_identity(service, digits, suffix, name)
+        def _cached_bond_id(c_val: str, m_val: str, n_val: str) -> tuple[dict | None, dict | None]:
+            bkey = (str(c_val or '').strip(), str(m_val or '').strip(), str(n_val or '').strip())
+            if bond_cache is not None and bkey in bond_cache:
+                return bond_cache[bkey]
+            ans = resolve_bond_identity(service, c_val, m_val, n_val, warnings=warnings)
+            if bond_cache is not None:
+                bond_cache[bkey] = ans
+            return ans
+
+        hit, risk = _cached_bond_id(digits, suffix, name)
         if split_at is not None and not hit:
             # 通过顿号或斜线列举的券码、简称只有核实为同一只时才合并。
             end, i = split_at, i - 1
             code, name = (token, '') if is_code else ('', token)
-            hit, risk = resolve_bond_identity(service, code, '', name)
+            hit, risk = _cached_bond_id(code, '', name)
         if risk or (not hit and code):
             # 保留冲突或多候选时的原始输入，让逐券主数据检查和报文共用同一选择。
             result.append({'code': code, 'short_name': name, 'start': start, 'end': end,
@@ -201,7 +219,7 @@ def _collateral_mentions(text: str, hits: list[dict], service: EsFuzzyService, p
     return result
 
 
-def account_binding(resolved: dict, role: str, raw: str) -> dict:
+def account_binding(resolved: dict, role: str, raw: str, *, allow_fuzzy: bool = False) -> dict:
     """槽位是整轮摘要。逐笔输出只复用与本行原值和角色一致的实体。"""
     name = str(raw or '').strip()
     if not name:
@@ -209,7 +227,9 @@ def account_binding(resolved: dict, role: str, raw: str) -> dict:
     slot = (resolved.get('slots') or {}).get(role) or resolved.get(role + '_entity')
     choices = [slot, *(i for i in resolved.get('items') or [] if i.get('role_code') == role)]
     for item in choices:
-        if not isinstance(item, dict) or item.get('match_status') == 'ambiguous' or item.get('review_required'):
+        if not isinstance(item, dict) or item.get('match_status') == 'ambiguous':
+            continue
+        if item.get('review_required') and not (allow_fuzzy and float(item.get('score') or 0.0) >= 0.80):
             continue
         if name in (item.get('raw_mention'), item.get('text'), item.get('matched_value'),
                     item.get('short_name'), item.get('full_name')):
@@ -253,16 +273,30 @@ def enrich_repo_result_with_fuzzy_entities(
     raw_text = str(message.get('raw_text') or '').strip()
     msg_dir = str(message.get('message_direction') or 'sent').strip().lower()
 
-    # 1. 直接调用加固后的模糊匹配主接口 fuzzy_match（覆盖机构谱系、缺失前缀产品、同音字、ABS 分层与多指向句法归属）
+    # 1. 对含有效非停用词内容的文本执行一次去重模糊匹配（纯应答/停用词直接 0 次 ES 请求跳过；超长文本限 600 字）
     fuzzy_resp: dict[str, Any] = {'protocol': 'huaxia.entity-fuzzy.v1', 'matches': [], 'grouped_matches': {}}
-    scan_text = mask_broker_mentions(raw_text)
-    if scan_text.strip():
+    es_warnings: list[dict[str, Any]] = []
+    scan_text = mask_broker_mentions(raw_text).strip()
+    if scan_text and not is_generic_boilerplate_span(scan_text):
+        eff_scan = scan_text[:600]
         try:
-            fuzzy_resp = fuzzy_service.fuzzy_match({
-                'text': scan_text,
+            payload_fm = {
+                'text': eff_scan,
                 'entity_types': ['institution', 'bond', 'plan', 'product'],
                 'size': 40,
+            }
+            if callable(getattr(type(fuzzy_service), 'fuzzy_match_cached', None)):
+                fuzzy_resp = fuzzy_service.fuzzy_match_cached(payload_fm, respect_circuit_breaker=True)
+            else:
+                fuzzy_resp = fuzzy_service.fuzzy_match(payload_fm)
+        except (MatchDeadline, EsResponseError, MasterRefreshError) as exc:
+            reason = getattr(exc, 'reason', None) or type(exc).__name__
+            es_warnings.append({
+                'source': 'repo_fuzzy_enrichment',
+                'code': str(reason),
+                'reason': f'资金消息主数据模糊匹配失败（{reason}），保留原文未核实',
             })
+            fuzzy_resp = {'protocol': 'huaxia.entity-fuzzy.v1', 'matches': [], 'grouped_matches': {}}
         except Exception:  # noqa: BLE001
             fuzzy_resp = {'protocol': 'huaxia.entity-fuzzy.v1', 'matches': [], 'grouped_matches': {}}
 
@@ -416,12 +450,16 @@ def enrich_repo_result_with_fuzzy_entities(
         anchor = cc_inquiry_anchor(state, message, touched_cols[0] if touched_cols else {}, ref)
         parents = direct or [r for r in parents if anchor and r.get('inquiry_id') == anchor]
     inquiry_only = _request_kind(raw_text) == 'consultation'
+    turn_bond_cache: dict[tuple[str, str, str], tuple[dict | None, dict | None]] = {}
     if (not can_update or held or ref_error or collateral_reference_rejected(message, res)
             or has_populated_touched_col or len(touched_cols) > 1
             or not inquiry_only and not is_collateral_action(touched_cols[0] if touched_cols else {}, message)):
         col_bonds = []
     else:
-        col_bonds = _collateral_mentions(raw_text, col_bonds, fuzzy_service, parents)
+        col_bonds = _collateral_mentions(
+            raw_text, col_bonds, fuzzy_service, parents,
+            bond_cache=turn_bond_cache, warnings=es_warnings,
+        )
     if col_bonds:
         clauses_with_spans: list[tuple[int, int]] = []
         pos_cursor = 0
@@ -516,16 +554,24 @@ def enrich_repo_result_with_fuzzy_entities(
             message,
             prev_deals=prev_deals,
             prev_deal_seq=prev_deal_seq,
+            force=True,
         )
         res['state'] = state
 
-    # 3. 运行语料槽位与全文融合实体绑定（复用本轮已计算的 fuzzy_resp，避免重复全句检索，保持与 UI 视图 `es_entities` 100% 兼容）
+    # 3. 运行语料槽位与全文融合实体绑定（复用本轮已计算的 fuzzy_resp 与 turn_bond_cache，杜绝重复检索）
+    resolve_kwargs: dict[str, Any] = {'precomputed_fuzzy': fuzzy_resp}
+    if callable(getattr(type(fuzzy_service), 'resolve_corpus_entities', None)):
+        import inspect
+        if 'bond_cache' in inspect.signature(fuzzy_service.resolve_corpus_entities).parameters:
+            resolve_kwargs['bond_cache'] = turn_bond_cache
     es_resolved = fuzzy_service.resolve_corpus_entities(
         'money_market',
         message,
         res,
-        precomputed_fuzzy=fuzzy_resp,
+        **resolve_kwargs,
     )
+    if es_warnings:
+        es_resolved.setdefault('es_warnings', []).extend(es_warnings)
     if collateral_enriched:
         # 未命中的显式券码也保留在原位置；不能把部分命中的清单作为完整清单留给下轮。
         current = touched_cols[-1] if touched_cols else existing_cols[-1]

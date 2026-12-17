@@ -12,6 +12,7 @@ import os
 import re
 from typing import Any
 
+from huaxia.bond_identity import bond_code_display, bond_code_parts, bound_bond_entity
 from huaxia.bond_parser.business_view import complete_bond_identity
 from huaxia.bond_parser.extractors import (
     extract_bargain_flag,
@@ -173,6 +174,7 @@ def enrich_spot_result_with_quebee_fields(
     *,
     message: dict[str, Any],
     fuzzy_service: Any | None = None,
+    es_resolved: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     """在 `bond_parser` 解析动作内，为所有行情、询价、成交补齐森浦 Quebee 所需识别字段与债券代码/简称。"""
     res = copy.deepcopy(engine_result)
@@ -183,6 +185,59 @@ def enrich_spot_result_with_quebee_fields(
     sender_name = str(message.get('sender_name') or '')
     intents = list(res.get('message_intents') or [])
     state = res.get('state') if isinstance(res.get('state'), dict) else {}
+
+    bond_lookup = (es_resolved or {}).get('bond_lookup') if isinstance(es_resolved, dict) else None
+    es_items = (es_resolved or {}).get('items') if isinstance(es_resolved, dict) else None
+    bond_id_cache: dict[tuple[str, str, str], tuple[str | None, str | None]] = {}
+    inst_code_cache: dict[str, str] = {}
+
+    def _complete_bond_cached(b_code: Any, b_name: Any, b_market: Any) -> tuple[str | None, str | None]:
+        c_str = str(b_code or '').strip()
+        n_str = str(b_name or '').strip()
+        m_str = str(b_market or '').strip()
+        ckey = (c_str, m_str, n_str)
+        if ckey in bond_id_cache:
+            return bond_id_cache[ckey]
+        if isinstance(bond_lookup, dict) and bond_lookup:
+            hit = bound_bond_entity({'bond_code': c_str, 'market': m_str, 'bond_name': n_str}, bond_lookup)
+            if isinstance(hit, dict):
+                h_code = hit.get('code') or hit.get('bond_code') or hit.get('entity_code')
+                h_short = hit.get('short_name') or hit.get('name') or hit.get('bond_name') or hit.get('full_name')
+                parts = bond_code_parts(h_code)
+                ans = (bond_code_display(h_code, parts[1] or m_str) or None, n_str or h_short or None)
+                bond_id_cache[ckey] = ans
+                return ans
+        ans = complete_bond_identity(
+            b_code,
+            b_name,
+            market=b_market,
+            state=state,
+            fuzzy_service=fuzzy_service,
+        )
+        bond_id_cache[ckey] = ans
+        return ans
+
+    def _lookup_inst_cached(name: str | None) -> str:
+        s = str(name or '').strip()
+        if not s or broker_label_id(s):
+            return ''
+        if s in inst_code_cache:
+            return inst_code_cache[s]
+        if isinstance(es_items, list):
+            for it in es_items:
+                if (
+                    isinstance(it, dict)
+                    and it.get('entity_type') == 'institution'
+                    and it.get('match_status') == 'matched'
+                    and float(it.get('score') or 0.0) >= 0.95
+                    and s in (it.get('raw_mention'), it.get('short_name'), it.get('full_name'), it.get('matched_value'))
+                ):
+                    code = str(it.get('code') or '').strip()
+                    inst_code_cache[s] = code
+                    return code
+        code = _lookup_exact_institution_code(s, fuzzy_service)
+        inst_code_cache[s] = code
+        return code
 
     global_oco = extract_oco_flag(raw_text)
     if global_oco != '0' and len(res.get('quote_results') or []) > 1:
@@ -199,20 +254,25 @@ def enrich_spot_result_with_quebee_fields(
         sender_name=sender_name,
     )
 
-    # 主数据补全只写 security_id / symbol，不把补出的码、名或市场当成原话带入下一轮。
-    # 1. 丰富格式化行情 quote_results（星标、P标记、OCO、暗盘、行权、价格类型、清算速度、券码补全）
+    # 当 Dify 工作流已产出规范 Quebee 语义字段（quebee_fields_canonical=True）时，宿主仅做 ES 主数据代码/简称回填与只读透传，绝不再跑冲突正则。
+    is_canonical = bool(res.get('quebee_fields_canonical'))
     for q in res.get('quote_results') or []:
         if not isinstance(q, dict):
             continue
         qf = q.setdefault('fields', {})
         ev_text = str(q.get('evidence_text') or qf.get('evidence_text') or raw_text)
-        sec_id, sym = complete_bond_identity(
+        sec_id, sym = _complete_bond_cached(
             qf.get('bond_code'),
             qf.get('bond_name'),
-            market=qf.get('market'),
-            state=state,
-            fuzzy_service=fuzzy_service,
+            qf.get('market'),
         )
+        if is_canonical and 'price_type' in qf and 'bargain_flag' in qf:
+            qf['security_id'] = sec_id or ''
+            qf['symbol'] = sym or str(qf.get('bond_name') or '')
+            qf['security_type'] = qf.get('security_type') or extract_security_type(
+                sec_id or qf.get('bond_code'), sym or qf.get('bond_name'), raw_text=ev_text, counterparty_name=cp_name,
+            )
+            continue
         side_flags = extract_bilateral_side_flags(ev_text, quote_side=qf.get('quote_side'))
         p_bid_vol, p_ofr_vol, p_single_vol = _extract_p_divided_volumes(
             ev_text,
@@ -309,13 +369,19 @@ def enrich_spot_result_with_quebee_fields(
             or str(inq_obj.get('updated_message_id') or '') == mid
             or str(inq_obj.get('created_message_id') or '') == mid
         )
-        sec_id, sym = complete_bond_identity(
+        sec_id, sym = _complete_bond_cached(
             inf.get('bond_code'),
             inf.get('bond_name'),
-            market=inf.get('market'),
-            state=state,
-            fuzzy_service=fuzzy_service,
+            inf.get('market'),
         )
+        if is_canonical and 'price_type' in inf and 'side_code' in inf:
+            inf['security_id'] = sec_id or ''
+            inf['symbol'] = sym or str(inf.get('bond_name') or '')
+            inf['security_type'] = inf.get('security_type') or extract_security_type(
+                sec_id or inf.get('bond_code'), sym or inf.get('bond_name'),
+                raw_text=(raw_text if is_touched else ''), counterparty_name=cp_name,
+            )
+            return
         src_text = raw_text if is_touched else ''
         if is_touched and inf.get('volume_wan') is None:
             _, _, p_inq_vol = _extract_p_divided_volumes(
@@ -412,13 +478,20 @@ def enrich_spot_result_with_quebee_fields(
             continue
         df = d.setdefault('fields', {})
         ev_text = str(d.get('evidence_text') or df.get('evidence_text') or raw_text)
-        sec_id, sym = complete_bond_identity(
+        sec_id, sym = _complete_bond_cached(
             df.get('bond_code'),
             df.get('bond_name'),
-            market=df.get('market'),
-            state=state,
-            fuzzy_service=fuzzy_service,
+            df.get('market'),
         )
+        if is_canonical and 'price_type' in df and 'side_code' in df:
+            party_name, counter_name = _resolve_our_and_counter_party_on_deal(df, message)
+            df['security_id'] = sec_id or ''
+            df['symbol'] = sym or str(df.get('bond_name') or '')
+            df['party_name'] = party_name
+            df['counter_party_name'] = counter_name
+            df['party_id'] = _lookup_inst_cached(party_name)
+            df['counter_party_id'] = _lookup_inst_cached(counter_name)
+            continue
         p_type, p_str, y_str = extract_price_type_and_value(
             ev_text,
             yield_pct=df.get('yield_pct'),
@@ -449,8 +522,8 @@ def enrich_spot_result_with_quebee_fields(
         df['transact_time'] = format_transact_time_ms(msg_time)
         df['party_name'] = party_name
         df['counter_party_name'] = counter_name
-        df['party_id'] = _lookup_exact_institution_code(party_name, fuzzy_service)
-        df['counter_party_id'] = _lookup_exact_institution_code(counter_name, fuzzy_service)
+        df['party_id'] = _lookup_inst_cached(party_name)
+        df['counter_party_id'] = _lookup_inst_cached(counter_name)
         df['bargain_flag'] = extract_bargain_flag(ev_text)
         df['quote_divided_flag'] = extract_quote_divided_flag(ev_text)
         df['oco_flag'] = extract_oco_flag(ev_text)

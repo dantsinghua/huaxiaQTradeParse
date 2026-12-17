@@ -23,6 +23,7 @@ from contextlib import ExitStack, contextmanager, nullcontext
 from datetime import datetime, timedelta, timezone
 import hashlib
 import hmac
+import http.client
 import http.server
 import inspect
 import json
@@ -313,7 +314,7 @@ def validate_dsl_path(raw_path: str | Path, *, extra_allowed_dirs: set[Path] | N
 
 
 class LiveDify118Client(DifyContextClient):
-    """纯标准库线程安全 Dify 1.18 Workflow HTTP 客户端（零第三方依赖）。"""
+    """纯标准库线程安全 Dify 1.18 Workflow HTTP 客户端（零第三方依赖，复用 DifyContextClient 熔断与重试）。"""
 
     def __init__(
         self,
@@ -323,40 +324,39 @@ class LiveDify118Client(DifyContextClient):
         workflow_name: str | None = None,
         timeout: int = 120,
         ca_file: str | None = None,
+        require_run_id: bool = True,
+        circuit_breaker: bool = True,
     ) -> None:
-        self.base_url = validate_outbound_http_url(base_url, allow_empty=False).rstrip('/')
-        self.key = api_key.strip()
-        if not self.key:
+        validated_url = validate_outbound_http_url(base_url, allow_empty=False).rstrip('/')
+        key_clean = api_key.strip()
+        if not key_clean:
             raise ValueError('DIFY_API_KEY_EMPTY')
+        super().__init__(
+            validated_url,
+            api_key=key_clean,
+            timeout=int(timeout),
+            ca_file=(ca_file or '').strip() or None,
+            require_run_id=require_run_id,
+            circuit_breaker=circuit_breaker,
+        )
         self.workflow_name = (workflow_name or '').strip() or None
-        self.timeout = int(timeout)
-        self.ca_file = (ca_file or '').strip() or None
-        self._local = threading.local()
 
     def _opener(self):
-        op = getattr(self._local, 'opener', None)
+        local = getattr(self, '_local', None)
+        if local is None:
+            local = threading.local()
+            self._local = local
+        op = getattr(local, 'opener', None)
         if op is None:
-            ctx = ssl.create_default_context(cafile=self.ca_file)
+            ca_file = getattr(self, 'ca_file', None) or (os.environ.get('HTTP_CA_FILE') or '').strip() or None
+            ctx = ssl.create_default_context(cafile=ca_file)
             op = urllib.request.build_opener(
                 urllib.request.ProxyHandler({}),
                 NoRedirectHandler(),
                 urllib.request.HTTPSHandler(context=ctx),
             )
-            self._local.opener = op
+            local.opener = op
         return op
-
-    def _request(self, route: str, data: bytes | None, content_type: str = 'application/json') -> dict:
-        headers = {'Authorization': 'Bearer ' + self.key, 'Accept': 'application/json'}
-        if data is not None:
-            headers['Content-Type'] = content_type
-        req = urllib.request.Request(
-            self.base_url + route,
-            data=data,
-            headers=headers,
-            method='POST' if data is not None else 'GET',
-        )
-        with self._opener().open(req, timeout=self.timeout) as resp:
-            return json.loads(resp.read().decode('utf-8'))
 
     def probe_info(self) -> dict:
         info = self._request('/info', None)
@@ -2413,12 +2413,16 @@ def build_money_ui_view(message: dict, result: dict, elapsed_ms: float, *, es_en
     pricing_conds = ff.get('pricing_conditions') or []
     tags = ff.get('tags') or []
 
-    # 补充从同会话匹配行情或当前原文提取的押券要求展示摘要（不篡改核心六要素状态）
     raw_text = (message.get('raw_text') or '').strip()
+    # 优先读取 Dify 资金工作流产出的 collateral_type_hints（避免宿主 UI 层再跑私有正则）
     if not collateral_types and len(inq_pool) <= 1 and len(quotes) <= 1:
-        col_hints = re.findall(r'(?:AAA|AA\+?)\s*(?:存单|CD|信用债?)?|(?:利率债|存单|信用债?|国股存单|二永|次永|PPN)', raw_text, re.I)
-        if col_hints:
-            collateral_types = list(dict.fromkeys(col_hints))
+        wf_hints = analysis.get('collateral_type_hints')
+        if isinstance(wf_hints, list) and wf_hints:
+            collateral_types = list(dict.fromkeys(str(h) for h in wf_hints if h))
+        else:
+            col_hints = re.findall(r'(?:AAA|AA\+?)\s*(?:存单|CD|信用债?)?|(?:利率债|存单|信用债?|国股存单|二永|次永|PPN)', raw_text, re.I)
+            if col_hints:
+                collateral_types = list(dict.fromkeys(col_hints))
 
     # 格式化会话内全部资金询价单列表（支持双单/多单并行展示）
     money_inquiries_view = []
@@ -3643,24 +3647,27 @@ class SessionEngineHub:
         return pipe
 
     def get_llm_policy(self) -> dict:
-        if getattr(self, 'spot_parser_driver', None) is not None and hasattr(self.spot_parser_driver, 'get_llm_policy'):
-            return self.spot_parser_driver.get_llm_policy()
-        if getattr(self, 'bond_pipeline', None) is not None and hasattr(self.bond_pipeline, 'get_llm_policy'):
-            return self.bond_pipeline.get_llm_policy()
+        for target in (getattr(self, 'spot_parser_driver', None), getattr(self, 'bond_pipeline', None)):
+            if target is None:
+                continue
+            for mname in ('get_llm_policy', 'get_policy'):
+                fn = getattr(target, mname, None)
+                if callable(fn):
+                    return fn()
         with self._config_lock:
             return {'llm_enabled': self.llm_enabled, 'flows': dict(self._llm_policy)}
 
     def set_llm_policy(self, policy: dict | str, *, actor: str = '', reason: str = '') -> dict:
-        if getattr(self, 'spot_parser_driver', None) is not None and hasattr(self.spot_parser_driver, 'set_llm_policy'):
-            try:
-                return self.spot_parser_driver.set_llm_policy(policy, actor=actor, reason=reason)
-            except TypeError:
-                return self.spot_parser_driver.set_llm_policy(policy)
-        if getattr(self, 'bond_pipeline', None) is not None and hasattr(self.bond_pipeline, 'set_llm_policy'):
-            try:
-                return self.bond_pipeline.set_llm_policy(policy, actor=actor, reason=reason)
-            except TypeError:
-                return self.bond_pipeline.set_llm_policy(policy)
+        for target in (getattr(self, 'spot_parser_driver', None), getattr(self, 'bond_pipeline', None)):
+            if target is None:
+                continue
+            for mname in ('set_llm_policy', 'set_policy'):
+                fn = getattr(target, mname, None)
+                if callable(fn):
+                    try:
+                        return fn(policy, actor=actor, reason=reason)
+                    except TypeError:
+                        return fn(policy)
         with self._config_lock:
             if isinstance(policy, str):
                 mode = policy.strip().lower()
@@ -3726,7 +3733,7 @@ class SessionEngineHub:
                 saved_wf = self.db_store.load_config('workflows_meta')
                 if isinstance(saved_wf, dict) and 'llm_enabled' in saved_wf:
                     self.llm_enabled = _parse_bool_flag(saved_wf.get('llm_enabled'), self.llm_enabled)
-                    self._rebuild_workflow_runtimes()
+                    self._rebuild_workflow_runtimes(sync_drivers=True)
             saved_mdm = self.db_store.load_config('master_data_fuzzy_config')
             if isinstance(saved_mdm, dict):
                 es_upd_params = inspect.signature(self.es_service.update_config).parameters
@@ -4110,7 +4117,7 @@ class SessionEngineHub:
         while len(od) > max_size:
             od.popitem(last=False)
 
-    def _rebuild_workflow_runtimes(self) -> None:
+    def _rebuild_workflow_runtimes(self, *, sync_drivers: bool = False) -> None:
         with self._config_lock:
             for dom in ('spot_bond', 'money_market'):
                 cfg = self._workflow_cfg[dom]
@@ -4134,6 +4141,27 @@ class SessionEngineHub:
                     )
                 else:
                     self._dify_clients[dom] = None
+            if sync_drivers:
+                sp_drv = getattr(self, 'spot_parser_driver', None)
+                sp_pipe = getattr(sp_drv, 'pipeline', None)
+                if sp_pipe is not None:
+                    if hasattr(sp_pipe, 'dify_client'):
+                        sp_pipe.dify_client = self._dify_clients.get('spot_bond')
+                    if hasattr(sp_pipe, 'spot_mode'):
+                        sp_pipe.spot_mode = self._workflow_cfg['spot_bond']['mode']
+                    if hasattr(sp_pipe, '_dsl_executor'):
+                        sp_pipe._dsl_executor = self._dsl_executors.get('spot_bond')
+                rp_drv = getattr(self, 'repo_parser_driver', None)
+                rp_pipe = getattr(rp_drv, 'pipeline', None)
+                if rp_pipe is not None:
+                    if hasattr(rp_pipe, 'llm_client'):
+                        rp_pipe.llm_client = self._dify_clients.get('money_market')
+                    if hasattr(rp_pipe, 'money_mode'):
+                        rp_pipe.money_mode = self._workflow_cfg['money_market']['mode']
+                    if hasattr(rp_pipe, 'llm_enabled'):
+                        rp_pipe.llm_enabled = self.llm_enabled
+                    if hasattr(rp_pipe, 'rule_engine') and hasattr(rp_pipe.rule_engine, '_dsl_executor'):
+                        rp_pipe.rule_engine._dsl_executor = self._dsl_executors.get('money_market')
 
     @property
     def spot_dify(self) -> LiveDify118Client | None:
@@ -4213,7 +4241,7 @@ class SessionEngineHub:
                         cfg['dsl_path'] = raw_dsl.strip()
                     if 'timeout' in patch and patch['timeout']:
                         cfg['timeout'] = max(5, int(patch['timeout']))
-                self._rebuild_workflow_runtimes()
+                self._rebuild_workflow_runtimes(sync_drivers=True)
 
                 if payload.get('persist_env') and self.env_file_path:
                     sc = self._workflow_cfg['spot_bond']
@@ -4241,7 +4269,7 @@ class SessionEngineHub:
                 self.engine_mode = backup_mode
                 self.llm_enabled = backup_llm
                 self._workflow_cfg = backup_cfg
-                self._rebuild_workflow_runtimes()
+                self._rebuild_workflow_runtimes(sync_drivers=True)
                 raise
 
             self.logger.info('[CONFIG] workflows updated: %s', json.dumps(self.workflows_config_snapshot()['workflows'], ensure_ascii=False))
@@ -4685,7 +4713,8 @@ class SessionEngineHub:
                 from huaxia.bond_parser import build_bond_parser_driver
                 sp_driver = build_bond_parser_driver(fuzzy_service=self.es_service)
                 self.spot_parser_driver = sp_driver
-            opts = None if eff_llm else {
+            opts = {'_reference_prepared': True} if eff_llm else {
+                '_reference_prepared': True,
                 'llm_enabled': False,
                 'llm_policy': {k: 'off' for k in ('residual_slots', 'speech_act', 'quote_residual', 'vision', 'review')},
             }
@@ -4723,7 +4752,7 @@ class SessionEngineHub:
                 self.tester_jobs.phase('engine')
                 self._record_workflow_path(parsed, proof)
                 return parsed, f"dify-http:{proof.get('workflow_run_id', '')}"
-            except (urllib.error.URLError, TimeoutError, ConnectionError, RuntimeError) as exc:
+            except (urllib.error.URLError, http.client.HTTPException, TimeoutError, ConnectionError, RuntimeError) as exc:
                 if spot_mode == 'dify' or spot_drv == 'dify_legacy':
                     raise
                 self.logger.warning('[SPOT-FALLBACK] Dify HTTP failed (%s), falling back to deterministic DSL rules', exc)
@@ -4785,10 +4814,15 @@ class SessionEngineHub:
 
         prev_deals = copy.deepcopy((prev_state or {}).get('deals') or []) if isinstance(prev_state, dict) else []
         prev_deal_seq = int((prev_state or {}).get('deal_seq') or 0) if isinstance(prev_state, dict) else 0
+        dify_prev_state = (
+            {k: v for k, v in prev_state.items() if k != '_repo_mq_ledger'}
+            if isinstance(prev_state, dict)
+            else {}
+        )
         if repo_drv != 'dsl' and client is not None:
             try:
                 self.tester_jobs.phase('dify')
-                parsed, proof = client.parse(message, prev_state or {}, history[-16:], image_paths=image_paths)
+                parsed, proof = client.parse(message, dify_prev_state, history[-16:], image_paths=image_paths)
                 self.tester_jobs.phase('engine')
                 parsed = reconcile_money_target(message, prev_state, parsed)
                 if isinstance(parsed.get('state'), dict):
@@ -4796,7 +4830,7 @@ class SessionEngineHub:
                     sync_repo_deals(parsed['state'], parsed, message, prev_deals=prev_deals, prev_deal_seq=prev_deal_seq)
                 self._record_workflow_path(parsed, proof)
                 return parsed, f"dify-http:{proof.get('workflow_run_id', '')}"
-            except (urllib.error.URLError, TimeoutError, ConnectionError, RuntimeError) as exc:
+            except (urllib.error.URLError, http.client.HTTPException, TimeoutError, ConnectionError, RuntimeError) as exc:
                 if money_mode == 'dify' or repo_drv == 'dify_legacy':
                     raise
                 self.logger.warning('[MONEY-FALLBACK] Dify HTTP failed (%s), falling back to deterministic DSL rules', exc)
@@ -4983,18 +5017,20 @@ class SessionEngineHub:
                     self.tester_jobs.phase('es')
                     p_meta_spot = getattr(self._tls, 'last_parser_meta', None)
                     is_sec_blocked_spot = engine_out.get('processing_status') == 'security_blocked'
+                    already_bond_parser = isinstance(p_meta_spot, dict) and p_meta_spot.get('service') == 'bond_parser'
+                    es_resolved = (
+                        p_meta_spot['es_resolved']
+                        if isinstance(p_meta_spot, dict) and isinstance(p_meta_spot.get('es_resolved'), dict)
+                        else self.es_service.resolve_corpus_entities('spot_bond', message, engine_out)
+                    )
                     if self.spot_engine_driver == 'auto':
-                        if not is_sec_blocked_spot:
+                        if not is_sec_blocked_spot and not already_bond_parser:
                             engine_out = enrich_spot_result_with_quebee_fields(
                                 engine_out,
                                 message=message,
                                 fuzzy_service=self.es_service,
+                                es_resolved=es_resolved,
                             )
-                        es_resolved = (
-                            p_meta_spot['es_resolved']
-                            if isinstance(p_meta_spot, dict) and isinstance(p_meta_spot.get('es_resolved'), dict)
-                            else self.es_service.resolve_corpus_entities('spot_bond', message, engine_out)
-                        )
                         engine_out['es_entity_recognitions'] = {k: v for k, v in es_resolved.items() if k != 'bond_lookup'}
                         if not is_sec_blocked_spot:
                             prebuilt_mq_msgs = (
@@ -5009,11 +5045,6 @@ class SessionEngineHub:
                             )
                             engine_out['quebee_messages'] = [copy.deepcopy(m['payload']) for m in prebuilt_mq_msgs]
                     else:
-                        es_resolved = (
-                            p_meta_spot['es_resolved']
-                            if isinstance(p_meta_spot, dict) and isinstance(p_meta_spot.get('es_resolved'), dict)
-                            else self.es_service.resolve_corpus_entities('spot_bond', message, engine_out)
-                        )
                         engine_out['es_entity_recognitions'] = {k: v for k, v in es_resolved.items() if k != 'bond_lookup'}
                         if not is_sec_blocked_spot:
                             if isinstance(p_meta_spot, dict) and p_meta_spot.get('mq_messages') is not None:
@@ -5023,6 +5054,7 @@ class SessionEngineHub:
                                     engine_out,
                                     message=message,
                                     fuzzy_service=self.es_service,
+                                    es_resolved=es_resolved,
                                 )
                                 prebuilt_mq_msgs = build_quebee_mq_messages(
                                     enriched_copy,

@@ -120,7 +120,15 @@ class SpotPipeline:
             if image_paths:
                 for image in image_paths:
                     raw = image['bytes']
-                    up = client.upload_image(raw, hashlib.sha256(raw).hexdigest())
+                    mime = str(image.get('mime') or image.get('mime_type') or '').strip()
+                    if not mime:
+                        if raw[:3] == b'\xff\xd8\xff':
+                            mime = 'image/jpeg'
+                        elif raw[:4] == b'RIFF' and raw[8:12] == b'WEBP':
+                            mime = 'image/webp'
+                        else:
+                            mime = 'image/png'
+                    up = client.upload_image(raw, hashlib.sha256(raw).hexdigest(), mime_type=mime)
                     if not up.get('id'):
                         raise ValueError('IMAGE_UPLOAD_FAILED')
                     files.append({'type': 'image', 'transfer_method': 'local_file', 'upload_file_id': up['id']})
@@ -128,10 +136,14 @@ class SpotPipeline:
                 files.append({'type': 'image', 'transfer_method': 'local_file', 'upload_file_id': upload_id})
             else:
                 files.append({'type': 'image', 'transfer_method': 'remote_url', 'url': img_url})
+            fe_inputs: dict[str, Any] = {'payload': '{"hint": null}'}
+            if files:
+                # 同步按 fe_vision.yml 的 start.image (type=file) 传参，同时保留顶层 files 兼容历史 mock
+                fe_inputs['image'] = files[0]
             fe_call = FlowCall(
                 flow='F-E',
                 segment_id='vision',
-                inputs={'payload': '{"hint": null}'},
+                inputs=fe_inputs,
                 files=files,
             )
             fe_res = self.executor.run_one(fe_call, deadline)

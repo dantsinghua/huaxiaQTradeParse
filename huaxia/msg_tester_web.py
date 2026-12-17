@@ -198,7 +198,7 @@ class ReceiverGatewayClient:
             return self._call_json(req)
         rid = uuid.uuid4().hex
         req.add_header('X-Request-ID', rid)
-        budget = SearchBudget(self.timeout)
+        budget = SearchBudget(self.timeout, pool='gateway')
         req.search_budget = budget
         try:
             code, result = self._call_json(req)

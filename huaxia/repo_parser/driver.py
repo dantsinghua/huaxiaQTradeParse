@@ -1,6 +1,7 @@
 """repo_parser 嵌入式与独立 HTTP 驱动适配器（支持 HTTP 故障自动回退本地嵌入式规则引擎）。"""
 from __future__ import annotations
 
+import http.client
 import json
 import os
 import urllib.error
@@ -66,6 +67,15 @@ class EmbeddedRepoParserDriver(RepoParserDriver):
             dify_client_override=dify_client_override,
             money_mode_override=money_mode_override,
         )
+
+    def get_policy(self) -> dict[str, Any]:
+        return self.pipeline.get_policy()
+
+    def set_policy(self, policy: Any = None, *, llm_enabled: bool | None = None, policy_mode: str | None = None, actor: str = '', reason: str = '') -> dict[str, Any]:
+        return self.pipeline.set_policy(policy, llm_enabled=llm_enabled, policy_mode=policy_mode, actor=actor, reason=reason)
+
+    get_llm_policy = get_policy
+    set_llm_policy = set_policy
 
     def close(self) -> None:
         self.pipeline.close()
@@ -164,7 +174,7 @@ class HttpRepoParserDriver(RepoParserDriver):
             except ValueError:
                 pass
             raise RepoParserError('HTTP_ERROR', raw_err[:200], status=exc.code) from exc
-        except (urllib.error.URLError, TimeoutError, ConnectionError, OSError, ValueError) as exc:
+        except (urllib.error.URLError, http.client.HTTPException, TimeoutError, ConnectionError, OSError, ValueError) as exc:
             if self.fallback_embedded is not None:
                 fb = self.fallback_embedded.parse(
                     message,

@@ -547,8 +547,9 @@
     }
     const pageSize = 100;
     const rows = new Map();
-    const phases = {ready:['待开始',''], running:['解析中','live'], completed:['已完成','good'], failed:['批次失败','bad']};
-    const states = {pending:['未开始',''], running:['解析中','live'], done:['已完成','good'], failed:['失败','bad'], missing:['未解析','warn']};
+    const isActivePhase = p => p === 'running' || p === 'queued';
+    const phases = {ready:['待开始',''], queued:['排队中','live'], running:['解析中','live'], completed:['已完成','good'], failed:['批次失败','bad']};
+    const states = {pending:['未开始',''], running:['解析中','live'], done:['已完成','good'], failed:['失败','bad'], skipped_after_error:['已跳过','warn'], missing:['未解析','warn']};
     const verdicts = {pass:['一致','good'], fail:['不一致','bad'], unlabeled:['未标注','warn'], unparsed:['未解析','warn'], excluded:['不计分','']};
     const bankVerdicts = {passed:['行方计正确','good'], failed:['行方计错','bad'], unparsed:['行方未关联','warn']};
     const detailStates = {
@@ -604,9 +605,9 @@
       const locked = busy || checking !== null;
       for (const id of ['choose','mode','trader','backToJob','labels','start','change']) $(id).disabled = locked;
       if (!task) return;
-      $('change').disabled = locked || task.phase === 'running';
+      $('change').disabled = locked || task.phase === 'running' || task.phase === 'queued';
       $('start').hidden = task.phase !== 'ready';
-      $('follow').hidden = !['ready','running'].includes(task.phase);
+      $('follow').hidden = !['ready','queued','running'].includes(task.phase);
       $('labels').hidden = task.phase !== 'completed';
       $('export').hidden = task.phase !== 'completed' || locked;
       $('export').href = pathFor(task.id) + '/export.xlsx';
@@ -616,9 +617,10 @@
       const gold = mode === 'gold';
       const done = m.completed + m.failed;
       const percent = m.total ? Math.min(100, 100 * done / m.total) : 0;
-      $('jobMode').textContent = (gold ? '带标注' : '原始语料') + (task.engine === 'dsl' ? ' · 本地规则' : '');
-      $('phase').textContent = phases[phase][0];
-      $('phase').className = 'tag ' + phases[phase][1];
+      $('jobMode').textContent = (gold ? '带标注' : '原始语料') + (task.engine === 'dsl' ? ' · 本地规则' : ' · Dify 工作流');
+      const phaseTag = phases[phase] || [phase || '—', ''];
+      $('phase').textContent = phaseTag[0];
+      $('phase').className = 'tag ' + phaseTag[1];
       $('progress').textContent = done + ' / ' + m.total;
       $('fill').style.width = percent + '%';
       $('track').setAttribute('aria-valuenow', Math.round(percent));
@@ -960,7 +962,7 @@
         const result = await request(pathFor(id) + '/rows/' + encodeURIComponent(row.key),{},detailRequest);
         if (ticket !== detailId || task?.id !== id || result.row.key !== current) return;
         // 另一页可能已补标。用任务快照同步汇总和行列表，再读取当前行的详情。
-        if (task.phase !== 'running' && result.batchVersion > task.version) {
+        if (!isActivePhase(task.phase) && result.batchVersion > task.version) {
           recheck(id);
           return;
         }
@@ -1032,7 +1034,7 @@
       const reset = snapshot.reset || fresh || action === 'labels';
       if (!fresh && (task.id !== snapshot.id || snapshot.version < task.version)) return;
       const {rows:changes, ...metadata} = snapshot;
-      const wasRunning = task?.phase === 'running';
+      const wasRunning = isActivePhase(task?.phase);
       const previous = current;
       if (reset) rows.clear();
       for (const row of changes) rows.set(row.key,row);
@@ -1061,9 +1063,9 @@
       }
       if (task.error) notice(task.error,true);
       summary();
-      if (!reset && changes.length === 0 && action === 'poll' && wasRunning === (task.phase === 'running')) return;
+      if (!reset && changes.length === 0 && action === 'poll' && wasRunning === isActivePhase(task.phase)) return;
       indexRows();
-      const track = following && (task.phase === 'running' || wasRunning) && activeKey;
+      const track = following && (isActivePhase(task.phase) || wasRunning) && activeKey;
       const updated = reset ? null : new Set(changes.map(row => row.key));
       select(track || current,updated,Boolean(track && track !== previous));
     }
@@ -1121,7 +1123,7 @@
         if (previous?.reason && snapshot.version === previous.version && !task.error) {
           notice(previous.reason + ' 已核对原批次，状态未变。',true);
         }
-        if (task.phase === 'running') schedule(id);
+        if (isActivePhase(task.phase)) schedule(id);
       } catch (err) {
         if (ticket !== pollId || (task && task.id !== id)) return;
         if (err.status === 404 || err.status === 410 || err.status === 409) {
@@ -1135,7 +1137,7 @@
       }
     }
     async function submit(action,file) {
-      if (busy || checking || task?.phase === 'running') return;
+      if (busy || checking || isActivePhase(task?.phase)) return;
       if (file && (!/\.xlsx?$/i.test(file.name) || !file.size || file.size > 16 * 1024 * 1024)) {
         notice('请选择非空的 .xlsx 或 .xls 文件，最大 16 MiB。',true);
         return;
@@ -1167,7 +1169,7 @@
         }
         notice();
         apply(snapshot,action,file?.name);
-        if (task.phase === 'running') schedule(task.id);
+        if (isActivePhase(task.phase)) schedule(task.id);
       } catch (err) {
         // 已受理但回执丢失、其他页已启动、批次被淘汰时都只读原任务，绝不重发。
         if (!creating && (!err.status || [404,408,409,410].includes(err.status) || err.status >= 500)) {

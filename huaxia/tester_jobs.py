@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import hashlib
+import http.client
 import json
 import logging
 import threading
@@ -10,6 +11,8 @@ import urllib.error
 from collections import Counter, OrderedDict
 from contextlib import contextmanager
 from dataclasses import dataclass, field
+
+from huaxia.context_client import DifyRunError
 
 
 class SessionBusy(RuntimeError):
@@ -78,6 +81,7 @@ class TesterJobs:
         self._failed: OrderedDict[tuple, _Job] = OrderedDict()
         self._resetting: set[tuple] = set()
         self._reading: Counter = Counter()
+        self._state_cv = threading.Condition(self._lock)
 
     @staticmethod
     def _key(domain, sid, mid) -> tuple[str, str, str]:
@@ -93,6 +97,24 @@ class TesterJobs:
         if job is not None:
             with self._lock:
                 job.advance(stage)
+                self._state_cv.notify_all()
+
+    def wait_update(
+        self,
+        domain: str,
+        session_id: str,
+        message_id: str,
+        last_stage: str | None = None,
+        *,
+        timeout: float = 0.5,
+    ) -> tuple[int, dict]:
+        """事件驱动等待解析任务阶段变化或完成，替代固定 100ms 忙轮询。"""
+        key = self._key(domain, session_id, message_id)
+        with self._lock:
+            job = self._cached(key)
+            if job is not None and not job.done.is_set() and job.stage == last_stage:
+                self._state_cv.wait(timeout=max(0.01, float(timeout)))
+        return self.status(domain, session_id, message_id)
 
     def for_storage(self, message: dict) -> dict:
         job = getattr(self._local, 'job', None)
@@ -208,8 +230,8 @@ class TesterJobs:
         except Exception as exc:
             if isinstance(exc, ValueError):
                 code, error = 422, 'PARSE_INPUT_INVALID'
-            if (isinstance(exc, (TimeoutError, ConnectionError))
-                    or (isinstance(exc, urllib.error.HTTPError) and exc.code in (502, 503, 504))
+            if (isinstance(exc, (TimeoutError, ConnectionError, http.client.HTTPException, DifyRunError))
+                    or (isinstance(exc, urllib.error.HTTPError) and exc.code in (408, 429, 500, 502, 503, 504))
                     or (isinstance(exc, urllib.error.URLError) and not isinstance(exc, urllib.error.HTTPError))):
                 state, code, error = 'unknown', 504, 'PARSE_OUTCOME_UNKNOWN'
             if self.hub.db_store is not None and job.stage in ('database', 'mq', 'delivery'):
@@ -238,6 +260,7 @@ class TesterJobs:
                 limit = 256 if state == 'succeeded' and self.hub.db_store is not None else self.hub._max_sessions
                 while len(cache) > limit:
                     cache.popitem(last=False)
+                self._state_cv.notify_all()
             if getattr(self.hub, 'tester_sandbox', False):
                 logging.getLogger('huaxia.msg_receiver').info(
                     '[TESTER-PARSE] task=%s domain=%s status=%s http=%d ms=%s',

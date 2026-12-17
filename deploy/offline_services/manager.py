@@ -221,10 +221,10 @@ def verify():
 
 
 def batch_engine(web):
-    # 只有老配置没有模式字段时才推断。出现任何专用远端配置都不能悄悄降级。
+    # 跑批测试统一默认使用真实 Dify 工作流，不再为旧配置静默降级至本地 DSL。
     if 'MSG_TESTER_BATCH_MODE' in web:
         return web['MSG_TESTER_BATCH_MODE'].strip().lower() or 'dify'
-    return 'dify' if any(k.startswith('MSG_TESTER_BATCH_') and v.strip() for k, v in web.items()) else 'dsl'
+    return 'dify'
 
 
 def legacy_link(cfg, *, preview=False):
@@ -269,22 +269,24 @@ def validate(cfg, ports):
         path = Path(rec.get(key) or 'dify/' + filename)
         get_or_compile_dsl_executor(BASE / path, domain=dom)
     engine = batch_engine(web)
-    if engine not in ('dify', 'dsl'):
-        raise ServiceError('MSG_TESTER_BATCH_MODE 只允许 dsl 或 dify')
-    if engine == 'dify':
-        path = web.get('MSG_TESTER_BATCH_KEY_FILE', '').strip()
-        if not path or not (BASE / path).is_file() or not web.get('MSG_TESTER_BATCH_DIFY_URL', '').strip():
-            raise ServiceError('请配置跑批专用的 Dify 地址与密钥文件，或显式使用 dsl')
+    if engine != 'dify':
+        raise ServiceError('MSG_TESTER_BATCH_MODE 必须为 dify（跑批测试已禁止本地 dsl 模式）')
+    path = web.get('MSG_TESTER_BATCH_KEY_FILE', '').strip()
+    api_key = web.get('MSG_TESTER_BATCH_API_KEY', '').strip()
+    if not web.get('MSG_TESTER_BATCH_DIFY_URL', '').strip() or (not api_key and (not path or not (BASE / path).is_file())):
+        raise ServiceError('请配置跑批专用的 Dify 地址与密钥文件')
     money = web.get('MSG_TESTER_MONEY_BATCH_MODE', '').strip().lower() or engine
-    if money not in ('dify', 'dsl'):
-        raise ServiceError('MSG_TESTER_MONEY_BATCH_MODE 只允许 dsl 或 dify')
-    if money == 'dify' and any(web.get(k, '').strip() for k in (
+    if money != 'dify':
+        raise ServiceError('MSG_TESTER_MONEY_BATCH_MODE 必须为 dify（资金跑批已禁止本地 dsl 模式）')
+    if any(web.get(k, '').strip() for k in (
         'MSG_TESTER_MONEY_BATCH_MODE', 'MSG_TESTER_MONEY_BATCH_DIFY_URL',
-        'MSG_TESTER_MONEY_BATCH_KEY_FILE', 'MSG_TESTER_MONEY_BATCH_WORKFLOW_ID',
+        'MSG_TESTER_MONEY_BATCH_KEY_FILE', 'MSG_TESTER_MONEY_BATCH_API_KEY',
+        'MSG_TESTER_MONEY_BATCH_WORKFLOW_ID',
     )):
-        path = web.get('MSG_TESTER_MONEY_BATCH_KEY_FILE', '').strip()
-        if not path or not (BASE / path).is_file() or not web.get('MSG_TESTER_MONEY_BATCH_DIFY_URL', '').strip():
-            raise ServiceError('请配置资金跑批专用的 Dify 地址与密钥文件，或显式使用 dsl')
+        mpath = web.get('MSG_TESTER_MONEY_BATCH_KEY_FILE', '').strip()
+        mkey = web.get('MSG_TESTER_MONEY_BATCH_API_KEY', '').strip()
+        if not web.get('MSG_TESTER_MONEY_BATCH_DIFY_URL', '').strip() or (not mkey and (not mpath or not (BASE / mpath).is_file())):
+            raise ServiceError('请配置资金跑批专用的 Dify 地址与密钥文件')
     backend = rec.get('DB_BACKEND', 'auto').lower()
     uses_mysql = backend == 'mysql' or (backend == 'auto' and rec.get('MYSQL_HOST'))
     if uses_mysql and rec.get('DB_AUTO_MIGRATE', '').lower() not in ('false', '0', 'no'):

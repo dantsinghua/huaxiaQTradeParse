@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import copy
 import dataclasses
+import http.client
 import os
 from pathlib import Path
 import threading
@@ -104,10 +105,16 @@ class BondParseResponse:
 def _default_fuzzy_service() -> EsFuzzyService:
     samples = ROOT / 'datasets' / 'es_sync_samples'
     schema_p = ROOT / 'deploy' / 'intranet' / 'runtime' / 'entity_index.json'
+    es_url = (os.environ.get('ES_BASE_URL') or '').strip()
+    es_index = (os.environ.get('ES_INDEX') or 'huaxia_entity_master').strip()
+    es_api_key = (os.environ.get('ES_API_KEY') or '').strip() or None
     return EsFuzzyService(
-        sync_dir=samples if samples.is_dir() else None,
+        es_base_url=es_url or None,
+        es_index=es_index,
+        es_api_key=es_api_key,
+        sync_dir=None if es_url else (samples if samples.is_dir() else None),
         index_schema_path=schema_p if schema_p.is_file() else None,
-        use_env_credentials=False,
+        use_env_credentials=bool(es_url),
     )
 
 
@@ -214,6 +221,9 @@ class BondPipeline(SpotPipeline):
     def set_policy(self, changes: Mapping[str, Any], *, actor: str = 'admin', reason: str = '') -> dict[str, Any]:
         self.policy_store.update(dict(changes), actor=actor, reason=reason)
         return self.policy_store.to_status_dict()
+
+    get_llm_policy = get_policy
+    set_llm_policy = set_policy
 
     def _get_fuzzy_service(self) -> EsFuzzyService:
         if self.fuzzy_service is not None:
@@ -349,7 +359,10 @@ class BondPipeline(SpotPipeline):
             if isinstance(prepared, ParseRequest):
                 prepared = dataclasses.replace(prepared, message=msg)
         eff_fuzzy = fuzzy_service or self._get_fuzzy_service()
-        enriched_state, reference_risk = prepare_reference(msg, prev_state, eff_fuzzy, history)
+        if opts.get('_reference_prepared'):
+            enriched_state, reference_risk = prev_state, None
+        else:
+            enriched_state, reference_risk = prepare_reference(msg, prev_state, eff_fuzzy, history)
         if enriched_state is not prev_state:
             prev_state = enriched_state
             prepared = (dataclasses.replace(prepared, state=prev_state) if isinstance(prepared, ParseRequest)
@@ -379,11 +392,11 @@ class BondPipeline(SpotPipeline):
         spot_resp = None
         dify_fallbacks: list[str] = []
 
-        if eff_mode != 'dsl' and client is not None:
+        if eff_mode not in ('dsl', 'msg_parser') and client is not None:
             try:
                 raw_out, proof = client.parse(msg, prev_state or {}, history[-16:], image_paths=image_paths)
                 exec_tag = f"dify-http:{(proof or {}).get('workflow_run_id', '')}"
-            except (urllib.error.URLError, TimeoutError, ConnectionError, RuntimeError) as exc:
+            except (urllib.error.URLError, http.client.HTTPException, TimeoutError, ConnectionError, RuntimeError) as exc:
                 if eff_mode == 'dify':
                     raise
                 dify_fallbacks.append(f'dify_client:{type(exc).__name__}')
@@ -408,18 +421,20 @@ class BondPipeline(SpotPipeline):
         eng_ms = (time.perf_counter() - t_eng0) * 1000.0
         add_reference_risk(raw_out, reference_risk)
 
-        # 1. 在 bond_parser 解析动作内完成森浦 Quebee 全部正则/关键字字段提取与债券身份补全
+        # 1. 先在 bond_parser 解析动作内完成一次去重 ES 主数据核验，再供 Quebee 与业务视图共享缓存结果（杜绝重复查询）
         t_qb0 = time.perf_counter()
+        es_resolved: dict[str, Any] = {}
+        if eff_fuzzy is not None and raw_out.get('processing_status') != 'security_blocked':
+            es_resolved = eff_fuzzy.resolve_corpus_entities('spot_bond', msg, raw_out)
+
+        # 2. 在 bond_parser 解析动作内完成森浦 Quebee 全部字段补齐（直接复用 es_resolved，零重复 ES 查询）
         enriched = enrich_spot_result_with_quebee_fields(
             raw_out,
             message=msg,
             fuzzy_service=eff_fuzzy,
+            es_resolved=es_resolved,
         )
-
-        # 2. 在 bond_parser 解析动作内运行模糊匹配主数据识别
-        es_resolved: dict[str, Any] = {}
-        if eff_fuzzy is not None and raw_out.get('processing_status') != 'security_blocked':
-            es_resolved = eff_fuzzy.resolve_corpus_entities('spot_bond', msg, enriched)
+        if es_resolved:
             enriched['es_entity_recognitions'] = {k: v for k, v in es_resolved.items() if k != 'bond_lookup'}
 
         # 3. 在 bond_parser 解析动作内一次性构造并锁定森浦 Quebee 三套标准 MQ 报文
@@ -498,6 +513,7 @@ class BondPipeline(SpotPipeline):
             parser_trace=trace,
             review_flags=review_flags,
             fuzzy_service=eff_fuzzy,
+            es_resolved=es_resolved,
         )
         return BondParseResponse(
             result=enriched,

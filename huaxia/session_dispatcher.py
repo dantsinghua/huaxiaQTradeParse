@@ -341,6 +341,8 @@ def make_spot_bond_step_handler(
                 'workflow_run_id': proof.get('workflow_run_id'),
                 'workflow_id': proof.get('workflow_id'),
                 'dify_elapsed_seconds': proof.get('dify_elapsed_seconds'),
+                'total_tokens': proof.get('total_tokens'),
+                'used_llm': proof.get('used_llm'),
                 'attempts': len(proof.get('attempts') or ()),
             }
             if history_window > 0 and not is_blocked:
@@ -396,16 +398,36 @@ def make_money_market_step_handler(
 
     if dify_client is not None:
         master_obj = json.loads(master_data_json) if isinstance(master_data_json, str) and master_data_json != '[]' else None
+        money_histories: dict[str, list[dict]] = {}
+        hist_lock = threading.Lock()
 
         def _live_step(message: dict, prev_state_json: str) -> tuple[dict, str]:
+            conv_key = derive_session_key(message)
             eff_state_json = _resolve_prev_state_for_date(message, prev_state_json)
             prev_state = json.loads(eff_state_json) if eff_state_json != '{}' else None
-            res, _ = dify_client.parse(message, prev_state, [], [], master_data=master_obj)
-            if res.get('processing_status') == 'security_blocked':
+            with hist_lock:
+                hist_slice = list(money_histories.get(conv_key, ()))
+            res, proof = dify_client.parse(message, prev_state, hist_slice, [], master_data=master_obj)
+            is_blocked = res.get('processing_status') == 'security_blocked'
+            if is_blocked:
                 next_st = eff_state_json
             else:
                 next_st = json.dumps(res.get('state', {}), ensure_ascii=False)
+                with hist_lock:
+                    arr = money_histories.setdefault(conv_key, [])
+                    arr.append({k: v for k, v in message.items() if k != 'original_images'})
+                    if len(arr) > 16:
+                        del arr[:-16]
             clean_res = {k: v for k, v in res.items() if k != 'state'}
+            if isinstance(proof, dict):
+                clean_res['_dify_proof'] = {
+                    'workflow_run_id': proof.get('workflow_run_id'),
+                    'workflow_id': proof.get('workflow_id'),
+                    'dify_elapsed_seconds': proof.get('dify_elapsed_seconds'),
+                    'total_tokens': proof.get('total_tokens'),
+                    'used_llm': proof.get('used_llm'),
+                    'attempts': len(proof.get('attempts') or ()),
+                }
             return clean_res, next_st
 
         return _live_step

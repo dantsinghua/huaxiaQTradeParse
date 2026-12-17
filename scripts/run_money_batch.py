@@ -45,7 +45,7 @@ import zipfile
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
 
-from huaxia.context_client import DifyContextClient
+from huaxia.context_client import DifyContextClient, workflow_used_model
 from huaxia.msg_receiver_service import get_or_compile_dsl_executor
 from huaxia.repo_parser import (
     REPO_BUSINESS_COLUMNS,
@@ -175,35 +175,19 @@ class MoneyMarketDifyClient(DifyContextClient):
         timeout: int = 120,
         ca_file: str | None = None,
     ) -> None:
-        self.base_url = base_url.rstrip('/')
-        self.key = api_key.strip()
-        if not self.key:
+        key_clean = api_key.strip()
+        if not key_clean:
             raise ValueError('DIFY_MONEY_API_KEY_EMPTY')
+        super().__init__(
+            base_url,
+            api_key=key_clean,
+            timeout=int(timeout),
+            ca_file=(ca_file or '').strip() or None,
+            require_run_id=True,
+            circuit_breaker=True,
+        )
         self.workflow_name = (workflow_name or '').strip() or None
         self.strict_workflow_name = bool(strict_workflow_name)
-        self.timeout = int(timeout)
-        self.ca_file = (ca_file or '').strip() or None
-        self._local = threading.local()
-
-    def _opener(self):
-        op = getattr(self._local, 'opener', None)
-        if op is None:
-            ctx = ssl.create_default_context(cafile=self.ca_file)
-            op = urllib.request.build_opener(
-                urllib.request.ProxyHandler({}),
-                urllib.request.HTTPSHandler(context=ctx),
-            )
-            self._local.opener = op
-        return op
-
-    def _request(self, route, data, content_type='application/json'):
-        req = urllib.request.Request(
-            self.base_url + route,
-            data=data,
-            headers={'Authorization': 'Bearer ' + self.key, 'Content-Type': content_type},
-        )
-        with self._opener().open(req, timeout=self.timeout) as resp:
-            return json.load(resp)
 
     def verify_app(self) -> dict:
         info = self._request('/info', None)
@@ -213,15 +197,6 @@ class MoneyMarketDifyClient(DifyContextClient):
                 raise ValueError(f'DIFY_WORKFLOW_NAME_MISMATCH: expected={self.workflow_name!r}, actual={actual_name!r}')
             info['_workflow_name_notice'] = f'configured={self.workflow_name!r}, actual={actual_name!r}'
         return info
-
-    def parse(self, message, state=None, history=None, image_paths=None, master_data=None):
-        return super().parse(
-            message,
-            state=state,
-            history=history,
-            image_paths=image_paths,
-            master_data=master_data,
-        )
 
 
 def _setup_batch_logger(output_dir: Path) -> logging.Logger:
@@ -607,7 +582,7 @@ def run_batch(
     output_dir: Path,
     *,
     max_workers: int = 8,
-    mode: str = 'auto',
+    mode: str = 'dify',
     dify_base_url: str | None = None,
     dify_api_key: str | None = None,
     dify_workflow_name: str | None = None,
@@ -634,20 +609,14 @@ def run_batch(
     strict_wf = bool(strict_workflow_name or (os.environ.get('DIFY_STRICT_WORKFLOW_NAME') or '').strip().lower() in ('1', 'true', 'yes'))
     ca_file = (os.environ.get('HTTP_CA_FILE') or '').strip() or None
 
-    raw_mode = mode
+    raw_mode = str(mode or 'dify').strip().lower()
+    if raw_mode in ('local', 'dsl'):
+        raise ValueError('LOCAL_DSL_BATCH_FORBIDDEN: 资金跑批统一要求真实 Dify 工作流（--mode dify），禁止使用本地 DSL 模式')
     if raw_mode == 'auto':
-        env_m = (os.environ.get('DIFY_MONEY_MODE') or os.environ.get('REPO_ENGINE_DRIVER') or os.environ.get('ENGINE_MODE') or 'auto').strip().lower()
-        if env_m == 'dsl':
-            env_m = 'local'
-        if env_m in ('dify', 'local', 'repo_parser'):
-            raw_mode = env_m
-    if raw_mode == 'dsl':
-        raw_mode = 'local'
-
-    if raw_mode == 'auto':
-        effective_mode = 'dify' if (resolved_url and resolved_key) else 'local'
-    else:
-        effective_mode = raw_mode
+        raw_mode = 'dify'
+    if raw_mode not in ('dify', 'repo_parser'):
+        raise ValueError(f'UNSUPPORTED_MONEY_BATCH_MODE:{raw_mode}')
+    effective_mode = raw_mode
 
     dify_client: MoneyMarketDifyClient | None = None
     dify_app_info: dict = {}
@@ -755,19 +724,28 @@ def run_batch(
         prev_deal_seq = int((prev_state or {}).get('deal_seq') or 0) if isinstance(prev_state, dict) else 0
         if effective_mode == 'dify' and dify_client is not None:
             result, proof = dify_client.parse(message, state=_state_for_engine(prev_state), history=history[-16:])
-            result = reconcile_money_target(message, prev_state, result)
-            if isinstance(result.get('state'), dict):
+            if not result.get('targets_reconciled'):
+                result = reconcile_money_target(message, prev_state, result)
+            if isinstance(result.get('state'), dict) and not result.get('deals_synced'):
                 sync_repo_deals(result['state'], result, message, prev_deals=prev_deals, prev_deal_seq=prev_deal_seq)
             elapsed_ms = round((time.perf_counter() - t0) * 1000.0, 3)
+            used_llm_flag = (
+                proof.get('used_llm')
+                if isinstance(proof, dict) and 'used_llm' in proof
+                else workflow_used_model(result, proof)
+            )
+            p_trace = {'fast_path': not bool(used_llm_flag)}
             ev = {
                 'workflow_run_id': proof.get('workflow_run_id'),
                 'workflow_id': proof.get('workflow_id'),
+                'used_llm': bool(used_llm_flag),
+                'total_tokens': proof.get('total_tokens'),
                 'dify_elapsed_seconds': proof.get('dify_elapsed_seconds'),
                 'elapsed_ms': elapsed_ms,
                 'attempts': proof.get('attempts', []),
-                'parser_trace': {'fast_path': False},
+                'parser_trace': p_trace,
                 'review_flags': [],
-                'business_rows': build_repo_business_rows(result, message=message, parser_trace={'fast_path': False}),
+                'business_rows': build_repo_business_rows(result, message=message, parser_trace=p_trace),
             }
             _attach_mq(result, message, prev_state, ev)
             return result, ev
@@ -1109,9 +1087,21 @@ def run_batch(
     repo_lat_ms = [t['evidence']['elapsed_ms'] for t in repo_turns if t['execution'] == 'succeeded' and t['evidence'].get('elapsed_ms')]
     col_lat_ms = [t['evidence']['elapsed_ms'] for t in col_turns if t['execution'] == 'succeeded' and t['evidence'].get('elapsed_ms')]
 
-    # 按 > 1200ms 区分 Dify 在线模型分支 vs Dify 快速规则分支（在 dify 模式下客观刻画快慢路径耗时）
-    llm_branch_ms = [x for x in all_lat_ms if x >= 1200.0] if effective_mode == 'dify' else []
-    fast_branch_ms = [x for x in all_lat_ms if x < 1200.0] if effective_mode == 'dify' else all_lat_ms
+    # 依据 Dify 真实模型调用标记/Token 用量区分大模型推理分支 vs 快速规则分支（彻底移除 >=1200ms 耗时猜测）
+    llm_branch_ms = [
+        t['evidence']['elapsed_ms']
+        for t in all_turns
+        if t['execution'] == 'succeeded'
+        and t['evidence'].get('elapsed_ms') is not None
+        and t['evidence'].get('used_llm') is True
+    ]
+    fast_branch_ms = [
+        t['evidence']['elapsed_ms']
+        for t in all_turns
+        if t['execution'] == 'succeeded'
+        and t['evidence'].get('elapsed_ms') is not None
+        and t['evidence'].get('used_llm') is not True
+    ]
 
     repo_cp_total = sum(1 for t in repo_turns if t['expected'] is not None)
     repo_cp_matched = sum(1 for t in repo_turns if t['comparison']['full_match'] is True)
@@ -1640,9 +1630,9 @@ def main(argv=None) -> int:
     parser.add_argument('--env-file', type=Path, help='可选环境变量配置文件（如 money-batch.env 或 msg_receiver.env）')
     parser.add_argument(
         '--mode',
-        choices=('auto', 'dify', 'local', 'dsl', 'repo_parser'),
-        default='auto',
-        help='执行模式：repo_parser=独立资金解析引擎；dify=调用已发布的资金 Dify 1.18 工作流接口；local/dsl=执行本地 Dify DSL 节点；auto=自动选择',
+        choices=('dify', 'repo_parser'),
+        default='dify',
+        help='执行模式：dify=调用已发布的资金 Dify 1.18 工作流接口（默认，已禁止本地 DSL 降级）；repo_parser=独立资金解析引擎',
     )
     parser.add_argument('--dify-base-url', help='已发布资金 Dify 1.18 应用 API 地址（含 /v1，如 http://127.0.0.1:18094/v1）')
     parser.add_argument('--dify-api-key', help='已发布资金 Dify 1.18 应用 API Key（app-...，可灵活指向任意资金工作流）')

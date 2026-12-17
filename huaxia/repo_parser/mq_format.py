@@ -231,10 +231,15 @@ def _resolve_entity_alignment(
     slot_entity: dict[str, Any] | None,
     fuzzy_service: Any | None,
     preferred_types: tuple[str, ...],
+    *,
+    align_cache: dict[tuple[str, tuple[str, ...]], tuple[str, str, str]] | None = None,
 ) -> tuple[str, str, str]:
     """返回 `(对齐后标准名称, 业务库主键 primary_key, 标准代码 code)`。"""
     raw_clean = str(raw_name or '').strip()
     ent = slot_entity if (isinstance(slot_entity, dict) and slot_entity.get('match_status') != 'ambiguous') else None
+    cache_key = (raw_clean, tuple(preferred_types))
+    if ent is None and align_cache is not None and cache_key in align_cache:
+        return align_cache[cache_key]
     if ent is None and raw_clean and fuzzy_service is not None and hasattr(fuzzy_service, 'lookup_best_entity'):
         try:
             cand = fuzzy_service.lookup_best_entity(raw_clean, preferred_types)
@@ -246,8 +251,12 @@ def _resolve_entity_alignment(
         std_name = _entity_standard_name(ent, raw_clean)
         pk = _entity_primary_key(ent)
         code = str(ent.get('code') or '').strip()
-        return std_name, pk, code
-    return raw_clean, '', ''
+        ans = (std_name, pk, code)
+    else:
+        ans = (raw_clean, '', '')
+    if align_cache is not None and raw_clean:
+        align_cache[cache_key] = ans
+    return ans
 
 
 def evaluate_repo_deal_condition(
@@ -441,6 +450,7 @@ def build_repo_mq_messages(
 
     es_info = es_resolved or enriched_result.get('es_entity_recognitions') or {}
     bond_lookup = es_info.get('bond_lookup') or {}
+    align_cache: dict[tuple[str, tuple[str, ...]], tuple[str, str, str]] = {}
 
     mq_items: list[dict[str, Any]] = []
 
@@ -461,17 +471,20 @@ def build_repo_mq_messages(
         q_status_raw = str(q.get('status') or 'active').strip().lower()
         q_status = 'cancelled' if q_status_raw in ('cancelled', 'withdrawn') else 'active'
 
-        raw_inst = str(
-            qf.get('quote_party_raw')
-            or q.get('quote_party_raw')
-            or (cp_inst_default if msg_dir == 'received' else our_trader_default)
-        ).strip()
+        explicit_quote_party = str(qf.get('quote_party_raw') or q.get('quote_party_raw') or '').strip()
+        raw_inst = explicit_quote_party or (cp_inst_default if msg_dir == 'received' else our_trader_default)
+        raw_inst = str(raw_inst or '').strip()
         broker = broker_label_id(raw_inst)
         if broker:
             inst_std, inst_pk = BROKERS[broker][0], ''
+        elif not explicit_quote_party and msg_dir == 'sent':
+            # 本方交易员姓名（our_trader_default）不是机构实体，严禁拿人名去 ES 查 institution 浪费 3 轮检索
+            inst_std, inst_pk = raw_inst, ''
         else:
-            inst_slot = account_binding(es_info, 'counterparty_institution', raw_inst) if msg_dir == 'received' else None
-            inst_std, inst_pk, _ = _resolve_entity_alignment(raw_inst, inst_slot or None, fuzzy_service, ('institution',))
+            inst_slot = account_binding(es_info, 'counterparty_institution', raw_inst, allow_fuzzy=True) if msg_dir == 'received' else None
+            inst_std, inst_pk, _ = _resolve_entity_alignment(
+                raw_inst, inst_slot or None, fuzzy_service, ('institution',), align_cache=align_cache
+            )
 
         # 同一方向+期限（或引用被改价的原行情消息 / base_quote_id）复用同一个 QT- 编号
         # 一条原消息可有多个档位。先认内部编号，只有唯一匹配时才按消息号回退。
@@ -669,9 +682,10 @@ def build_repo_mq_messages(
         our_prod_raw = str(inf.get('our_account_raw') or '').strip()
         our_prod_std, our_prod_pk, _ = _resolve_entity_alignment(
             our_prod_raw,
-            account_binding(es_info, 'our_account', our_prod_raw) or None,
+            account_binding(es_info, 'our_account', our_prod_raw, allow_fuzzy=True) or None,
             fuzzy_service,
             ('product', 'plan', 'institution'),
+            align_cache=align_cache,
         )
         if not our_prod_std and prev_snap.get('ourProduct'):
             our_prod_std = str(prev_snap.get('ourProduct') or '')
@@ -680,9 +694,10 @@ def build_repo_mq_messages(
         cp_prod_raw = str(inf.get('counterparty_account_raw') or '').strip()
         cp_prod_std, cp_prod_pk, _ = _resolve_entity_alignment(
             cp_prod_raw,
-            account_binding(es_info, 'counterparty_account', cp_prod_raw) or None,
+            account_binding(es_info, 'counterparty_account', cp_prod_raw, allow_fuzzy=True) or None,
             fuzzy_service,
             ('plan', 'product', 'institution'),
+            align_cache=align_cache,
         )
         if not cp_prod_std and prev_snap.get('counterpartyProduct'):
             cp_prod_std = str(prev_snap.get('counterpartyProduct') or '')
@@ -693,9 +708,10 @@ def build_repo_mq_messages(
             cp_inst_raw = ''
         cp_inst_std, cp_inst_pk, _ = _resolve_entity_alignment(
             cp_inst_raw,
-            account_binding(es_info, 'counterparty_institution', cp_inst_raw) or None,
+            account_binding(es_info, 'counterparty_institution', cp_inst_raw, allow_fuzzy=True) or None,
             fuzzy_service,
             ('institution',),
+            align_cache=align_cache,
         )
         if not cp_inst_std and prev_snap.get('counterpartyInstitution'):
             cp_inst_std = str(prev_snap.get('counterpartyInstitution') or '')

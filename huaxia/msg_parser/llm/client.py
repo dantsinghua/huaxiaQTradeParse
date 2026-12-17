@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import dataclasses
 import json
+import os
 import socket
 import ssl
 import time
@@ -52,15 +53,22 @@ class DifyFlowClient:
             self.base_url = self.base_url + '/v1'
         self.api_key = str(api_key or '').strip()
         self.user = user
+        eff_ca = (ca_file if ca_file is not None else os.environ.get('HTTP_CA_FILE') or '').strip() or None
         handlers: list[Any] = [urllib.request.ProxyHandler({})]
-        if ca_file:
-            ctx = ssl.create_default_context(cafile=ca_file)
+        if eff_ca:
+            ctx = ssl.create_default_context(cafile=eff_ca)
             handlers.append(urllib.request.HTTPSHandler(context=ctx))
         self._opener = urllib.request.build_opener(*handlers)
 
     def upload_image(self, raw: bytes, sha256: str, *, mime_type: str = 'image/png', timeout_s: float = 10.0) -> dict[str, Any]:
         boundary = f'----HuaxiaBoundary{uuid.uuid4().hex}'
-        ext = 'jpg' if 'jpeg' in mime_type or 'jpg' in mime_type else 'png'
+        low_mime = str(mime_type or 'image/png').lower()
+        if 'jpeg' in low_mime or 'jpg' in low_mime:
+            ext = 'jpg'
+        elif 'webp' in low_mime:
+            ext = 'webp'
+        else:
+            ext = 'png'
         parts: list[bytes] = [
             f'--{boundary}\r\nContent-Disposition: form-data; name="user"\r\n\r\n{self.user}\r\n'.encode('utf-8'),
             (
@@ -142,7 +150,8 @@ class DifyFlowClient:
         run_id = str(doc.get('workflow_run_id') or data.get('id') or '') or None
         if wf_status not in ('succeeded', 'completed', 'ok'):
             err_msg = str(data.get('error') or f'workflow status={wf_status}')
-            if any(k in err_msg.lower() for k in ('timeout', 'busy', 'rate', '429', '503', '502')):
+            low_err = err_msg.lower()
+            if any(k in low_err for k in ('timeout', 'busy', 'rate', '429', '500', '503', '502', '504', 'operation not permitted')):
                 raise UpstreamTransientError('UPSTREAM_TRANSIENT', 503, err_msg)
             raise UpstreamPermanentError('WORKFLOW_FAILED', 502, err_msg)
 

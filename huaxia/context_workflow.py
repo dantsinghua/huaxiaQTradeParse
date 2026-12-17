@@ -1,5 +1,6 @@
 """Pure Code-node adapters for contextual Dify workflow."""
 import copy
+import hashlib
 import json
 import re
 
@@ -66,6 +67,273 @@ def _context_security_scan(value):
     return handler(value)
 
 
+_MONEY_END_KEYS = (
+    'result_json',
+    'state_json',
+    'processing_status',
+    'collateral_results_json',
+    'quote_results_json',
+    'business_records_json',
+    'amendment_results_json',
+    'message_analysis_json',
+    'deal_results_json',
+    'entity_lookup_requests_json',
+)
+
+_MONEY_PLAN_NUM_RE = re.compile(
+    r'[\u4e00-\u9fff]{2,}.*(?:(?:\d+|[零〇一二两三四五六七八九十百千万]+)\s*号|第?\s*(?:\d+|[零〇一二两三四五六七八九十]+)\s*期|'
+    r'资管计划|信托计划|理财产品|持有期|定开|\d{1,4}[A-Za-z]?$)'
+)
+_MONEY_CORP_INST_RE = re.compile(
+    r'(?:股份有限公司|有限责任公司|有限公司|证券|银行|理财|信托|资产管理|基金管理|期货|保险|产险|寿险|财务)$'
+)
+_MONEY_COL_HINT_RE = re.compile(
+    r'(?:AAA|AA\+?)\s*(?:存单|CD|信用债?)?|(?:利率债|存单|信用债?|国股存单|二永|次永|PPN)',
+    re.I,
+)
+
+
+def _compact_money_json(obj):
+    return json.dumps(obj, ensure_ascii=False, allow_nan=False, separators=(',', ':'))
+
+
+def _compact_money_state(state, *, current_mid=None, max_chars=74000):
+    """确保资金工作流 state_json 严守 Dify 80KB 单字符串上限，并自动剥离宿主专用 _repo_mq_ledger。"""
+    if not isinstance(state, dict):
+        return '{}'
+    state.pop('_repo_mq_ledger', None)
+    s_json = _compact_money_json(state)
+    if len(s_json) <= max_chars:
+        return s_json
+
+    # 阶段 1：收敛已取消询价的历史版本列表与陈旧非活跃报价
+    inqs = state.get('inquiries')
+    if isinstance(inqs, list):
+        for inq in inqs:
+            if isinstance(inq, dict) and isinstance(inq.get('history'), list):
+                if inq.get('status') == 'cancelled':
+                    inq['history'] = inq['history'][-2:]
+                elif len(inq['history']) > 6:
+                    inq['history'] = inq['history'][-6:]
+    s_json = _compact_money_json(state)
+    if len(s_json) <= max_chars:
+        return s_json
+
+    # 阶段 2：保留所有活跃询价、最近 40 条消息和当前消息引用的 sources，清理更早已完成消息正文
+    sources = state.get('sources')
+    if isinstance(sources, dict) and len(sources) > 40:
+        keep_ids = {str(current_mid)} if current_mid else set()
+        for inq in (state.get('inquiries') or []):
+            if isinstance(inq, dict) and inq.get('status') != 'cancelled':
+                for k in ('created_message_id', 'updated_message_id'):
+                    if inq.get(k):
+                        keep_ids.add(str(inq[k]))
+                for fs in (inq.get('field_sources') or {}).values():
+                    if isinstance(fs, dict):
+                        for mid in (fs.get('message_ids') or []):
+                            keep_ids.add(str(mid))
+        seen_order = list(state.get('seen_message_ids') or [])
+        for mid in seen_order[-40:]:
+            keep_ids.add(str(mid))
+        state['sources'] = {k: v for k, v in sources.items() if k in keep_ids}
+        if isinstance(state.get('seen_message_ids'), list) and len(state['seen_message_ids']) > 120:
+            state['seen_message_ids'] = state['seen_message_ids'][-120:]
+    s_json = _compact_money_json(state)
+    if len(s_json) <= max_chars:
+        return s_json
+
+    # 阶段 3：裁剪过长的历史 quotes / collateral_records / issues / ack_proposals
+    if isinstance(state.get('quotes'), list) and len(state['quotes']) > 40:
+        state['quotes'] = state['quotes'][-40:]
+    if isinstance(state.get('collateral_records'), list) and len(state['collateral_records']) > 25:
+        state['collateral_records'] = state['collateral_records'][-25:]
+    if isinstance(state.get('issues'), list) and len(state['issues']) > 40:
+        state['issues'] = state['issues'][-40:]
+    if isinstance(state.get('ack_proposals'), list) and len(state['ack_proposals']) > 10:
+        state['ack_proposals'] = state['ack_proposals'][-10:]
+    s_json = _compact_money_json(state)
+    if len(s_json) <= max_chars:
+        return s_json
+
+    # 阶段 4：兜底压缩 sources 内超长正文（先记录原文 SHA-256 摘要，保证 prepare_context 篡改校验不断裂）
+    if isinstance(state.get('sources'), dict):
+        for sv in state['sources'].values():
+            if isinstance(sv, dict):
+                orig_raw = sv.get('source_raw_text')
+                if orig_raw is None:
+                    orig_raw = sv.get('raw_text')
+                if isinstance(orig_raw, str) and len(orig_raw) > 240 and not sv.get('_raw_text_sha256'):
+                    sv['_raw_text_sha256'] = hashlib.sha256(orig_raw.encode('utf-8')).hexdigest()
+                for tk in ('raw_text', 'source_raw_text', 'transcription', 'ocr_text_raw', 'ocr_text_normalized'):
+                    if isinstance(sv.get(tk), str) and len(sv[tk]) > 240:
+                        sv[tk] = sv[tk][:240]
+                sv.pop('ocr_replacements', None)
+    return _compact_money_json(state)
+
+
+def _classify_money_entity_types(raw_name, *, default_types):
+    s = str(raw_name or '').strip()
+    if not s:
+        return []
+    if _MONEY_PLAN_NUM_RE.search(s):
+        return [t for t in default_types if t in ('plan', 'product')] or ['plan', 'product']
+    if _MONEY_CORP_INST_RE.search(s):
+        return ['institution']
+    return list(default_types)
+
+
+def _build_money_entity_lookup_requests(result_with_state, message=None):
+    """在资金 Dify 工作流内部生成按角色和形态裁剪后的 ES 批量查询请求清单。"""
+    broker_label_fn = globals().get('broker_label_id')
+    if broker_label_fn is None:
+        try:
+            from huaxia.money_brokers import broker_label_id as broker_label_fn
+        except ImportError:
+            broker_label_fn = None
+    reqs = []
+    seen = set()
+
+    def _add_slot(ref, role, raw_val, default_types):
+        s = str(raw_val or '').strip()
+        if not s or (broker_label_fn and broker_label_fn(s)):
+            return
+        etypes = _classify_money_entity_types(s, default_types=default_types)
+        if not etypes:
+            return
+        key = ('slot', role, s, tuple(etypes))
+        if key in seen:
+            return
+        seen.add(key)
+        reqs.append({'ref': ref, 'role': role, 'raw_text': s, 'entity_types': etypes})
+
+    def _add_bond(ref, bond_item):
+        if not isinstance(bond_item, dict):
+            return
+        code = str(bond_item.get('bond_code') or '').strip()
+        market = str(bond_item.get('market') or '').strip()
+        name = str(bond_item.get('bond_name_raw') or bond_item.get('bond_name') or '').strip()
+        if not code and not name:
+            return
+        key = ('bond', code, market, name)
+        if key in seen:
+            return
+        seen.add(key)
+        reqs.append({
+            'ref': ref,
+            'role': 'collateral_bond',
+            'raw_text': (f'{code}.{market}' if code and market and '.' not in code else code) or name,
+            'code': code,
+            'market': market,
+            'name': name,
+            'entity_types': ['bond'],
+        })
+
+    state = result_with_state.get('state') if isinstance(result_with_state.get('state'), dict) else {}
+    cur_inqs = result_with_state.get('current_results') or []
+    cur_ids = {i.get('inquiry_id') for i in cur_inqs if isinstance(i, dict)}
+    all_inqs = [*cur_inqs, *(i for i in (state.get('inquiries') or []) if isinstance(i, dict) and i.get('inquiry_id') not in cur_ids)]
+    for idx, inq in enumerate(all_inqs, 1):
+        if inq.get('status') == 'cancelled':
+            continue
+        iid = str(inq.get('inquiry_id') or f'inq-{idx}')
+        inf = inq.get('fields') or {}
+        if inf.get('our_account_raw'):
+            _add_slot(f'{iid}#our_account', 'our_account', inf['our_account_raw'], ('product', 'plan', 'institution'))
+        if inf.get('counterparty_account_raw'):
+            _add_slot(f'{iid}#cp_account', 'counterparty_account', inf['counterparty_account_raw'], ('plan', 'product', 'institution'))
+        if inf.get('counterparty_institution_raw'):
+            _add_slot(f'{iid}#cp_inst', 'counterparty_institution', inf['counterparty_institution_raw'], ('institution', 'plan', 'product'))
+
+    for c_idx, col in enumerate(result_with_state.get('collateral_results') or [], 1):
+        if not isinstance(col, dict):
+            continue
+        cid = str(col.get('record_id') or f'collateral-{c_idx}')
+        if col.get('borrower_account_raw'):
+            _add_slot(f'{cid}#borrower', 'our_account', col['borrower_account_raw'], ('product', 'plan', 'institution'))
+        if col.get('lender_account_raw'):
+            _add_slot(f'{cid}#lender', 'counterparty_account', col['lender_account_raw'], ('plan', 'product', 'institution'))
+        for b_idx, b in enumerate(col.get('bond_items') or [], 1):
+            _add_bond(f'{cid}#{b_idx}', b)
+    return reqs
+
+
+def _finalize_money_workflow_result(result_with_state, message, security_base_state):
+    """在资金 Dify 工作流内部统一完成：多档目标归属核验 + 独立成交账本同步 + ES 定向裁剪请求生成。"""
+    if not isinstance(result_with_state, dict) or result_with_state.get('processing_status') == 'security_blocked':
+        return result_with_state
+
+    reconcile_fn = globals().get('reconcile_money_target')
+    if reconcile_fn is None:
+        try:
+            from huaxia.repo_parser.targets import reconcile_money_target as reconcile_fn
+        except ImportError:
+            reconcile_fn = None
+    if reconcile_fn is not None and isinstance(security_base_state, dict):
+        result_with_state = reconcile_fn(message, security_base_state, result_with_state)
+        result_with_state['targets_reconciled'] = True
+
+    sync_deals_fn = globals().get('sync_repo_deals')
+    if sync_deals_fn is None:
+        try:
+            from huaxia.repo_parser.rules import sync_repo_deals as sync_deals_fn
+        except ImportError:
+            sync_deals_fn = None
+    st = result_with_state.get('state')
+    if sync_deals_fn is not None and isinstance(st, dict):
+        prev_deals = copy.deepcopy((security_base_state or {}).get('deals') or []) if isinstance(security_base_state, dict) else []
+        prev_deal_seq = int((security_base_state or {}).get('deal_seq') or 0) if isinstance(security_base_state, dict) else 0
+        deal_rule = message.get('deal_condition_rule') if isinstance(message, dict) else None
+        sync_deals_fn(
+            st,
+            result_with_state,
+            message,
+            prev_deals=prev_deals,
+            prev_deal_seq=prev_deal_seq,
+            deal_condition_rule=deal_rule,
+        )
+        result_with_state['deals_synced'] = True
+
+    # 收敛原展示层遗留的押券类型提示抽取，避免宿主 UI 再跑私有正则
+    raw_txt = str((message or {}).get('raw_text') or '').strip()
+    if raw_txt:
+        col_hints = _MONEY_COL_HINT_RE.findall(raw_txt)
+        if col_hints:
+            result_with_state.setdefault('message_analysis', {})['collateral_type_hints'] = list(dict.fromkeys(col_hints))
+
+    result_with_state['entity_lookup_requests'] = _build_money_entity_lookup_requests(result_with_state, message)
+    return result_with_state
+
+
+def _pack_money_output(result_with_state, *, extra=None):
+    res = {k: v for k, v in result_with_state.items() if k != 'state'}
+    state = result_with_state.get('state') if isinstance(result_with_state.get('state'), dict) else {}
+    mid_str = str(res.get('message_id') or '')
+    if 'entity_lookup_requests' not in res:
+        res['entity_lookup_requests'] = _build_money_entity_lookup_requests(result_with_state)
+    state_json_str = _compact_money_state(state, current_mid=mid_str, max_chars=74000)
+    result_json_str = _compact_money_json(res)
+    if len(result_json_str) >= 75000:
+        res = copy.deepcopy(res)
+        if isinstance(res.get('business_records'), list) and len(res['business_records']) > 20:
+            res['business_records'] = res['business_records'][-20:]
+        result_json_str = _compact_money_json(res)
+    packed = {
+        'result_json': result_json_str,
+        'state_json': state_json_str,
+        'processing_status': res.get('processing_status', ''),
+        'collateral_results_json': _compact_money_json(res.get('collateral_results', [])),
+        'quote_results_json': _compact_money_json(res.get('quote_results', [])),
+        'business_records_json': _compact_money_json(res.get('business_records', [])),
+        'amendment_results_json': _compact_money_json(res.get('amendment_results', [])),
+        'message_analysis_json': _compact_money_json(res.get('message_analysis', {})),
+        'deal_results_json': _compact_money_json(res.get('deal_results', [])),
+        'entity_lookup_requests_json': _compact_money_json(res.get('entity_lookup_requests', [])),
+    }
+    if extra:
+        packed.update(extra)
+    return packed
+
+
 def _security_context_output(message,state,security):
     # 隔离消息仍返回明确结果，但不写入sources、报价、金额或版本。
     result={'schema_version':'context-1.0','message_id':message['message_id'],
@@ -74,14 +342,12 @@ def _security_context_output(message,state,security):
             'source_text_complete':message.get('source_text_complete',True),
             'current_results':[],'final_results':[],'quote_results':[],
             'collateral_results':[],'business_records':[],'amendment_results':[],
+            'deal_results':[],'entity_lookup_requests':[],
             'message_analysis':{'intent':'SECURITY_BLOCKED','target_quote_id':None},
             'message_intents':['SECURITY_BLOCKED'],'changes':[],
-            'issues':[{'message_id':message['message_id'],'code':'PROMPT_INPUT_BLOCKED'}]}
-    return {'result_json':json.dumps(result,ensure_ascii=False,allow_nan=False),
-            'state_json':json.dumps(state,ensure_ascii=False,allow_nan=False),
-            'processing_status':'security_blocked',
-            **{key+'_json':json.dumps(result[key],ensure_ascii=False) for key in
-               ('collateral_results','quote_results','business_records','amendment_results','message_analysis')}}
+            'issues':[{'message_id':message['message_id'],'code':'PROMPT_INPUT_BLOCKED'}],
+            'state':state}
+    return _pack_money_output(result)
 
 
 def _security_prompt_output(message,state,security):
@@ -255,8 +521,11 @@ def prepare_context(message_json, state_json='{}', history_json='[]', images_pre
                 if any((existing.get(k) != old.get(k) for k in ('sender_id', 'message_time', 'message_direction'))):
                     raise ValueError('SOURCE_CONTENT_CHANGED')
                 original = existing.get('source_raw_text')
-                if (original if original is not None else existing['raw_text']) != old['raw_text']:
-                    raise ValueError('SOURCE_CONTENT_CHANGED')
+                orig_text = original if original is not None else existing['raw_text']
+                if orig_text != old['raw_text']:
+                    digest = existing.get('_raw_text_sha256')
+                    if not digest or hashlib.sha256(str(old['raw_text']).encode('utf-8')).hexdigest() != digest:
+                        raise ValueError('SOURCE_CONTENT_CHANGED')
             else:
                 e['_record_source'](state, old)
     fast = None
@@ -391,8 +660,36 @@ def prepare_context(message_json, state_json='{}', history_json='[]', images_pre
         _funding_handler('fb_annotate_quotes')(fast, message, state, e)
         fast = _amendment_handler('am_finalize')(fast, message)
         fast = _match_standard_names(fast, master_data_json, message)
-    result = {k: v for k, v in fast.items() if k != 'state'} if fast else {}
-    return {'fast': 'yes' if fast else 'no', 'image_mode': 'yes' if (kind in ('image', 'mixed') or (images_present and bool(re.search(r'\[/pic/[^\]]+\]', raw, re.I)))) else 'no', 'security_base_state_json': json.dumps(security_base_state, ensure_ascii=False), 'result_json': json.dumps(result, ensure_ascii=False), 'state_json': json.dumps(fast['state'] if fast else state, ensure_ascii=False), 'processing_status': result.get('processing_status', ''), 'message_json': json.dumps(message, ensure_ascii=False), 'history_json': json.dumps(history, ensure_ascii=False), 'master_data_json': master_data_json if isinstance(master_data_json, str) else json.dumps(master_data_json, ensure_ascii=False), 'collateral_results_json': json.dumps(result.get('collateral_results', []), ensure_ascii=False), 'quote_results_json': json.dumps(result.get('quote_results', []), ensure_ascii=False), 'business_records_json': json.dumps(result.get('business_records', []), ensure_ascii=False), 'amendment_results_json': json.dumps(result.get('amendment_results', []), ensure_ascii=False), 'message_analysis_json': json.dumps(result.get('message_analysis', {}), ensure_ascii=False)}
+        fast = _finalize_money_workflow_result(fast, message, security_base_state)
+        return _pack_money_output(
+            fast,
+            extra={
+                'fast': 'yes',
+                'image_mode': 'yes' if (kind in ('image', 'mixed') or (images_present and bool(re.search(r'\[/pic/[^\]]+\]', raw, re.I)))) else 'no',
+                'security_base_state_json': _compact_money_state(copy.deepcopy(security_base_state), max_chars=70000),
+                'message_json': _compact_money_json(message),
+                'history_json': _compact_money_json(history),
+                'master_data_json': master_data_json if isinstance(master_data_json, str) else _compact_money_json(master_data_json),
+            },
+        )
+    return {
+        'fast': 'no',
+        'image_mode': 'yes' if (kind in ('image', 'mixed') or (images_present and bool(re.search(r'\[/pic/[^\]]+\]', raw, re.I)))) else 'no',
+        'security_base_state_json': _compact_money_state(copy.deepcopy(security_base_state), max_chars=70000),
+        'result_json': '{}',
+        'state_json': _compact_money_state(state, max_chars=70000),
+        'processing_status': '',
+        'message_json': _compact_money_json(message),
+        'history_json': _compact_money_json(history),
+        'master_data_json': master_data_json if isinstance(master_data_json, str) else _compact_money_json(master_data_json),
+        'collateral_results_json': '[]',
+        'quote_results_json': '[]',
+        'business_records_json': '[]',
+        'amendment_results_json': '[]',
+        'message_analysis_json': '{}',
+        'deal_results_json': '[]',
+        'entity_lookup_requests_json': '[]',
+    }
 
 
 def prepare_prompt(message_json, state_json, history_json='[]', ocr_output='', security_base_state_json=''):
@@ -434,7 +731,7 @@ def prepare_prompt(message_json, state_json, history_json='[]', ocr_output='', s
     if collateral:
         payload['collateral_context'] = state.get('collateral_records', [])[-5:]
     payload = e['_model_projection'](payload)
-    return {'payload_json': json.dumps(payload, ensure_ascii=False), 'message_json': json.dumps(message, ensure_ascii=False), 'collateral_mode': 'yes' if collateral else 'no', 'security_blocked': 'no', **{key: '' for key in ('result_json', 'state_json', 'processing_status', 'collateral_results_json', 'quote_results_json', 'business_records_json', 'amendment_results_json', 'message_analysis_json')}}
+    return {'payload_json': json.dumps(payload, ensure_ascii=False), 'message_json': json.dumps(message, ensure_ascii=False), 'collateral_mode': 'yes' if collateral else 'no', 'security_blocked': 'no', **{key: '' for key in _MONEY_END_KEYS}}
 
 
 def contextual_result(model_output, message_json, state_json, master_data_json='[]', security_base_state_json=''):
@@ -464,9 +761,10 @@ def contextual_result(model_output, message_json, state_json, master_data_json='
         _funding_handler('fb_annotate_quotes')(special, message, state, e)
         special = _amendment_handler('am_finalize')(special, message)
         special = _match_standard_names(special, master_data_json, message)
-        if guard_actions:special.setdefault('message_analysis', {})['model_guard_actions'] = guard_actions
-        saved = special.pop('state')
-        return {'result_json': json.dumps(special, ensure_ascii=False), 'state_json': json.dumps(saved, ensure_ascii=False), 'processing_status': special['processing_status'], 'collateral_results_json': json.dumps(special.get('collateral_results', []), ensure_ascii=False), 'quote_results_json': json.dumps(special.get('quote_results', []), ensure_ascii=False), 'business_records_json': json.dumps(special.get('business_records', []), ensure_ascii=False), 'amendment_results_json': json.dumps(special.get('amendment_results', []), ensure_ascii=False), 'message_analysis_json': json.dumps(special.get('message_analysis', {}), ensure_ascii=False)}
+        if guard_actions:
+            special.setdefault('message_analysis', {})['model_guard_actions'] = guard_actions
+        special = _finalize_money_workflow_result(special, message, security_base_state)
+        return _pack_money_output(special)
     structured = _context_market_events(message, e, state)
     parsed_input = {'events': structured} if structured is not None else parsed_for_scan
     output = e['finish_context'](parsed_input, message, state)
@@ -477,13 +775,7 @@ def contextual_result(model_output, message_json, state_json, master_data_json='
     _funding_handler('fb_annotate_quotes')(result, message, state, e)
     result = _amendment_handler('am_finalize')(result, message)
     result = _match_standard_names(result, master_data_json, message)
-    if guard_actions:result.setdefault('message_analysis', {})['model_guard_actions'] = guard_actions
-    output['state_json'] = json.dumps(result.pop('state'), ensure_ascii=False, allow_nan=False)
-    output['result_json'] = json.dumps(result, ensure_ascii=False, allow_nan=False)
-    output['processing_status'] = result['processing_status']
-    output['collateral_results_json'] = json.dumps(result['collateral_results'], ensure_ascii=False, allow_nan=False)
-    output['quote_results_json'] = json.dumps(result.get('quote_results', []), ensure_ascii=False, allow_nan=False)
-    output['business_records_json'] = json.dumps(result.get('business_records', []), ensure_ascii=False, allow_nan=False)
-    output['amendment_results_json'] = json.dumps(result.get('amendment_results', []), ensure_ascii=False, allow_nan=False)
-    output['message_analysis_json'] = json.dumps(result.get('message_analysis', {}), ensure_ascii=False, allow_nan=False)
-    return output
+    if guard_actions:
+        result.setdefault('message_analysis', {})['model_guard_actions'] = guard_actions
+    result = _finalize_money_workflow_result(result, message, security_base_state)
+    return _pack_money_output(result)
