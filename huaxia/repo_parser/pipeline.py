@@ -446,7 +446,12 @@ class RepoPipeline:
             llm_ms = 0.0
             merge_ms = 0.0
 
-            if eff_mm_mode == 'dify' and eff_llm and (client is None or not hasattr(client, 'parse')):
+            # 独立于 client 计算是否请求了大模型：_effective_mode 在 client 缺失时会强制 eff_llm=False，
+            # 不能用它判定 mode='dify' 的缺 client 拒跑（与 BondPipeline 对齐）。
+            with self._policy_lock:
+                llm_requested = bool(self.llm_enabled) and (
+                    req.options.llm_enabled is None or bool(req.options.llm_enabled))
+            if eff_mm_mode == 'dify' and llm_requested and (client is None or not hasattr(client, 'parse')):
                 raise RuntimeError('DIFY_CLIENT_NOT_CONFIGURED')
 
             # 兼容现网完整 Dify 1.18 资金工作流直连模式（mode=='dify' 强制走工作流；auto+client 且未启用规则仲裁策略时也直连）
@@ -507,6 +512,9 @@ class RepoPipeline:
                 fast_reason = rule_out.fast_reason
 
                 should_invoke_llm = (not rule_out.fast_path) or bool(req.options.force_llm)
+                # 纵深守卫：安全拦截（提示注入等）的消息无论何种策略都不得送入大模型。
+                if (rule_out.result or {}).get('processing_status') == 'security_blocked':
+                    should_invoke_llm = False
                 if should_invoke_llm and eff_llm and eff_mode in ('shadow', 'assist') and client is not None:
                     t_llm0 = time.perf_counter()
                     try:
@@ -581,7 +589,11 @@ class RepoPipeline:
             if ocr_norm and ocr_norm not in str(req.message.get('raw_text') or ''):
                 eff_msg = {
                     **req.message,
-                    'source_raw_text': req.message.get('raw_text', ''),
+                    'source_raw_text': (
+                        req.message.get('source_raw_text')
+                        if req.message.get('source_raw_text') is not None
+                        else req.message.get('raw_text', '')
+                    ),
                     'raw_text': (str(req.message.get('raw_text') or '') + '\n' + ocr_norm).strip(),
                     'ocr_text_normalized': ocr_norm,
                     'transcription': ocr_norm,
@@ -605,7 +617,7 @@ class RepoPipeline:
                     fb_tag = f'es_fuzzy:{w_code}'
                     if fb_tag not in fallbacks:
                         fallbacks.append(fb_tag)
-                    rf_item = {'source': 'es_fuzzy', 'code': w_code, 'reason': str(es_w.get('message') or w_code)}
+                    rf_item = {'source': 'es_fuzzy', 'code': w_code, 'reason': str(es_w.get('reason') or es_w.get('message') or w_code)}
                     if rf_item not in risk_flags:
                         risk_flags.append(rf_item)
             # 逐券身份冲突已经是具体待核依据，避免再追加一条泛化的重复风险。

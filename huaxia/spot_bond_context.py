@@ -30,42 +30,76 @@ except Exception:
     RULE_HINTS = None
     SEGMENT_SINK = None
 
-try:
-    from huaxia.spot_bond_parser import (
-        BOND_CODE_FULL_RE,
-        BOND_NAME_NO_YEAR_PAT,
-        BOND_NAME_QUOTE_RE,
-        EXPLICIT_INTEGER_YIELD_RE,
-        SETTLEMENT_DATE_TOKEN_RE,
-        SETTLEMENT_TOKEN_RE,
-        TENOR_TOKEN_RE,
-        _mask_quote_metadata,
-        _parse_single_quote_segment,
-        _put_market_prices,
-        _PRICE_RISK_TEXT,
-        classify_bond_category,
-        classify_settlement_form,
-        enrich_delivery_date_fields,
-        extract_price_form_token,
-        format_deal_price_display,
-        infer_market,
-        is_non_spot_message,
-        norm_spot_text,
-        parse_deal_tickets,
-        parse_market_quotes,
-        parse_single_volume,
-        parse_volume_expr,
-        resolve_delivery_date,
-        resolve_integer_yield,
-        resolve_shorthand_yield,
-        round_half_up_2,
-        split_code_market,
-        strip_broker_decor,
-        strip_placeholder_noise,
-    )
-except ImportError:
-    # Dify Code 节点内联模式下上述符号已在全局作用域
-    pass
+# Dify Code 节点内联模式下这些符号已在前面的 spot_bond_parser 段落里定义：不再尝试 import huaxia.*（沙箱禁止）。
+_SPOT_PARSER_SYMBOLS = (
+    'BOND_CODE_FULL_RE',
+    'BOND_NAME_NO_YEAR_PAT',
+    'BOND_NAME_QUOTE_RE',
+    'EXPLICIT_INTEGER_YIELD_RE',
+    'SETTLEMENT_DATE_TOKEN_RE',
+    'SETTLEMENT_TOKEN_RE',
+    'TENOR_TOKEN_RE',
+    '_mask_quote_metadata',
+    '_parse_single_quote_segment',
+    '_put_market_prices',
+    '_PRICE_RISK_TEXT',
+    'classify_bond_category',
+    'classify_settlement_form',
+    'enrich_delivery_date_fields',
+    'extract_price_form_token',
+    'format_deal_price_display',
+    'infer_market',
+    'is_non_spot_message',
+    'norm_spot_text',
+    'parse_deal_tickets',
+    'parse_market_quotes',
+    'parse_single_volume',
+    'parse_volume_expr',
+    'resolve_delivery_date',
+    'resolve_integer_yield',
+    'resolve_shorthand_yield',
+    'round_half_up_2',
+    'split_code_market',
+    'strip_broker_decor',
+    'strip_placeholder_noise',
+)
+if not all(_n in globals() for _n in _SPOT_PARSER_SYMBOLS):
+    try:
+        from huaxia.spot_bond_parser import (
+            BOND_CODE_FULL_RE,
+            BOND_NAME_NO_YEAR_PAT,
+            BOND_NAME_QUOTE_RE,
+            EXPLICIT_INTEGER_YIELD_RE,
+            SETTLEMENT_DATE_TOKEN_RE,
+            SETTLEMENT_TOKEN_RE,
+            TENOR_TOKEN_RE,
+            _mask_quote_metadata,
+            _parse_single_quote_segment,
+            _put_market_prices,
+            _PRICE_RISK_TEXT,
+            classify_bond_category,
+            classify_settlement_form,
+            enrich_delivery_date_fields,
+            extract_price_form_token,
+            format_deal_price_display,
+            infer_market,
+            is_non_spot_message,
+            norm_spot_text,
+            parse_deal_tickets,
+            parse_market_quotes,
+            parse_single_volume,
+            parse_volume_expr,
+            resolve_delivery_date,
+            resolve_integer_yield,
+            resolve_shorthand_yield,
+            round_half_up_2,
+            split_code_market,
+            strip_broker_decor,
+            strip_placeholder_noise,
+        )
+    except ImportError:
+        # Dify Code 节点内联模式下上述符号已在全局作用域
+        pass
 
 
 BANK_SHORT_ALIASES = {
@@ -636,7 +670,7 @@ def _strip_conditional_clauses_with_spans(line: str) -> tuple[str, list[str], li
         end = condition.end() + end_mark.start() if end_mark else len(line)
         if end < len(line) and line[end] in '，,':
             # 假设前件后的第一句承接动作仍受条件约束。独立的另一条明确报价照常解析。
-            consequence = re.split(r'[，,。；;！!~～]', line[end + 1:], 1)[0]
+            consequence = re.split(r'[，,。；;！!~～]', line[end + 1:], maxsplit=1)[0]
             if (re.match(r'\s*(?:那\s*)?(?:我们?|你们?|咱们?|您)?\s*(?:也|再|直接|还是)?就', consequence)
                     or (condition[0] in ('如果', '要是', '万一') and
                         re.search(r'点|要|拿|给我|给你|成交|done|tkn|gvn|撤|改', consequence, re.I))):
@@ -2426,7 +2460,9 @@ def _ticket_amend_target(state: dict, message: dict, deal_dict: dict) -> tuple[d
     ev = norm_spot_text(str(deal_dict.get('evidence_text') or ''))
     # 只看本行和紧邻的单独改口前缀。拼在下一行的问句、否定或另一张单据不影响当前成交。
     prior = raw.partition(ev)[0].rstrip().splitlines() if ev and ev in raw else []
-    rest = prior[-1] if prior and re.fullmatch(r'[\s，,:：]*(?:刚才那笔|这笔|上一笔)?(?:更正|改一下|改成交|修改成交)[\s，,:：]*', prior[-1]) else ''
+    # 改口前缀行先去中介装饰（「【国利】更正：」「信唐 1) 更正：」），中介名不能改变是否改同一笔的结论。
+    prior_line = strip_broker_decor(prior[-1]) if prior else ''
+    rest = prior_line if prior and re.fullmatch(r'[\s，,:：]*(?:刚才那笔|这笔|上一笔)?(?:更正|改一下|改成交|修改成交)[\s，,:：]*', prior_line) else ''
     # 成交单证据可能连带了行首的改口词或中介标签（「【国利】更正：…」「信唐 1) 更正：…」「更正：【平安】1) …」），先剥离中介装饰再截到腿号/券码之前
     ev_clean = strip_broker_decor(ev) if ev else ''
     ev_head = re.split(r'【|(?<!\d)\d\s*[)）]|\d{6,9}', ev_clean, maxsplit=1)[0] if ev_clean else ''
@@ -3830,6 +3866,9 @@ def _is_pure_ack(text: str) -> bool:
     if not s or '\n' in s.strip():
         return False
     s = _strip_emoji_tokens(s).strip()
+    # 先按长度粗筛：尾部语气词剥离是逐位置回溯，超长串（如上千个「啊」后跟一个非装饰字）会退化成平方级。
+    if len(s) > 96:
+        return False
     s = re.sub(r'[呀啊哈哦喔嘛呢啦哇咯]+(?=[\s,，、.。!！~～]*$)', '', s).strip()
     if not s or len(s) > 48:
         return False
@@ -3860,6 +3899,8 @@ def _is_partial_element_ack(text: str) -> bool:
     if not s or '\n' in s.strip():
         return False
     s = _strip_emoji_tokens(s)
+    if len(s) > 96:
+        return False
     s = re.sub(r'[\s,，、.。!！~～]+', '', s)
     s = re.sub(r'[呀啊哈哦喔嘛呢啦哇咯]+$', '', s)
     return bool(s) and bool(PARTIAL_ELEMENT_ACK_RE.fullmatch(s))
@@ -3959,7 +4000,8 @@ def _classify_ack_context(
     core = _ack_core(raw)
     linked = list((state.get('message_quote_links') or {}).get(str(src.get('message_id')), []) or [])
     linked_inqs = list(dict.fromkeys(x for x in linked if str(x).startswith('si-')))
-    if designated and len(linked_inqs) > 1:
+    if designated:
+        # 指定标的时只认该券的询价：哪怕上文只关联一张询价也要核对券身份；核对后为空就没有上下文询价，不回退原列表。
         narrowed_inqs = []
         for x in linked_inqs:
             inq_obj = _inquiry_by_id(state, x)
@@ -3967,16 +4009,23 @@ def _classify_ack_context(
                 inf = inq_obj.get('fields') or {}
                 if _bond_identity_keys(inf.get('bond_code'), inf.get('bond_name')) & designated:
                     narrowed_inqs.append(x)
-        if narrowed_inqs:
-            linked_inqs = narrowed_inqs
+        linked_inqs = narrowed_inqs
     ctx_inq_id = linked_inqs[0] if len(linked_inqs) == 1 else None
+    if designated and not ctx_inq_id and not linked:
+        # 上文未写入 message_quote_links（如纯问句「25国开01 还要吗」），按指定标的在活跃询价中找唯一匹配
+        active_for_designated = [
+            i['inquiry_id'] for i in _active_inquiries(state)
+            if _bond_identity_keys((i.get('fields') or {}).get('bond_code'), (i.get('fields') or {}).get('bond_name')) & designated
+        ]
+        if len(active_for_designated) == 1:
+            ctx_inq_id = active_for_designated[0]
     if src.get('reported_yield_pct') is not None or parse_deal_tickets(core)[0]:
         return 'DEAL_DONE', '上文是正式成交单', None
     q_free = re.sub(r'(\S)不\1', r'\1', core)
     negated = bool(ACK_CTX_NEGATION_RE.search(q_free)) or bool(CONDITIONAL_RE.search(core))
     if ACK_CTX_MODIFY_RE.search(core) and not negated:
         targets = [x for x in linked if str(x).startswith(('si-', 'bd-', 'sd-'))]
-        if designated and len(set(targets)) > 1:
+        if designated:
             narrowed_targets = []
             for x in targets:
                 ent = _inquiry_by_id(state, x) if str(x).startswith('si-') else _deal_by_id(state, x)
@@ -3984,8 +4033,7 @@ def _classify_ack_context(
                     ef = ent.get('fields') or {}
                     if _bond_identity_keys(ef.get('bond_code'), ef.get('bond_name')) & designated:
                         narrowed_targets.append(x)
-            if narrowed_targets:
-                targets = narrowed_targets
+            targets = narrowed_targets
         if len(set(targets)) == 1:
             return 'MODIFY', f"上文是确定性修改：{core[:30]}", targets[0]
         return 'OTHER', f"上文修改目标不唯一：{core[:30]}", None
@@ -3997,6 +4045,8 @@ def _classify_ack_context(
     if MARKET_TRADE_REF_RE.search(core) and not re.search(r'点|要|拿|给你|给我|tkn|gvn', core, re.I):
         return 'OTHER', f"上文是市场成交参考：{core[:30]}", None
     if ACK_CTX_DEAL_INTENT_RE.search(core):
+        if designated and not ctx_inq_id:
+            return 'OTHER', f"指定标的在该上文无唯一询价目标：{core[:30]}", None
         return 'DEAL_INTENT', f"上文是成交意向：{core[:30]}", ctx_inq_id
     if _is_negotiation_proposal(core) and _proposal_answers_open_offer(state, src, ctx_inq_id):
         return 'DEAL_INTENT', f"上文是议价提议（报价/报量）：{core[:30]}", ctx_inq_id
@@ -8573,16 +8623,74 @@ def build_business_records(state: dict) -> list[dict]:
     return records
 
 
+def _compaction_protected_deal_ids(state: dict) -> set[str]:
+    """状态压缩时永不淘汰的成交单：待改口/改口回执所指的成交，以及仍在等确认链的未终结成交（口头 done 等 matched）。"""
+    ids = {str(state[k]) for k in ('pending_deal_amend_id', 'amendment_receipt_id') if state.get(k)}
+    for d in state.get('deals') or []:
+        if d.get('status') == 'matched' and d.get('deal_id'):
+            ids.add(str(d['deal_id']))
+    return ids
+
+
+def _evict_deals(deals: list[dict], protected_ids: set[str], drop_n: int) -> list[dict]:
+    """按优先级从旧到新淘汰 drop_n 笔成交：先撤销/作废，再已被中介成交单收口的，最后其他已确认的；受保护的不动。"""
+    if drop_n <= 0:
+        return list(deals)
+
+    def _chain_closed(d: dict) -> bool:
+        chain = d.get('confirmation_chain') or (d.get('fields') or {}).get('confirmation_chain') or []
+        return any(isinstance(x, dict) and x.get('stage') == 'broker_ticket' for x in chain)
+
+    def _rank(d: dict) -> int:
+        if d.get('status') in ('withdrawn', 'cancelled'):
+            return 0
+        return 1 if _chain_closed(d) else 2
+
+    order = sorted(
+        (idx for idx, d in enumerate(deals) if str(d.get('deal_id')) not in protected_ids),
+        key=lambda idx: (_rank(deals[idx]), idx),
+    )
+    drop = set(order[:drop_n])
+    return [d for idx, d in enumerate(deals) if idx not in drop]
+
+
 def _compact_spot_state(state: dict, current_mid: str | None = None, max_chars: int = 70000) -> dict:
-    """每轮归约末尾对 state 执行无损滑动窗口淘汰，100% 保留活跃询价及其关联锚点/报价，严格满足 Dify < 80,000 字符上限。"""
+    """每轮归约末尾对 state 执行无损滑动窗口淘汰，100% 保留活跃询价、本轮/焦点目标及其关联锚点/报价，严格满足 Dify < 80,000 字符上限。"""
     active_statuses = {'inquiring', 'negotiating', 'matched', 'partial_filled'}
+    cur_k = str(current_mid) if current_mid else ''
     inqs = state.get('inquiries') or []
     act_inqs = [i for i in inqs if i.get('status') in active_statuses]
     terminal_qids = {
         qid for i in inqs if i.get('status') not in active_statuses for qid in i.get('related_quote_ids') or []
     }
     term_inqs = [i for i in inqs if i.get('status') not in active_statuses][-10:]
-    kept_inq_ids = {i['inquiry_id'] for i in [*act_inqs, *term_inqs]}
+    # 待确认/待改口的成交单、焦点询价与本轮触达/链接询价永不淘汰，避免确认链重复建单、门闩或焦点引用悬空。
+    protected_deal_ids = _compaction_protected_deal_ids(state)
+    deal_inq_ids = {
+        str(d.get('inquiry_id')) for d in (state.get('deals') or [])
+        if d.get('deal_id') in protected_deal_ids and d.get('inquiry_id')
+    }
+    cur_link_eids = (
+        {str(e) for e in ((state.get('message_quote_links') or {}).get(cur_k) or []) if e}
+        if cur_k else set()
+    )
+    protected_inq_ids: set[str] = set(deal_inq_ids)
+    if state.get('focus_inquiry_id'):
+        protected_inq_ids.add(str(state['focus_inquiry_id']))
+    for i in inqs:
+        iid = str(i.get('inquiry_id') or '')
+        if not iid:
+            continue
+        if (
+            iid in cur_link_eids
+            or (cur_k and (
+                str(i.get('created_message_id') or '') == cur_k
+                or str(i.get('updated_message_id') or '') == cur_k
+                or cur_k in (str(m) for m in (i.get('source_message_ids') or []))
+            ))
+        ):
+            protected_inq_ids.add(iid)
+    kept_inq_ids = {i['inquiry_id'] for i in [*act_inqs, *term_inqs]} | protected_inq_ids
     state['inquiries'] = [i for i in inqs if i['inquiry_id'] in kept_inq_ids]
     for i in state['inquiries']:
         if len(i.get('source_message_ids') or []) > 15:
@@ -8591,14 +8699,34 @@ def _compact_spot_state(state: dict, current_mid: str | None = None, max_chars: 
             i['related_quote_ids'] = i['related_quote_ids'][-12:]
 
     protected_qids: set[str] = set()
+    protected_qids_hard: set[str] = set()
     protected_bkeys: set[str] = set()
-    for i in act_inqs:
-        protected_qids.update(i.get('related_quote_ids') or [])
-        bk = _bond_key(i['fields'].get('bond_code'), i['fields'].get('bond_name'))
-        if bk != 'UNKNOWN':
-            protected_bkeys.add(bk)
+    for i in state['inquiries']:
+        is_act = i.get('status') in active_statuses
+        is_prot = str(i.get('inquiry_id') or '') in protected_inq_ids
+        if is_act or is_prot:
+            rel_q = [str(q) for q in (i.get('related_quote_ids') or []) if q]
+            protected_qids.update(rel_q)
+            if is_prot:
+                protected_qids_hard.update(rel_q)
+            bk = _bond_key(i['fields'].get('bond_code'), i['fields'].get('bond_name'))
+            if bk != 'UNKNOWN':
+                protected_bkeys.add(bk)
     if state.get('focus_quote_id'):
         protected_qids.add(state['focus_quote_id'])
+        protected_qids_hard.add(str(state['focus_quote_id']))
+    for e in cur_link_eids:
+        if e.startswith('sq-'):
+            protected_qids.add(e)
+            protected_qids_hard.add(e)
+    for q in (state.get('quotes') or []):
+        qid = str(q.get('quote_id') or '')
+        if qid and cur_k and (
+            str(q.get('source_message_id') or '') == cur_k
+            or str(q.get('updated_message_id') or '') == cur_k
+        ):
+            protected_qids.add(qid)
+            protected_qids_hard.add(qid)
     protected_qids.update((state.get('recent_batch_quote_ids') or [])[-35:])
 
     fuzzies = state.get('fuzzy_inquiries') or []
@@ -8640,7 +8768,7 @@ def _compact_spot_state(state: dict, current_mid: str | None = None, max_chars: 
     state['quotes'] = [q for q in quotes if q['quote_id'] in kept_qids]
 
     for q in state['quotes']:
-        if q.get('status') == 'active':
+        if q.get('status') == 'active' or str(q.get('quote_id') or '') in protected_qids_hard:
             bk = _bond_key(q['fields'].get('bond_code'), q['fields'].get('bond_name'))
             if bk != 'UNKNOWN':
                 protected_bkeys.add(bk)
@@ -8659,7 +8787,7 @@ def _compact_spot_state(state: dict, current_mid: str | None = None, max_chars: 
         if len(str(d.get('evidence_text') or '')) > 200:
             d['evidence_text'] = str(d['evidence_text'])[:200]
     if len(deals) > 15:
-        state['deals'] = deals[-15:]
+        state['deals'] = _evict_deals(deals, protected_deal_ids, len(deals) - 15)
 
     if len(state.get('issues') or []) > 20:
         state['issues'] = state['issues'][-20:]
@@ -8668,26 +8796,75 @@ def _compact_spot_state(state: dict, current_mid: str | None = None, max_chars: 
     if len(seen_ids) > 120:
         state['seen_message_ids'] = seen_ids[-120:]
 
-    valid_eids = (
-        {i['inquiry_id'] for i in state['inquiries']}
-        | {q['quote_id'] for q in state['quotes']}
-        | {d['deal_id'] for d in state.get('deals', [])}
-        | {f['fuzzy_inquiry_id'] for f in state.get('fuzzy_inquiries', [])}
-    )
-    links = state.get('message_quote_links') or {}
-    cleaned_links = {}
-    for m_k, e_list in links.items():
-        kept_e = [eid for eid in e_list if eid in valid_eids]
-        if kept_e:
-            cleaned_links[m_k] = kept_e[-35:]
-    if len(cleaned_links) > 60:
-        cleaned_links = dict(list(cleaned_links.items())[-60:])
-    state['message_quote_links'] = cleaned_links
+    protected_source_mids: set[str] = {cur_k} if cur_k else set()
+    for i in state['inquiries']:
+        if str(i.get('inquiry_id') or '') in protected_inq_ids:
+            for mk in ('created_message_id', 'updated_message_id'):
+                if i.get(mk):
+                    protected_source_mids.add(str(i[mk]))
+            for sm in (i.get('source_message_ids') or [])[-4:]:
+                if sm:
+                    protected_source_mids.add(str(sm))
+    for q in state['quotes']:
+        if str(q.get('quote_id') or '') in protected_qids_hard:
+            for mk in ('source_message_id', 'updated_message_id'):
+                if q.get(mk):
+                    protected_source_mids.add(str(q[mk]))
+
+    def _reconcile_spot_refs() -> None:
+        """写回前同步清理 message_quote_links / focus / 批量缓存 / bond_anchors 中的已淘汰悬空引用。"""
+        live_inq_ids = {str(i['inquiry_id']) for i in (state.get('inquiries') or []) if i.get('inquiry_id')}
+        live_qids = {str(q['quote_id']) for q in (state.get('quotes') or []) if q.get('quote_id')}
+        live_deal_ids = {str(d['deal_id']) for d in (state.get('deals') or []) if d.get('deal_id')}
+        live_fids = {str(f['fuzzy_inquiry_id']) for f in (state.get('fuzzy_inquiries') or []) if f.get('fuzzy_inquiry_id')}
+        valid_eids = live_inq_ids | live_qids | live_deal_ids | live_fids
+
+        raw_links = state.get('message_quote_links') or {}
+        cleaned_l: dict[str, list[str]] = {}
+        for m_k, e_list in raw_links.items():
+            kept_e = [eid for eid in (e_list or []) if str(eid) in valid_eids]
+            if kept_e:
+                cleaned_l[m_k] = kept_e[-35:]
+        if len(cleaned_l) > 60:
+            items_l = list(cleaned_l.items())[-60:]
+            if cur_k and cur_k in cleaned_l and all(k != cur_k for k, _ in items_l):
+                items_l.append((cur_k, cleaned_l[cur_k]))
+            cleaned_l = dict(items_l)
+        state['message_quote_links'] = cleaned_l
+
+        if isinstance(state.get('focus_inquiry_stack'), list):
+            state['focus_inquiry_stack'] = [eid for eid in state['focus_inquiry_stack'] if str(eid) in live_inq_ids]
+        if state.get('focus_inquiry_id') and str(state['focus_inquiry_id']) not in live_inq_ids:
+            stack = state.get('focus_inquiry_stack') or []
+            fallback_fid = stack[-1] if stack else next(
+                (i['inquiry_id'] for i in reversed(state.get('inquiries') or []) if i.get('status') in active_statuses),
+                None,
+            )
+            state['focus_inquiry_id'] = fallback_fid
+        if state.get('focus_quote_id') and str(state['focus_quote_id']) not in live_qids:
+            state['focus_quote_id'] = None
+        if state.get('active_fuzzy_inquiry_id') and str(state['active_fuzzy_inquiry_id']) not in live_fids:
+            state['active_fuzzy_inquiry_id'] = None
+        if isinstance(state.get('recent_batch_inquiry_ids'), list):
+            state['recent_batch_inquiry_ids'] = [eid for eid in state['recent_batch_inquiry_ids'] if str(eid) in live_inq_ids]
+        for qk in ('recent_batch_quote_ids', 'recent_directed_quote_ids'):
+            if isinstance(state.get(qk), list):
+                state[qk] = [qid for qid in state[qk] if str(qid) in live_qids]
+        for anchor in (state.get('bond_anchors') or {}).values():
+            if not isinstance(anchor, dict):
+                continue
+            if anchor.get('last_inquiry_id') and str(anchor['last_inquiry_id']) not in live_inq_ids:
+                anchor['last_inquiry_id'] = None
+            if anchor.get('last_quote_id') and str(anchor['last_quote_id']) not in live_qids:
+                anchor['last_quote_id'] = None
+                anchor['book_source'] = None
+            if anchor.get('last_deal_id') and str(anchor['last_deal_id']) not in live_deal_ids:
+                anchor['last_deal_id'] = None
+
+    _reconcile_spot_refs()
 
     sources = state.get('sources') or {}
-    keep_source_mids = set(state['seen_message_ids'][-35:]) | set(cleaned_links.keys())
-    if current_mid:
-        keep_source_mids.add(current_mid)
+    keep_source_mids = set(state['seen_message_ids'][-35:]) | set(state['message_quote_links'].keys()) | protected_source_mids
     pruned_sources = {}
     for s_mid, src in list(sources.items()):
         if s_mid not in keep_source_mids:
@@ -8698,8 +8875,11 @@ def _compact_spot_state(state: dict, current_mid: str | None = None, max_chars: 
             src_copy['raw_text'] = str(src_copy['raw_text'])[:cap]
         pruned_sources[s_mid] = src_copy
     if len(pruned_sources) > 45:
-        items_s = list(pruned_sources.items())
-        pruned_sources = dict(items_s[-45:])
+        keys_s = list(pruned_sources.keys())
+        non_prot_s = [k for k in keys_s if k not in protected_source_mids]
+        drop_n = min(len(non_prot_s), len(keys_s) - 45)
+        drop_s = set(non_prot_s[:drop_n])
+        pruned_sources = {k: v for k, v in pruned_sources.items() if k not in drop_s}
     state['sources'] = pruned_sources
 
     # 渐进式兜底淘汰：若序列化后仍 > max_chars，逐步削减最老的非活跃历史项直至 < max_chars
@@ -8722,41 +8902,77 @@ def _compact_spot_state(state: dict, current_mid: str | None = None, max_chars: 
     while over_budget:
         progressed = False
         if len(state.get('sources', {})) > 5:
-            non_cur = [k for k in state['sources'] if k != current_mid]
+            non_cur = sorted(
+                [k for k in state['sources'] if k != current_mid],
+                key=lambda k: (k in protected_source_mids,),
+            )
             drop_n = max(1, (len(non_cur) - 4) // 2)
             for k in non_cur[:drop_n]:
                 del state['sources'][k]
                 progressed = True
         if progressed and _dump_len() <= max_chars:
             break
-        if len(state.get('deals', [])) > 2:
-            drop_n = max(1, (len(state['deals']) - 2) // 2)
-            del state['deals'][:drop_n]
+        # 先清无效行情与不挂在成交上的终态询价，最后才动成交单（受保护成交单/询价/行情永不淘汰）。
+        inact_q_indices = [
+            idx for idx, q in enumerate(state['quotes'])
+            if q.get('status') != 'active' and str(q.get('quote_id') or '') not in protected_qids_hard
+        ]
+        if inact_q_indices:
+            drop_set = set(inact_q_indices[:max(1, len(inact_q_indices) // 2)])
+            state['quotes'] = [q for idx, q in enumerate(state['quotes']) if idx not in drop_set]
             progressed = True
         if progressed and _dump_len() <= max_chars:
             break
-        term_indices = [idx for idx, i in enumerate(state['inquiries']) if i.get('status') not in active_statuses]
+        live_deal_inq_ids = {
+            str(d.get('inquiry_id')) for d in state.get('deals', [])
+            if d.get('inquiry_id') and d.get('status') not in ('withdrawn', 'cancelled')
+        }
+        term_indices = [
+            idx for idx, i in enumerate(state['inquiries'])
+            if i.get('status') not in active_statuses
+            and str(i.get('inquiry_id') or '') not in live_deal_inq_ids
+            and str(i.get('inquiry_id') or '') not in protected_inq_ids
+        ]
         if term_indices:
             drop_set = set(term_indices[:max(1, len(term_indices) // 2)])
             state['inquiries'] = [i for idx, i in enumerate(state['inquiries']) if idx not in drop_set]
             progressed = True
         if progressed and _dump_len() <= max_chars:
             break
-        inact_q_indices = [idx for idx, q in enumerate(state['quotes']) if q.get('status') != 'active']
-        if inact_q_indices:
-            drop_set = set(inact_q_indices[:max(1, len(inact_q_indices) // 2)])
-            state['quotes'] = [q for idx, q in enumerate(state['quotes']) if idx not in drop_set]
+        if len(state.get('deals', [])) > 2:
+            before_n = len(state['deals'])
+            drop_n = max(1, (before_n - 2) // 2)
+            state['deals'] = _evict_deals(state['deals'], protected_deal_ids, drop_n)
+            if len(state['deals']) < before_n:
+                progressed = True
+        if progressed and _dump_len() <= max_chars:
+            break
+        kept_deal_inq_ids = {
+            str(d.get('inquiry_id')) for d in state.get('deals', [])
+            if d.get('deal_id') in protected_deal_ids and d.get('inquiry_id')
+        }
+        term_indices = [
+            idx for idx, i in enumerate(state['inquiries'])
+            if i.get('status') not in active_statuses
+            and str(i.get('inquiry_id') or '') not in kept_deal_inq_ids
+            and str(i.get('inquiry_id') or '') not in protected_inq_ids
+        ]
+        if term_indices:
+            drop_set = set(term_indices[:max(1, len(term_indices) // 2)])
+            state['inquiries'] = [i for idx, i in enumerate(state['inquiries']) if idx not in drop_set]
             progressed = True
-        elif len(state['quotes']) > max(10, len(act_inqs)):
-            ref_qids = {e for i in act_inqs for e in (i.get('related_quote_ids') or [])}
-            drop_q_indices = [idx for idx, q in enumerate(state['quotes']) if q['quote_id'] not in ref_qids]
+        if progressed and _dump_len() <= max_chars:
+            break
+        if not inact_q_indices and len(state['quotes']) > max(10, len(act_inqs)):
+            ref_qids = {e for i in act_inqs for e in (i.get('related_quote_ids') or [])} | protected_qids_hard
+            drop_q_indices = [idx for idx, q in enumerate(state['quotes']) if str(q.get('quote_id') or '') not in ref_qids]
             if drop_q_indices:
                 drop_set = set(drop_q_indices[:max(1, len(drop_q_indices) // 2)])
                 state['quotes'] = [q for idx, q in enumerate(state['quotes']) if idx not in drop_set]
                 progressed = True
         if progressed and _dump_len() <= max_chars:
             break
-        act_bkeys = {_bond_key(i['fields'].get('bond_code'), i['fields'].get('bond_name')) for i in act_inqs}
+        act_bkeys = {_bond_key(i['fields'].get('bond_code'), i['fields'].get('bond_name')) for i in act_inqs} | protected_bkeys
         anc_keys = [k for k in state.get('bond_anchors', {}) if k not in act_bkeys]
         if anc_keys and len(state['bond_anchors']) > max(10, len(act_inqs)):
             drop_n = max(1, len(anc_keys) // 2)
@@ -8765,12 +8981,11 @@ def _compact_spot_state(state: dict, current_mid: str | None = None, max_chars: 
                 progressed = True
         if progressed and _dump_len() <= max_chars:
             break
-        # 极端多券长会话保底：先裁剪非焦点活跃询价的冗余证据与历史，再按最老非焦点顺序归档淘汰，避免 SPOT_ACTIVE_STATE_TOO_LARGE
+        # 极端多券长会话保底：先裁剪非保留集活跃询价的冗余证据与历史，再按最老非保留顺序归档淘汰，避免 SPOT_ACTIVE_STATE_TOO_LARGE
         if not progressed:
-            focus_id = state.get('focus_inquiry_id')
             trimmed_verbose = False
             for inq in state['inquiries']:
-                if inq.get('inquiry_id') == focus_id:
+                if str(inq.get('inquiry_id') or '') in protected_inq_ids:
                     continue
                 if isinstance(inq.get('history'), list) and len(inq['history']) > 1:
                     inq['history'] = inq['history'][-1:]
@@ -8789,7 +9004,7 @@ def _compact_spot_state(state: dict, current_mid: str | None = None, max_chars: 
                 continue
             evictable = [
                 idx for idx, i in enumerate(state['inquiries'])
-                if i.get('inquiry_id') != focus_id and str(i.get('updated_message_id') or '') != str(current_mid or '')
+                if str(i.get('inquiry_id') or '') not in protected_inq_ids
             ]
             if len(evictable) > 5:
                 drop_n = max(1, (len(evictable) - 5) // 2)
@@ -8806,22 +9021,10 @@ def _compact_spot_state(state: dict, current_mid: str | None = None, max_chars: 
     # 终态窗口和长度兜底都可能淘汰询价。失去结案记录的旧行情不能再被当成未承接的新档。
     retired_qids = terminal_qids - {
         qid for i in state['inquiries'] for qid in i.get('related_quote_ids') or []
-    }
+    } - protected_qids_hard
     if retired_qids:
         state['quotes'] = [q for q in state['quotes'] if q['quote_id'] not in retired_qids]
-        for key in ('recent_batch_quote_ids', 'recent_directed_quote_ids'):
-            if state.get(key):
-                state[key] = [qid for qid in state[key] if qid not in retired_qids]
-        if state.get('focus_quote_id') in retired_qids:
-            state['focus_quote_id'] = None
-        for anchor in state['bond_anchors'].values():
-            if anchor.get('last_quote_id') in retired_qids:
-                anchor['last_quote_id'] = None
-                anchor['book_source'] = None
-        state['message_quote_links'] = {
-            k: keep for k, ids in state['message_quote_links'].items()
-            if (keep := [eid for eid in ids if eid not in retired_qids])
-        }
+    _reconcile_spot_refs()
     return state
 
 

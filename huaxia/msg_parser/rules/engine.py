@@ -75,7 +75,7 @@ class RuleEngine:
         pre_state = load_spot_state(state, msg)
         hist = list(history or [])[-16:]
 
-        sec = _spot_security_scan({'message': msg, 'state': pre_state, 'history': hist})
+        sec = _spot_security_scan({'message': msg, 'history': hist})
         if sec.get('verdict') == 'block':
             sec_pack = _security_spot_output(msg, pre_state, sec)
             res = json.loads(sec_pack['result_json'])

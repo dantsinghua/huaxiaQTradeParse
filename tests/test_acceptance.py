@@ -56,6 +56,21 @@ CHAT = {'processing_status': 'success', 'intents': ['CHAT'], 'items': []}
 PARSE_ERROR = {'processing_status': 'parse_error', 'intents': [], 'items': []}
 
 
+class FakeOpener:
+    """batch_test.call_workflow 的 opener 替身：按序返回响应体或抛出异常，不碰网络。"""
+
+    def __init__(self, *outcomes):
+        self.outcomes = list(outcomes)
+        self.requests = []
+
+    def open(self, request, timeout=None):
+        self.requests.append(request)
+        outcome = self.outcomes.pop(0) if len(self.outcomes) > 1 else self.outcomes[0]
+        if isinstance(outcome, BaseException):
+            raise outcome
+        return io.BytesIO(json.dumps(outcome).encode())
+
+
 class DirectionAcceptance(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
@@ -569,18 +584,24 @@ class BatchAcceptance(unittest.TestCase):
 
     def test_call_workflow_failure_kept_and_no_network(self):
         batch = load_script('batch_test')
-        with patch.object(batch.urllib.request, 'urlopen', side_effect=TimeoutError('synthetic')) as call:
-            row = batch.call_workflow(self.case(expected=PARSE_ERROR), 'https://offline.invalid/v1', 'synthetic-not-a-credential', 1, time.perf_counter())
-        call.assert_called_once()
+        opener = FakeOpener(TimeoutError('synthetic'))
+        with patch.object(batch, '_get_opener', side_effect=AssertionError('real opener must not be built')):
+            row = batch.call_workflow(self.case(expected=PARSE_ERROR), 'https://offline.invalid/v1', 'synthetic-not-a-credential', 1, time.perf_counter(),
+                                      opener=opener, max_attempts=1)
+        self.assertEqual(len(opener.requests), 1)
         self.assertEqual(row['error'], 'TimeoutError')
         self.assertFalse(row['score']['exact_match'])
         self.assertEqual(summarize([row])['samples'], 1)
 
     def test_malformed_workflow_output_is_scored_without_crash(self):
         batch = load_script('batch_test')
-        body = {'data': {'status': 'succeeded', 'outputs': {'result_json': json.dumps({'message_id': 'c1', 'intents': ['CHAT'], 'items': None})}}}
-        with patch.object(batch.urllib.request, 'urlopen', return_value=io.BytesIO(json.dumps(body).encode())):
-            row = batch.call_workflow(self.case(), 'https://offline.invalid/v1', 'synthetic-not-a-credential', 1, time.perf_counter())
+        body = {'workflow_run_id': 'run-1', 'data': {'status': 'succeeded', 'outputs': {'result_json': json.dumps({'message_id': 'c1', 'intents': ['CHAT'], 'items': None})}}}
+        opener = FakeOpener(body)
+        row = batch.call_workflow(self.case(), 'https://offline.invalid/v1', 'synthetic-not-a-credential', 1, time.perf_counter(),
+                                  opener=opener, max_attempts=1)
+        self.assertEqual(len(opener.requests), 1)
+        self.assertIsNone(row['error'])
+        self.assertEqual(row['workflow_run_id'], 'run-1')
         self.assertFalse(row['score']['exact_match'])
         self.assertEqual(summarize([row])['samples'], 1)
 
@@ -622,11 +643,115 @@ class BatchAcceptance(unittest.TestCase):
         rows = [{'actual': CHAT, 'score': score(CHAT, CHAT), 'elapsed_seconds': t, 'error': None} for t in (4.999, 5.0, 6.0)]
         self.assertAlmostEqual(summarize(rows)['successful_under_5s_rate'], 1/3)
         batch = load_script('batch_test')
-        body = {'data': {'status': 'succeeded', 'outputs': {'result_json': json.dumps(dict(CHAT, message_id='c1'))}}}
-        with patch.object(batch.urllib.request, 'urlopen', return_value=io.BytesIO(json.dumps(body).encode())):
-            row = batch.call_workflow(self.case(), 'https://offline.invalid/v1', 'synthetic-not-a-credential', 1, time.perf_counter()-2)
+        body = {'workflow_run_id': 'run-1', 'data': {'status': 'succeeded', 'outputs': {'result_json': json.dumps(dict(CHAT, message_id='c1'))}}}
+        row = batch.call_workflow(self.case(), 'https://offline.invalid/v1', 'synthetic-not-a-credential', 1, time.perf_counter()-2,
+                                  opener=FakeOpener(body), max_attempts=1)
+        self.assertIsNone(row['error'])
+        self.assertTrue(row['score']['exact_match'])
         self.assertGreaterEqual(row['queue_seconds'], 2)
         self.assertAlmostEqual(row['elapsed_seconds'], row['queue_seconds'] + row['request_seconds'])
+
+    def _ok_body(self):
+        return {'workflow_run_id': 'run-1', 'data': {'status': 'succeeded', 'outputs': {'result_json': json.dumps(dict(CHAT, message_id='c1'))}}}
+
+    def test_transient_503_is_retried_then_succeeds_and_http_error_is_closed(self):
+        import urllib.error
+        batch = load_script('batch_test')
+        fp = io.BytesIO(b'busy')
+        transient = urllib.error.HTTPError('https://offline.invalid/v1/workflows/run', 503, 'busy', {}, fp)
+        opener, sleeps = FakeOpener(transient, self._ok_body()), []
+        row = batch.call_workflow(self.case(), 'https://offline.invalid/v1', 'synthetic-not-a-credential', 1, time.perf_counter(),
+                                  opener=opener, sleep=sleeps.append)
+        self.assertEqual(len(opener.requests), 2)
+        self.assertEqual(sleeps, [0.5])
+        self.assertTrue(fp.closed, 'HTTPError 响应体必须关闭，避免泄漏连接')
+        self.assertIsNone(row['error'])
+        self.assertEqual(row['workflow_run_id'], 'run-1')
+
+    def test_transient_errors_exhaust_retries_and_permanent_http_error_is_not_retried(self):
+        import urllib.error
+        batch = load_script('batch_test')
+        opener, sleeps = FakeOpener(TimeoutError('synthetic')), []
+        row = batch.call_workflow(self.case(), 'https://offline.invalid/v1', 'k', 1, time.perf_counter(), opener=opener, sleep=sleeps.append)
+        self.assertEqual((len(opener.requests), sleeps, row['error']), (3, [0.5, 1.0], 'TimeoutError'))
+        fp = io.BytesIO(b'denied')
+        opener, sleeps = FakeOpener(urllib.error.HTTPError('u', 401, 'denied', {}, fp)), []
+        row = batch.call_workflow(self.case(), 'https://offline.invalid/v1', 'k', 1, time.perf_counter(), opener=opener, sleep=sleeps.append)
+        self.assertEqual((len(opener.requests), sleeps, row['error']), (1, [], 'HTTP_401'))
+        self.assertTrue(fp.closed)
+
+    def test_tls_certificate_failure_is_not_retried(self):
+        import ssl
+        import urllib.error
+        batch = load_script('batch_test')
+        for exc in (ssl.SSLCertVerificationError('certificate verify failed'),
+                    urllib.error.URLError(ssl.SSLCertVerificationError('certificate verify failed'))):
+            with self.subTest(exc=type(exc).__name__):
+                opener, sleeps = FakeOpener(exc), []
+                row = batch.call_workflow(self.case(), 'https://offline.invalid/v1', 'k', 1, time.perf_counter(), opener=opener, sleep=sleeps.append)
+                self.assertEqual(len(opener.requests), 1)
+                self.assertEqual(sleeps, [])
+                self.assertEqual(row['error'], type(exc).__name__)
+
+    def test_malformed_body_shapes_fail_closed_without_attribute_error(self):
+        batch = load_script('batch_test')
+        cases = [([], 'WORKFLOW_RUN_ID_MISSING'), ('text', 'WORKFLOW_RUN_ID_MISSING'), (None, 'WORKFLOW_RUN_ID_MISSING'),
+                 ({'data': None}, 'WORKFLOW_RUN_ID_MISSING'), ({'data': {'status': 'succeeded'}}, 'WORKFLOW_RUN_ID_MISSING'),
+                 ({'workflow_run_id': 'r', 'data': None}, 'WORKFLOW_NOT_SUCCEEDED'),
+                 ({'workflow_run_id': 'r', 'data': []}, 'WORKFLOW_NOT_SUCCEEDED'),
+                 ({'workflow_run_id': 'r', 'data': {'status': 'succeeded', 'outputs': None}}, 'RESULT_JSON_MISSING'),
+                 ({'workflow_run_id': 'r', 'data': {'status': 'succeeded', 'outputs': []}}, 'RESULT_JSON_MISSING')]
+        for body, reason in cases:
+            with self.subTest(body=body):
+                row = batch.call_workflow(self.case(), 'https://offline.invalid/v1', 'k', 1, time.perf_counter(),
+                                          opener=FakeOpener(body), max_attempts=1)
+                self.assertEqual(row['error'], 'ValueError')
+                self.assertEqual(row['workflow_error'], reason)
+                self.assertEqual(row['actual']['processing_status'], 'parse_error')
+
+    def test_default_opener_blocks_redirects_and_ignores_proxy(self):
+        import http.server
+        import threading
+        import urllib.request
+        batch = load_script('batch_test')
+        hits = []
+
+        class Handler(http.server.BaseHTTPRequestHandler):
+            def do_POST(self):
+                hits.append(('POST', self.path))
+                self.rfile.read(int(self.headers.get('Content-Length') or 0))
+                self.send_response(302)
+                self.send_header('Location', '/hijack/workflows/run')
+                self.send_header('Content-Length', '0')
+                self.end_headers()
+
+            def do_GET(self):
+                hits.append(('GET', self.path))
+                self.send_response(200)
+                self.end_headers()
+
+            def log_message(self, *args):
+                pass
+
+        server = http.server.HTTPServer(('127.0.0.1', 0), Handler)
+        thread = threading.Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+        self.addCleanup(thread.join, 5)
+        self.addCleanup(server.server_close)
+        self.addCleanup(server.shutdown)
+        with patch.dict('os.environ', {'HTTP_PROXY': 'http://127.0.0.1:9', 'http_proxy': 'http://127.0.0.1:9'}):
+            sleeps = []
+            row = batch.call_workflow(self.case(), f'http://127.0.0.1:{server.server_port}/v1', 'k', 5, time.perf_counter(), sleep=sleeps.append)
+            opener = batch._get_opener()
+        self.assertEqual(row['error'], 'HTTP_302')
+        self.assertEqual(hits, [('POST', '/v1/workflows/run')], '重定向不得被跟随，也不得重试')
+        self.assertEqual(sleeps, [])
+        handlers = {type(h) for h in opener.handlers}
+        self.assertIn(batch._NoRedirectHandler, handlers)
+        self.assertNotIn(urllib.request.HTTPRedirectHandler, handlers)
+        # ProxyHandler({}) 没有 *_open 方法，build_opener 不会把它挂入 handlers，但会阻止默认的环境代理处理器；
+        # 上面请求在 HTTP_PROXY 指向死端口时仍直达本地服务，即已证明未走代理。
+        self.assertFalse([h for h in opener.handlers if isinstance(h, urllib.request.ProxyHandler) and h.proxies])
 
 
 class MasterDataAcceptance(unittest.TestCase):

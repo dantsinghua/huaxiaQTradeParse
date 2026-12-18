@@ -23,6 +23,7 @@ import struct
 import threading
 import time
 import urllib.parse
+import weakref
 from typing import Any
 
 from huaxia.kafka_wire import KafkaFetchedRecord, PureKafkaConsumer
@@ -70,20 +71,70 @@ def _recv_exact(sock: socket.socket, n: int) -> bytes:
     return bytes(buf)
 
 
-def ws_read_frame(sock: socket.socket, *, max_bytes: int = 16 * 1024 * 1024) -> tuple[int, bytes]:
-    """从 socket 读取单个完整 WebSocket 帧，返回 `(opcode, unmasked_payload)`。"""
-    b0, b1 = _recv_exact(sock, 2)
+# 服务端/转发端按连接持久化半帧缓冲：读帧中途 TimeoutError 时已收字节保留到下次调用，避免帧错位。
+_FRAME_BUFFERS: 'weakref.WeakKeyDictionary[Any, bytearray]' = weakref.WeakKeyDictionary()
+_FRAME_BUFFERS_LOCK = threading.Lock()
+
+
+def _frame_buffer_for(sock: Any) -> bytearray | None:
+    try:
+        with _FRAME_BUFFERS_LOCK:
+            buf = _FRAME_BUFFERS.get(sock)
+            if buf is None:
+                buf = bytearray()
+                _FRAME_BUFFERS[sock] = buf
+            return buf
+    except TypeError:
+        return None
+
+
+def _fill_buffer(sock: Any, buf: bytearray, n: int, *, persistent: bool) -> None:
+    while len(buf) < n:
+        want = n - len(buf)
+        chunk = sock.recv(min(65536, max(4096, want)) if persistent else want)
+        if not chunk:
+            raise ConnectionError('WS_EOF')
+        buf.extend(chunk)
+
+
+def ws_read_frame(
+    sock: socket.socket,
+    *,
+    max_bytes: int = 16 * 1024 * 1024,
+    buffer: bytearray | None = None,
+) -> tuple[int, bytes]:
+    """从 socket 读取单个完整 WebSocket 帧，返回 `(opcode, unmasked_payload)`。
+
+    `buffer` 为同一连接复用的接收缓冲；未传时按 socket 对象自动绑定一份。帧未收齐就超时时抛出
+    TimeoutError，但已收字节留在缓冲里，下次调用从同一帧继续拼接，不会错位。
+    """
+    persistent = True
+    buf = buffer if buffer is not None else _frame_buffer_for(sock)
+    if buf is None:
+        # 无法绑定弱引用的对象只按需精确读取，不多收后续字节。
+        buf, persistent = bytearray(), False
+    _fill_buffer(sock, buf, 2, persistent=persistent)
+    b0, b1 = buf[0], buf[1]
     opcode = b0 & 0x0F
     is_masked = bool(b1 & 0x80)
     length = b1 & 0x7F
+    pos = 2
     if length == 126:
-        (length,) = struct.unpack('>H', _recv_exact(sock, 2))
+        _fill_buffer(sock, buf, pos + 2, persistent=persistent)
+        (length,) = struct.unpack('>H', bytes(buf[pos:pos + 2]))
+        pos += 2
     elif length == 127:
-        (length,) = struct.unpack('>Q', _recv_exact(sock, 8))
+        _fill_buffer(sock, buf, pos + 8, persistent=persistent)
+        (length,) = struct.unpack('>Q', bytes(buf[pos:pos + 8]))
+        pos += 8
     if length > max_bytes:
         raise ValueError(f'WS_FRAME_TOO_LARGE:{length}')
-    mask_key = _recv_exact(sock, 4) if is_masked else b''
-    data = _recv_exact(sock, length) if length > 0 else b''
+    mask_len = 4 if is_masked else 0
+    total = pos + mask_len + length
+    _fill_buffer(sock, buf, total, persistent=persistent)
+    mask_key = bytes(buf[pos:pos + mask_len])
+    data = bytes(buf[pos + mask_len:total]) if length > 0 else b''
+    del buf[:total]
     if is_masked and data:
         data = bytes(b ^ mask_key[i & 3] for i, b in enumerate(data))
     return opcode, data
@@ -493,11 +544,12 @@ class MqWebSocketStreamHub:
         reader_done = threading.Event()
 
         def _reader_worker() -> None:
+            frame_buf = bytearray()
             try:
                 sock.settimeout(60.0)
                 while not reader_done.is_set() and not self._stop_evt.is_set():
                     try:
-                        opcode, data = ws_read_frame(sock)
+                        opcode, data = ws_read_frame(sock, buffer=frame_buf)
                     except TimeoutError:
                         if not _safe_send(ws_encode_frame(b'hb', opcode=0x9)):
                             break
@@ -563,7 +615,15 @@ class MqWebSocketStreamHub:
 
 
 class SimpleWebSocketClient:
-    """纯标准库 RFC 6455 WebSocket 客户端（用于 `msg_tester_web` 代理转发及集成自动化验收测试）。"""
+    """纯标准库 RFC 6455 WebSocket 客户端（用于 `msg_tester_web` 代理转发及集成自动化验收测试）。
+
+    线程约定：允许一个线程 `recv_json` 的同时由另一个线程 `send_json` / `close`。
+    所有写操作（含收包时自动回 Pong）经 `_send_lock` 串行；`wss://` 下 OpenSSL 连接不允许并发读写，
+    因此读也复用同一把锁（每次 recv 调用持锁，最长持有一个读超时周期）。`close()` 幂等。
+    """
+
+    _CLOSE_LOCK_WAIT_S = 2.0
+    _closed = False
 
     def __init__(self, ws_url: str, *, headers: dict[str, str] | None = None, timeout_s: float = 10.0) -> None:
         parsed = urllib.parse.urlsplit(ws_url)
@@ -571,22 +631,35 @@ class SimpleWebSocketClient:
         port = parsed.port or (443 if parsed.scheme == 'wss' else 80)
         path_q = (parsed.path or '/') + (f'?{parsed.query}' if parsed.query else '')
 
-        raw_sock = socket.create_connection((host, port), timeout=timeout_s)
-        raw_sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
-        if parsed.scheme == 'wss':
-            ca_file = (os.environ.get('HTTP_CA_FILE') or '').strip() or None
-            ctx = ssl.create_default_context(cafile=ca_file)
-            try:
-                self._sock = ctx.wrap_socket(raw_sock, server_hostname=host)
-            except Exception:
-                raw_sock.close()
-                raise
-        else:
-            self._sock = raw_sock
+        self._closed = False
+        self._state_lock = threading.Lock()
+        self._send_lock = threading.Lock()
+        self._tls = parsed.scheme == 'wss'
+        self._recv_lock = self._send_lock if self._tls else threading.Lock()
         self._max_frame_bytes = 16 * 1024 * 1024
+        self._leftover = bytearray()
+
+        raw_sock = socket.create_connection((host, port), timeout=timeout_s)
+        self._sock = raw_sock
+        try:
+            raw_sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+            if self._tls:
+                ca_file = (os.environ.get('HTTP_CA_FILE') or '').strip() or None
+                ctx = ssl.create_default_context(cafile=ca_file)
+                self._sock = ctx.wrap_socket(raw_sock, server_hostname=host)
+            self._handshake(host, port, path_q, headers)
+        except BaseException:
+            self._closed = True
+            for s in {id(self._sock): self._sock, id(raw_sock): raw_sock}.values():
+                try:
+                    s.close()
+                except OSError:
+                    pass
+            raise
+
+    def _handshake(self, host: str, port: int, path_q: str, headers: dict[str, str] | None) -> None:
         raw_key = base64.b64encode(os.urandom(16)).decode('ascii')
         expected_accept = compute_ws_accept(raw_key)
-
         req_lines = [
             f'GET {path_q} HTTP/1.1',
             f'Host: {host}:{port}',
@@ -604,31 +677,42 @@ class SimpleWebSocketClient:
         while b'\r\n\r\n' not in resp_buf:
             chunk = self._sock.recv(4096)
             if not chunk:
-                self._sock.close()
                 raise ConnectionError('WS_HANDSHAKE_EOF')
             resp_buf.extend(chunk)
             if len(resp_buf) > 65536:
-                self._sock.close()
                 raise ValueError('WS_HANDSHAKE_TOO_LARGE')
 
         head_bytes, leftover = bytes(resp_buf).split(b'\r\n\r\n', 1)
         head_str = head_bytes.decode('latin-1')
         if not head_str.startswith('HTTP/1.1 101'):
-            self._sock.close()
-            raise ConnectionError(f'WS_HANDSHAKE_REJECTED:{head_str.splitlines()[0]}')
+            raise ConnectionError(f'WS_HANDSHAKE_REJECTED:{head_str.splitlines()[0] if head_str else ""}')
         if expected_accept not in head_str:
-            self._sock.close()
             raise ConnectionError('WS_ACCEPT_MISMATCH')
         self._leftover = bytearray(leftover)
 
+    @property
+    def closed(self) -> bool:
+        return self._closed
+
+    def _send_frame(self, frame: bytes) -> None:
+        with self._send_lock:
+            if self._closed:
+                raise ConnectionError('WS_CLIENT_CLOSED')
+            self._sock.sendall(frame)
+
     def _ensure_buffered(self, n: int) -> None:
         while len(self._leftover) < n:
-            chunk = self._sock.recv(min(65536, max(4096, n - len(self._leftover))))
+            with self._recv_lock:
+                if self._closed:
+                    raise ConnectionError('WS_CLIENT_CLOSED')
+                chunk = self._sock.recv(min(65536, max(4096, n - len(self._leftover))))
             if not chunk:
                 raise ConnectionError('WS_CLIENT_EOF')
             self._leftover.extend(chunk)
 
     def recv_json(self, *, timeout_s: float = 10.0) -> dict[str, Any]:
+        if self._closed:
+            raise ConnectionError('WS_CLIENT_CLOSED')
         self._sock.settimeout(timeout_s)
         max_bytes = getattr(self, '_max_frame_bytes', 16 * 1024 * 1024)
         while True:
@@ -657,8 +741,8 @@ class SimpleWebSocketClient:
             del self._leftover[:total_len]
             if is_masked and data:
                 data = bytes(b ^ mask_key[i & 3] for i, b in enumerate(data))
-            if opcode == 0x9:  # Ping -> send masked Pong
-                self._sock.sendall(ws_encode_frame(data[:125], opcode=0xA, mask_key=os.urandom(4)))
+            if opcode == 0x9:  # Ping -> send masked Pong（与 send_json 共用写锁）
+                self._send_frame(ws_encode_frame(data[:125], opcode=0xA, mask_key=os.urandom(4)))
                 continue
             if opcode == 0x8:
                 raise ConnectionError('WS_CLOSED_BY_SERVER')
@@ -667,14 +751,25 @@ class SimpleWebSocketClient:
 
     def send_json(self, obj: dict[str, Any]) -> None:
         raw = json.dumps(obj, ensure_ascii=False)
-        self._sock.sendall(ws_encode_text(raw, mask_key=os.urandom(4)))
+        self._send_frame(ws_encode_text(raw, mask_key=os.urandom(4)))
 
     def close(self) -> None:
+        with self._state_lock:
+            if self._closed:
+                return
+            self._closed = True
+        # 读线程可能正持锁阻塞在一个读超时周期内；等不到锁时跳过 Close 帧，直接关闭底层连接。
+        got = self._send_lock.acquire(timeout=self._CLOSE_LOCK_WAIT_S)
         try:
-            self._sock.sendall(ws_encode_frame(b'', opcode=0x8, mask_key=os.urandom(4)))
-        except OSError:
-            pass
-        try:
-            self._sock.close()
-        except OSError:
-            pass
+            if got:
+                try:
+                    self._sock.sendall(ws_encode_frame(b'', opcode=0x8, mask_key=os.urandom(4)))
+                except OSError:
+                    pass
+            try:
+                self._sock.close()
+            except OSError:
+                pass
+        finally:
+            if got:
+                self._send_lock.release()

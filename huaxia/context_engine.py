@@ -790,7 +790,11 @@ def apply_events(message,state,events):
     if existing and tracked:
         old_raw=existing.get('source_raw_text') if existing.get('source_raw_text') is not None else existing.get('raw_text')
         new_raw=message.get('source_raw_text') if message.get('source_raw_text') is not None else message.get('raw_text')
-        raw_same=(old_raw==new_raw) or (bool(existing.get('_raw_text_sha256')) and hashlib.sha256(str(new_raw or '').encode('utf-8')).hexdigest()==existing.get('_raw_text_sha256'))
+        digest=existing.get('_raw_text_sha256')
+        if digest:
+            raw_same=(hashlib.sha256(str(new_raw or '').encode('utf-8')).hexdigest()==digest)
+        else:
+            raw_same=(old_raw==new_raw)
         if (not raw_same) or any(existing.get(k)!=message.get(k) for k in ('sender_id','message_direction','message_time','reply_to_message_id','reply_reference','target_quote_id')):
             out=_state_output(state,[],message,'needs_clarification')
             out['issues'].append({'message_id':message['message_id'],'code':'MESSAGE_ID_CONTENT_CONFLICT'})
@@ -928,6 +932,15 @@ def apply_events(message,state,events):
                     _p5_fill_tenor_siblings(state,message)
                     continue
                 holder={'inquiry_id':'quote','fields':{k:None for k in CONTEXT_FIELDS},'field_sources':{}}
+                ev_fields=event.get('fields') if isinstance(event.get('fields'),dict) else {}
+                if ev_fields.get('tenor') and ev_fields.get('rate_pct') is None and not ev_fields.get('funding_direction'):
+                    # 裸期限事件：本条消息前一档已按共享价量克隆出同期限行情时就是同一档，不再重复建单。
+                    try:bare_tenor=_tenor(ev_fields['tenor'])
+                    except (ContextError,TypeError,AttributeError):bare_tenor=None
+                    clone=next((q for q in state['quotes'] if bare_tenor and q.get('source_message_id')==message['message_id']
+                                and q.get('split_from_quote_id') and q['fields'].get('tenor')==bare_tenor),None)
+                    if clone is not None:
+                        continue
                 limits=_quote_limits(message['raw_text'])
                 # 多档同报时，门槛属于原行。跨档公共说明仍由结构化条件分支判定。
                 if offer_lines and len(offer_lines)==len(events):
@@ -978,11 +991,14 @@ def apply_events(message,state,events):
                 if (not condition_parent and len(text_tenors)>=2 and base_quote['fields'].get('tenor') in text_tenors and
                         base_quote['fields'].get('rate_pct') is not None and base_quote['fields'].get('funding_direction') and
                         len(set(_rates(raw_text)))==1 and len(_amounts(raw_text))<=1):
-                    upcoming_quote_tenors={
-                        ev.get('fields',{}).get('tenor')
-                        for ev in events[idx+1:]
-                        if isinstance(ev,dict) and ev.get('event_type')=='quote' and isinstance(ev.get('fields'),dict) and ev.get('fields',{}).get('tenor')
-                    }
+                    upcoming_quote_tenors=set()
+                    for ev in events[idx+1:]:
+                        # 只有带价或带方向的后续行情才会自行建单；裸期限事件由本档克隆并共享价量。期限先归一（“14天”==“14D”）。
+                        ev_fields=ev.get('fields') if isinstance(ev,dict) and ev.get('event_type')=='quote' else None
+                        if not isinstance(ev_fields,dict) or not ev_fields.get('tenor'):continue
+                        if ev_fields.get('rate_pct') is None and not ev_fields.get('funding_direction'):continue
+                        try:upcoming_quote_tenors.add(_tenor(ev_fields['tenor']))
+                        except (ContextError,TypeError,AttributeError):continue
                     for extra_tenor in sorted(text_tenors-{base_quote['fields']['tenor']}):
                         if extra_tenor in upcoming_quote_tenors:
                             continue

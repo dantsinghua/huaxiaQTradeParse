@@ -208,25 +208,28 @@ def enrich_spot_result_with_quebee_fields(
                 bond_id_cache[ckey] = ans
                 return ans
         shared_ckey = f'{c_str}\x1f{m_str}\x1f{n_str}'
-        if es_resolved is not None:
+        if isinstance(es_resolved, dict):
             shared_cache = es_resolved.setdefault('_bond_id_cache', {})
-            if shared_ckey in shared_cache:
-                cached_val = shared_cache[shared_ckey]
+            cached_val = shared_cache.get(shared_ckey)
+            # 共享缓存只复用做过主数据冲突核验的条目：[full, short, risks_checked, risk_reasons]
+            if isinstance(cached_val, (list, tuple)) and len(cached_val) >= 4 and cached_val[2] is True:
                 ans = (cached_val[0], cached_val[1])
                 bond_id_cache[ckey] = ans
                 return ans
         es_degraded = bool(isinstance(es_resolved, dict) and (es_resolved.get('es_warnings') or []))
         eff_fuzzy = None if es_degraded else fuzzy_service
+        risk_list: list[str] = []
         ans = complete_bond_identity(
             b_code,
             b_name,
             market=b_market,
             state=state,
             fuzzy_service=eff_fuzzy,
+            risks=risk_list,
         )
         bond_id_cache[ckey] = ans
         if isinstance(es_resolved, dict):
-            es_resolved.setdefault('_bond_id_cache', {})[shared_ckey] = [ans[0], ans[1]]
+            es_resolved.setdefault('_bond_id_cache', {})[shared_ckey] = [ans[0], ans[1], True, list(risk_list)]
         return ans
 
     def _lookup_inst_cached(name: str | None) -> str:
@@ -386,7 +389,8 @@ def enrich_spot_result_with_quebee_fields(
             inf.get('bond_name'),
             inf.get('market'),
         )
-        if is_canonical and not recompute_derived and 'price_type' in inf and 'side_code' in inf:
+        # 只对本轮触及的询价强制重算派生字段。未触及的历史询价不能拿当前轮时间/方向改写旧方向、日期、清算。
+        if is_canonical and not (recompute_derived and is_touched) and 'price_type' in inf and 'side_code' in inf:
             inf['security_id'] = sec_id or ''
             inf['symbol'] = sym or str(inf.get('bond_name') or '')
             inf['security_type'] = inf.get('security_type') or extract_security_type(
@@ -467,6 +471,13 @@ def enrich_spot_result_with_quebee_fields(
         inf['symbol'] = sym or str(inf.get('bond_name') or '')
         inf['security_type'] = sec_type
         inf['on_behalf_of_comp_id'] = broker_id
+        if not is_touched and inf.get('side_code'):
+            # 未触及的历史询价保留当时的方向、价格类型与交易/清算日期，不按当前轮时间、方向改写。
+            for keep_key, new_val in (('price_type', p_type), ('our_price_str', p_str),
+                                      ('trade_date', settl['trade_date']), ('settl_type', settl['settl_type']),
+                                      ('settl_date', settl['settl_date']), ('clear_speed', settl['clear_speed'])):
+                inf.setdefault(keep_key, new_val)
+            return
         inf['price_type'] = p_type
         inf['our_price_str'] = p_str
         inf['side_code'] = side_code
@@ -673,6 +684,8 @@ def build_quebee_mq_messages(
 
     msg_id = str(message.get('message_id') or '')
     raw_text = str(message.get('raw_text') or '')
+    # origMsg 只发聊天原文。OCR 归一化文本仅供解析，不改动原文（AGENTS.md）。
+    orig_text = str(message.get('source_raw_text') or raw_text)
     raw_st = message.get('send_time_ms') if message.get('send_time_ms') is not None else message.get('sendTime')
     eff_time_src = raw_st if (raw_st is not None and str(raw_st).strip() != '') else message.get('message_time')
     send_time_ms = format_epoch_ms(eff_time_src)
@@ -931,7 +944,7 @@ def build_quebee_mq_messages(
                 'quoteID': leg_qid,
                 'sendTime': send_time_ms,
                 'status': q_status,
-                'origMsg': raw_text,
+                'origMsg': orig_text,
                 'data': q_data,
             }
             mq_items.append(_make_mq_item(
@@ -1023,7 +1036,7 @@ def build_quebee_mq_messages(
             'quoteID': linked_qid,
             'sendTime': send_time_ms,
             'status': d_status,
-            'origMsg': raw_text,
+            'origMsg': orig_text,
             'data': d_data,
         }
         mq_items.append(_make_mq_item(

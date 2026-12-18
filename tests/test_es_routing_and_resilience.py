@@ -65,7 +65,7 @@ class EsRoutingAndPruningTests(unittest.TestCase):
                 self.assertEqual(res['match_count'], 0, msg=noise)
         self.assertEqual(calls, [], 'Pure acknowledgements and quote numeric/rating noise must trigger 0 ES queries')
 
-    def test_numbered_plan_never_queries_bond_or_institution_across_all_passes(self) -> None:
+    def test_numbered_plan_narrows_fuzzy_pass_to_plan_and_product_first(self) -> None:
         srv = fuzzy.EsFuzzyService(es_base_url='http://127.0.0.1:1', use_env_credentials=False)
         for sample in ('西藏信托128号', '福临广盈7', '90天稳健1号', '福临广盈七号'):
             calls: list[list[dict]] = []
@@ -78,15 +78,25 @@ class EsRoutingAndPruningTests(unittest.TestCase):
             with patch.object(srv, '_es_request', side_effect=fake_req):
                 srv.fuzzy_match({'text': sample})
 
-            # Exclude the single hx_gram probe query (which checks schema capability)
-            data_queries = [
+            # Pass 1 exact covers all caller-allowed types (F09); first fuzzy pass narrows to plan/product
+            data_batches = [
                 [q for q in batch if 'hx_gram' not in json.dumps(q)]
                 for batch in calls
             ]
-            queried_types = _msearch_entity_types(data_queries)
-            self.assertEqual(queried_types, {'plan', 'product'}, msg=f'{sample} queried unexpected types: {queried_types}')
+            data_batches = [b for b in data_batches if b]
+            self.assertGreaterEqual(len(data_batches), 2, msg=sample)
+            self.assertEqual(
+                _msearch_entity_types([data_batches[0]]),
+                {'institution', 'bond', 'plan', 'product'},
+                msg=f'{sample} Pass 1 exact must cover all caller-allowed types',
+            )
+            self.assertEqual(
+                _msearch_entity_types([data_batches[1]]),
+                {'plan', 'product'},
+                msg=f'{sample} primary fuzzy pass must narrow to plan/product first',
+            )
 
-    def test_ib_bond_code_and_bond_shortname_never_query_plan_product_or_institution(self) -> None:
+    def test_ib_bond_code_and_bond_shortname_narrow_fuzzy_pass_to_bond_first(self) -> None:
         srv = fuzzy.EsFuzzyService(es_base_url='http://127.0.0.1:1', use_env_credentials=False)
         for sample in ('242580011.IB', '24湖产06', '25农行二级01A'):
             calls: list[list[dict]] = []
@@ -99,12 +109,22 @@ class EsRoutingAndPruningTests(unittest.TestCase):
             with patch.object(srv, '_es_request', side_effect=fake_req):
                 srv.fuzzy_match({'text': sample})
 
-            data_queries = [
+            data_batches = [
                 [q for q in batch if 'hx_gram' not in json.dumps(q)]
                 for batch in calls
             ]
-            queried_types = _msearch_entity_types(data_queries)
-            self.assertEqual(queried_types, {'bond'}, msg=f'{sample} queried unexpected types: {queried_types}')
+            data_batches = [b for b in data_batches if b]
+            self.assertGreaterEqual(len(data_batches), 2, msg=sample)
+            self.assertEqual(
+                _msearch_entity_types([data_batches[0]]),
+                {'institution', 'bond', 'plan', 'product'},
+                msg=f'{sample} Pass 1 exact must cover all caller-allowed types',
+            )
+            self.assertEqual(
+                _msearch_entity_types([data_batches[1]]),
+                {'bond'},
+                msg=f'{sample} primary fuzzy/code pass must narrow to bond first',
+            )
 
 
 class EsDeduplicationAndResilienceTests(unittest.TestCase):

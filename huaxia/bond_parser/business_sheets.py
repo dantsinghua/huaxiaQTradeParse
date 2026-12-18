@@ -16,7 +16,7 @@
 """
 from __future__ import annotations
 
-from collections import Counter, defaultdict, deque
+from collections import Counter, OrderedDict, defaultdict, deque
 import re
 from typing import Any
 
@@ -437,7 +437,10 @@ class SpotBusinessSheetBuilder:
         self.coverage_rows: list[dict[str, Any]] = []
         self.legacy_rows: list[dict[str, Any]] = []
         self.mismatches: list[dict[str, Any]] = []
-        self._quote_hist: dict[str, deque[dict[str, Any]]] = defaultdict(lambda: deque(maxlen=200))
+        self._quote_hist: dict[str, OrderedDict[str, deque[dict[str, Any]]]] = defaultdict(OrderedDict)
+        self._quote_hist_per_bond_maxlen = 200
+        self._quote_hist_max_bonds_per_session = 2048
+        self._quote_hist_seq = 0
         self._deal_snap: dict[tuple[str, str], dict[str, Any]] = {}
         self._deal_counted: set[tuple[str, str]] = set()
         self._latest_inq: dict[tuple[str, str], dict[str, Any]] = {}
@@ -526,10 +529,10 @@ class SpotBusinessSheetBuilder:
             self._latest_deal_obj[(skey, str(dd['deal_id']))] = dd
         self._supplement_count += len(supplements)
 
-        # 本轮对手行情入会话历史（仅对方发出），供询价对手盘口回填
+        # 本轮对手行情入会话按券历史（仅对方发出），供询价对手盘口回填；按券码/简称索引避免被他券挤出
         if not is_sent:
             for q in quotes:
-                self._quote_hist[skey].append({'message_id': mid, 'message_time': msg_time, 'quote': q})
+                self._record_quote_hist(skey, mid, msg_time, q)
 
         # ---------------- 成交 ----------------
         legacy_deals = [r for r in legacy if r.get('intent_category') == '成交' and r.get('counts_as_deal') is not False]
@@ -759,6 +762,64 @@ class SpotBusinessSheetBuilder:
             'risk_flags_text': risk_txt,
         }
 
+    def _record_quote_hist(self, skey: str, mid: str, msg_time: str, quote: dict[str, Any]) -> None:
+        qf = quote.get('fields') or {}
+        b_code, b_name = _bond_key(qf.get('bond_code'), qf.get('bond_name'))
+        index_keys: list[str] = []
+        if b_code:
+            index_keys.append(f'code:{b_code}')
+        if b_name:
+            index_keys.append(f'name:{b_name}')
+        if not index_keys:
+            return
+        self._quote_hist_seq += 1
+        entry = {'_seq': self._quote_hist_seq, 'message_id': mid, 'message_time': msg_time, 'quote': quote}
+        by_bond = self._quote_hist[skey]
+        for idx_key in index_keys:
+            dq = by_bond.get(idx_key)
+            if dq is None:
+                dq = deque(maxlen=self._quote_hist_per_bond_maxlen)
+                by_bond[idx_key] = dq
+            else:
+                by_bond.move_to_end(idx_key)
+            dq.append(entry)
+        while len(by_bond) > self._quote_hist_max_bonds_per_session:
+            by_bond.popitem(last=False)
+
+    def _iter_quote_hist_for_bond(self, skey: str, bond_key: tuple[str, str]):
+        by_bond = self._quote_hist.get(skey)
+        if not by_bond:
+            return
+        dqs: list[deque[dict[str, Any]]] = []
+        if bond_key[0]:
+            dq_code = by_bond.get(f'code:{bond_key[0]}')
+            if dq_code:
+                dqs.append(dq_code)
+        if bond_key[1]:
+            dq_name = by_bond.get(f'name:{bond_key[1]}')
+            if dq_name:
+                dqs.append(dq_name)
+        if not dqs:
+            return
+        if len(dqs) == 1:
+            yield from reversed(dqs[0])
+            return
+        # 两个索引队列均按 _seq 单调递增；逆序双指针归并并按 _seq 去重，O(1) 步进返回最新匹配
+        dq_a, dq_b = dqs[0], dqs[1]
+        ia, ib = len(dq_a) - 1, len(dq_b) - 1
+        last_seq = -1
+        while ia >= 0 or ib >= 0:
+            if ib < 0 or (ia >= 0 and dq_a[ia]['_seq'] >= dq_b[ib]['_seq']):
+                item = dq_a[ia]
+                ia -= 1
+            else:
+                item = dq_b[ib]
+                ib -= 1
+            seq = item['_seq']
+            if seq != last_seq:
+                last_seq = seq
+                yield item
+
     # ------------------------------------------------------------------
     def _counter_market(self, skey: str, inq_fields: dict[str, Any], bond_key: tuple[str, str],
                         *, quote_id: str = '') -> dict[str, Any]:
@@ -784,7 +845,7 @@ class SpotBusinessSheetBuilder:
                 'counter_market_origin': COUNTER_MARKET_ORIGIN_ENGINE if has_val else '',
             }
         if bond_key[0] or bond_key[1]:
-            for h in reversed(self._quote_hist.get(skey) or []):
+            for h in self._iter_quote_hist_for_bond(skey, bond_key):
                 if quote_id and h['quote'].get('quote_id') != quote_id:
                     continue
                 qf = h['quote'].get('fields') or {}

@@ -10,11 +10,13 @@ import io
 import json
 import os
 from pathlib import Path
+import posixpath
 import re
 import sys
 import tempfile
 import xml.etree.ElementTree as ET
 import zipfile
+import zlib
 
 ROOT = Path(__file__).resolve().parents[1]
 if str(ROOT) not in sys.path:
@@ -180,84 +182,173 @@ def rows_to_batch_messages(raw_rows: list[list[str]]) -> list[dict]:
     return cleaned_rows
 
 
+_M = '{http://schemas.openxmlformats.org/spreadsheetml/2006/main}'
+_REL_NS = '{http://schemas.openxmlformats.org/officeDocument/2006/relationships}'
+_PKG_REL = '{http://schemas.openxmlformats.org/package/2006/relationships}'
+# 单个工作簿所有 XML 部件累计的元素数上限（流式计数，超限即停，不先建整棵 DOM）。
+MAX_XLSX_XML_NODES = 2_000_000
+MAX_XLSX_SHARED_STRINGS = 1_000_000
+_XML_READ_CHUNK = 64 * 1024
+
+
+class _XlsxBudget:
+    """整本工作簿共享的解压字节与 XML 节点预算。"""
+
+    def __init__(self) -> None:
+        self.bytes_used = 0
+        self.nodes = 0
+
+
+def _stream_xml(zf: zipfile.ZipFile, entry_name: str, budget: _XlsxBudget, on_end) -> None:
+    """边解压边增量解析，`on_end(elem, stack)` 返回 True 的元素立即从父节点摘除以释放内存。"""
+    info = zf.getinfo(entry_name)
+    if info.file_size > MAX_XLSX_UNCOMPRESSED_BYTES - budget.bytes_used:
+        raise ValueError('XLSX_ZIP_SIZE_LIMIT_EXCEEDED')
+    parser = ET.XMLPullParser(events=('start', 'end'))
+    stack: list[ET.Element] = []
+
+    def drain() -> None:
+        for event, elem in parser.read_events():
+            if event == 'start':
+                budget.nodes += 1
+                if budget.nodes > MAX_XLSX_XML_NODES:
+                    raise ValueError('XLSX_XML_NODE_LIMIT_EXCEEDED')
+                stack.append(elem)
+                continue
+            stack.pop()
+            if on_end(elem, stack) and stack:
+                stack[-1].remove(elem)
+
+    tail = b''
+    with zf.open(info) as fp:
+        while True:
+            chunk = fp.read(_XML_READ_CHUNK)
+            if not chunk:
+                break
+            budget.bytes_used += len(chunk)
+            if budget.bytes_used > MAX_XLSX_UNCOMPRESSED_BYTES:
+                raise ValueError('XLSX_ZIP_SIZE_LIMIT_EXCEEDED')
+            probe = tail + chunk
+            if b'<!DOCTYPE' in probe or b'<!ENTITY' in probe or b'\x00' in chunk:
+                raise ValueError('XLSX_XML_UNSAFE')
+            tail = chunk[-16:]
+            parser.feed(chunk)
+            drain()
+    parser.close()
+    drain()
+
+
+def _xlsx_sheet_entry(target: str) -> str:
+    target = str(target or '').replace('\\', '/')
+    joined = target.lstrip('/') if target.startswith('/') else 'xl/' + target
+    entry = posixpath.normpath(joined)
+    if entry.startswith(('../', '/')) or entry in ('.', '..') or not entry.startswith('xl/'):
+        raise ValueError('XLSX_WORKSHEET_TARGET_INVALID')
+    return entry
+
+
 def _xlsx_matrix(raw_bytes: bytes) -> list[list[str]]:
     if len(raw_bytes) > MAX_XLSX_UNCOMPRESSED_BYTES:
         raise ValueError('XLSX_ZIP_SIZE_LIMIT_EXCEEDED')
-    budget_used = 0
+    try:
+        return _xlsx_matrix_stream(raw_bytes)
+    except (zlib.error, EOFError):
+        raise ValueError('XLSX_CORRUPT') from None
 
-    def _read_bounded(zf: zipfile.ZipFile, entry_name: str) -> bytes:
-        nonlocal budget_used
-        info = zf.getinfo(entry_name)
-        if info.file_size > MAX_XLSX_UNCOMPRESSED_BYTES or (budget_used + info.file_size) > MAX_XLSX_UNCOMPRESSED_BYTES:
-            raise ValueError('XLSX_ZIP_SIZE_LIMIT_EXCEEDED')
-        rem = MAX_XLSX_UNCOMPRESSED_BYTES - budget_used
-        with zf.open(info) as fp:
-            data = fp.read(rem + 1)
-        if len(data) > rem:
-            raise ValueError('XLSX_ZIP_SIZE_LIMIT_EXCEEDED')
-        if b'<!DOCTYPE' in data or b'<!ENTITY' in data or b'\x00' in data:
-            raise ValueError('XLSX_XML_UNSAFE')
-        budget_used += len(data)
-        return data
 
+def _xlsx_matrix_stream(raw_bytes: bytes) -> list[list[str]]:
+    budget = _XlsxBudget()
     with zipfile.ZipFile(io.BytesIO(raw_bytes)) as zf:
         total_declared = sum(zi.file_size for zi in zf.infolist() if not zi.is_dir())
         if total_declared > MAX_XLSX_UNCOMPRESSED_BYTES:
             raise ValueError('XLSX_ZIP_SIZE_LIMIT_EXCEEDED')
-        wb = ET.fromstring(_read_bounded(zf, 'xl/workbook.xml'))
-        rels = {
-            el.attrib['Id']: el.attrib['Target']
-            for el in ET.fromstring(_read_bounded(zf, 'xl/_rels/workbook.xml.rels'))
-            if 'Id' in el.attrib and 'Target' in el.attrib
-        }
+
+        first_rid: list[str] = []
+
+        def on_workbook(elem, stack):
+            if elem.tag == _M + 'sheet' and not first_rid:
+                first_rid.append(elem.attrib.get(_REL_NS + 'id') or '')
+            return True
+
+        _stream_xml(zf, 'xl/workbook.xml', budget, on_workbook)
+        if not first_rid:
+            raise ValueError('XLSX_NO_WORKSHEET')
+
+        rels: dict[str, str] = {}
+
+        def on_rels(elem, stack):
+            if 'Id' in elem.attrib and 'Target' in elem.attrib:
+                rels.setdefault(elem.attrib['Id'], elem.attrib['Target'])
+            return True
+
+        _stream_xml(zf, 'xl/_rels/workbook.xml.rels', budget, on_rels)
+
         sst: list[str] = []
         if 'xl/sharedStrings.xml' in zf.namelist():
-            for si in ET.fromstring(_read_bounded(zf, 'xl/sharedStrings.xml')).findall('m:si', XLSX_NS):
-                sst.append(''.join(t.text or '' for t in si.findall('.//m:t', XLSX_NS)))
-        first_sheet = wb.find('.//m:sheet', XLSX_NS)
-        if first_sheet is None:
-            raise ValueError('XLSX_NO_WORKSHEET')
-        rid = first_sheet.attrib.get('{http://schemas.openxmlformats.org/officeDocument/2006/relationships}id') or ''
+            sst_chars = [0]
+
+            def on_sst(elem, stack):
+                if elem.tag == _M + 'si' and len(stack) == 1:
+                    text = ''.join(t.text or '' for t in elem.iter(_M + 't'))
+                    sst_chars[0] += len(text)
+                    if len(sst) >= MAX_XLSX_SHARED_STRINGS:
+                        raise ValueError('XLSX_SHARED_STRING_LIMIT_EXCEEDED')
+                    if sst_chars[0] > MAX_IMPORT_TEXT_CHARS * 4:
+                        raise ValueError('XLSX_TEXT_LIMIT_EXCEEDED')
+                    sst.append(text)
+                    return True
+                # si 内部节点留到 si 结束时一起取文本；其余层级随读随弃。
+                return not any(s.tag == _M + 'si' for s in stack[1:2])
+
+            _stream_xml(zf, 'xl/sharedStrings.xml', budget, on_sst)
+
+        rid = first_rid[0]
         if rid not in rels:
             raise ValueError('XLSX_WORKSHEET_REL_NOT_FOUND')
-        target = rels[rid].lstrip('/')
-        sheet_entry = target if target.startswith('xl/') else f'xl/{target}'
-        root = ET.fromstring(_read_bounded(zf, sheet_entry))
+        sheet_entry = _xlsx_sheet_entry(rels[rid])
         matrix: list[list[str]] = []
-        total_chars = 0
-        for row_num, r in enumerate(root.findall('.//m:sheetData/m:row', XLSX_NS), 1):
-            if row_num > MAX_XLSX_ROWS:
-                raise ValueError('XLSX_ROW_LIMIT_EXCEEDED')
-            row_cells: dict[int, str] = {}
-            for c_idx, c in enumerate(r.findall('m:c', XLSX_NS)):
-                ref = c.attrib.get('r')
-                col_idx = _col_index_from_ref(ref) if ref else c_idx
-                if col_idx >= MAX_XLSX_COLS:
-                    raise ValueError('XLSX_COLUMN_LIMIT_EXCEEDED')
-                t = c.attrib.get('t')
-                if t == 's':
-                    raw_s_idx = (c.findtext('m:v', '', XLSX_NS) or '').strip()
-                    if not raw_s_idx:
-                        val = ''
+        totals = {'rows': 0, 'chars': 0}
+
+        def on_sheet(elem, stack):
+            if elem.tag == _M + 'row' and stack and stack[-1].tag == _M + 'sheetData':
+                totals['rows'] += 1
+                if totals['rows'] > MAX_XLSX_ROWS:
+                    raise ValueError('XLSX_ROW_LIMIT_EXCEEDED')
+                row_cells: dict[int, str] = {}
+                for c_idx, c in enumerate(elem.findall('m:c', XLSX_NS)):
+                    ref = c.attrib.get('r')
+                    col_idx = _col_index_from_ref(ref) if ref else c_idx
+                    if col_idx >= MAX_XLSX_COLS:
+                        raise ValueError('XLSX_COLUMN_LIMIT_EXCEEDED')
+                    t = c.attrib.get('t')
+                    if t == 's':
+                        raw_s_idx = (c.findtext('m:v', '', XLSX_NS) or '').strip()
+                        if not raw_s_idx:
+                            val = ''
+                        else:
+                            try:
+                                s_idx = int(raw_s_idx)
+                            except ValueError:
+                                raise ValueError('XLSX_SHARED_STRING_INDEX_INVALID') from None
+                            if not (0 <= s_idx < len(sst)):
+                                raise ValueError('XLSX_SHARED_STRING_INDEX_OUT_OF_RANGE')
+                            val = sst[s_idx]
+                    elif t == 'inlineStr':
+                        val = ''.join(x.text or '' for x in c.findall('.//m:t', XLSX_NS))
                     else:
-                        try:
-                            s_idx = int(raw_s_idx)
-                        except ValueError:
-                            raise ValueError('XLSX_SHARED_STRING_INDEX_INVALID') from None
-                        if not (0 <= s_idx < len(sst)):
-                            raise ValueError('XLSX_SHARED_STRING_INDEX_OUT_OF_RANGE')
-                        val = sst[s_idx]
-                elif t == 'inlineStr':
-                    val = ''.join(x.text or '' for x in c.findall('.//m:t', XLSX_NS))
-                else:
-                    val = c.findtext('m:v', '', XLSX_NS)
-                total_chars += len(val)
-                if total_chars > MAX_IMPORT_TEXT_CHARS:
-                    raise ValueError('XLSX_TEXT_LIMIT_EXCEEDED')
-                row_cells[col_idx] = val
-            if row_cells:
-                max_c = min(max(row_cells), MAX_XLSX_COLS - 1)
-                matrix.append([row_cells.get(i, '') for i in range(max_c + 1)])
+                        val = c.findtext('m:v', '', XLSX_NS) or ''
+                    totals['chars'] += len(val)
+                    if totals['chars'] > MAX_IMPORT_TEXT_CHARS:
+                        raise ValueError('XLSX_TEXT_LIMIT_EXCEEDED')
+                    row_cells[col_idx] = val
+                if row_cells:
+                    max_c = min(max(row_cells), MAX_XLSX_COLS - 1)
+                    matrix.append([row_cells.get(i, '') for i in range(max_c + 1)])
+                return True
+            # 行内节点等行结束时统一处理；行外节点读完即弃。
+            return not any(s.tag == _M + 'row' for s in stack)
+
+        _stream_xml(zf, sheet_entry, budget, on_sheet)
     return matrix
 
 
@@ -275,10 +366,13 @@ def parse_four_column_text(raw_text: str) -> list[dict]:
     delimiter = '\t' if '\t' in first_line else ','
     reader = csv.reader(io.StringIO(s), delimiter=delimiter)
     rows: list[list[str]] = []
-    for idx, r in enumerate(reader, 1):
-        if idx > MAX_XLSX_ROWS:
-            raise ValueError('CSV_ROW_LIMIT_EXCEEDED')
-        rows.append(r)
+    try:
+        for idx, r in enumerate(reader, 1):
+            if idx > MAX_XLSX_ROWS:
+                raise ValueError('CSV_ROW_LIMIT_EXCEEDED')
+            rows.append(r)
+    except csv.Error:
+        raise ValueError('CSV_FORMAT_INVALID') from None
     return rows_to_batch_messages(rows)
 
 

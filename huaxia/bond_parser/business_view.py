@@ -364,17 +364,21 @@ def build_bond_business_rows(
         es_degraded = bool(isinstance(es_resolved, dict) and (es_resolved.get('es_warnings') or []))
         shared_bond_cache = es_resolved.get('_bond_id_cache') if isinstance(es_resolved, dict) else None
         shared_key = f'{str(code or "").strip()}\x1f{str(market or "").strip()}\x1f{str(name or "").strip()}'
-        if isinstance(shared_bond_cache, dict) and shared_key in shared_bond_cache and not flags:
-            cached_val = shared_bond_cache[shared_key]
+        cached_val = shared_bond_cache.get(shared_key) if isinstance(shared_bond_cache, dict) else None
+        # 只复用做过冲突核验的共享条目（[full, short, True, risk_reasons]），并把当时的风险原因原样带回。
+        if isinstance(cached_val, (list, tuple)) and len(cached_val) >= 4 and cached_val[2] is True:
             full, short = cached_val[0], cached_val[1]
+            flags.extend(str(r) for r in (cached_val[3] or []) if r)
             out_flags = list(dict.fromkeys([*flags, *seen_fcodes]))
             row_id_cache[ckey] = (full, short, out_flags)
             return full, short, out_flags
+        risk_list: list[str] = []
         full, short = complete_bond_identity(
-            code, name, market=market, state=state, fuzzy_service=(None if es_degraded else fuzzy_service), risks=flags,
+            code, name, market=market, state=state, fuzzy_service=(None if es_degraded else fuzzy_service), risks=risk_list,
         )
-        if isinstance(shared_bond_cache, dict) and not flags:
-            shared_bond_cache[shared_key] = [full, short]
+        flags.extend(risk_list)
+        if isinstance(shared_bond_cache, dict):
+            shared_bond_cache[shared_key] = [full, short, True, list(risk_list)]
         out_flags = list(dict.fromkeys([*flags, *seen_fcodes]))
         row_id_cache[ckey] = (full, short, out_flags)
         return full, short, out_flags

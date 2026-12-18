@@ -622,10 +622,11 @@ def am_special(message, state, e, model_events=None, *, ordinal_target=None):
         old = state.get('sources', {}).get(message['message_id'], {})
         old_raw = old.get('source_raw_text') if old.get('source_raw_text') is not None else old.get('raw_text')
         new_raw = message.get('source_raw_text') if message.get('source_raw_text') is not None else message.get('raw_text')
-        raw_same = (old_raw == new_raw) or (
-            bool(old.get('_raw_text_sha256'))
-            and hashlib.sha256(str(new_raw or '').encode('utf-8')).hexdigest() == old.get('_raw_text_sha256')
-        )
+        digest = old.get('_raw_text_sha256')
+        if digest:
+            raw_same = (hashlib.sha256(str(new_raw or '').encode('utf-8')).hexdigest() == digest)
+        else:
+            raw_same = (old_raw == new_raw)
         if (not raw_same) or any((old.get(k) != message.get(k) for k in ('sender_id', 'message_direction', 'message_time', 'reply_to_message_id', 'reply_reference', 'target_quote_id'))):
             out = e['_state_output'](state, [], message, 'needs_clarification')
             out['message_analysis'] = {'intent': intent or 'OTHER', 'target_quote_id': None, 'candidate_quote_ids': [], 'target_resolution': 'MESSAGE_ID_CONTENT_CONFLICT', 'reply_to_message_id': ref}

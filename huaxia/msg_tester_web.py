@@ -25,6 +25,7 @@ import re
 import signal
 import socket
 import socketserver
+import ssl
 import sys
 import tempfile
 import threading
@@ -35,6 +36,7 @@ import urllib.request
 import uuid
 import xml.etree.ElementTree as ET
 import zipfile
+import zlib
 
 ROOT = Path(__file__).resolve().parents[1]
 if str(ROOT) not in sys.path:
@@ -60,9 +62,10 @@ from huaxia.msg_receiver_service import load_env_file
 from huaxia.bond_identity import bond_lookup_key
 from huaxia.money_fields import MONEY_DOMAIN, money_view_rows
 from huaxia.repo_parser.money_rows import project_money_rows
-from huaxia.tester_batch import BatchError, BatchService, configured_parser
+from huaxia.tester_batch import BatchError, BatchRowBudget, BatchService, configured_parser
 from huaxia.tester_batch_export import export_batch
 from huaxia.tester_batch_io import MAX_BYTES as BATCH_MAX_BYTES
+from huaxia.tester_batch_io import _MAX_RECORD_TEXT_CHARS as BATCH_MAX_RECORD_TEXT_CHARS
 from huaxia.tester_batch_io import import_workbook, template_bytes
 from huaxia.ws_hub import (
     SimpleWebSocketClient,
@@ -176,12 +179,22 @@ class MockDownstreamStore:
 class ReceiverGatewayClient:
     """严格通过 HTTP 调用独立后台 msg_receiver 服务的轻量客户端。"""
 
-    def __init__(self, base_url: str, api_key: str | None = None, timeout: int = 120) -> None:
+    def __init__(self, base_url: str, api_key: str | None = None, timeout: int = 120,
+                 ca_file: str | None = None) -> None:
         self.base_url = base_url.rstrip('/')
         self.api_key = (api_key or '').strip() or None
         self.timeout = int(timeout)
+        # 与 /api/mq/ws 转发一致：内网自签 HTTPS 读取 HTTP_CA_FILE，其余 HTTP API 同样校验该 CA。
+        self.ca_file = (ca_file if ca_file is not None else os.environ.get('HTTP_CA_FILE') or '').strip() or None
+        self.ssl_context = None
+        if self.ca_file or self.base_url.lower().startswith('https://'):
+            try:
+                self.ssl_context = ssl.create_default_context(cafile=self.ca_file)
+            except (OSError, ssl.SSLError) as exc:
+                _LOG.error('[TESTER] HTTP_CA_FILE unreadable, fallback to system CA: %s', type(exc).__name__)
+                self.ssl_context = ssl.create_default_context()
         self._opener = urllib.request.build_opener(
-            urllib.request.ProxyHandler({}), SearchHandler(), SearchRedirectHandler()
+            urllib.request.ProxyHandler({}), SearchHandler(self.ssl_context), SearchRedirectHandler()
         )
 
     def call(self, method: str, path: str, body: dict | None = None) -> tuple[int, dict]:
@@ -265,14 +278,19 @@ class TesterWebHTTPServer(socketserver.ThreadingMixIn, http.server.HTTPServer):
     allow_reuse_address = True
     request_timeout = 60
     max_concurrent = 64
+    max_ws = 32
 
     def __init__(self, *args, **kwargs):
         super().__init__(*args, **kwargs)
         self._conn_sem = threading.Semaphore(max(8, int(os.environ.get('MSG_TESTER_MAX_CONCURRENT') or self.max_concurrent)))
+        # 升级后的 /api/mq/ws 长连接单独计数，不占用普通 API 的并发名额。
+        self._ws_sem = threading.Semaphore(max(1, int(os.environ.get('MSG_TESTER_MAX_WS') or self.max_ws)))
+        self._slot_tls = threading.local()
 
     def process_request(self, request, client_address):
         if not self._conn_sem.acquire(blocking=False):
             try:
+                request.settimeout(2.0)
                 request.sendall(
                     b'HTTP/1.1 503 Service Unavailable\r\nContent-Type: application/json\r\n'
                     b'Connection: close\r\nContent-Length: 31\r\n\r\n{"error":"SERVER_OVERLOADED"}\r\n'
@@ -287,11 +305,26 @@ class TesterWebHTTPServer(socketserver.ThreadingMixIn, http.server.HTTPServer):
             self._conn_sem.release()
             raise
 
+    def transfer_to_ws(self) -> bool:
+        """当前请求线程把普通连接名额换成 WS 名额；WS 名额已满时返回 False（仍持有普通名额）。"""
+        if getattr(self._slot_tls, 'ws', False):
+            return True
+        if not self._ws_sem.acquire(blocking=False):
+            return False
+        self._slot_tls.ws = True
+        self._conn_sem.release()
+        return True
+
     def process_request_thread(self, request, client_address):
+        self._slot_tls.ws = False
         try:
             super().process_request_thread(request, client_address)
         finally:
-            self._conn_sem.release()
+            if getattr(self._slot_tls, 'ws', False):
+                self._slot_tls.ws = False
+                self._ws_sem.release()
+            else:
+                self._conn_sem.release()
 
     def server_activate(self):
         super().server_activate()
@@ -334,8 +367,19 @@ def make_tester_handler(
     batch_service: BatchService | None = None,
     money_batch_service: BatchService | None = None,
 ):
-    spot_batches = batch_service if batch_service is not None else BatchService()
-    money_batches = money_batch_service if money_batch_service is not None else BatchService(domain=MONEY_DOMAIN)
+    if batch_service is None and money_batch_service is None:
+        shared_budget = BatchRowBudget()
+        spot_batches = BatchService(row_budget=shared_budget)
+        money_batches = BatchService(domain=MONEY_DOMAIN, row_budget=shared_budget)
+    elif batch_service is not None and money_batch_service is None:
+        spot_batches = batch_service
+        money_batches = BatchService(domain=MONEY_DOMAIN, row_budget=batch_service._row_budget)
+    elif batch_service is None and money_batch_service is not None:
+        spot_batches = BatchService(row_budget=money_batch_service._row_budget)
+        money_batches = money_batch_service
+    else:
+        spot_batches = batch_service
+        money_batches = money_batch_service
     export_sem = threading.Semaphore(2)
     catalog = preset_catalog if preset_catalog is not None else build_preset_catalog()
     ui_cfg = dict(web_config or {})
@@ -535,7 +579,21 @@ def make_tester_handler(
                 job = batches.get(ident)
                 if is_get and not action:
                     version = param('since')
-                    return reply(200, job.snapshot(int(version) if version else None))
+                    page_raw = param('page')
+                    page_size_raw = param('page_size')
+                    filter_raw = param('filter')
+                    page = int(page_raw) if page_raw else None
+                    page_size = int(page_size_raw) if page_size_raw else None
+                    row_filter = filter_raw if filter_raw else None
+                    return reply(
+                        200,
+                        job.snapshot(
+                            int(version) if version else None,
+                            page=page,
+                            page_size=page_size,
+                            filter=row_filter,
+                        ),
+                    )
                 if is_get and key:
                     with job.lock:
                         detail, version = job.detail(key), job.version
@@ -543,27 +601,37 @@ def make_tester_handler(
                 if is_get and action == 'export.xlsx':
                     if not export_sem.acquire(blocking=False):
                         raise BatchError(429, '当前导出任务较多，请稍后再试。')
+                    spooled = tempfile.SpooledTemporaryFile(max_size=4 * 1024 * 1024)
                     try:
-                        snap = job.export_snapshot()
-                        version = snap.version
-                        import tempfile as _tmpmod
-                        with _tmpmod.SpooledTemporaryFile(max_size=4 * 1024 * 1024) as spooled:
+                        # 名额只覆盖 CPU 密集的快照与压缩，文件建好即释放，不跨慢速网络传输。
+                        try:
+                            snap = job.export_snapshot()
+                            version = snap.version
                             export_batch(snap, sink=spooled)
-                            spooled.seek(0, os.SEEK_END)
-                            size = spooled.tell()
-                            spooled.seek(0)
-                            self.send_response(200)
-                            self.send_header('Content-Type', 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet')
-                            self.send_header('Content-Disposition', f'attachment; filename="{prefix}-batch-{job.id[:8]}.xlsx"')
-                            self.send_header('Content-Length', str(size))
-                            self.send_header('Cache-Control', 'no-store')
-                            self.send_header('X-Batch-Version', str(version))
+                        finally:
+                            export_sem.release()
+                        spooled.seek(0, os.SEEK_END)
+                        size = spooled.tell()
+                        spooled.seek(0)
+                        self.send_response(200)
+                        self.send_header('Content-Type', 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet')
+                        self.send_header('Content-Disposition', f'attachment; filename="{prefix}-batch-{job.id[:8]}.xlsx"')
+                        self.send_header('Content-Length', str(size))
+                        self.send_header('Cache-Control', 'no-store')
+                        self.send_header('X-Batch-Version', str(version))
+                        self.send_header('X-Request-ID', _REQUEST_ID.get())
+                        # 响应头一旦发出就不能再写 JSON 错误，否则会混入 .xlsx 二进制流。
+                        try:
                             self.end_headers()
                             while chunk := spooled.read(65536):
                                 self.wfile.write(chunk)
-                            return
+                        except Exception as exc:  # noqa: BLE001 - 含 TimeoutError / 对端断开
+                            self.close_connection = True
+                            _LOG.warning('[BATCH] request_id=%s domain=%s operation=%s write_aborted=%s',
+                                         _REQUEST_ID.get(), domain, _operation(self.path), type(exc).__name__)
+                        return
                     finally:
-                        export_sem.release()
+                        spooled.close()
                 if not is_get and action == 'start':
                     return reply(200, batches.start(ident))
                 raise BatchError(405, '此操作不适用于本批次。')
@@ -891,11 +959,15 @@ def make_tester_handler(
 
         def _import_messages(self, name, raw):
             try:
-                return decode_uploaded_messages(name, raw)
-            except (zipfile.BadZipFile, ET.ParseError, KeyError) as exc:
+                msgs = decode_uploaded_messages(name, raw)
+            except (zipfile.BadZipFile, ET.ParseError, KeyError, zlib.error, EOFError, csv.Error) as exc:
                 _LOG.warning('[TESTER] request_id=%s operation=import exception=%s',
                              _REQUEST_ID.get(), type(exc).__name__)
                 raise ValueError('工作簿损坏或格式不正确，请重新导出 Excel 文件。') from None
+            for msg in msgs:
+                if len(str(msg.get('raw_text') or '')) > BATCH_MAX_RECORD_TEXT_CHARS:
+                    raise ValueError('RECORD_TEXT_TOO_LARGE')
+            return msgs
 
         def _relay_mq_websocket(self, raw_query: str) -> None:
             """将浏览器 `/api/mq/ws` 升级为 RFC 6455 WebSocket 并实时双向桥接至独立后端 `msg_receiver` `/v1/mq/ws`。"""
@@ -906,6 +978,9 @@ def make_tester_handler(
 
             upstream_path = '/v1/mq/ws' + (f'?{raw_query}' if raw_query else '')
             ws_headers = {'Authorization': f'Bearer {gateway.api_key}'} if gateway.api_key else {}
+            transfer = getattr(self.server, 'transfer_to_ws', None)
+            if callable(transfer) and not transfer():
+                return self._send_json(503, {'error': 'WS_CONNECTIONS_EXHAUSTED'})
             try:
                 upstream = SimpleWebSocketClient(gateway.ws_url(upstream_path), headers=ws_headers, timeout_s=8.0)
             except (OSError, ValueError, http.client.HTTPException) as exc:
@@ -913,59 +988,61 @@ def make_tester_handler(
                              _REQUEST_ID.get(), type(exc).__name__)
                 return self._send_json(503, {'error': 'UPSTREAM_WS_UNAVAILABLE'})
 
-            accept_val = compute_ws_accept(sec_key)
             client_sock = self.connection
-            resp = (
-                'HTTP/1.1 101 Switching Protocols\r\n'
-                'Upgrade: websocket\r\n'
-                'Connection: Upgrade\r\n'
-                f'Sec-WebSocket-Accept: {accept_val}\r\n'
-                '\r\n'
-            )
-            client_sock.sendall(resp.encode('ascii'))
-            self.close_connection = True
-
             done_evt = threading.Event()
             write_lock = threading.Lock()
-
-            def _send_to_browser(frame: bytes) -> bool:
-                try:
-                    with write_lock:
-                        client_sock.sendall(frame)
-                    return True
-                except OSError:
-                    return False
-
-            def _browser_to_upstream() -> None:
-                try:
-                    client_sock.settimeout(60.0)
-                    while not done_evt.is_set():
-                        try:
-                            opcode, data = ws_read_frame(client_sock)
-                        except TimeoutError:
-                            if not _send_to_browser(ws_encode_frame(b'hb', opcode=0x9)):
-                                break
-                            continue
-                        if opcode == 0x8:
-                            _send_to_browser(ws_encode_frame(b'', opcode=0x8))
-                            break
-                        if opcode == 0x9:
-                            _send_to_browser(ws_encode_frame(data[:125], opcode=0xA))
-                            continue
-                        if opcode == 0x1 and data:
-                            try:
-                                upstream.send_json(json.loads(data.decode('utf-8')))
-                            except Exception:
-                                break
-                except (OSError, ConnectionError, ValueError):
-                    pass
-                finally:
-                    done_evt.set()
-                    upstream.close()
-
-            bt = threading.Thread(target=_browser_to_upstream, daemon=True)
-            bt.start()
+            bt = None
+            # upstream 创建后立刻进入 try/finally，任何异常（含 101 回包失败）都会关闭上游连接。
             try:
+                accept_val = compute_ws_accept(sec_key)
+                resp = (
+                    'HTTP/1.1 101 Switching Protocols\r\n'
+                    'Upgrade: websocket\r\n'
+                    'Connection: Upgrade\r\n'
+                    f'Sec-WebSocket-Accept: {accept_val}\r\n'
+                    '\r\n'
+                )
+                self.close_connection = True
+                client_sock.sendall(resp.encode('ascii'))
+
+                def _send_to_browser(frame: bytes) -> bool:
+                    try:
+                        with write_lock:
+                            client_sock.sendall(frame)
+                        return True
+                    except OSError:
+                        return False
+
+                def _browser_to_upstream() -> None:
+                    frame_buf = bytearray()
+                    try:
+                        client_sock.settimeout(60.0)
+                        while not done_evt.is_set():
+                            try:
+                                opcode, data = ws_read_frame(client_sock, buffer=frame_buf)
+                            except TimeoutError:
+                                if not _send_to_browser(ws_encode_frame(b'hb', opcode=0x9)):
+                                    break
+                                continue
+                            if opcode == 0x8:
+                                _send_to_browser(ws_encode_frame(b'', opcode=0x8))
+                                break
+                            if opcode == 0x9:
+                                _send_to_browser(ws_encode_frame(data[:125], opcode=0xA))
+                                continue
+                            if opcode == 0x1 and data:
+                                try:
+                                    upstream.send_json(json.loads(data.decode('utf-8')))
+                                except Exception:
+                                    break
+                    except (OSError, ConnectionError, ValueError):
+                        pass
+                    finally:
+                        done_evt.set()
+                        upstream.close()
+
+                bt = threading.Thread(target=_browser_to_upstream, daemon=True)
+                bt.start()
                 while not done_evt.is_set():
                     try:
                         msg_obj = upstream.recv_json(timeout_s=1.0)
@@ -982,7 +1059,8 @@ def make_tester_handler(
                     client_sock.shutdown(socket.SHUT_RDWR)
                 except OSError:
                     pass
-                bt.join(timeout=2.0)
+                if bt is not None:
+                    bt.join(timeout=2.0)
 
     if web_config and web_config.get('auto_bind_spot_downstream') is True:
         url = urllib.parse.urlsplit(gateway.base_url)
@@ -1041,9 +1119,13 @@ def main(argv: list[str] | None = None) -> int:
 
     # 只有上方明确选择的同机私有测试端口可以为跑批提供证券补全。
     tester_gateway = gateway if private_port and args.receiver_url is None else None
-    batches = BatchService(lambda: configured_parser(tester_gateway=tester_gateway))
-    money_batches = BatchService(lambda: configured_parser(tester_gateway=tester_gateway, domain=MONEY_DOMAIN),
-                                 domain=MONEY_DOMAIN)
+    row_budget = BatchRowBudget()
+    batches = BatchService(lambda: configured_parser(tester_gateway=tester_gateway), row_budget=row_budget)
+    money_batches = BatchService(
+        lambda: configured_parser(tester_gateway=tester_gateway, domain=MONEY_DOMAIN),
+        domain=MONEY_DOMAIN,
+        row_budget=row_budget,
+    )
     server = TesterWebHTTPServer(
         (host, port),
         make_tester_handler(gateway, mock_ds, presets, preset_catalog=catalog, web_config=web_cfg,

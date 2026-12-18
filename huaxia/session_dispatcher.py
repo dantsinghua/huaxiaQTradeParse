@@ -118,6 +118,9 @@ class SessionParallelDispatcher:
         self._intra_session_violations = 0
         self._processed_per_session: dict[str, int] = {}
         self._execution_order_per_session: dict[str, deque[str]] = {}
+        # 已淘汰会话的汇总计数（按会话明细已释放，只保留总数）
+        self._evicted_sessions = 0
+        self._evicted_messages = 0
 
     def close(self) -> None:
         self._pool.shutdown(wait=True)
@@ -145,14 +148,20 @@ class SessionParallelDispatcher:
             self._session_queues.pop(session_key, None)
             self._in_flight_per_session.pop(session_key, None)
             self._faulted_sessions.pop(session_key, None)
+            processed = self._processed_per_session.pop(session_key, None)
+            self._execution_order_per_session.pop(session_key, None)
+            if processed is not None:
+                self._evicted_sessions += 1
+                self._evicted_messages += int(processed)
             return True
 
     def stats(self) -> dict:
         with self._coord_lock:
             return {
                 'max_workers': self._max_workers,
-                'total_sessions': len(self._processed_per_session),
-                'total_messages': sum(self._processed_per_session.values()),
+                'total_sessions': len(self._processed_per_session) + self._evicted_sessions,
+                'total_messages': sum(self._processed_per_session.values()) + self._evicted_messages,
+                'evicted_sessions': self._evicted_sessions,
                 'peak_parallel_sessions': self._peak_parallel_sessions,
                 'max_intra_session_concurrency': self._max_intra_session_concurrency,
                 'intra_session_violations': self._intra_session_violations,

@@ -15,40 +15,123 @@ from scripts.build_workflow import (
     DIFY_118_PROVIDER,
     image_presence_subgraph,
     node,
+    inject_sandbox_marker,
+    mark_sandbox_code_nodes,
+    run_code_in_sandbox,
     selector,
+    strip_future,
     unify_single_outlet,
+    verify_sandbox_code,
 )
 
 
 def _strip_future(code: str) -> str:
-    return re.sub(r'^\s*from __future__ import annotations[ \t]*$', '', code, flags=re.M)
+    return strip_future(code)
 
 
-def _verify_money_sandbox_bundle(label: str, compiled_src: str, smoke_args: tuple, check_fn=None) -> None:
-    """构建期严格沙箱自检：模拟 Dify 1.18 seccomp 隔离环境（彻底屏蔽 huaxia 及 os/pathlib/logging/subprocess/socket/threading/http 导入）。"""
-    forbidden_stdlib = frozenset({
-        'os', 'pathlib', 'logging', 'subprocess', 'socket',
-        'threading', 'multiprocessing', 'shutil', 'tempfile', 'http',
-    })
-    orig_import = __import__
+def _verify_money_sandbox_bundle(label: str, compiled_src: str, smoke_args, check_fn=None, expect_called=()) -> list:
+    """构建期严格沙箱自检（Dify 1.18 口径）：`__name__='__main__'`、无 `__file__`，记录全部禁止导入
+    （huaxia/os/pathlib/logging/subprocess/socket/threading/multiprocessing/shutil/tempfile/http/urllib.request）。
+    任何尝试（含 except Exception 内、huaxia.* 回退导入）都使构建失败。smoke_args 可为单组参数或 [(args, check), ...]。"""
+    if isinstance(smoke_args, list):
+        calls = smoke_args
+    else:
+        calls = [(smoke_args, check_fn)]
+    return verify_sandbox_code('money-' + label, compiled_src, calls, expect_called)
 
-    def _sandbox_import(name, globals=None, locals=None, fromlist=(), level=0):
-        root_mod = str(name).split('.', 1)[0]
-        if root_mod == 'huaxia':
-            raise ModuleNotFoundError(f'Blocked in Dify sandbox check ({label}): {name}')
-        if root_mod in forbidden_stdlib:
-            raise PermissionError(f'Dify sandbox forbidden stdlib ({label}): {name}')
-        return orig_import(name, globals, locals, fromlist, level)
 
-    safe_builtins = dict(vars(__builtins__) if hasattr(__builtins__, '__dict__') else __builtins__)
-    safe_builtins['__import__'] = _sandbox_import
-    ns: dict = {'__name__': '__dify_sandbox__', '__builtins__': safe_builtins}
-    exec(compile(compiled_src, f'<dify-money-{label}>', 'exec'), ns)
-    out = ns['main'](*smoke_args)
-    if not isinstance(out, dict):
-        raise RuntimeError(f'{label}: main() must return dict')
-    if check_fn is not None:
-        check_fn(out)
+def _smoke_money_msg(mid, raw, direction, minute, conversation='smoke-c1', **extra):
+    return json.dumps(dict({'message_id': mid, 'conversation_id': conversation, 'source_account_id': 'desk',
+                            'sender_id': 'ours' if direction == 'sent' else 'peer', 'message_direction': direction,
+                            'message_time': f'2026-12-17T10:{minute}:00+08:00', 'raw_text': raw}, **extra), ensure_ascii=False)
+
+
+def money_sandbox_smoke_calls() -> dict:
+    """资金上下文各 code 节点的单节点沙箱冒烟：文本报价、图片 OCR 归一化（0fr→ofr）、finish。"""
+    quote = _smoke_money_msg('smoke-m1', '华夏合盈46号借7D 5000万 1.85%', 'sent', '00')
+    img = _smoke_money_msg('smoke-m2', '', 'sent', '01', content_type='image')
+    deal_keys = ('deal_results_json', 'entity_lookup_requests_json')
+
+    def need(keys, what):
+        def _check(out):
+            missing = [k for k in keys if k not in out]
+            if missing:
+                raise RuntimeError(f'{what} missing outputs {missing}')
+        return _check
+
+    def ocr_check(out):
+        if 'ofr' not in json.loads(out['message_json']).get('ocr_text_normalized', '').lower():
+            raise RuntimeError('imageprompt OCR normalize failed')
+
+    return {
+        'pre': [((quote, '{}', '[]', '[]'), need(deal_keys, 'pre'))],
+        'preimg': [((img, '{}', '[]', '[]'), None)],
+        'textprompt': [((quote, '{}', '[]', '', '{}'), None)],
+        'imageprompt': [((img, '{}', '[]', '{"transcription":"0fr 7D 1.85"}', '{}'), ocr_check)],
+        'textmerge': [(('{"events":[]}', quote, '{}', '[]', '{}'), need(deal_keys, 'finish'))],
+    }
+
+
+def verify_money_deal_flow_sandbox(pre_code: str, finish_code: str) -> list:
+    """资金成交确认链路沙箱冒烟（pre → LLM open → textmerge → 对手「成交」→ pre/textmerge）：
+    必须真正走到 _eval_repo_deal_condition 并产出 rd- 成交单；任一步骤的禁止导入尝试都使构建失败。"""
+    expect = ('_eval_repo_deal_condition',)
+    attempts: list = []
+    coverage = {name: 0 for name in expect}
+
+    def step(label, code, args):
+        res, att, cov = run_code_in_sandbox('money-deal-' + label, code, [(args, None)], expect)
+        attempts.extend(dict(a, phase=label + ':' + a['phase']) for a in att)
+        for k, v in cov.items():
+            coverage[k] += v
+        if not res or res[0] is None:
+            raise RuntimeError(f'money deal smoke {label}: blocked by forbidden import {att}')
+        return res[0]
+
+    quote = _smoke_money_msg('smoke-d1', '华夏合盈46号借7D 5000万 1.85%，发给西藏信托128号', 'sent', '01', conversation='smoke-deal')
+    p1 = step('pre1', pre_code, (quote, '{}', '[]', '[]'))
+    llm_open = json.dumps({'events': [{'event_type': 'open', 'fields': {
+        'our_account_raw': '华夏合盈46号', 'counterparty_account_raw': '西藏信托128号', 'funding_direction': 'borrow',
+        'tenor': '7D', 'amount_wan': 5000, 'rate_pct': 1.85}}]}, ensure_ascii=False)
+    f1 = p1 if p1.get('fast') == 'yes' else step('finish1', finish_code, (llm_open, p1['message_json'], p1['state_json'], '[]', p1['security_base_state_json']))
+    current = json.loads(f1['result_json']).get('current_results') or []
+    if not current:
+        raise RuntimeError('money deal smoke: quote did not open an inquiry')
+    inq_id = current[0]['inquiry_id']
+    done = _smoke_money_msg('smoke-d2', '成交', 'received', '02', conversation='smoke-deal', reply_to_message_id='smoke-d1')
+    p2 = step('pre2', pre_code, (done, f1['state_json'], '[]', '[]'))
+    out = p2 if p2.get('fast') == 'yes' else step('finish2', finish_code, (
+        json.dumps({'events': [{'event_type': 'ack', 'target_id': inq_id}]}), p2['message_json'], p2['state_json'], '[]', p2['security_base_state_json']))
+    if attempts:
+        detail = ', '.join(f"{a['phase']}:{a['module']}" for a in attempts)
+        raise RuntimeError(f'Dify sandbox check failed for money deal flow: forbidden import attempts -> {detail}')
+    if not coverage['_eval_repo_deal_condition']:
+        raise RuntimeError('money deal smoke did not exercise _eval_repo_deal_condition')
+    deals = json.loads(out.get('deal_results_json') or '[]')
+    if not deals or not str(deals[0].get('deal_id', '')).startswith('rd-'):
+        raise RuntimeError('money deal smoke did not produce an rd- deal')
+    return deals
+
+
+def verify_money_context_sandbox(document: dict) -> None:
+    """对最终 DSL 里的每个 code 节点做沙箱自检（同一份代码只验一次），再跑成交确认链路。"""
+    calls = money_sandbox_smoke_calls()
+    expect = {'imageprompt': ('normalize_ocr_text',)}
+    alias = {'imagemerge': 'textmerge', 'textcollateralmerge': 'textmerge', 'imagecollateralmerge': 'textmerge'}
+    codes = {}
+    seen: set = set()
+    for n in document['workflow']['graph']['nodes']:
+        data = n.get('data') or {}
+        if data.get('type') != 'code':
+            continue
+        codes[n['id']] = data['code']
+        ident = alias.get(n['id'], n['id'])
+        key = (data['code'], ident, expect.get(n['id'], ()))
+        if key in seen:
+            continue
+        seen.add(key)
+        _verify_money_sandbox_bundle(n['id'], data['code'], calls.get(ident, []), expect_called=expect.get(n['id'], ()))
+    verify_money_deal_flow_sandbox(codes['pre'], codes['textmerge'])
 
 
 def build():
@@ -108,14 +191,10 @@ def build():
     # 修复 D3：prompt_code 必须包含 ocr_code/guards/brokers_code，同时剔除用不到的 entity_resolution/context_matching 瘦身
     prompt_code='from __future__ import annotations\n\n'+core+'\n'+guards+'\n'+brokers_code+'\n'+ocr_code+'\n'+amendment_code+'\n'+security_code+'\n'+adapters+'\ndef main(message_json,state_json,history_json="[]",ocr_output="",security_base_state_json=""):\n    return prepare_prompt(message_json,state_json,history_json,ocr_output,security_base_state_json)\n'
     finish_code='from __future__ import annotations\n\n'+core+repo_factory+collateral_factory+validator_factory+'\n'+quote_code+'\n'+collateral_code+'\n'+guards+'\n'+brokers_code+'\n'+amendment_code+'\n'+matching_code+'\n'+converged_repo_code+'\n'+adapters+'\ndef main(model_output,message_json,state_json,master_data_json="[]",security_base_state_json=""):\n    return contextual_result(model_output,message_json,state_json,master_data_json,security_base_state_json)\n'
+    # Dify 沙箱约定：每个 code 节点顶部（from __future__ 之后）注入 _DIFY_SANDBOX = True
+    pre_code,preimg_code,prompt_code,finish_code=(inject_sandbox_marker(c) for c in (pre_code,preimg_code,prompt_code,finish_code))
     end_keys=('result_json','state_json','processing_status','collateral_results_json','quote_results_json','business_records_json','amendment_results_json','message_analysis_json','deal_results_json','entity_lookup_requests_json')
 
-    # 构建期纯沙箱自检（屏蔽 huaxia 导入，强制验证 OCR 归一化与工作流内成交/实体请求产出）
-    _smoke_msg=json.dumps({'message_id':'smoke-m1','conversation_id':'smoke-c1','source_account_id':'desk','sender_id':'ours','message_direction':'sent','message_time':'2026-12-17T10:00:00+08:00','raw_text':'华夏合盈46号借7D 5000万 1.85%'},ensure_ascii=False)
-    _smoke_img_msg=json.dumps({'message_id':'smoke-m2','conversation_id':'smoke-c1','source_account_id':'desk','sender_id':'ours','message_direction':'sent','message_time':'2026-12-17T10:01:00+08:00','content_type':'image','raw_text':''},ensure_ascii=False)
-    _verify_money_sandbox_bundle('pre',pre_code,(_smoke_msg,'{}','[]','[]'),lambda o: (_ for _ in ()).throw(RuntimeError('pre missing deal/entity outputs')) if not ('deal_results_json' in o and 'entity_lookup_requests_json' in o) else None)
-    _verify_money_sandbox_bundle('imageprompt',prompt_code,(_smoke_img_msg,'{}','[]','{"transcription":"0fr 7D 1.85"}','{}'),lambda o: (_ for _ in ()).throw(RuntimeError('imageprompt OCR normalize failed')) if 'ofr' not in json.loads(o['message_json']).get('ocr_text_normalized','').lower() else None)
-    _verify_money_sandbox_bundle('finish',finish_code,('{"events":[]}',_smoke_msg,'{}','[]','{}'),lambda o: (_ for _ in ()).throw(RuntimeError('finish missing deal/entity outputs')) if not ('deal_results_json' in o and 'entity_lookup_requests_json' in o) else None)
     pre_keys=['fast','image_mode','security_base_state_json','message_json','history_json','master_data_json',*end_keys]
     code_retry={'retry_enabled':True,'max_retries':2,'retry_interval':500}
     def pre_sel(variable,key):
@@ -176,7 +255,7 @@ def build():
     raw_doc = {'version':DIFY_118_DSL_VERSION,'kind':'app','dependencies':[],'app':{'name':'华夏资金上下文识别','description':'逐消息更新、完整要素确认；只读解析，不发送或执行交易','mode':'workflow','icon':'📋','icon_background':'#E4FBCC','use_icon_as_answer_icon':False},
             'workflow':{'conversation_variables':[],'environment_variables':[],'features':{'file_upload':{'enabled':False},'opening_statement':'','retriever_resource':{'enabled':False},'sensitive_word_avoidance':{'enabled':False},'speech_to_text':{'enabled':False},'suggested_questions':[],'suggested_questions_after_answer':{'enabled':False},'text_to_speech':{'enabled':False}},
                         'graph':{'nodes':nodes,'edges':edges,'viewport':{'x':0,'y':0,'zoom':.5}}}}
-    return unify_single_outlet(
+    unified = unify_single_outlet(
         raw_doc,
         end_keys,
         ('textmerge', 'textcollateralmerge', 'imagemerge', 'imagecollateralmerge', 'textprompt', 'imageprompt', 'prejoin'),
@@ -186,6 +265,10 @@ def build():
         join_x=3600,
         outlet_x=4000,
     )
+    mark_sandbox_code_nodes(unified)
+    # 构建期严格沙箱自检（Dify 1.18：__name__='__main__'、无 __file__、记录全部禁止导入），覆盖 OCR 与成交确认路径
+    verify_money_context_sandbox(unified)
+    return unified
 
 
 def main():

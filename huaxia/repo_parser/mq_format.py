@@ -400,6 +400,107 @@ def _unpriced_quote_id(inquiry, message, state, quotes_ledger):
     return matched[0] if len(matched) == 1 else ''
 
 
+def _turn_cleared_fields_by_entity(enriched_result: dict[str, Any]) -> dict[str, set[str]]:
+    """收集本轮 changes / amendment_results 中显式清空的字段集合（按实体 ID 索引）。"""
+    cleared: dict[str, set[str]] = {}
+    for ch in (enriched_result.get('changes') or []):
+        if not isinstance(ch, dict):
+            continue
+        eids = [
+            str(ch[k]) for k in ('inquiry_id', 'quote_id', 'business_quote_id', 'target_id')
+            if ch.get(k)
+        ]
+        if not eids:
+            continue
+        fields_cleared: set[str] = set(ch.get('clear_fields') or ()) | set(ch.get('cleared_fields') or ())
+        rev = ch.get('revision') if isinstance(ch.get('revision'), dict) else {}
+        cf_map = rev.get('changed_fields') if isinstance(rev.get('changed_fields'), dict) else ch.get('changed_fields')
+        if isinstance(cf_map, dict):
+            for fk, fv in cf_map.items():
+                if isinstance(fv, dict) and 'new' in fv and fv.get('new') is None:
+                    fields_cleared.add(str(fk))
+        if fields_cleared:
+            for eid in eids:
+                cleared.setdefault(eid, set()).update(fields_cleared)
+    for am in (enriched_result.get('amendment_results') or []):
+        if not isinstance(am, dict) or am.get('status') not in (None, 'applied'):
+            continue
+        eids = [
+            str(am[k]) for k in ('inquiry_id', 'quote_id', 'target_quote_id', 'entity_id')
+            if am.get(k)
+        ]
+        if not eids:
+            continue
+        fields_cleared = set(am.get('clear_fields') or ()) | set(am.get('cleared_fields') or ())
+        cf_map = am.get('changed_fields') if isinstance(am.get('changed_fields'), dict) else {}
+        for fk, fv in cf_map.items():
+            if isinstance(fv, dict) and 'new' in fv and fv.get('new') is None:
+                fields_cleared.add(str(fk))
+        if fields_cleared:
+            for eid in eids:
+                cleared.setdefault(eid, set()).update(fields_cleared)
+    return cleared
+
+
+def _resolve_repo_amount_rate(
+    entity: dict[str, Any],
+    fields: dict[str, Any],
+    prev_snap: dict[str, Any] | None,
+    *,
+    tenor: str,
+    turn_cleared: set[str] | None = None,
+    invalid_price: bool = False,
+    is_cancelled: bool = False,
+) -> tuple[float | None, float | None]:
+    """资金报价与询价共用的金额/利率继承与失效判断。
+
+    - 本轮给出数值：采用本轮值；
+    - 期限变更（prev_tenor 与 cur_tenor 均非空且不等）：禁止回填旧 amountWan 与 ratePct；
+    - 字段被显式清空（clear_fields / cleared_fields / missing_fields / changed_fields->None / 本轮变更）：禁止回填该字段旧值；
+    - 普通省略（期限未变且字段未失效）：继续沿用 prev_snap 已有值。
+    """
+    snap = prev_snap or {}
+    prev_tenor = str(snap.get('tenor') or '').strip()
+    cur_tenor = str(tenor or '').strip()
+    tenor_changed = bool(prev_tenor and cur_tenor and cur_tenor != prev_tenor)
+    invalidated: set[str] = (
+        set(entity.get('clear_fields') or ())
+        | set(entity.get('cleared_fields') or ())
+        | set(entity.get('missing_fields') or ())
+        | set(fields.get('clear_fields') or ())
+        | set(fields.get('cleared_fields') or ())
+        | set(fields.get('missing_fields') or ())
+        | set(turn_cleared or ())
+    )
+    ent_cf = entity.get('changed_fields')
+    if isinstance(ent_cf, dict):
+        for fk, fv in ent_cf.items():
+            if isinstance(fv, dict) and 'new' in fv and fv.get('new') is None:
+                invalidated.add(str(fk))
+
+    amt_raw = fields.get('amount_wan') if fields.get('amount_wan') is not None else entity.get('amount_wan')
+    if isinstance(amt_raw, (int, float)) and not isinstance(amt_raw, bool):
+        amt_val: float | None = float(amt_raw)
+    elif tenor_changed or 'amount_wan' in invalidated:
+        amt_val = None
+    else:
+        prev_amt = snap.get('amountWan')
+        amt_val = float(prev_amt) if isinstance(prev_amt, (int, float)) and not isinstance(prev_amt, bool) else None
+
+    rate_raw = fields.get('rate_pct') if fields.get('rate_pct') is not None else entity.get('rate_pct')
+    if isinstance(rate_raw, (int, float)) and not isinstance(rate_raw, bool):
+        rate_val: float | None = float(rate_raw)
+    elif tenor_changed or 'rate_pct' in invalidated:
+        rate_val = None
+    else:
+        prev_rate = snap.get('ratePct')
+        rate_val = float(prev_rate) if isinstance(prev_rate, (int, float)) and not isinstance(prev_rate, bool) else None
+
+    if invalid_price and not is_cancelled:
+        rate_val = None
+    return amt_val, rate_val
+
+
 def build_repo_mq_messages(
     enriched_result: dict[str, Any],
     *,
@@ -453,6 +554,7 @@ def build_repo_mq_messages(
     align_cache: dict[tuple[str, tuple[str, ...]], tuple[str, str, str]] = {}
 
     mq_items: list[dict[str, Any]] = []
+    turn_cleared_map = _turn_cleared_fields_by_entity(enriched_result)
 
     # =========================================================================
     # 1. 资金行情 -> Topic: huaxia.repo.quote (quote.created / quote.updated / quote.cancelled)
@@ -466,8 +568,6 @@ def build_repo_mq_messages(
         qf = q.get('fields') if isinstance(q.get('fields'), dict) else q
         q_dir = str(qf.get('funding_direction') or q.get('funding_direction') or '').strip()
         q_tenor = str(qf.get('tenor') or q.get('tenor') or ','.join(qf.get('tenor_options') or q.get('tenor_options') or [])).strip()
-        q_amt = qf.get('amount_wan') if qf.get('amount_wan') is not None else q.get('amount_wan')
-        q_rate = qf.get('rate_pct') if qf.get('rate_pct') is not None else q.get('rate_pct')
         q_status_raw = str(q.get('status') or 'active').strip().lower()
         q_status = 'cancelled' if q_status_raw in ('cancelled', 'withdrawn') else 'active'
 
@@ -505,11 +605,17 @@ def build_repo_mq_messages(
                 matched_explicit = True
         if not slot_key:
             slot_key = f'{inst_std or raw_inst}|{q_dir}|{q_tenor}' if (q_dir or q_tenor) else str(q.get('quote_id') or f'q-{q_idx}')
-        # 若该槽位上一笔行情已撤单且本轮非显式引用/同一内部报价，按新行情开新 QT- 编号，避免复活已撤销行情
+        # 若该槽位上一笔行情已撤单且本轮非显式引用/同一内部报价，按新行情开新 QT- 编号，避免复活已撤销行情。
+        # 已撤记录迁到归档键，由新活跃行情接管规范 slot_key：否则后续不带引用的改价会反复撞上已撤单新开 QT-，
+        # 后续撤单也只会命中早已撤销的旧单，新单永久挂在 active。
         if not matched_explicit and q_status != 'cancelled':
             prev_slot_meta = quotes_ledger.get(slot_key)
             if isinstance(prev_slot_meta, dict) and ((prev_slot_meta.get('last_snapshot') or {}).get('status') == 'cancelled'):
-                slot_key = f'{slot_key}|{msg_id or "msg"}#{q_idx}'
+                prev_qid = str(prev_slot_meta.get('quote_id') or '')
+                archive_key = f'{slot_key}|cancelled#{prev_qid or msg_id or q_idx}'
+                while archive_key in quotes_ledger:
+                    archive_key += '+'
+                quotes_ledger[archive_key] = quotes_ledger.pop(slot_key)
         # 同一条消息内的多行行情（如「出隔夜 2e AAA / 出隔夜 0.7e 押存单」）各自建 QT，后一行不得覆盖前一行
         if slot_key in slots_used_in_message:
             slot_key = f'{slot_key}|{msg_id or "msg"}#{q_idx}'
@@ -517,6 +623,7 @@ def build_repo_mq_messages(
 
         existing_q = quotes_ledger.get(slot_key)
         is_new_q = existing_q is None
+        prev_q_snap: dict[str, Any] = {}
         if is_new_q:
             qid = _alloc_prefixed_id(ledger, 'quote', 'QT', date_tag)
             existing_q = {
@@ -535,27 +642,36 @@ def build_repo_mq_messages(
                 existing_q['message_ids'].append(msg_id)
             if q.get('quote_id') and str(q['quote_id']) not in existing_q.setdefault('internal_quote_ids', []):
                 existing_q['internal_quote_ids'].append(str(q['quote_id']))
-            # 后一条消息未出现的字段保持此前已确定的值
+            # 后一条消息未出现的字段保持此前已确定的值；期限改变或显式清空时禁止补回旧金额与旧利率
             prev_q_snap = existing_q.get('last_snapshot') or {}
             if not q_dir:
                 q_dir = str(prev_q_snap.get('direction') or '')
             if not q_tenor:
                 q_tenor = str(prev_q_snap.get('tenor') or '')
-            if q_amt is None:
-                q_amt = prev_q_snap.get('amountWan')
-            if q_rate is None:
-                q_rate = prev_q_snap.get('ratePct')
             if not inst_std:
                 inst_std = str(prev_q_snap.get('institution') or '')
                 inst_pk = str(prev_q_snap.get('institutionId') or '')
+
+        q_turn_cleared: set[str] = set()
+        for q_ref in (q.get('quote_snapshot_id'), q.get('quote_id'), q.get('base_quote_id'), q.get('business_quote_id')):
+            if q_ref:
+                q_turn_cleared.update(turn_cleared_map.get(str(q_ref), ()))
+        q_amt, q_rate = _resolve_repo_amount_rate(
+            q,
+            qf,
+            prev_q_snap if not is_new_q else None,
+            tenor=q_tenor,
+            turn_cleared=q_turn_cleared,
+            is_cancelled=(q_status == 'cancelled'),
+        )
 
         q_data: dict[str, Any] = {
             'quoteId': qid,
             'status': q_status,
             'direction': q_dir,
             'tenor': q_tenor,
-            'amountWan': float(q_amt) if isinstance(q_amt, (int, float)) and not isinstance(q_amt, bool) else None,
-            'ratePct': float(q_rate) if isinstance(q_rate, (int, float)) and not isinstance(q_rate, bool) else None,
+            'amountWan': q_amt,
+            'ratePct': q_rate,
             'institution': inst_std,
             'institutionId': inst_pk,
             'quotedAt': send_time_iso,
@@ -563,9 +679,16 @@ def build_repo_mq_messages(
         compare_snap = {k: v for k, v in q_data.items() if k != 'quotedAt'}
         if not is_new_q and existing_q.get('last_snapshot') == compare_snap:
             continue
+        prev_q_tenor = str(prev_q_snap.get('tenor') or existing_q.get('tenor') or '').strip()
         existing_q['last_snapshot'] = compare_snap
         existing_q['direction'] = q_dir
         existing_q['tenor'] = q_tenor
+        if (not is_new_q and matched_explicit and prev_q_tenor and q_tenor and q_tenor != prev_q_tenor):
+            old_canon = f'{inst_std or raw_inst}|{q_dir}|{prev_q_tenor}'
+            new_canon = f'{inst_std or raw_inst}|{q_dir}|{q_tenor}'
+            if slot_key == old_canon and new_canon not in quotes_ledger and new_canon not in slots_used_in_message:
+                quotes_ledger[new_canon] = quotes_ledger.pop(slot_key)
+                slots_used_in_message.add(new_canon)
         q_version = int(existing_q.get('version') or 0) + 1
         existing_q['version'] = q_version
         q_data = {'quoteId': qid, 'version': q_version, **{k: v for k, v in q_data.items() if k != 'quoteId'}}
@@ -677,28 +800,22 @@ def build_repo_mq_messages(
             or (linked_deal is not None and str(linked_deal.get('status') or '') in ('withdrawn', 'cancelled'))
         )
 
-        # 渐进补齐：后一条消息未出现的字段保持此前已确定的值；若期限变更或字段明确在 missing/clear 列表中，绝不复活旧快照利率/金额
+        # 渐进补齐：与报价分支共用字段失效判定；期限变更或显式清空时绝不复活旧快照金额/利率
         prev_tenor = str(prev_snap.get('tenor') or '').strip()
         direction = str(inf.get('funding_direction') or prev_snap.get('direction') or '').strip()
         tenor = str(inf.get('tenor') or prev_tenor or '').strip()
-        tenor_changed = bool(prev_tenor and tenor and tenor != prev_tenor)
-        missing_set = set(inq.get('missing_fields') or ()) | set(inq.get('clear_fields') or ())
-        amt_raw = inf.get('amount_wan')
-        if isinstance(amt_raw, (int, float)) and not isinstance(amt_raw, bool):
-            amt_val = float(amt_raw)
-        elif 'amount_wan' in missing_set:
-            amt_val = None
-        else:
-            amt_val = prev_snap.get('amountWan')
-        rate_raw = inf.get('rate_pct')
-        if isinstance(rate_raw, (int, float)) and not isinstance(rate_raw, bool):
-            rate_val = float(rate_raw)
-        elif tenor_changed or 'rate_pct' in missing_set:
-            rate_val = None
-        else:
-            rate_val = prev_snap.get('ratePct')
-        if invalid_price and not is_cancelled:
-            rate_val = None
+        inq_turn_cleared: set[str] = set(turn_cleared_map.get(internal_iid, ()))
+        if inq.get('business_quote_id'):
+            inq_turn_cleared.update(turn_cleared_map.get(str(inq['business_quote_id']), ()))
+        amt_val, rate_val = _resolve_repo_amount_rate(
+            inq,
+            inf,
+            prev_snap,
+            tenor=tenor,
+            turn_cleared=inq_turn_cleared,
+            invalid_price=invalid_price,
+            is_cancelled=is_cancelled,
+        )
 
         our_prod_raw = str(inf.get('our_account_raw') or '').strip()
         our_prod_std, our_prod_pk, _ = _resolve_entity_alignment(
@@ -1027,14 +1144,31 @@ def build_repo_mq_messages(
                 id_scope=id_scope,
             ))
 
-    # 长会话账本有界收敛：保留仍活跃或近期业务编号，防止 _repo_mq_ledger 无上限增长
+    # 长会话账本有界收敛：行情总数不超过 200。优先保留状态里仍在的行情所引用的编号，其余按最近优先补足。
     if len(quotes_ledger) > 200:
-        active_q_keys = {
-            k for k, meta in quotes_ledger.items()
-            if isinstance(meta, dict) and ((meta.get('last_snapshot') or {}).get('status') != 'cancelled')
-        }
-        recent_q_keys = set(list(quotes_ledger.keys())[-200:])
-        keep_q = active_q_keys | recent_q_keys
+        live_internal_ids: set[str] = set()
+        for sq in [*(state.get('quotes') or []), *(state.get('business_quotes') or [])]:
+            if isinstance(sq, dict):
+                for id_k in ('quote_id', 'quote_snapshot_id', 'base_quote_id'):
+                    if sq.get(id_k):
+                        live_internal_ids.add(str(sq[id_k]))
+        ordered_keys = list(quotes_ledger.keys())
+        referenced = [
+            k for k in ordered_keys
+            if isinstance(quotes_ledger[k], dict)
+            and live_internal_ids & set(str(x) for x in (quotes_ledger[k].get('internal_quote_ids') or []))
+        ]
+        keep_q = set(referenced[-200:])
+        # 其次是最近的未撤行情，最后才是最近的已撤行情。
+        active_first = sorted(
+            reversed(ordered_keys),
+            key=lambda k: ((quotes_ledger[k].get('last_snapshot') or {}).get('status') == 'cancelled'
+                           if isinstance(quotes_ledger[k], dict) else True),
+        )
+        for k in active_first:
+            if len(keep_q) >= 200:
+                break
+            keep_q.add(k)
         ledger['quotes'] = {k: v for k, v in quotes_ledger.items() if k in keep_q}
     if len(inq_ledger) > 200:
         active_i_keys = set(merged_inqs_map.keys())

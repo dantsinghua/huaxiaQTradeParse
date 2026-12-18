@@ -1416,7 +1416,11 @@ class DifyDslNodeExecutor:
     def _execute_money_nodes(
         self, message, prev_state, history, master_data_json, *, images_present, ocr_output,
     ):
-        msg_json = json.dumps(message, ensure_ascii=False)
+        eff_msg = message
+        env_deal_rule = (os.environ.get('REPO_DEAL_CONDITION_RULE') or '').strip()
+        if env_deal_rule and isinstance(message, dict) and not message.get('deal_condition_rule'):
+            eff_msg = dict(message, deal_condition_rule=env_deal_rule)
+        msg_json = json.dumps(eff_msg, ensure_ascii=False)
         st_json = json.dumps(prev_state or {}, ensure_ascii=False)
         hist_json = json.dumps(history[-16:], ensure_ascii=False)
         raw_img_flag = bool(message.get('images_present', False)) if images_present is None else bool(images_present)
@@ -4393,9 +4397,23 @@ class SessionEngineHub:
                     'updated_at': utc_now_iso(),
                 }
             self._sessions[key] = sess
+            evicted_keys = []
             while len(self._sessions) > self._max_sessions:
-                self._sessions.popitem(last=False)
-            return sess
+                evicted_keys.append(self._sessions.popitem(last=False)[0])
+        # 会话 LRU 淘汰后同步释放调度器里该会话的锁表与审计明细（执行中/排队中的会话由调度器自行拒绝）。
+        for ev_dom, ev_sid in evicted_keys:
+            self._evict_dispatcher_session(ev_dom, ev_sid)
+        return sess
+
+    def _evict_dispatcher_session(self, domain: str, session_id: str) -> bool:
+        dispatcher = getattr(self, '_dispatcher', None)
+        evict = getattr(dispatcher, 'evict_session', None)
+        if not callable(evict):
+            return False
+        try:
+            return bool(evict(f'{domain}::{session_id}'))
+        except Exception:  # noqa: BLE001 - 清理失败不能影响主流程
+            return False
 
     def _lookup_sticky_session_domain(
         self, candidate_session_ids: list[str], *, im_order: tuple[int, int] | None = None,
@@ -4704,6 +4722,68 @@ class SessionEngineHub:
             return None
         return decode_images(orig_imgs)
 
+    @staticmethod
+    def _effective_ocr_message(message: dict, engine_out: dict) -> dict:
+        """若工作流结果带回归一化 OCR 转录文本，构造供下游 ES/Quebee/押券/业务投影使用的有效消息副本。
+
+        原 `message` 严禁修改；聊天原文完整保留在 `message['raw_text']` 与 `eff_msg['source_raw_text']` 中，
+        供持久化与 MQ `origMsg` 原样使用。
+        """
+        if not isinstance(message, dict) or not isinstance(engine_out, dict):
+            return message
+        if engine_out.get('processing_status') == 'security_blocked':
+            return message
+        ma_out = engine_out.get('message_analysis') if isinstance(engine_out.get('message_analysis'), dict) else {}
+        st_out = engine_out.get('state') if isinstance(engine_out.get('state'), dict) else {}
+        sources = st_out.get('sources') if isinstance(st_out.get('sources'), dict) else {}
+        src_entry = sources.get(str(message.get('message_id') or ''))
+        ocr_norm = str(
+            ma_out.get('ocr_text_normalized')
+            or ma_out.get('transcription')
+            or (src_entry.get('ocr_text_normalized') if isinstance(src_entry, dict) else '')
+            or (src_entry.get('transcription') if isinstance(src_entry, dict) else '')
+            or engine_out.get('ocr_text_normalized')
+            or ''
+        ).strip()
+        if not ocr_norm:
+            return message
+        orig_raw = str(message.get('raw_text') or '')
+        non_pic = re.sub(r'\[/pic/[^\]]+\]', '', orig_raw, flags=re.I).strip()
+        if ocr_norm in orig_raw and non_pic == orig_raw.strip():
+            return message
+        source_raw = message.get('source_raw_text') if message.get('source_raw_text') is not None else orig_raw
+        if not non_pic:
+            eff_raw = ocr_norm
+        elif ocr_norm in non_pic:
+            eff_raw = non_pic
+        else:
+            eff_raw = (non_pic + '\n' + ocr_norm).strip()
+        return {
+            **message,
+            'source_raw_text': source_raw,
+            'raw_text': eff_raw,
+            'ocr_text_normalized': ocr_norm,
+            'transcription': ocr_norm,
+        }
+
+    @staticmethod
+    def _preserve_mq_orig_msg(mq_items: list[dict], message: dict) -> None:
+        """确保 Quebee MQ 报文的 `origMsg` 始终保留聊天原文（含原文为空串场景），不透出 OCR 增广文本。"""
+        orig_chat_raw = str(
+            message.get('source_raw_text')
+            if message.get('source_raw_text') is not None
+            else (message.get('raw_text') or '')
+        )
+        for mq_item in mq_items:
+            pl = mq_item.get('payload') if isinstance(mq_item, dict) else None
+            if not isinstance(pl, dict):
+                continue
+            if 'origMsg' in pl:
+                pl['origMsg'] = orig_chat_raw
+            pl_data = pl.get('data')
+            if isinstance(pl_data, dict) and 'origMsg' in pl_data:
+                pl_data['origMsg'] = orig_chat_raw
+
     def _record_workflow_path(self, parsed: dict, proof: dict) -> None:
         fast = not workflow_used_model(parsed, proof)
         self._tls.last_parser_meta = {
@@ -4852,10 +4932,11 @@ class SessionEngineHub:
                 self.tester_jobs.phase('dify')
                 parsed, proof = client.parse(message, dify_prev_state, history[-16:], image_paths=image_paths)
                 self.tester_jobs.phase('engine')
-                parsed = reconcile_money_target(message, prev_state, parsed)
+                eff_parsed_msg = self._effective_ocr_message(message, parsed)
+                parsed = reconcile_money_target(eff_parsed_msg, prev_state, parsed)
                 if isinstance(parsed.get('state'), dict):
                     from huaxia.repo_parser.rules import sync_repo_deals
-                    sync_repo_deals(parsed['state'], parsed, message, prev_deals=prev_deals, prev_deal_seq=prev_deal_seq)
+                    sync_repo_deals(parsed['state'], parsed, eff_parsed_msg, prev_deals=prev_deals, prev_deal_seq=prev_deal_seq)
                 self._record_workflow_path(parsed, proof)
                 return parsed, f"dify-http:{proof.get('workflow_run_id', '')}"
             except (urllib.error.URLError, http.client.HTTPException, TimeoutError, ConnectionError, RuntimeError) as exc:
@@ -4865,7 +4946,8 @@ class SessionEngineHub:
         out_res, out_tag = dsl_exec.execute_money_market(message, prev_state, history)
         if isinstance(out_res.get('state'), dict):
             from huaxia.repo_parser.rules import sync_repo_deals
-            sync_repo_deals(out_res['state'], out_res, message, prev_deals=prev_deals, prev_deal_seq=prev_deal_seq)
+            eff_dsl_msg = self._effective_ocr_message(message, out_res)
+            sync_repo_deals(out_res['state'], out_res, eff_dsl_msg, prev_deals=prev_deals, prev_deal_seq=prev_deal_seq)
         return out_res, out_tag
 
     def _select_money_date_bucket(self, sess: dict, message: dict) -> tuple[str, dict | None, list[dict]]:
@@ -5003,6 +5085,7 @@ class SessionEngineHub:
 
                 memories = sess.setdefault('money_prices_by_date', {})
                 price_memory = memories.get(target_bdate, {})
+                eff_msg = message
                 if message.get('content_type') == 'file':
                     # 只有语音/视频/文件：当前工作流不支持该格式，只留痕不解析、不报错
                     engine_out = _attachment_only_result(message, prev_state, message.get('attachments') or [])
@@ -5042,6 +5125,7 @@ class SessionEngineHub:
                     )
                     add_reference_risk(engine_out, reference_risk)
                     self._annotate_im_message(sess, message, engine_out)
+                    eff_msg = self._effective_ocr_message(message, engine_out)
                     self.tester_jobs.phase('es')
                     p_meta_spot = getattr(self._tls, 'last_parser_meta', None)
                     is_sec_blocked_spot = engine_out.get('processing_status') == 'security_blocked'
@@ -5049,28 +5133,29 @@ class SessionEngineHub:
                     es_resolved = (
                         p_meta_spot['es_resolved']
                         if isinstance(p_meta_spot, dict) and isinstance(p_meta_spot.get('es_resolved'), dict)
-                        else self.es_service.resolve_corpus_entities('spot_bond', message, engine_out)
+                        else self.es_service.resolve_corpus_entities('spot_bond', eff_msg, engine_out)
                     )
                     if self.spot_engine_driver == 'auto':
                         if not is_sec_blocked_spot and not already_bond_parser:
                             engine_out = enrich_spot_result_with_quebee_fields(
                                 engine_out,
-                                message=message,
+                                message=eff_msg,
                                 fuzzy_service=self.es_service,
                                 es_resolved=es_resolved,
                             )
                         engine_out['es_entity_recognitions'] = {k: v for k, v in es_resolved.items() if k != 'bond_lookup'}
                         if not is_sec_blocked_spot:
-                            prebuilt_mq_msgs = (
-                                list(p_meta_spot['mq_messages'])
-                                if isinstance(p_meta_spot, dict) and p_meta_spot.get('mq_messages') is not None
-                                else build_quebee_mq_messages(
+                            if isinstance(p_meta_spot, dict) and p_meta_spot.get('mq_messages') is not None:
+                                prebuilt_mq_msgs = list(p_meta_spot['mq_messages'])
+                            else:
+                                prebuilt_mq_msgs = build_quebee_mq_messages(
                                     engine_out,
-                                    message=message,
+                                    message=eff_msg,
                                     session_id=session_id,
                                     session_epoch=sess_epoch,
                                 )
-                            )
+                                if eff_msg is not message:
+                                    self._preserve_mq_orig_msg(prebuilt_mq_msgs, message)
                             engine_out['quebee_messages'] = [copy.deepcopy(m['payload']) for m in prebuilt_mq_msgs]
                     else:
                         engine_out['es_entity_recognitions'] = {k: v for k, v in es_resolved.items() if k != 'bond_lookup'}
@@ -5080,16 +5165,18 @@ class SessionEngineHub:
                             else:
                                 enriched_copy = enrich_spot_result_with_quebee_fields(
                                     engine_out,
-                                    message=message,
+                                    message=eff_msg,
                                     fuzzy_service=self.es_service,
                                     es_resolved=es_resolved,
                                 )
                                 prebuilt_mq_msgs = build_quebee_mq_messages(
                                     enriched_copy,
-                                    message=message,
+                                    message=eff_msg,
                                     session_id=session_id,
                                     session_epoch=sess_epoch,
                                 )
+                                if eff_msg is not message:
+                                    self._preserve_mq_orig_msg(prebuilt_mq_msgs, message)
                     elapsed_ms = (time.perf_counter() - t0) * 1000.0
                     if reference_risk:
                         for flag in engine_out.get('issues') or []:
@@ -5109,6 +5196,7 @@ class SessionEngineHub:
                         llm_enabled_override=req_llm_override,
                     )
                     self._annotate_im_message(sess, message, engine_out)
+                    eff_msg = self._effective_ocr_message(message, engine_out)
                     self.tester_jobs.phase('es')
                     p_meta_repo = getattr(self._tls, 'last_parser_meta', None)
                     is_sec_blocked_repo = engine_out.get('processing_status') == 'security_blocked'
@@ -5125,7 +5213,7 @@ class SessionEngineHub:
                     elif not is_sec_blocked_repo:
                         engine_out, es_resolved = enrich_repo_result_with_fuzzy_entities(
                             engine_out,
-                            message=message,
+                            message=eff_msg,
                             fuzzy_service=self.es_service,
                             previous_collaterals=(prev_state or {}).get('collateral_records'),
                             prev_deals=prev_deals_snap,
@@ -5139,7 +5227,7 @@ class SessionEngineHub:
                         try:
                             b_rows_pre = build_repo_business_rows(
                                 engine_out,
-                                message=message,
+                                message=eff_msg,
                                 parser_trace=p_trace_tmp or {'fast_path': fast_tmp},
                                 review_flags=p_flags_tmp,
                                 es_resolved=es_resolved,
@@ -5147,13 +5235,13 @@ class SessionEngineHub:
                         except TypeError:
                             b_rows_pre = build_repo_business_rows(
                                 engine_out,
-                                message=message,
+                                message=eff_msg,
                                 parser_trace=p_trace_tmp or {'fast_path': fast_tmp},
                                 review_flags=p_flags_tmp,
                             )
                         prebuilt_mq_msgs = build_repo_mq_messages(
                             engine_out,
-                            message=message,
+                            message=eff_msg,
                             session_id=session_id,
                             session_epoch=sess_epoch,
                             es_resolved=es_resolved,
@@ -5260,18 +5348,28 @@ class SessionEngineHub:
                 elif isinstance(p_meta, dict) and p_meta.get('business_rows') is not None:
                     b_rows = list(p_meta['business_rows'])
                 elif domain == 'spot_bond':
-                    b_rows = build_bond_business_rows(
-                        engine_out,
-                        message=message,
-                        parser_trace=p_trace or {'fast_path': fast_flag},
-                        review_flags=p_flags,
-                        fuzzy_service=self.es_service,
-                    )
+                    try:
+                        b_rows = build_bond_business_rows(
+                            engine_out,
+                            message=eff_msg,
+                            parser_trace=p_trace or {'fast_path': fast_flag},
+                            review_flags=p_flags,
+                            fuzzy_service=self.es_service,
+                            es_resolved=es_resolved,
+                        )
+                    except TypeError:
+                        b_rows = build_bond_business_rows(
+                            engine_out,
+                            message=eff_msg,
+                            parser_trace=p_trace or {'fast_path': fast_flag},
+                            review_flags=p_flags,
+                            fuzzy_service=self.es_service,
+                        )
                 else:
                     try:
                         b_rows = build_repo_business_rows(
                             engine_out,
-                            message=message,
+                            message=eff_msg,
                             parser_trace=p_trace or {'fast_path': fast_flag},
                             review_flags=p_flags,
                             es_resolved=es_resolved,
@@ -5279,7 +5377,7 @@ class SessionEngineHub:
                     except TypeError:
                         b_rows = build_repo_business_rows(
                             engine_out,
-                            message=message,
+                            message=eff_msg,
                             parser_trace=p_trace or {'fast_path': fast_flag},
                             review_flags=p_flags,
                         )
@@ -5771,7 +5869,10 @@ class SessionEngineHub:
 
     def reset_session(self, domain: str, session_id: str, *, purge: bool = False) -> bool:
         with self.tester_jobs.resetting(domain, session_id):
-            return self._reset_session(domain, session_id, purge=purge)
+            reset = self._reset_session(domain, session_id, purge=purge)
+            # 重置期间该会话没有活动测试任务；调度器只在空闲且无排队时才真正淘汰。
+            self._evict_dispatcher_session(domain, session_id)
+            return reset
 
     def _reset_session(self, domain: str, session_id: str, *, purge: bool = False) -> bool:
         new_epoch = uuid.uuid4().hex[:8]

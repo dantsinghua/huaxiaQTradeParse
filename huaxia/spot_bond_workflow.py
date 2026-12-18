@@ -53,6 +53,47 @@ def _spot_ocr_normalization_trace(text):
     return handler(text)
 
 
+# 方向线索：先屏蔽券码/券名，再去掉含方向字却不表方向的复合词，英文词要求词边界。
+_SPOT_DIR_NON_CUE_RE = re.compile(
+    r'收益率?|收到|收盘|收藏|收货|收款|回收|进出|买卖|一点点?|晚点|快点|早点|差点|有点|半点|重点|点位|点数|几点|'
+    r'不要|需要|主要|重要|只要|想要|将要|紧要|要求|要是|概要|纲要|'
+    r'出价|出来|出现|发出|退出|支出|外出|演出|出差|出错|出发|出问题|拿不准'
+)
+# 第二人称主语（你出/你卖/你给我 → 说话人是买方；你买/你收/你要/你点/你拿 → 说话人是卖方）。
+_SPOT_DIR_YOU_SELL_RE = re.compile(r'(?:你|您)们?(?:这边|那边)?(?:还|再|也|能|可以|愿意)?\s*(?:出|卖|给我)')
+_SPOT_DIR_YOU_BUY_RE = re.compile(r'(?:你|您)们?(?:这边|那边)?(?:还|再|也|能|可以|愿意)?\s*(?:买|收|要|点|拿)')
+_SPOT_DIR_BID_RE = re.compile(r'(?<![A-Za-z])(?:bid|tkn|taken)(?![A-Za-z])|买|收|点|要|拿|给我', re.I)
+_SPOT_DIR_OFR_RE = re.compile(r'(?<![A-Za-z])(?:ofr|offer|gvn|given)(?![A-Za-z])|卖|出|给(?!我)', re.I)
+_SPOT_DIR_BOND_FALLBACK_RE = re.compile(
+    r'(?<![0-9A-Za-z.])\d{6,9}(?:\.(?:IB|SH|SZ|BJ))?(?![0-9A-Za-z])'
+    r'|(?<![0-9A-Za-z.])2[0-6][\u4e00-\u9fffA-Za-z]{2,14}?\d{1,4}[A-Z]{0,3}(?![0-9.%])',
+    re.I,
+)
+
+
+def _spot_self_direction_cues(text, engine=None, *, bond_names=(), bond_codes=()) -> tuple[bool, bool]:
+    """说话人自身视角的 (买入线索, 卖出线索)。券名里的「进出」「收益」等不算方向；
+    第二人称主语的动作翻转极性（「你出吗」= 说话人要买）。对手发来时由调用方再按我方视角翻转。"""
+    s = str(text or '')
+    eng = engine if isinstance(engine, dict) else {}
+    for lit in sorted({str(x).strip() for x in (*bond_names, *bond_codes) if x and str(x).strip()}, key=len, reverse=True):
+        s = s.replace(lit, ' ')
+    for key in ('BOND_CODE_FULL_RE', 'NEW_BOND_NAME_RE'):
+        pat = eng.get(key)
+        if pat is not None and hasattr(pat, 'sub'):
+            s = pat.sub(' ', s)
+    s = _SPOT_DIR_BOND_FALLBACK_RE.sub(' ', s)
+    s = _SPOT_DIR_NON_CUE_RE.sub(' ', s)
+    s = re.sub(r'([买卖收出要点拿])不\1', r'\1', s)  # 「A不A」疑问只算一次动作（你买不买 = 你买）
+    you_sell = bool(_SPOT_DIR_YOU_SELL_RE.search(s))
+    you_buy = bool(_SPOT_DIR_YOU_BUY_RE.search(s))
+    s = _SPOT_DIR_YOU_SELL_RE.sub(' ', s)
+    s = _SPOT_DIR_YOU_BUY_RE.sub(' ', s)
+    bid = bool(_SPOT_DIR_BID_RE.search(s)) or you_sell
+    ofr = bool(_SPOT_DIR_OFR_RE.search(s)) or you_buy
+    return bid, ofr
+
+
 def _compact_spot_json(obj) -> str:
     return json.dumps(obj, ensure_ascii=False, allow_nan=False, separators=(',', ':'))
 
@@ -1450,8 +1491,11 @@ def finalize_spot_context(
                     elif fk == 'our_direction' and fv in ('bid', 'ofr'):
                         # 仅当原文明确含对应方向线索时补齐缺失的 our_direction；对方发来消息时买卖词需按我方视角翻转
                         msg_dir_u = str(message.get('message_direction') or 'sent').strip().lower()
-                        self_bid_cue = bool(re.search(r'(?:bid|买|收|点|要|拿|tkn|给我)', raw_text, re.I))
-                        self_ofr_cue = bool(re.search(r'(?:ofr|offer|卖|出|给(?!我)|gvn|给你)', raw_text, re.I))
+                        self_bid_cue, self_ofr_cue = _spot_self_direction_cues(
+                            raw_text, e,
+                            bond_names=(fields.get('bond_name'), inq['fields'].get('bond_name')),
+                            bond_codes=(fields.get('bond_code'), inq['fields'].get('bond_code')),
+                        )
                         if msg_dir_u == 'received':
                             # 对手说 "出/ofr/卖/给你" -> 我方是 bid；对手说 "收/bid/买/点/tkn" -> 我方是 ofr
                             bid_cue, ofr_cue = self_ofr_cue, self_bid_cue

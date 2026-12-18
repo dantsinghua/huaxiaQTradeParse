@@ -13,7 +13,16 @@ import yaml
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
-from scripts.build_workflow import DIFY_118_DSL_VERSION, DIFY_118_PROVIDER, image_presence_subgraph, node, selector
+from scripts.build_workflow import (
+    DIFY_118_DSL_VERSION,
+    DIFY_118_PROVIDER,
+    image_presence_subgraph,
+    inject_sandbox_marker,
+    mark_sandbox_code_nodes,
+    node,
+    selector,
+    verify_sandbox_code,
+)
 
 OUTPUT_NAMES = (
     'result_json',
@@ -38,34 +47,68 @@ def _strip_future(code: str) -> str:
 def _assemble_code(*paths: Path, tail: str) -> str:
     body = '\n\n'.join(_strip_future(p.read_text(encoding='utf-8')) for p in paths)
     compiled_src = 'from __future__ import annotations\n\n' + body + '\n\n' + tail.strip() + '\n'
+    # Dify 沙箱约定：from __future__ 之后注入 _DIFY_SANDBOX = True（inject 内部会再做一次编译检查）
+    compiled_src = inject_sandbox_marker(compiled_src)
     # 编译期静态语法检查，确保内嵌 Dify Python3 节点 100% 可编译运行
     compile(compiled_src, '<dify-spot-bond-code-node>', 'exec')
     return compiled_src
 
 
-def _verify_sandbox_bundle(compiled_src: str, smoke_args: tuple) -> None:
-    """构建期严格沙箱自检：模拟 Dify 1.18 seccomp 隔离环境（彻底屏蔽 huaxia 及 os/pathlib/logging/subprocess/socket/threading/http）。"""
-    forbidden_stdlib = frozenset({
-        'os', 'pathlib', 'logging', 'subprocess', 'socket',
-        'threading', 'multiprocessing', 'shutil', 'tempfile', 'http',
-    })
-    orig_import = __import__
+def _verify_sandbox_bundle(compiled_src: str, smoke_args, check_fn=None, label: str = 'spot', expect_called=()) -> list:
+    """构建期严格沙箱自检（Dify 1.18 口径）：`__name__='__main__'`、无 `__file__`，记录全部禁止导入
+    （huaxia/os/pathlib/logging/subprocess/socket/threading/multiprocessing/shutil/tempfile/http/urllib.request），
+    任何尝试（含 except Exception 内、huaxia.* 回退导入）都使构建失败。"""
+    calls = smoke_args if isinstance(smoke_args, list) else [(smoke_args, check_fn)]
+    return verify_sandbox_code(label, compiled_src, calls, expect_called)
 
-    def _sandbox_import(name, globals=None, locals=None, fromlist=(), level=0):
-        root_mod = str(name).split('.', 1)[0]
-        if root_mod == 'huaxia':
-            raise ModuleNotFoundError(f'Blocked in Dify sandbox check: {name}')
-        if root_mod in forbidden_stdlib:
-            raise PermissionError(f'Dify sandbox forbidden stdlib: {name}')
-        return orig_import(name, globals, locals, fromlist, level)
 
-    safe_builtins = dict(vars(__builtins__) if hasattr(__builtins__, '__dict__') else __builtins__)
-    safe_builtins['__import__'] = _sandbox_import
-    ns: dict = {'__name__': '__dify_sandbox__', '__builtins__': safe_builtins}
-    exec(compile(compiled_src, '<dify-spot-sandbox-check>', 'exec'), ns)
-    res = ns['main'](*smoke_args)
-    if not isinstance(res, dict):
-        raise RuntimeError('Dify code node main() must return dict')
+def spot_sandbox_smoke_calls() -> dict:
+    """现券各 code 节点的沙箱冒烟：文本报价、图片 OCR 归一化（0fr→ofr）、finish。"""
+    smoke_msg = json.dumps({
+        'message_id': 'smoke-1',
+        'conversation_id': 'smoke-conv',
+        'message_direction': 'received',
+        'message_time': '2026-12-17T10:00:00+08:00',
+        'raw_text': '256250.SH 24湖产06 1.72*出2200',
+    }, ensure_ascii=False)
+    smoke_img = json.dumps({
+        'message_id': 'smoke-2',
+        'conversation_id': 'smoke-conv',
+        'message_direction': 'received',
+        'message_time': '2026-12-17T10:01:00+08:00',
+        'content_type': 'image',
+        'raw_text': '',
+    }, ensure_ascii=False)
+
+    def ocr_check(out):
+        msg = json.loads(out['message_json'])
+        if 'ofr' not in str(msg.get('ocr_text_normalized') or '').lower() or not msg.get('ocr_replacements'):
+            raise RuntimeError('spot imageprompt OCR normalize failed in sandbox')
+
+    return {
+        'pre': [((smoke_msg, '{}', '[]', 'no', '[]'), None)],
+        'textprompt': [((smoke_msg, '{}', '[]', '', '{}'), None)],
+        'imageprompt': [((smoke_img, '{}', '[]', '{"transcription":"0fr 256250.SH 24湖产06 1.72"}', '{}'), ocr_check)],
+        'textmerge': [(('{"events":[]}', smoke_msg, '{}', '[]', '{}'), None)],
+    }
+
+
+def verify_spot_context_sandbox(document: dict) -> None:
+    """对最终 DSL 里的每个 code 节点做沙箱自检；同一份代码 + 同一组冒烟只验一次。"""
+    calls = spot_sandbox_smoke_calls()
+    expect = {'imageprompt': ('normalize_ocr_text',)}
+    alias = {'imagemerge': 'textmerge'}
+    seen: set = set()
+    for n in document['workflow']['graph']['nodes']:
+        data = n.get('data') or {}
+        if data.get('type') != 'code':
+            continue
+        ident = alias.get(n['id'], n['id'])
+        key = (data['code'], ident)
+        if key in seen:
+            continue
+        seen.add(key)
+        _verify_sandbox_bundle(data['code'], calls.get(ident, []), label='spot-' + n['id'], expect_called=expect.get(n['id'], ()))
 
 
 def build_015() -> dict:
@@ -115,17 +158,6 @@ def build_015() -> dict:
             '    return finalize_spot_context(model_output, message_json, state_json, master_data_json, security_base_state_json)'
         ),
     )
-
-    smoke_msg = json.dumps({
-        'message_id': 'smoke-1',
-        'conversation_id': 'smoke-conv',
-        'message_direction': 'received',
-        'message_time': '2026-12-17T10:00:00+08:00',
-        'raw_text': '256250.SH 24湖产06 1.72*出2200',
-    }, ensure_ascii=False)
-    _verify_sandbox_bundle(pre_code, (smoke_msg, '{}', '[]', 'no', '[]'))
-    _verify_sandbox_bundle(prompt_code, (smoke_msg, '{}', '[]', '{"transcription":"0fr 1.72"}', '{}'))
-    _verify_sandbox_bundle(finish_code, ('{"events":[]}', smoke_msg, '{}', '[]', '{}'))
 
     prompt = (ROOT / 'prompts/spot-bond-context.txt').read_text(encoding='utf-8')
     contract = json.loads((ROOT / 'schemas/spot-bond-contract.json').read_text(encoding='utf-8'))
@@ -443,7 +475,10 @@ def build_015() -> dict:
             'graph': {'nodes': nodes, 'edges': edges, 'viewport': {'x': 0, 'y': 0, 'zoom': 0.5}},
         },
     }
-    return _unify_single_outlet_118(doc_base)
+    unified = mark_sandbox_code_nodes(_unify_single_outlet_118(doc_base))
+    # 构建期严格沙箱自检（Dify 1.18：__name__='__main__'、无 __file__、记录全部禁止导入），覆盖 OCR 路径
+    verify_spot_context_sandbox(unified)
+    return unified
 
 
 def _unify_single_outlet_118(doc_in: dict) -> dict:
@@ -587,7 +622,7 @@ def build_118(doc_prod_118: dict) -> dict:
             edge.setdefault('data', {})
             edge['data']['sourceType'] = src['data']['type']
             edge['data']['targetType'] = tgt['data']['type']
-    return document
+    return mark_sandbox_code_nodes(document)
 
 
 def main() -> None:

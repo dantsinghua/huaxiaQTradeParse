@@ -26,6 +26,8 @@ MAX_ROWS = 50_000
 MAX_COLS = 128
 _MAX_INFLATED = 192 * 1024 * 1024
 _MAX_CHARS = 64 * 1024 * 1024
+_MAX_RECORD_TEXT_CHARS = 128 * 1024
+_MAX_RECORD_XML_BYTES = 1024 * 1024
 _LOCAL = timezone(timedelta(hours=8))
 
 _OPTIONAL = {'行方标注复核': 'reason', '会话': 'group', '本方身份': 'trader', '收发方向': 'direction',
@@ -172,14 +174,38 @@ def template_bytes(mode: str, *, domain: str = 'spot_bond') -> bytes:
     return content.getvalue()
 
 
+class _InflateBudget:
+    """整本工作簿共享的实测解压字节预算，防止多个部件各自贴着单文件上限叠加放大。"""
+
+    __slots__ = ('limit', 'used')
+
+    def __init__(self, limit=_MAX_INFLATED):
+        self.limit = int(limit)
+        self.used = 0
+
+    def charge(self, n):
+        self.used += n
+        if self.used > self.limit:
+            raise _Invalid(_SIZE_ERROR)
+
+
+def _attach_budget(archive, limit=_MAX_INFLATED):
+    budget = _InflateBudget(limit)
+    archive._hx_inflate_budget = budget
+    return budget
+
+
 def _chunks(archive, path, *, max_bytes=_MAX_INFLATED):
     total = 0
+    budget = getattr(archive, '_hx_inflate_budget', None)
     with archive.open(path) as source:
         tail = b''
         while chunk := source.read(65536):
             total += len(chunk)
             if total > max_bytes:
                 raise _Invalid(_SIZE_ERROR)
+            if budget is not None:
+                budget.charge(len(chunk))
             window = tail + chunk
             if b'<!DOCTYPE' in window or b'<!ENTITY' in window or b'\x00' in window:
                 raise _Invalid('工作簿包含不支持的 XML 内容')
@@ -194,16 +220,22 @@ def _xml(archive, path):
 
 
 def _records(archive, path, name):
-    # 分块读取，每次只保留一行、一个共享字符串或一条批注；同时硬上限总 XML 节点数防节点炸弹。
+    # 分块读取，每次只保留一行、一个共享字符串或一条批注；同时硬上限总 XML 节点数和单条记录文本长度。
     parser = ET.XMLPullParser(('start', 'end'))
     stack = []
     record = None
     nodes = 0
     total_nodes = 0
+    record_chars = 0
+    record_bytes = 0
     tag = f'{{{_MAIN}}}{name}'
     collection = {'row': 'sheetData', 'si': 'sst', 'comment': 'commentList'}[name]
     parent = f'{{{_MAIN}}}{collection}'
     for chunk in _chunks(archive, path):
+        if record is not None:
+            record_bytes += len(chunk)
+            if record_bytes > _MAX_RECORD_XML_BYTES:
+                raise _Invalid('RECORD_TEXT_TOO_LARGE')
         parser.feed(chunk)
         for event, element in parser.read_events():
             if event == 'start':
@@ -213,7 +245,7 @@ def _records(archive, path, name):
                 if element.tag == tag:
                     if record is not None or not stack or stack[-1].tag != parent:
                         raise _Invalid('工作簿的行或文本结构无效')
-                    record, nodes = element, 0
+                    record, nodes, record_chars, record_bytes = element, 0, 0, 0
                 if record is not None:
                     nodes += 1
                     if nodes > 65536:
@@ -221,9 +253,18 @@ def _records(archive, path, name):
                 stack.append(element)
             else:
                 stack.pop()
+                if record is not None:
+                    if element.text:
+                        record_chars += len(element.text)
+                    if element is not record and element.tail:
+                        record_chars += len(element.tail)
+                    if record_chars > _MAX_RECORD_TEXT_CHARS:
+                        raise _Invalid('RECORD_TEXT_TOO_LARGE')
                 if element is record:
                     yield element
                     record = None
+                    record_chars = 0
+                    record_bytes = 0
                 if record is None:
                     element.clear()
                     if stack:
@@ -410,6 +451,7 @@ def _rows(archive, path, strings, widths, tab, percent_styles, percent_headers):
             raise _Invalid('工作表行号无效或顺序错误')
         previous = row
         values = []
+        row_chars = 0
         for cell in entry.findall(f'{{{_MAIN}}}c'):
             index = _column(cell.get('r'), tab, row) if 'r' in cell.attrib else len(values) + 1
             if index > MAX_COLS:
@@ -418,6 +460,10 @@ def _rows(archive, path, strings, widths, tab, percent_styles, percent_headers):
                 raise _location(tab, row, '单元格顺序错误或列重复')
             values.extend([None] * (index - len(values) - 1))
             value = _cell(cell, strings, widths, tab, row)
+            if isinstance(value, str):
+                row_chars += len(value)
+                if row_chars > _MAX_RECORD_TEXT_CHARS:
+                    raise _Invalid('RECORD_TEXT_TOO_LARGE')
             if rate_columns and index - 1 in rate_columns and cell.get('s') in percent_styles and isinstance(value, Decimal):
                 value *= 100
             values.append(value)
@@ -474,6 +520,7 @@ def _sheets(filename, raw, *, percent_headers=(), spot=False):
     ):
         raise _Invalid('请上传一份与扩展名一致的完整 .xlsx 工作簿')
     with ZipFile(BytesIO(raw)) as archive:
+        _attach_budget(archive)
         use_1904, sheets = _workbook(archive)
         strings = _strings(archive)
         widths, percent_styles = _number_formats(archive)
@@ -667,7 +714,10 @@ def _read(filename, raw, mode, trader, *, money=False):
             if len(cells) > MAX_COLS:
                 raise _location(tab, row, 'Excel 数据列不能超过 128 列')
             values = [_text(cell) for cell in cells]
-            chars += sum(map(len, values))
+            row_chars = sum(map(len, values))
+            if row_chars > _MAX_RECORD_TEXT_CHARS:
+                raise _Invalid('RECORD_TEXT_TOO_LARGE')
+            chars += row_chars
             if chars > _MAX_CHARS:
                 raise _Invalid(_SIZE_ERROR)
             if not any(value.strip() for value in values):

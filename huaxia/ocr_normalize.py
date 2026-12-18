@@ -11,7 +11,7 @@
    以字母开头的变体不能左右同时紧挨数字（避免改到「21bld01」这类券名）。
 
 词表可配置：默认读取仓库内 datasets/ocr/ocr_synonyms.json；环境变量 HUAXIA_OCR_SYNONYMS_PATH 可指向别的文件；
-都读不到时（如 Dify 代码节点内）用本模块内置的 DEFAULT_OCR_SYNONYMS。
+都读不到时用本模块内置的 DEFAULT_OCR_SYNONYMS；Dify 代码节点内（_DIFY_SANDBOX 或无 __file__）不读文件、不 import os，直接用内置词表。
 
 接口：
     normalize_ocr_text(text, synonyms=None) -> (normalized_text, replacements)
@@ -48,7 +48,14 @@ DEFAULT_OCR_SYNONYMS: dict = {
 _OCR_SYN_CACHE: dict = {}
 
 
+def _ocr_in_sandbox() -> bool:
+    """Dify 沙箱约定：构建期注入 _DIFY_SANDBOX=True，或代码没有 __file__（内联到 code 节点）。沙箱里不能 import os。"""
+    return bool(globals().get('_DIFY_SANDBOX')) or '__file__' not in globals()
+
+
 def _ocr_default_config_path():
+    if _ocr_in_sandbox():
+        return None
     try:
         import os
         env_p = os.environ.get(OCR_SYNONYMS_ENV)
@@ -77,6 +84,8 @@ def _ocr_merge_config(base: dict, override: dict) -> dict:
 def load_ocr_synonyms(path: str | None = None) -> dict:
     """读取同义词库：path → 环境变量 HUAXIA_OCR_SYNONYMS_PATH → 仓库 datasets/ocr/ocr_synonyms.json → 内置默认。
     文件里给出的 words 整体替换内置词表，digit_rules 逐项覆盖。读不到或格式不对时用内置默认。"""
+    if _ocr_in_sandbox():
+        return DEFAULT_OCR_SYNONYMS
     p = path or _ocr_default_config_path()
     if not p:
         return DEFAULT_OCR_SYNONYMS

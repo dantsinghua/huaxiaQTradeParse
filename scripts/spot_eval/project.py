@@ -536,30 +536,138 @@ def rank(std, act, x, y):
     return 10000 * int(key and same) + priority + 100 * comparable + max(1, 20 - abs(x - y))
 
 
+def _bond_tokens(row):
+    """提取用于严格唯一性判定的规范化券身份键 (code_digits, bare_name)。"""
+    code = bare(row.get('code'))
+    return (code.partition('.')[0] if code else '', bare(row.get('name')))
+
+
+def pre_eliminate_unique_bonds(
+    left,
+    right,
+    *,
+    match_fn=bond_match,
+    left_eligible=None,
+    min_size=16,
+):
+    """线性预消元：剔除双侧券身份严格孤立、数学上必然属于任意最优配对的 (i, j)。
+
+    证明要点（严格孤立条件）：
+    若 left[i] 与 right[j] 命中 match_fn，且 left[i] 的任一非空券码/简称在 right 中
+    只出现于 j，同时 right[j] 的任一非空券码/简称在 left 中只出现于 i，则对任意 j'!=j
+    和任意 i'!=i 均无标的命中。在现券评分权重下（标的命中远大于所有非标的分项与位置项之和），
+    拆开 (i, j) 在任意增广/交换情形下总权严格下降，故 (i, j) 必在所有最优配对中。
+    """
+    n_left, n_right = len(left), len(right)
+    if min(n_left, n_right) < min_size:
+        return {}, list(range(n_left)), list(range(n_right))
+
+    left_tokens = [_bond_tokens(row) for row in left]
+    right_tokens = [_bond_tokens(row) for row in right]
+
+    l_code_cnt = {}
+    l_name_cnt = {}
+    for c, n in left_tokens:
+        if c:
+            l_code_cnt[c] = l_code_cnt.get(c, 0) + 1
+        if n:
+            l_name_cnt[n] = l_name_cnt.get(n, 0) + 1
+
+    r_code_cnt = {}
+    r_name_cnt = {}
+    r_code_idx = {}
+    r_name_idx = {}
+    for j, (c, n) in enumerate(right_tokens):
+        if c:
+            r_code_cnt[c] = r_code_cnt.get(c, 0) + 1
+            r_code_idx[c] = j
+        if n:
+            r_name_cnt[n] = r_name_cnt.get(n, 0) + 1
+            r_name_idx[n] = j
+
+    fixed = {}
+    used_right = set()
+    for i, (cg, ng) in enumerate(left_tokens):
+        if not cg and not ng:
+            continue
+        if left_eligible is not None and not left_eligible(i):
+            continue
+        if cg and l_code_cnt[cg] != 1:
+            continue
+        if ng and l_name_cnt[ng] != 1:
+            continue
+        cand_j = None
+        if cg and r_code_cnt.get(cg, 0) == 1:
+            cand_j = r_code_idx[cg]
+        if ng and r_name_cnt.get(ng, 0) == 1:
+            j_by_name = r_name_idx[ng]
+            if cand_j is not None and cand_j != j_by_name:
+                continue
+            cand_j = j_by_name
+        if cand_j is None or cand_j in used_right:
+            continue
+        ca, na = right_tokens[cand_j]
+        if cg and r_code_cnt.get(cg, 0) != (1 if cg == ca else 0):
+            continue
+        if ng and r_name_cnt.get(ng, 0) != (1 if ng == na else 0):
+            continue
+        if ca and l_code_cnt.get(ca, 0) != (1 if ca == cg else 0):
+            continue
+        if na and l_name_cnt.get(na, 0) != (1 if na == ng else 0):
+            continue
+        if not match_fn(left[i], right[cand_j]):
+            continue
+        fixed[i] = cand_j
+        used_right.add(cand_j)
+
+    if not fixed:
+        return {}, list(range(n_left)), list(range(n_right))
+    rem_left = [i for i in range(n_left) if i not in fixed]
+    rem_right = [j for j in range(n_right) if j not in used_right]
+    return fixed, rem_left, rem_right
+
+
 def assign(g, a, *, unscored=()):
-    """最大权一对一。重复标的也只消耗一条实测记录。按短边矩形增广，避免大数量差退化为 O(max^3)。"""
+    """最大权一对一。重复标的也只消耗一条实测记录。先线性消元唯一标的，再按短边矩形增广。"""
     if not g:
         return [(None, rec) for rec in a]
     if not a:
         return [(rec, None) for rec in g]
     from functools import lru_cache
-    scale = 1 + len(unscored) * 15_000 if unscored else 1
-    rows, cols = sorted((len(g), len(a)))
-    transposed = len(g) > len(a)
+    unscored_set = set(unscored) if unscored else set()
+    scale = 1 + len(unscored_set) * 15_000 if unscored_set else 1
 
-    def _edge_cost(i, j):
-        c = -rank(g[i], a[j], i, j)
-        return c if (not unscored or i in unscored) else c * scale
+    links, rem_g, rem_a = pre_eliminate_unique_bonds(
+        g,
+        a,
+        match_fn=bond_match,
+        left_eligible=(lambda i: i not in unscored_set) if unscored_set else None,
+    )
 
-    @lru_cache(maxsize=max(1, 262_144 // cols))
-    def cost_row(r):
+    if rem_g and rem_a:
+        rows, cols = sorted((len(rem_g), len(rem_a)))
+        transposed = len(rem_g) > len(rem_a)
+
+        def _edge_cost(orig_i, orig_j):
+            c = -rank(g[orig_i], a[orig_j], orig_i, orig_j)
+            return c if (not unscored_set or orig_i in unscored_set) else c * scale
+
+        @lru_cache(maxsize=max(1, 262_144 // cols))
+        def cost_row(r):
+            if transposed:
+                orig_j = rem_a[r]
+                return [_edge_cost(rem_g[c], orig_j) for c in range(cols)]
+            orig_i = rem_g[r]
+            return [_edge_cost(orig_i, rem_a[c]) for c in range(cols)]
+
+        sub_links = minimum_cost_pairs(rows, cols, cost_row)
         if transposed:
-            return [_edge_cost(c, r) for c in range(cols)]
-        return [_edge_cost(r, c) for c in range(cols)]
+            for r_idx, c_idx in sub_links.items():
+                links[rem_g[c_idx]] = rem_a[r_idx]
+        else:
+            for r_idx, c_idx in sub_links.items():
+                links[rem_g[r_idx]] = rem_a[c_idx]
 
-    links = minimum_cost_pairs(rows, cols, cost_row)
-    if transposed:
-        links = {j: i for i, j in links.items()}
     matched_a = set(links.values())
     pairs = [(g[i], a[links[i]] if i in links else None) for i in range(len(g))]
     pairs.extend((None, a[j]) for j in range(len(a)) if j not in matched_a)

@@ -81,6 +81,39 @@ def prepare(message_id, raw_text, content_type, message_direction, images=None, 
             'image_mode': 'yes' if content_type in ('image', 'mixed') else 'no'}
 
 
+def _ocr_trace(transcription):
+    """OCR 同义词归一化（0fr→ofr、6id→bid、5OOO万→5000万 …）：只作用于转录文本，不动聊天原文。
+
+    返回 ocr_normalization_trace 三件套；归一化不可用或出错时返回 None。"""
+    if not isinstance(transcription, str) or not transcription.strip():
+        return None
+    norm_fn = globals().get('ocr_normalization_trace')
+    if norm_fn is None:
+        try:
+            from huaxia.ocr_normalize import ocr_normalization_trace as norm_fn
+        except ImportError:
+            return None
+    try:
+        trace = norm_fn(transcription)
+    except Exception:  # noqa: BLE001
+        return None
+    return trace if isinstance(trace, dict) else None
+
+
+def _normalized_transcription(transcription):
+    trace = _ocr_trace(transcription)
+    return (trace or {}).get('ocr_text_normalized') or transcription
+
+
+def _attach_ocr_trace(out, trace):
+    # guard.validate 会重建结果字典，OCR 留痕必须在校验之后再挂
+    if trace and isinstance(out, dict):
+        out['ocr_text_raw'] = trace.get('ocr_text_raw')
+        out['ocr_text_normalized'] = trace.get('ocr_text_normalized')
+        out['ocr_replacements'] = trace.get('ocr_replacements')
+    return out
+
+
 def finish(model_output='', message_id='', raw_text='', message_direction='received', content_type='text', master_data_json='[]'):
     pre, check, parse = _guard_functions()
     parsed = None
@@ -93,23 +126,13 @@ def finish(model_output='', message_id='', raw_text='', message_direction='recei
     if blocked:return {'result_json':json.dumps(blocked,ensure_ascii=False),'processing_status':'security_blocked'}
     engine = 'qwen'
     out = None
+    ocr_trace = None
     if content_type in ('image', 'mixed') and isinstance(parsed, dict):
         transcription = parsed.get('transcription')
         if isinstance(transcription, str) and transcription.strip():
-            # OCR 同义词归一化（0fr→ofr、6id→bid …）：只作用于转录文本，不动聊天原文
-            norm_fn = globals().get('ocr_normalization_trace')
-            if norm_fn is None:
-                try:
-                    from huaxia.ocr_normalize import ocr_normalization_trace as norm_fn
-                except ImportError:
-                    norm_fn = None
-            ocr_trace = None
-            if norm_fn is not None:
-                try:
-                    ocr_trace = norm_fn(transcription)
-                    transcription = ocr_trace.get('ocr_text_normalized') or transcription
-                except Exception:  # noqa: BLE001
-                    ocr_trace = None
+            ocr_trace = _ocr_trace(transcription)
+            if ocr_trace:
+                transcription = ocr_trace.get('ocr_text_normalized') or transcription
             text = str(raw_text or '') + ('\n' if raw_text else '') + transcription
             filtered = pre(message_id, text, 'text', message_direction)
             rule = filtered if filtered is not None else _rules(text)
@@ -117,21 +140,20 @@ def finish(model_output='', message_id='', raw_text='', message_direction='recei
                 rule = None
             if rule is not None:
                 rule = dict(rule, transcription=transcription)
-                if ocr_trace:
-                    rule['ocr_text_raw'] = ocr_trace.get('ocr_text_raw')
-                    rule['ocr_text_normalized'] = ocr_trace.get('ocr_text_normalized')
-                    rule['ocr_replacements'] = ocr_trace.get('ocr_replacements')
                 checked = check(rule, message_id, raw_text, message_direction, content_type, master_data_json)
                 if checked['processing_status'] in ('success', 'direction_unresolved', 'unsupported'):
                     out, engine = checked, 'qwen_vision_and_deterministic_parser'
     if out is None:
         out = check(parsed if isinstance(parsed, dict) else model_output, message_id, raw_text, message_direction, content_type, master_data_json)
+    _attach_ocr_trace(out, ocr_trace)
     out['extraction_engine'] = engine
     return {'result_json': json.dumps(out, ensure_ascii=False, allow_nan=False), 'processing_status': out['processing_status']}
 
 
 def finish_image(model_output='', message_id='', raw_text='', message_direction='received', content_type='image', master_data_json='[]'):
-    """OCR-only images use rules; unfamiliar text explicitly routes to a model."""
+    """OCR-only images use rules; unfamiliar text explicitly routes to a model.
+
+    交给后备文本模型的 transcription 是 OCR 归一化后的文本（聊天原文 raw_text 不动）。"""
     _, _, parse = _guard_functions()
     out = finish(model_output, message_id, raw_text, message_direction, content_type, master_data_json)
     if out['processing_status']=='security_blocked':return dict(out,transcription='',fallback='no')
@@ -140,7 +162,7 @@ def finish_image(model_output='', message_id='', raw_text='', message_direction=
     try:
         doc = parse(model_output)
         if isinstance(doc.get('transcription'), str):
-            transcription = doc['transcription']
+            transcription = _normalized_transcription(doc['transcription'])
         if transcription.strip() and out['processing_status'] == 'parse_error' and not doc.get('items') and not doc.get('intents'):
             fallback = 'yes'
     except (ValueError, TypeError, AttributeError):

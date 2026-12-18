@@ -3147,7 +3147,6 @@ function bindKeyboardAndGlobals() {
   });
 
   document.getElementById('es-query-input')?.addEventListener('input', invalidateEsQuery);
-  document.querySelector('#es-workspace .send-actions .btn-quick-pair')?.addEventListener('click', invalidateEsQuery);
   document.getElementById('es-query-input')?.addEventListener('keydown', (e) => {
     if ((e.ctrlKey || e.metaKey) && e.key === 'Enter') {
       e.preventDefault();

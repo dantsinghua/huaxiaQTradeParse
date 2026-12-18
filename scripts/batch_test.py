@@ -23,7 +23,7 @@ from huaxia.guard import result
 
 _OPENER_TLS = threading.local()
 _TRANSIENT_CODES = frozenset({408, 429, 500, 502, 503, 504})
-_ORIG_URLOPEN = urllib.request.urlopen
+_MAX_ATTEMPTS = 3
 
 
 class _NoRedirectHandler(urllib.request.HTTPRedirectHandler):
@@ -45,7 +45,22 @@ def _get_opener():
     return op
 
 
-def call_workflow(case, url, key, timeout, scheduled):
+def _is_deterministic_tls_failure(exc):
+    """证书校验失败是确定性错误（CA/主机名不对），重试只会白白浪费退避时间。"""
+    if isinstance(exc, ssl.SSLCertVerificationError):
+        return True
+    return isinstance(exc, urllib.error.URLError) and isinstance(
+        getattr(exc, 'reason', None), ssl.SSLCertVerificationError
+    )
+
+
+def call_workflow(case, url, key, timeout, scheduled, *, opener=None, max_attempts=_MAX_ATTEMPTS,
+                  sleep=time.sleep):
+    """调用 Dify Workflow（blocking）。
+
+    `opener` 是测试缝：任何带 `open(request, timeout=...)` 的对象；缺省用本线程的
+    `_get_opener()`（禁代理、禁重定向、认 HTTP_CA_FILE）。`max_attempts`/`sleep` 控制瞬时错误重试。
+    """
     started = time.perf_counter()
     wall_started = time.time()
     error, actual, workflow_elapsed = None, None, None
@@ -57,9 +72,9 @@ def call_workflow(case, url, key, timeout, scheduled):
             raise ValueError('IMAGE_UPLOAD_REQUIRED')
         payload = {'inputs': inputs, 'response_mode': 'blocking', 'user': 'huaxia-evaluation'}
         raw_body = json.dumps(payload, ensure_ascii=False).encode()
-        patched_urlopen = urllib.request.urlopen is not _ORIG_URLOPEN
-        opener = None if patched_urlopen else _get_opener()
-        max_attempts = 1 if patched_urlopen else 3
+        if opener is None:
+            opener = _get_opener()
+        max_attempts = max(1, int(max_attempts))
         body = None
         for attempt in range(max_attempts):
             request = urllib.request.Request(
@@ -69,12 +84,7 @@ def call_workflow(case, url, key, timeout, scheduled):
                 method='POST',
             )
             try:
-                resp_cm = (
-                    urllib.request.urlopen(request, timeout=timeout)
-                    if patched_urlopen
-                    else opener.open(request, timeout=timeout)
-                )
-                with resp_cm as response:
+                with opener.open(request, timeout=timeout) as response:
                     body = json.load(response)
                 break
             except urllib.error.HTTPError as he:
@@ -83,17 +93,21 @@ def call_workflow(case, url, key, timeout, scheduled):
                 except Exception:
                     pass
                 if he.code in _TRANSIENT_CODES and attempt < max_attempts - 1:
-                    time.sleep(0.5 * (2 ** attempt))
+                    sleep(0.5 * (2 ** attempt))
                     continue
                 raise
-            except (urllib.error.URLError, TimeoutError, http.client.HTTPException, ConnectionError, ssl.SSLError):
-                if attempt < max_attempts - 1:
-                    time.sleep(0.5 * (2 ** attempt))
+            except (urllib.error.URLError, TimeoutError, http.client.HTTPException, ConnectionError, ssl.SSLError) as exc:
+                if not _is_deterministic_tls_failure(exc) and attempt < max_attempts - 1:
+                    sleep(0.5 * (2 ** attempt))
                     continue
                 raise
-        data = body.get('data', {}) if isinstance(body, dict) else {}
+        if not isinstance(body, dict):
+            body = {}
+        data = body.get('data')
+        if not isinstance(data, dict):
+            data = {}
         workflow_run_id = body.get('workflow_run_id') or data.get('id')
-        if not workflow_run_id and not patched_urlopen:
+        if not workflow_run_id:
             raise ValueError('WORKFLOW_RUN_ID_MISSING')
         workflow_id=data.get('workflow_id')
         workflow_status=data.get('status')
@@ -103,7 +117,8 @@ def call_workflow(case, url, key, timeout, scheduled):
         workflow_error=re.sub(r'\b(?:sk-|app-)[A-Za-z0-9_-]+','<redacted>',str(data.get('error') or ''))[:2000] or None
         if data.get('status') != 'succeeded':
             raise ValueError('WORKFLOW_NOT_SUCCEEDED')
-        raw = data.get('outputs', {}).get('result_json')
+        outputs = data.get('outputs')
+        raw = outputs.get('result_json') if isinstance(outputs, dict) else None
         if not isinstance(raw, str):
             raise ValueError('RESULT_JSON_MISSING')
         actual = json.loads(raw)

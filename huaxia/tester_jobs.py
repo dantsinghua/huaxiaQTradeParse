@@ -32,6 +32,20 @@ def _storage_call(method, *args):
         raise ParseStoreUnavailable('PARSE_STATUS_UNAVAILABLE') from exc
 
 
+_DEFAULT_WAIT_TIMEOUT_S = 300.0
+
+
+def _wait_timeout_seconds() -> float:
+    raw = os.environ.get('TESTER_JOB_WAIT_TIMEOUT_SECONDS')
+    try:
+        value = float(raw) if raw not in (None, '') else _DEFAULT_WAIT_TIMEOUT_S
+    except (TypeError, ValueError):
+        value = _DEFAULT_WAIT_TIMEOUT_S
+    if value != value or value in (float('inf'), float('-inf')):
+        value = _DEFAULT_WAIT_TIMEOUT_S
+    return max(5.0, value)
+
+
 @dataclass
 class _Job:
     key: tuple[str, str, str]
@@ -187,6 +201,8 @@ class TesterJobs:
         route = body.get('route_decision')
         if isinstance(route, dict) and route.get('domain', key[0]) != key[0]:
             return 409, {'error': 'PARSE_DOMAIN_CONFLICT'}
+        # 入队前先解析等待上限：配置乱写时回落默认值，不能在任务已入队后才抛异常。
+        wait_timeout = _wait_timeout_seconds() if wait else 0.0
         payload = {**body, 'session_id': key[1], 'message_id': key[2]}
         digest = hashlib.sha256(json.dumps(payload, sort_keys=True, ensure_ascii=False).encode()).hexdigest()
         with self._lookup(key) as job:
@@ -207,9 +223,14 @@ class TesterJobs:
                     raise
             if not wait:
                 return job.response()
-        wait_timeout = max(5.0, float(os.environ.get('TESTER_JOB_WAIT_TIMEOUT_SECONDS') or 300))
         if not job.done.wait(timeout=wait_timeout):
-            return 504, {'error': 'PARSE_WAIT_TIMEOUT', 'state': job.state, 'stage': job.stage}
+            with self._lock:
+                if not job.done.is_set():
+                    domain, sid, mid = job.key
+                    return 504, {
+                        'domain': domain, 'session_id': sid, 'message_id': mid,
+                        'status': job.state, 'stage': job.stage, 'error': 'PARSE_WAIT_TIMEOUT',
+                    }
         return job.response(sync=True)
 
     def dispatch(self, item: dict, _prev: str) -> tuple[dict, str]:

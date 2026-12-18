@@ -23,7 +23,9 @@
 from __future__ import annotations
 
 import argparse
-from concurrent.futures import ThreadPoolExecutor
+from collections import deque
+from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait as futures_wait
+import contextlib
 from copy import deepcopy
 from datetime import datetime, timedelta, timezone
 import hashlib
@@ -88,6 +90,14 @@ BUSINESS_FIELDS = (
     'counterparty_trader_raw',
 )
 FIELDS = BUSINESS_FIELDS + ('status',)
+
+
+def _close_quietly(resource) -> None:
+    """关闭驱动类资源；关闭失败不覆盖主流程异常。"""
+    try:
+        resource.close()
+    except Exception:
+        pass
 
 
 def _parse_simple_env_value(raw_val: str, lineno: int) -> str:
@@ -554,6 +564,22 @@ def _verify_workbook_cells(xlsx_path: Path, book: Workbook) -> dict:
     }
 
 
+def _security_blocked_audit_result(res: dict, msg: dict, *, include_collateral: bool = False) -> dict:
+    """安全拦截轮次仅保留审计状态，不留业务结果或会话状态。"""
+    audit: dict = {
+        'message_id': res.get('message_id') or msg.get('message_id'),
+        'conversation_id': res.get('conversation_id') or msg.get('conversation_id'),
+        'processing_status': 'security_blocked',
+        'message_intents': list(res.get('message_intents') or []),
+        'issues': list(res.get('issues') or []),
+    }
+    if res.get('error'):
+        audit['error'] = res['error']
+    if include_collateral:
+        audit['collateral_results'] = []
+    return audit
+
+
 def _load_saved_money_turns(output_dir: Path) -> dict[tuple[str, str], dict[int, dict]]:
     by_case: dict[tuple[str, str], dict[int, dict]] = {}
     for candidate in (output_dir / 'runs.jsonl', output_dir / 'runs.partial.jsonl'):
@@ -624,474 +650,567 @@ def run_batch(
     local_executor = None
     repo_driver = None
 
-    if effective_mode == 'dify':
-        if not resolved_url or not resolved_key:
-            raise ValueError('DIFY_MONEY_CONFIG_MISSING: 请通过 money-batch.env 或 --dify-base-url / --dify-api-key 提供资金 Dify 1.18 接口配置')
-        dify_client = MoneyMarketDifyClient(
-            resolved_url,
-            resolved_key,
-            workflow_name=resolved_wf_name,
-            strict_workflow_name=strict_wf,
-            timeout=dify_timeout,
-            ca_file=ca_file,
-        )
-        dify_app_info = dify_client.verify_app()
-        if dify_app_info.get('_workflow_name_notice'):
-            logger.warning('workflow_name_differs_non_strict | %s (使用已配置 API Key 指向的工作流继续运行)', dify_app_info['_workflow_name_notice'])
-        logger.info('dify_money_connected | url=%s app_name=%s dsl_sha256=%s', resolved_url, dify_app_info.get('name'), dsl_sha256[:12])
-    elif effective_mode == 'repo_parser':
-        repo_driver = build_repo_parser_driver()
-        logger.info('repo_parser_engine_ready | driver=%s dsl_sha256=%s', getattr(repo_driver, 'mode', 'embedded'), dsl_sha256[:12])
-    else:
-        local_executor = get_or_compile_dsl_executor(dsl_path, domain='money_market')
-        logger.info('local_money_dsl_compiled | dsl=%s sha256=%s nodes=%s', dsl_path.name, dsl_sha256[:12], local_executor.compiled_nodes)
-
-    ctx_file = context_dataset or (ROOT / 'datasets/context/cases.jsonl')
-    ctx_cases = [json.loads(l) for l in ctx_file.read_text(encoding='utf-8').splitlines() if l.strip()]
-    if limit is not None and limit > 0:
-        ctx_cases = ctx_cases[:limit]
-
-    col_file = collateral_dataset or (ROOT / 'datasets/collateral-context-20261116.jsonl')
-    col_cases = []
-    if not skip_collateral and col_file.is_file():
-        col_cases = [json.loads(l) for l in col_file.read_text(encoding='utf-8').splitlines() if l.strip()]
-        if limit is not None and limit > 0:
-            col_cases = col_cases[:limit]
-    contract = json.loads((ROOT / 'schemas/contract.json').read_text(encoding='utf-8'))
-
-    # 会话级并发与同会话严格串行审计器
-    audit_lock = threading.Lock()
-    active_sessions: set[str] = set()
-    active_per_session: dict[str, int] = {}
-    peak_parallel_sessions = 0
-    max_intra_concurrency = 0
-    intra_violations = 0
-    messages_per_session: dict[str, int] = {}
-
-    session_locks: dict[str, threading.Lock] = {}
-    for c in ctx_cases:
-        for m in c['messages']:
-            sk = f"repo::{c['case_id']}::{m['source_account_id']}-{m['conversation_id']}"
-            session_locks.setdefault(sk, threading.Lock())
-    for c in col_cases:
-        for s in c['steps']:
-            m = s['input']
-            sk = f"collateral::{c['case_id']}::{m['source_account_id']}-{m['conversation_id']}"
-            session_locks.setdefault(sk, threading.Lock())
-
-    def _enter_turn(sk: str) -> None:
-        nonlocal peak_parallel_sessions, max_intra_concurrency, intra_violations
-        with audit_lock:
-            cur = active_per_session.get(sk, 0) + 1
-            active_per_session[sk] = cur
-            if cur > 1:
-                intra_violations += 1
-            if cur > max_intra_concurrency:
-                max_intra_concurrency = cur
-            active_sessions.add(sk)
-            if len(active_sessions) > peak_parallel_sessions:
-                peak_parallel_sessions = len(active_sessions)
-            messages_per_session[sk] = messages_per_session.get(sk, 0) + 1
-
-    def _leave_turn(sk: str) -> None:
-        with audit_lock:
-            cur = active_per_session.get(sk, 1) - 1
-            if cur <= 0:
-                active_per_session.pop(sk, None)
-                active_sessions.discard(sk)
-            else:
-                active_per_session[sk] = cur
-
-    def _state_for_engine(prev_state: dict) -> dict:
-        # 资金 Kafka 编号账本只在跑批侧传递，不送进 Dify / 本地 DSL
-        if isinstance(prev_state, dict) and '_repo_mq_ledger' in prev_state:
-            return {k: v for k, v in prev_state.items() if k != '_repo_mq_ledger'}
-        return prev_state
-
-    mq_fuzzy_service = build_local_fuzzy_service() if effective_mode in ('dify', 'local') else None
-
-    def _attach_mq(result: dict, message: dict, prev_state: dict, ev: dict) -> None:
-        # 每会话已由 session_locks 保证串行且 EsFuzzyService 线程安全，移除全局 mq_lock 释放跨会话并行度
-        try:
-            ev['repo_mq_count'] = attach_runtime_repo_mq(result, message, prev_state, mq_fuzzy_service)
-        except Exception as exc:  # noqa: BLE001
-            ev['repo_mq_error'] = f'{type(exc).__name__}: {str(exc)[:240]}'
-            logger.warning('repo_mq_build_failed | msg=%s err=%s', message.get('message_id'), ev['repo_mq_error'])
-
-    def _invoke_single(message: dict, prev_state: dict, history: list[dict]) -> tuple[dict, dict]:
-        t0 = time.perf_counter()
-        prev_deals = deepcopy((prev_state or {}).get('deals') or []) if isinstance(prev_state, dict) else []
-        prev_deal_seq = int((prev_state or {}).get('deal_seq') or 0) if isinstance(prev_state, dict) else 0
-        if effective_mode == 'dify' and dify_client is not None:
-            result, proof = dify_client.parse(message, state=_state_for_engine(prev_state), history=history[-16:])
-            is_blocked = result.get('processing_status') == 'security_blocked'
-            if is_blocked:
-                result['state'] = deepcopy(prev_state) if isinstance(prev_state, dict) else {}
-            else:
-                if not result.get('targets_reconciled'):
-                    result = reconcile_money_target(message, prev_state, result)
-                if isinstance(result.get('state'), dict) and not result.get('deals_synced'):
-                    sync_repo_deals(result['state'], result, message, prev_deals=prev_deals, prev_deal_seq=prev_deal_seq)
-                if mq_fuzzy_service is not None:
-                    result, _ = enrich_repo_result_with_fuzzy_entities(
-                        result,
-                        message=message,
-                        fuzzy_service=mq_fuzzy_service,
-                        previous_collaterals=(prev_state or {}).get('collateral_records') if isinstance(prev_state, dict) else None,
-                        prev_deals=prev_deals,
-                        prev_deal_seq=prev_deal_seq,
-                    )
-            elapsed_ms = round((time.perf_counter() - t0) * 1000.0, 3)
-            used_llm_flag = (
-                proof.get('used_llm')
-                if isinstance(proof, dict) and 'used_llm' in proof
-                else workflow_used_model(result, proof)
+    # 从创建 repo_driver / partial_fp 起即由 ExitStack 托管：分发前任何异常（读数据集、Dify verify_app 等）
+    # 也必须关闭驱动与文件句柄；分发结束后立即释放，不拖到出表阶段。
+    resources = contextlib.ExitStack()
+    try:
+        if effective_mode == 'dify':
+            if not resolved_url or not resolved_key:
+                raise ValueError('DIFY_MONEY_CONFIG_MISSING: 请通过 money-batch.env 或 --dify-base-url / --dify-api-key 提供资金 Dify 1.18 接口配置')
+            dify_client = MoneyMarketDifyClient(
+                resolved_url,
+                resolved_key,
+                workflow_name=resolved_wf_name,
+                strict_workflow_name=strict_wf,
+                timeout=dify_timeout,
+                ca_file=ca_file,
             )
-            p_trace = {'fast_path': not bool(used_llm_flag)}
-            ev = {
-                'workflow_run_id': proof.get('workflow_run_id'),
-                'workflow_id': proof.get('workflow_id'),
-                'used_llm': bool(used_llm_flag),
-                'total_tokens': proof.get('total_tokens'),
-                'dify_elapsed_seconds': proof.get('dify_elapsed_seconds'),
-                'elapsed_ms': elapsed_ms,
-                'attempts': proof.get('attempts', []),
-                'parser_trace': p_trace,
-                'review_flags': [],
-                'business_rows': build_repo_business_rows(result, message=message, parser_trace=p_trace),
-            }
-            if not is_blocked:
-                _attach_mq(result, message, prev_state, ev)
-            return result, ev
-        if effective_mode == 'repo_parser' and repo_driver is not None:
-            rp_resp = repo_driver.parse(message, prev_state, history[-16:])
+            dify_app_info = dify_client.verify_app()
+            if dify_app_info.get('_workflow_name_notice'):
+                logger.warning('workflow_name_differs_non_strict | %s (使用已配置 API Key 指向的工作流继续运行)', dify_app_info['_workflow_name_notice'])
+            logger.info('dify_money_connected | url=%s app_name=%s dsl_sha256=%s', resolved_url, dify_app_info.get('name'), dsl_sha256[:12])
+        elif effective_mode == 'repo_parser':
+            repo_driver = build_repo_parser_driver()
+            resources.callback(_close_quietly, repo_driver)
+            logger.info('repo_parser_engine_ready | driver=%s dsl_sha256=%s', getattr(repo_driver, 'mode', 'embedded'), dsl_sha256[:12])
+        else:
+            local_executor = get_or_compile_dsl_executor(dsl_path, domain='money_market')
+            logger.info('local_money_dsl_compiled | dsl=%s sha256=%s nodes=%s', dsl_path.name, dsl_sha256[:12], local_executor.compiled_nodes)
+
+        ctx_file = context_dataset or (ROOT / 'datasets/context/cases.jsonl')
+        ctx_cases = [json.loads(l) for l in ctx_file.read_text(encoding='utf-8').splitlines() if l.strip()]
+        if limit is not None and limit > 0:
+            ctx_cases = ctx_cases[:limit]
+
+        col_file = collateral_dataset or (ROOT / 'datasets/collateral-context-20261116.jsonl')
+        col_cases = []
+        if not skip_collateral and col_file.is_file():
+            col_cases = [json.loads(l) for l in col_file.read_text(encoding='utf-8').splitlines() if l.strip()]
+            if limit is not None and limit > 0:
+                col_cases = col_cases[:limit]
+        contract = json.loads((ROOT / 'schemas/contract.json').read_text(encoding='utf-8'))
+
+        # 会话级并发与同会话严格串行审计器
+        audit_lock = threading.Lock()
+        active_sessions: set[str] = set()
+        active_per_session: dict[str, int] = {}
+        peak_parallel_sessions = 0
+        max_intra_concurrency = 0
+        intra_violations = 0
+        messages_per_session: dict[str, int] = {}
+
+        session_locks: dict[str, threading.Lock] = {}
+        session_lock_refs: dict[str, int] = {}
+        for c in ctx_cases:
+            case_sks = {f"repo::{c['case_id']}::{m['source_account_id']}-{m['conversation_id']}" for m in c['messages']}
+            for sk in case_sks:
+                session_locks.setdefault(sk, threading.Lock())
+                session_lock_refs[sk] = session_lock_refs.get(sk, 0) + 1
+        for c in col_cases:
+            case_sks = {f"collateral::{c['case_id']}::{s['input']['source_account_id']}-{s['input']['conversation_id']}" for s in c['steps']}
+            for sk in case_sks:
+                session_locks.setdefault(sk, threading.Lock())
+                session_lock_refs[sk] = session_lock_refs.get(sk, 0) + 1
+
+        def _enter_turn(sk: str) -> None:
+            nonlocal peak_parallel_sessions, max_intra_concurrency, intra_violations
+            with audit_lock:
+                cur = active_per_session.get(sk, 0) + 1
+                active_per_session[sk] = cur
+                if cur > 1:
+                    intra_violations += 1
+                if cur > max_intra_concurrency:
+                    max_intra_concurrency = cur
+                active_sessions.add(sk)
+                if len(active_sessions) > peak_parallel_sessions:
+                    peak_parallel_sessions = len(active_sessions)
+                messages_per_session[sk] = messages_per_session.get(sk, 0) + 1
+
+        def _leave_turn(sk: str) -> None:
+            with audit_lock:
+                cur = active_per_session.get(sk, 1) - 1
+                if cur <= 0:
+                    active_per_session.pop(sk, None)
+                    active_sessions.discard(sk)
+                else:
+                    active_per_session[sk] = cur
+
+        def _state_for_engine(prev_state: dict) -> dict:
+            # 资金 Kafka 编号账本只在跑批侧传递，不送进 Dify / 本地 DSL
+            if isinstance(prev_state, dict) and '_repo_mq_ledger' in prev_state:
+                return {k: v for k, v in prev_state.items() if k != '_repo_mq_ledger'}
+            return prev_state
+
+        mq_fuzzy_service = build_local_fuzzy_service() if effective_mode in ('dify', 'local') else None
+
+        def _attach_mq(result: dict, message: dict, prev_state: dict, ev: dict) -> None:
+            # 每会话已由 session_locks 保证串行且 EsFuzzyService 线程安全，移除全局 mq_lock 释放跨会话并行度
+            try:
+                ev['repo_mq_count'] = attach_runtime_repo_mq(result, message, prev_state, mq_fuzzy_service)
+            except Exception as exc:  # noqa: BLE001
+                ev['repo_mq_error'] = f'{type(exc).__name__}: {str(exc)[:240]}'
+                logger.warning('repo_mq_build_failed | msg=%s err=%s', message.get('message_id'), ev['repo_mq_error'])
+
+        def _invoke_single(message: dict, prev_state: dict, history: list[dict]) -> tuple[dict, dict]:
+            t0 = time.perf_counter()
+            prev_deals = deepcopy((prev_state or {}).get('deals') or []) if isinstance(prev_state, dict) else []
+            prev_deal_seq = int((prev_state or {}).get('deal_seq') or 0) if isinstance(prev_state, dict) else 0
+            if effective_mode == 'dify' and dify_client is not None:
+                result, proof = dify_client.parse(message, state=_state_for_engine(prev_state), history=history[-16:])
+                is_blocked = result.get('processing_status') == 'security_blocked'
+                if is_blocked:
+                    result.pop('state', None)
+                else:
+                    if not result.get('targets_reconciled'):
+                        result = reconcile_money_target(message, prev_state, result)
+                    if isinstance(result.get('state'), dict) and not result.get('deals_synced'):
+                        sync_repo_deals(result['state'], result, message, prev_deals=prev_deals, prev_deal_seq=prev_deal_seq)
+                    if mq_fuzzy_service is not None:
+                        result, _ = enrich_repo_result_with_fuzzy_entities(
+                            result,
+                            message=message,
+                            fuzzy_service=mq_fuzzy_service,
+                            previous_collaterals=(prev_state or {}).get('collateral_records') if isinstance(prev_state, dict) else None,
+                            prev_deals=prev_deals,
+                            prev_deal_seq=prev_deal_seq,
+                        )
+                elapsed_ms = round((time.perf_counter() - t0) * 1000.0, 3)
+                used_llm_flag = (
+                    proof.get('used_llm')
+                    if isinstance(proof, dict) and proof.get('used_llm') is not None
+                    else workflow_used_model(result, proof)
+                )
+                p_trace = {'fast_path': not bool(used_llm_flag)}
+                ev = {
+                    'workflow_run_id': proof.get('workflow_run_id'),
+                    'workflow_id': proof.get('workflow_id'),
+                    'used_llm': bool(used_llm_flag),
+                    'total_tokens': proof.get('total_tokens'),
+                    'dify_elapsed_seconds': proof.get('dify_elapsed_seconds'),
+                    'elapsed_ms': elapsed_ms,
+                    'attempts': proof.get('attempts', []),
+                    'parser_trace': p_trace,
+                    'review_flags': [],
+                    'business_rows': [] if is_blocked else build_repo_business_rows(result, message=message, parser_trace=p_trace),
+                }
+                if not is_blocked:
+                    _attach_mq(result, message, prev_state, ev)
+                return result, ev
+            if effective_mode == 'repo_parser' and repo_driver is not None:
+                rp_resp = repo_driver.parse(message, prev_state, history[-16:])
+                elapsed_ms = round((time.perf_counter() - t0) * 1000.0, 3)
+                res = dict(rp_resp.result)
+                is_blocked = res.get('processing_status') == 'security_blocked'
+                if is_blocked:
+                    res.pop('state', None)
+                else:
+                    res['state'] = rp_resp.state
+                trace = dict(rp_resp.parser_trace or {'fast_path': True})
+                r_flags = [f if isinstance(f, dict) else f.to_dict() for f in (rp_resp.review_flags or [])]
+                ev = {
+                    'workflow_run_id': f'repo-parser-{hashlib.sha1(message["message_id"].encode()).hexdigest()[:16]}',
+                    'workflow_id': f"repo-parser:{trace.get('driver') or 'embedded'}:{trace.get('rule_version') or 'repo-rules-2.0'}",
+                    'dify_elapsed_seconds': round(elapsed_ms / 1000.0, 4),
+                    'elapsed_ms': elapsed_ms,
+                    'attempts': [{'attempt': 1, 'status': 'succeeded'}],
+                    'parser_trace': trace,
+                    'review_flags': r_flags,
+                    'business_rows': [] if is_blocked else list(rp_resp.business_rows or []),
+                }
+                return res, ev
+            assert local_executor is not None
+            res, engine_tag = local_executor.execute_money_market(message, _state_for_engine(prev_state), history[-16:])
+            is_blocked = res.get('processing_status') == 'security_blocked'
+            if is_blocked:
+                res.pop('state', None)
+            elif isinstance(res.get('state'), dict):
+                sync_repo_deals(res['state'], res, message, prev_deals=prev_deals, prev_deal_seq=prev_deal_seq)
             elapsed_ms = round((time.perf_counter() - t0) * 1000.0, 3)
-            res = dict(rp_resp.result)
-            res['state'] = rp_resp.state
-            trace = dict(rp_resp.parser_trace or {'fast_path': True})
-            r_flags = [f if isinstance(f, dict) else f.to_dict() for f in (rp_resp.review_flags or [])]
             ev = {
-                'workflow_run_id': f'repo-parser-{hashlib.sha1(message["message_id"].encode()).hexdigest()[:16]}',
-                'workflow_id': f"repo-parser:{trace.get('driver') or 'embedded'}:{trace.get('rule_version') or 'repo-rules-2.0'}",
+                'workflow_run_id': f'local-{hashlib.sha1(message["message_id"].encode()).hexdigest()[:16]}',
+                'workflow_id': engine_tag,
                 'dify_elapsed_seconds': round(elapsed_ms / 1000.0, 4),
                 'elapsed_ms': elapsed_ms,
                 'attempts': [{'attempt': 1, 'status': 'succeeded'}],
-                'parser_trace': trace,
-                'review_flags': r_flags,
-                'business_rows': list(rp_resp.business_rows or []),
+                'parser_trace': {'fast_path': True},
+                'review_flags': [],
+                'business_rows': [] if is_blocked else build_repo_business_rows(res, message=message, parser_trace={'fast_path': True}),
             }
+            if not is_blocked:
+                _attach_mq(res, message, prev_state, ev)
             return res, ev
-        assert local_executor is not None
-        res, engine_tag = local_executor.execute_money_market(message, _state_for_engine(prev_state), history[-16:])
-        if isinstance(res.get('state'), dict):
-            sync_repo_deals(res['state'], res, message, prev_deals=prev_deals, prev_deal_seq=prev_deal_seq)
-        elapsed_ms = round((time.perf_counter() - t0) * 1000.0, 3)
-        ev = {
-            'workflow_run_id': f'local-{hashlib.sha1(message["message_id"].encode()).hexdigest()[:16]}',
-            'workflow_id': engine_tag,
-            'dify_elapsed_seconds': round(elapsed_ms / 1000.0, 4),
-            'elapsed_ms': elapsed_ms,
-            'attempts': [{'attempt': 1, 'status': 'succeeded'}],
-            'parser_trace': {'fast_path': True},
-            'review_flags': [],
-            'business_rows': build_repo_business_rows(res, message=message, parser_trace={'fast_path': True}),
-        }
-        _attach_mq(res, message, prev_state, ev)
-        return res, ev
 
-    runs_path = output_dir / 'runs.jsonl'
-    partial_runs_path = output_dir / 'runs.partial.jsonl'
-    partial_lock = threading.Lock()
-    saved_by_case = _load_saved_money_turns(output_dir) if resume else {}
-    resumed_cases_count = 0
-    resumed_turns_count = 0
-    if not resume:
-        partial_runs_path.unlink(missing_ok=True)
-
-    partial_fp = partial_runs_path.open('a', encoding='utf-8')
-
-    def _append_partial_turns(rows: list[dict]) -> None:
-        if not rows:
-            return
-        with partial_lock:
-            for r in rows:
-                partial_fp.write(json.dumps(r, ensure_ascii=False) + '\n')
-            partial_fp.flush()
-
-    def _try_resume_repo_case(idx: int, case: dict) -> dict | None:
-        nonlocal resumed_cases_count, resumed_turns_count
+        runs_path = output_dir / 'runs.jsonl'
+        partial_runs_path = output_dir / 'runs.partial.jsonl'
+        partial_lock = threading.Lock()
+        saved_by_case = _load_saved_money_turns(output_dir) if resume else {}
+        resumed_cases_count = 0
+        resumed_turns_count = 0
         if not resume:
-            return None
-        slot = saved_by_case.get(('repo_context', case['case_id']))
-        if not slot or len(slot) < len(case['messages']):
-            return None
-        turns = []
-        for t_idx, src_msg in enumerate(case['messages'], 1):
-            saved = slot.get(t_idx)
-            if not saved or saved.get('execution') != 'succeeded':
+            partial_runs_path.unlink(missing_ok=True)
+
+        partial_fp = resources.enter_context(partial_runs_path.open('a', encoding='utf-8'))
+
+        def _append_partial_turns(rows: list[dict]) -> None:
+            if not rows:
+                return
+            with partial_lock:
+                for r in rows:
+                    partial_fp.write(json.dumps(r, ensure_ascii=False) + '\n')
+                partial_fp.flush()
+
+        def _try_resume_repo_case(idx: int, case: dict) -> dict | None:
+            nonlocal resumed_cases_count, resumed_turns_count
+            if not resume:
                 return None
-            if (saved.get('message') or {}).get('message_id') != src_msg.get('message_id'):
+            slot = saved_by_case.get(('repo_context', case['case_id']))
+            if not slot or len(slot) < len(case['messages']):
                 return None
-            turns.append(saved)
-        with audit_lock:
-            for t in turns:
-                sk = t.get('session_key') or f"repo::{case['case_id']}"
-                messages_per_session[sk] = messages_per_session.get(sk, 0) + 1
-            resumed_cases_count += 1
-            resumed_turns_count += len(turns)
-        final_actual = turns[-1].get('actual', []) if turns else []
-        final_comp = _compare_records(
-            case.get('expected_final') if case.get('expectation_available') else None,
-            final_actual,
-        )
-        return {
-            'case_index': idx,
-            'case_id': case['case_id'],
-            'tags': case.get('tags', []),
-            'turns': turns,
-            'final_comparison': final_comp,
-        }
-
-    def _try_resume_collateral_case(idx: int, case: dict) -> dict | None:
-        nonlocal resumed_cases_count, resumed_turns_count
-        if not resume:
-            return None
-        slot = saved_by_case.get(('collateral_context', case['case_id']))
-        if not slot or len(slot) < len(case['steps']):
-            return None
-        turns = []
-        for s_idx, step in enumerate(case['steps'], 1):
-            saved = slot.get(s_idx)
-            if not saved or saved.get('execution') != 'succeeded':
-                return None
-            if (saved.get('message') or {}).get('message_id') != step['input'].get('message_id'):
-                return None
-            turns.append(saved)
-        with audit_lock:
-            for t in turns:
-                sk = t.get('session_key') or f"collateral::{case['case_id']}"
-                messages_per_session[sk] = messages_per_session.get(sk, 0) + 1
-            resumed_cases_count += 1
-            resumed_turns_count += len(turns)
-        return {
-            'case_index': idx,
-            'case_id': case['case_id'],
-            'title': case.get('title', ''),
-            'passed': all(bool(t.get('passed')) for t in turns),
-            'turns': turns,
-        }
-
-    def _execute_repo_case(idx: int, case: dict) -> dict:
-        resumed = _try_resume_repo_case(idx, case)
-        if resumed is not None:
-            logger.info('repo_case_resumed | case=%s turns=%d', case['case_id'], len(resumed['turns']))
-            return resumed
-        sess_keys = sorted({f"repo::{case['case_id']}::{m['source_account_id']}-{m['conversation_id']}" for m in case['messages']})
-        locks = [session_locks[k] for k in sess_keys]
-        for lk in locks:
-            lk.acquire()
-        try:
-            states: dict[tuple[str, str, str], dict] = {}
-            views: dict[tuple[str, str, str], list[dict]] = {}
-            histories: dict[tuple[str, str, str], list[dict]] = {}
-            checkpoints = {cp['after_message_id']: cp['expected'] for cp in case['checkpoints']}
-            turn_rows = []
-            blocked = False
-
-            for turn_idx, src_msg in enumerate(case['messages'], 1):
-                msg = _core_message(src_msg)
-                sc = _scope(msg)
-                sk = f"repo::{case['case_id']}::{msg['source_account_id']}-{msg['conversation_id']}"
-                _enter_turn(sk)
-                try:
-                    if blocked:
-                        execution = 'blocked_after_failed_message'
-                        res, ev = {}, {'workflow_run_id': None, 'workflow_id': None, 'elapsed_ms': 0.0, 'attempts': []}
-                        err_detail = 'BLOCKED_AFTER_PREVIOUS_ERROR'
-                    else:
-                        if _historical_correction(msg) and sc not in states:
-                            raise ValueError('HISTORICAL_STATE_NOT_FOUND')
-                        res, ev = _invoke_single(msg, states.get(sc, {}), histories.get(sc, []))
-                        execution = 'succeeded'
-                        err_detail = None
-                        states[sc] = res['state']
-                        views[sc] = deepcopy(res.get('current_results', []))
-                        histories.setdefault(sc, []).append(msg)
-                except Exception as exc:
-                    blocked = True
-                    execution = 'failed'
-                    res = {}
-                    ev = {'workflow_run_id': getattr(exc, 'run_id', None), 'workflow_id': None, 'elapsed_ms': 0.0, 'attempts': getattr(exc, 'attempts', [])}
-                    err_detail = f'{type(exc).__name__}: {str(exc)[:240]}'
-                finally:
-                    _leave_turn(sk)
-
-                actual_all = deepcopy([item for cur in views.values() for item in cur])
-                expected_cp = checkpoints.get(msg['message_id']) if case.get('expectation_available') else None
-                comp = _compare_records(expected_cp, actual_all)
-                if execution != 'succeeded':
-                    comp['full_match'] = False
-                    comp['reason'] = err_detail or 'EXECUTION_FAILED'
-
-                turn_rows.append({
-                    'suite': 'repo_context',
-                    'case_id': case['case_id'],
-                    'turn_index': turn_idx,
-                    'total_turns': len(case['messages']),
-                    'session_key': sk,
-                    'scope': '|'.join(sc),
-                    'message': msg,
-                    'execution': execution,
-                    'error': err_detail,
-                    'evidence': ev,
-                    'result': {k: v for k, v in res.items() if k != 'state'} if res else {},
-                    'expected': expected_cp,
-                    'actual': actual_all,
-                    'comparison': comp,
-                    'gold_image_gap': bool(src_msg.get('contains_image_placeholder') and not src_msg.get('image_available')),
-                })
-                _append_partial_turns([turn_rows[-1]])
-                logger.info(
-                    'repo_turn_done | case=%s (%d/%d) msg=%s status=%s match=%s elapsed_ms=%.1f run_id=%s',
-                    case['case_id'],
-                    turn_idx,
-                    len(case['messages']),
-                    msg['message_id'],
-                    execution,
-                    comp['full_match'],
-                    ev.get('elapsed_ms') or 0.0,
-                    ev.get('workflow_run_id'),
-                )
-
-            final_actual = [item for cur in views.values() for item in cur]
-            final_comp = _compare_records(case.get('expected_final') if case.get('expectation_available') else None, final_actual)
-            if blocked:
-                final_comp['full_match'] = False
-                final_comp['reason'] = 'EXECUTION_INCOMPLETE'
+            turns = []
+            for t_idx, src_msg in enumerate(case['messages'], 1):
+                saved = slot.get(t_idx)
+                if not saved or saved.get('execution') != 'succeeded':
+                    return None
+                if (saved.get('message') or {}).get('message_id') != src_msg.get('message_id'):
+                    return None
+                turns.append(saved)
+            with audit_lock:
+                for t in turns:
+                    sk = t.get('session_key') or f"repo::{case['case_id']}"
+                    messages_per_session[sk] = messages_per_session.get(sk, 0) + 1
+                resumed_cases_count += 1
+                resumed_turns_count += len(turns)
+            final_actual = turns[-1].get('actual', []) if turns else []
+            final_comp = _compare_records(
+                case.get('expected_final') if case.get('expectation_available') else None,
+                final_actual,
+            )
             return {
                 'case_index': idx,
                 'case_id': case['case_id'],
                 'tags': case.get('tags', []),
-                'turns': turn_rows,
+                'turns': turns,
                 'final_comparison': final_comp,
             }
-        finally:
-            for lk in reversed(locks):
-                lk.release()
 
-    def _execute_collateral_case(idx: int, case: dict) -> dict:
-        resumed = _try_resume_collateral_case(idx, case)
-        if resumed is not None:
-            logger.info('collateral_case_resumed | case=%s turns=%d', case['case_id'], len(resumed['turns']))
-            return resumed
-        sess_keys = sorted({f"collateral::{case['case_id']}::{s['input']['source_account_id']}-{s['input']['conversation_id']}" for s in case['steps']})
-        locks = [session_locks[k] for k in sess_keys]
-        for lk in locks:
-            lk.acquire()
-        try:
-            states: dict[tuple[str, str, str], dict] = {}
-            histories: dict[tuple[str, str, str], list[dict]] = {}
-            previous_records_by_scope: dict[tuple[str, str, str], list[dict]] = {}
-            known_ids: set[str] = set()
-            step_rows = []
-            case_passed = True
-            blocked = False
-
-            for step_idx, step in enumerate(case['steps'], 1):
-                msg = _core_message(step['input'])
-                sc = _scope(msg)
-                sk = f"collateral::{case['case_id']}::{msg['source_account_id']}-{msg['conversation_id']}"
-                known_ids.add(msg['message_id'])
-                _enter_turn(sk)
-                try:
-                    if blocked:
-                        execution = 'blocked_after_failed_message'
-                        err_detail = 'BLOCKED_AFTER_PREVIOUS_ERROR'
-                        public = {}
-                        ev = {'workflow_run_id': None, 'workflow_id': None, 'elapsed_ms': 0.0, 'attempts': []}
-                        passed = False
-                        mismatches = ['BLOCKED_AFTER_PREVIOUS_ERROR']
-                    else:
-                        res, ev = _invoke_single(msg, states.get(sc, {}), histories.get(sc, []))
-                        execution = 'succeeded'
-                        err_detail = None
-                        states[sc] = res['state']
-                        histories.setdefault(sc, []).append(msg)
-                        public = {k: v for k, v in res.items() if k != 'state'}
-                        passed, mismatches = _score_collateral_step(
-                            step,
-                            public,
-                            previous_records_by_scope.get(sc, []),
-                            known_ids,
-                            contract,
-                        )
-                        previous_records_by_scope[sc] = deepcopy(public.get('collateral_results', []))
-                except Exception as exc:
-                    blocked = True
-                    execution = 'failed'
-                    public = {}
-                    ev = {'workflow_run_id': getattr(exc, 'run_id', None), 'workflow_id': None, 'elapsed_ms': 0.0, 'attempts': getattr(exc, 'attempts', [])}
-                    err_detail = f'{type(exc).__name__}: {str(exc)[:240]}'
-                    passed = False
-                    case_passed = False
-                    mismatches = [err_detail]
-                finally:
-                    _leave_turn(sk)
-
-                if not passed:
-                    case_passed = False
-
-                step_rows.append({
-                    'suite': 'collateral_context',
-                    'case_id': case['case_id'],
-                    'title': case.get('title', ''),
-                    'turn_index': step_idx,
-                    'total_turns': len(case['steps']),
-                    'session_key': sk,
-                    'scope': '|'.join(sc),
-                    'message': msg,
-                    'execution': execution,
-                    'error': err_detail,
-                    'evidence': ev,
-                    'result': public,
-                    'passed': passed,
-                    'mismatches': mismatches,
-                })
-                _append_partial_turns([step_rows[-1]])
-                logger.info(
-                    'collateral_turn_done | case=%s (%d/%d) msg=%s status=%s passed=%s elapsed_ms=%.1f run_id=%s',
-                    case['case_id'],
-                    step_idx,
-                    len(case['steps']),
-                    msg['message_id'],
-                    execution,
-                    passed,
-                    ev.get('elapsed_ms') or 0.0,
-                    ev.get('workflow_run_id'),
-                )
+        def _try_resume_collateral_case(idx: int, case: dict) -> dict | None:
+            nonlocal resumed_cases_count, resumed_turns_count
+            if not resume:
+                return None
+            slot = saved_by_case.get(('collateral_context', case['case_id']))
+            if not slot or len(slot) < len(case['steps']):
+                return None
+            turns = []
+            for s_idx, step in enumerate(case['steps'], 1):
+                saved = slot.get(s_idx)
+                if not saved or saved.get('execution') != 'succeeded':
+                    return None
+                if (saved.get('message') or {}).get('message_id') != step['input'].get('message_id'):
+                    return None
+                turns.append(saved)
+            with audit_lock:
+                for t in turns:
+                    sk = t.get('session_key') or f"collateral::{case['case_id']}"
+                    messages_per_session[sk] = messages_per_session.get(sk, 0) + 1
+                resumed_cases_count += 1
+                resumed_turns_count += len(turns)
             return {
                 'case_index': idx,
                 'case_id': case['case_id'],
                 'title': case.get('title', ''),
-                'passed': case_passed,
-                'turns': step_rows,
+                'passed': all(bool(t.get('passed')) for t in turns),
+                'turns': turns,
             }
-        finally:
+
+        def _release_case_locks(sess_keys: list[str], locks: list[threading.Lock]) -> None:
             for lk in reversed(locks):
                 lk.release()
+            with audit_lock:
+                for sk in sess_keys:
+                    rem = session_lock_refs.get(sk, 1) - 1
+                    if rem <= 0:
+                        session_lock_refs.pop(sk, None)
+                        session_locks.pop(sk, None)
+                    else:
+                        session_lock_refs[sk] = rem
 
-    wall_t0 = time.perf_counter()
-    try:
+        def _execute_repo_case(idx: int, case: dict) -> dict:
+            resumed = _try_resume_repo_case(idx, case)
+            if resumed is not None:
+                logger.info('repo_case_resumed | case=%s turns=%d', case['case_id'], len(resumed['turns']))
+                sess_keys_done = sorted({f"repo::{case['case_id']}::{m['source_account_id']}-{m['conversation_id']}" for m in case['messages']})
+                _release_case_locks(sess_keys_done, [])
+                return resumed
+            sess_keys = sorted({f"repo::{case['case_id']}::{m['source_account_id']}-{m['conversation_id']}" for m in case['messages']})
+            locks = [session_locks[k] for k in sess_keys]
+            for lk in locks:
+                lk.acquire()
+            states: dict[tuple[str, str, str], dict] = {}
+            views: dict[tuple[str, str, str], list[dict]] = {}
+            histories: dict[tuple[str, str, str], list[dict]] = {}
+            try:
+                checkpoints = {cp['after_message_id']: cp['expected'] for cp in case['checkpoints']}
+                turn_rows = []
+                blocked = False
+
+                for turn_idx, src_msg in enumerate(case['messages'], 1):
+                    msg = _core_message(src_msg)
+                    sc = _scope(msg)
+                    sk = f"repo::{case['case_id']}::{msg['source_account_id']}-{msg['conversation_id']}"
+                    _enter_turn(sk)
+                    turn_public: dict = {}
+                    try:
+                        if blocked:
+                            execution = 'blocked_after_failed_message'
+                            ev = {'workflow_run_id': None, 'workflow_id': None, 'elapsed_ms': 0.0, 'attempts': []}
+                            err_detail = 'BLOCKED_AFTER_PREVIOUS_ERROR'
+                        else:
+                            if _historical_correction(msg) and sc not in states:
+                                raise ValueError('HISTORICAL_STATE_NOT_FOUND')
+                            res, ev = _invoke_single(msg, states.get(sc, {}), histories.get(sc, []))
+                            execution = 'succeeded'
+                            err_detail = None
+                            is_sec_blocked = res.get('processing_status') == 'security_blocked'
+                            next_state = res.pop('state', None)
+                            if is_sec_blocked:
+                                # 被拦截消息仅保留审计状态，不覆盖会话状态/有效业务视图，也不进入后续历史
+                                next_state = None
+                                turn_public = _security_blocked_audit_result(res, msg, include_collateral=False)
+                            else:
+                                if isinstance(next_state, dict):
+                                    states[sc] = next_state
+                                views[sc] = deepcopy(res.get('current_results', []))
+                                hist_arr = histories.setdefault(sc, [])
+                                hist_arr.append(msg)
+                                if len(hist_arr) > 16:
+                                    del hist_arr[:-16]
+                                turn_public = res
+                            del res, next_state
+                    except Exception as exc:
+                        blocked = True
+                        execution = 'failed'
+                        turn_public = {}
+                        ev = {'workflow_run_id': getattr(exc, 'run_id', None), 'workflow_id': None, 'elapsed_ms': 0.0, 'attempts': getattr(exc, 'attempts', [])}
+                        err_detail = f'{type(exc).__name__}: {str(exc)[:240]}'
+                    finally:
+                        _leave_turn(sk)
+
+                    actual_all = deepcopy([item for cur in views.values() for item in cur])
+                    expected_cp = checkpoints.get(msg['message_id']) if case.get('expectation_available') else None
+                    comp = _compare_records(expected_cp, actual_all)
+                    if execution != 'succeeded':
+                        comp['full_match'] = False
+                        comp['reason'] = err_detail or 'EXECUTION_FAILED'
+
+                    turn_rows.append({
+                        'suite': 'repo_context',
+                        'case_id': case['case_id'],
+                        'turn_index': turn_idx,
+                        'total_turns': len(case['messages']),
+                        'session_key': sk,
+                        'scope': '|'.join(sc),
+                        'message': msg,
+                        'execution': execution,
+                        'error': err_detail,
+                        'evidence': ev,
+                        'result': turn_public,
+                        'expected': expected_cp,
+                        'actual': actual_all,
+                        'comparison': comp,
+                        'gold_image_gap': bool(src_msg.get('contains_image_placeholder') and not src_msg.get('image_available')),
+                    })
+                    _append_partial_turns([turn_rows[-1]])
+                    logger.info(
+                        'repo_turn_done | case=%s (%d/%d) msg=%s status=%s match=%s elapsed_ms=%.1f run_id=%s',
+                        case['case_id'],
+                        turn_idx,
+                        len(case['messages']),
+                        msg['message_id'],
+                        execution,
+                        comp['full_match'],
+                        ev.get('elapsed_ms') or 0.0,
+                        ev.get('workflow_run_id'),
+                    )
+
+                final_actual = [item for cur in views.values() for item in cur]
+                final_comp = _compare_records(case.get('expected_final') if case.get('expectation_available') else None, final_actual)
+                if blocked:
+                    final_comp['full_match'] = False
+                    final_comp['reason'] = 'EXECUTION_INCOMPLETE'
+                return {
+                    'case_index': idx,
+                    'case_id': case['case_id'],
+                    'tags': case.get('tags', []),
+                    'turns': turn_rows,
+                    'final_comparison': final_comp,
+                }
+            finally:
+                states.clear()
+                views.clear()
+                histories.clear()
+                _release_case_locks(sess_keys, locks)
+
+        def _execute_collateral_case(idx: int, case: dict) -> dict:
+            resumed = _try_resume_collateral_case(idx, case)
+            if resumed is not None:
+                logger.info('collateral_case_resumed | case=%s turns=%d', case['case_id'], len(resumed['turns']))
+                sess_keys_done = sorted({f"collateral::{case['case_id']}::{s['input']['source_account_id']}-{s['input']['conversation_id']}" for s in case['steps']})
+                _release_case_locks(sess_keys_done, [])
+                return resumed
+            sess_keys = sorted({f"collateral::{case['case_id']}::{s['input']['source_account_id']}-{s['input']['conversation_id']}" for s in case['steps']})
+            locks = [session_locks[k] for k in sess_keys]
+            for lk in locks:
+                lk.acquire()
+            states: dict[tuple[str, str, str], dict] = {}
+            histories: dict[tuple[str, str, str], list[dict]] = {}
+            previous_records_by_scope: dict[tuple[str, str, str], list[dict]] = {}
+            try:
+                known_ids: set[str] = set()
+                step_rows = []
+                case_passed = True
+                blocked = False
+
+                for step_idx, step in enumerate(case['steps'], 1):
+                    msg = _core_message(step['input'])
+                    sc = _scope(msg)
+                    sk = f"collateral::{case['case_id']}::{msg['source_account_id']}-{msg['conversation_id']}"
+                    known_ids.add(msg['message_id'])
+                    _enter_turn(sk)
+                    try:
+                        if blocked:
+                            execution = 'blocked_after_failed_message'
+                            err_detail = 'BLOCKED_AFTER_PREVIOUS_ERROR'
+                            public = {}
+                            ev = {'workflow_run_id': None, 'workflow_id': None, 'elapsed_ms': 0.0, 'attempts': []}
+                            passed = False
+                            mismatches = ['BLOCKED_AFTER_PREVIOUS_ERROR']
+                        else:
+                            res, ev = _invoke_single(msg, states.get(sc, {}), histories.get(sc, []))
+                            execution = 'succeeded'
+                            err_detail = None
+                            is_sec_blocked = res.get('processing_status') == 'security_blocked'
+                            next_state = res.pop('state', None)
+                            if is_sec_blocked:
+                                # 被拦截消息仅保留审计状态，不覆盖会话状态/最近有效验券视图，也不进入后续历史
+                                next_state = None
+                                public = _security_blocked_audit_result(res, msg, include_collateral=True)
+                                passed, mismatches = _score_collateral_step(
+                                    step,
+                                    public,
+                                    previous_records_by_scope.get(sc, []),
+                                    known_ids,
+                                    contract,
+                                )
+                            else:
+                                if isinstance(next_state, dict):
+                                    states[sc] = next_state
+                                hist_arr = histories.setdefault(sc, [])
+                                hist_arr.append(msg)
+                                if len(hist_arr) > 16:
+                                    del hist_arr[:-16]
+                                public = res
+                                passed, mismatches = _score_collateral_step(
+                                    step,
+                                    public,
+                                    previous_records_by_scope.get(sc, []),
+                                    known_ids,
+                                    contract,
+                                )
+                                previous_records_by_scope[sc] = deepcopy(public.get('collateral_results', []))
+                            del res, next_state
+                    except Exception as exc:
+                        blocked = True
+                        execution = 'failed'
+                        public = {}
+                        ev = {'workflow_run_id': getattr(exc, 'run_id', None), 'workflow_id': None, 'elapsed_ms': 0.0, 'attempts': getattr(exc, 'attempts', [])}
+                        err_detail = f'{type(exc).__name__}: {str(exc)[:240]}'
+                        passed = False
+                        case_passed = False
+                        mismatches = [err_detail]
+                    finally:
+                        _leave_turn(sk)
+
+                    if not passed:
+                        case_passed = False
+
+                    step_rows.append({
+                        'suite': 'collateral_context',
+                        'case_id': case['case_id'],
+                        'title': case.get('title', ''),
+                        'turn_index': step_idx,
+                        'total_turns': len(case['steps']),
+                        'session_key': sk,
+                        'scope': '|'.join(sc),
+                        'message': msg,
+                        'execution': execution,
+                        'error': err_detail,
+                        'evidence': ev,
+                        'result': public,
+                        'passed': passed,
+                        'mismatches': mismatches,
+                    })
+                    _append_partial_turns([step_rows[-1]])
+                    logger.info(
+                        'collateral_turn_done | case=%s (%d/%d) msg=%s status=%s passed=%s elapsed_ms=%.1f run_id=%s',
+                        case['case_id'],
+                        step_idx,
+                        len(case['steps']),
+                        msg['message_id'],
+                        execution,
+                        passed,
+                        ev.get('elapsed_ms') or 0.0,
+                        ev.get('workflow_run_id'),
+                    )
+                return {
+                    'case_index': idx,
+                    'case_id': case['case_id'],
+                    'title': case.get('title', ''),
+                    'passed': case_passed,
+                    'turns': step_rows,
+                }
+            finally:
+                states.clear()
+                histories.clear()
+                previous_records_by_scope.clear()
+                _release_case_locks(sess_keys, locks)
+
+        wall_t0 = time.perf_counter()
+        max_in_flight = max(max_workers * 2, 16)
+        repo_results_slots: list[dict | None] = [None] * len(ctx_cases)
+        col_results_slots: list[dict | None] = [None] * len(col_cases)
+        pending_tasks = deque(
+            [('repo', i, c) for i, c in enumerate(ctx_cases, 1)]
+            + [('col', i, c) for i, c in enumerate(col_cases, 1)]
+        )
         with ThreadPoolExecutor(max_workers=max_workers) as pool:
-            repo_futs = [pool.submit(_execute_repo_case, i, c) for i, c in enumerate(ctx_cases, 1)]
-            col_futs = [pool.submit(_execute_collateral_case, i, c) for i, c in enumerate(col_cases, 1)]
-            repo_results = [f.result() for f in repo_futs]
-            col_results = [f.result() for f in col_futs]
+            in_flight: dict = {}
+            while pending_tasks and len(in_flight) < max_in_flight:
+                kind, i, c = pending_tasks.popleft()
+                fn = _execute_repo_case if kind == 'repo' else _execute_collateral_case
+                in_flight[pool.submit(fn, i, c)] = (kind, i - 1)
+            try:
+                while in_flight:
+                    done, _ = futures_wait(in_flight, return_when=FIRST_COMPLETED)
+                    for fut in done:
+                        kind, slot_idx = in_flight.pop(fut)
+                        val = fut.result()
+                        if kind == 'repo':
+                            repo_results_slots[slot_idx] = val
+                        else:
+                            col_results_slots[slot_idx] = val
+                        if pending_tasks:
+                            n_kind, n_i, n_c = pending_tasks.popleft()
+                            n_fn = _execute_repo_case if n_kind == 'repo' else _execute_collateral_case
+                            in_flight[pool.submit(n_fn, n_i, n_c)] = (n_kind, n_i - 1)
+            except BaseException:
+                for fut in in_flight:
+                    fut.cancel()
+                raise
+        repo_results = [r for r in repo_results_slots if r is not None]
+        col_results = [r for r in col_results_slots if r is not None]
     finally:
-        try:
-            partial_fp.close()
-        except Exception:
-            pass
+        resources.close()
+        repo_driver = None
     wall_elapsed_s = round(time.perf_counter() - wall_t0, 3)
 
     repo_turns = [t for c in repo_results for t in c['turns']]
@@ -1534,8 +1653,6 @@ def run_batch(
     )
     wb_biz.save(biz_report_xlsx)
     biz_xlsx_verify = _verify_workbook_cells(biz_report_xlsx, wb_biz)
-    if repo_driver is not None:
-        repo_driver.close()
 
     def _rel_or_name(p: Path) -> str:
         try:

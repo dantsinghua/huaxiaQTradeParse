@@ -25,7 +25,12 @@ for _cand_vendor in (
     if _cand_vendor.is_dir() and str(_cand_vendor) not in sys.path:
         sys.path.insert(0, str(_cand_vendor))
 
-from huaxia.es_sync_fuzzy import discover_sync_txt_files, parse_es_sync_txt_content
+from huaxia.es_sync_fuzzy import (
+    discover_sync_txt_files,
+    inspect_remote_mapping_compatibility,
+    is_mapping_type_conflict_text,
+    parse_es_sync_txt_content,
+)
 from runtime.es_search import CODE_KEYS, TYPE_LABELS, es_authorization, es_key_from_env
 from runtime.feed import ContractError, endpoint, fetch_json, integer, make_opener
 from runtime.obs_log import log_error, log_info, log_warn, redact_url, setup_logging
@@ -316,6 +321,8 @@ class ElasticIndex:
         self.index = index
         self.key = key
         self.timeout = timeout
+        # 每个实例只做一次「既有索引增量补映射」探测，避免每批 bulk 都多打 HEAD / PUT _mapping
+        self._additive_mapping_checked = False
 
     def _headers(self, content_type=None):
         headers = {}
@@ -332,8 +339,21 @@ class ElasticIndex:
         except ContractError:
             raise SyncError('ELASTICSEARCH_RESPONSE_INVALID') from None
         except urllib.error.HTTPError as error:
+            body_text = ''
+            try:
+                raw = error.read(4096)
+                body_text = raw.decode('utf-8', 'replace').strip() if raw else ''
+            except Exception:
+                body_text = ''
+            finally:
+                try:
+                    error.close()
+                except Exception:
+                    pass
             code = error.code if isinstance(error.code, int) and 100 <= error.code <= 599 else 0
-            raise SyncError('ELASTICSEARCH_HTTP_' + str(code) if code else 'ELASTICSEARCH_UNAVAILABLE') from None
+            err = SyncError('ELASTICSEARCH_HTTP_' + str(code) if code else 'ELASTICSEARCH_UNAVAILABLE')
+            err.http_body = body_text
+            raise err from None
         except (urllib.error.URLError, OSError, TimeoutError):
             raise SyncError('ELASTICSEARCH_UNAVAILABLE') from None
 
@@ -401,16 +421,67 @@ class ElasticIndex:
             )
             return 'updated_additive'
         except SyncError as exc:
-            if str(exc) == 'ELASTICSEARCH_HTTP_400':
+            if str(exc) != 'ELASTICSEARCH_HTTP_400':
+                raise
+            if is_mapping_type_conflict_text(getattr(exc, 'http_body', '')):
+                raise SyncError('ELASTICSEARCH_MAPPING_CONFLICT') from None
+            try:
+                remote_mapping = self._open(self.base + '/' + self.index + '/_mapping', method='GET')
+            except SyncError:
+                raise SyncError('ELASTICSEARCH_MAPPING_CONFLICT') from None
+            check = inspect_remote_mapping_compatibility(remote_mapping, props)
+            if check['conflict']:
+                raise SyncError('ELASTICSEARCH_MAPPING_CONFLICT') from None
+            if check['compatible']:
                 return 'kept_existing_compatible'
-            raise
+            missing_safe = check.get('missing_safe_props') or {}
+            if missing_safe:
+                try:
+                    self._open(
+                        self.base + '/' + self.index + '/_mapping',
+                        json.dumps({'properties': missing_safe}, ensure_ascii=False).encode('utf-8'),
+                        'PUT',
+                        'application/json',
+                    )
+                    return 'updated_additive'
+                except SyncError:
+                    raise SyncError('ELASTICSEARCH_MAPPING_CONFLICT') from None
+            raise SyncError('ELASTICSEARCH_MAPPING_CONFLICT') from None
+
+    def _ensure_mapping_additive_tolerant(self):
+        """增量补映射；无 manage 权限等非冲突失败告警不阻断，但真实字段类型冲突（ELASTICSEARCH_MAPPING_CONFLICT）绝不掩盖。"""
+        try:
+            return self.ensure_mapping_additive()
+        except SyncError as exc:
+            if str(exc) == 'ELASTICSEARCH_MAPPING_CONFLICT':
+                raise
+            log_warn("ES", "es_mapping_additive_skipped", index=self.index, reason=str(exc))
+            return 'skipped'
+
+    def ensure_existing_mapping_once(self):
+        """原地写入既有索引前（每实例一次）：索引已存在则增量补齐新字段映射。"""
+        if self._additive_mapping_checked:
+            return
+        self._additive_mapping_checked = True
+        try:
+            exists = self.exists()
+        except SyncError as exc:
+            log_warn("ES", "es_mapping_additive_skipped", index=self.index, reason=str(exc))
+            return
+        if exists:
+            self._ensure_mapping_additive_tolerant()
 
     def create(self):
         started = time.monotonic()
         if self.exists():
             preserve_mode = (os.environ.get('ES_PRESERVE_EXISTING') or '').strip().lower() in ('1', 'true', 'yes', 'on')
+            # 增量补映射只新增字段、绝不删改已有字段与数据，无论是否 ES_PRESERVE_EXISTING 都执行：
+            # 老 dynamic:strict 索引升级后缺 primary_key / business_id 等新字段时，bulk 会报 strict_dynamic_mapping_exception。
             if preserve_mode:
                 self.ensure_mapping_additive()
+            else:
+                self._ensure_mapping_additive_tolerant()
+            self._additive_mapping_checked = True
             log_info("ES", "es_index_already_exists", base_url=redact_url(self.base), index=self.index,
                      elapsed_ms=(time.monotonic() - started) * 1000)
             return 'exists'
@@ -482,6 +553,7 @@ class ElasticIndex:
         allow_delete = (os.environ.get('ES_ALLOW_DELETE') or '').strip().lower() in ('1', 'true', 'yes', 'on')
         if preserve_mode and self.exists():
             self.ensure_mapping_additive()
+            self._additive_mapping_checked = True
             safe_actions = actions if allow_delete else [a for a in actions if a.get('op') == 'index']
             indexed = deleted = 0
             for i in range(0, len(safe_actions), batch):
@@ -560,6 +632,8 @@ class ElasticIndex:
         )
 
     def bulk(self, actions):
+        if actions:
+            self.ensure_existing_mapping_once()
         self.bulk_to_index(self.index, actions)
 
 

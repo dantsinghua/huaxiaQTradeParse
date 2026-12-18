@@ -6,7 +6,7 @@ import re
 import unicodedata
 
 from .fields import bare, filled
-from .project import bond_match, equivalent, minimum_cost_pairs
+from .project import bond_match, equivalent, minimum_cost_pairs, pre_eliminate_unique_bonds
 
 FEEDBACK_COLUMN = "行方反馈（三类核对）"
 FEEDBACK_SHEET = "行方跑批输入"
@@ -45,30 +45,49 @@ def _same_bond(mark, actual):
 
 
 def _match_slots(marked, records):
-    """同券优先，方向和档位次序辅助。禁止靠预期价格寻找碰巧相等的另一档。按短边矩形增广。"""
+    """同券优先，方向和档位次序辅助。禁止靠预期价格寻找碰巧相等的另一档。先线性消元唯一标的，再按短边矩形增广。"""
     if not marked or not records:
         return {}
     from functools import lru_cache
-    rows, cols = sorted((len(marked), len(records)))
-    transposed = len(marked) > len(records)
+    marks = [mark for _, mark, _ in marked]
+    # 若存在无券码也无简称的通配标注（_same_bond 对任意实测均为真），退回全量匹配以保证绝对最优。
+    has_wildcard = any(not (filled(m.get("code")) or filled(m.get("name"))) for m in marks)
+    if has_wildcard:
+        pairs, rem_m, rem_r = {}, list(range(len(marked))), list(range(len(records)))
+    else:
+        pairs, rem_m, rem_r = pre_eliminate_unique_bonds(marks, records, match_fn=_same_bond)
 
-    def _cost(i, j):
-        slot, mark, _ = marked[i]
-        row = records[j]
-        identity = _same_bond(mark, row)
-        if not identity:
-            return 0
-        side = filled(mark.get("side")) and bare(mark["side"]) == bare(row.get("side"))
-        return -100 - 10 * side + min(abs(slot - j), 4)
+    if rem_m and rem_r:
+        rows, cols = sorted((len(rem_m), len(rem_r)))
+        transposed = len(rem_m) > len(rem_r)
 
-    @lru_cache(maxsize=max(1, 262_144 // cols))
-    def cost_row(r):
+        def _cost(i, j):
+            slot, mark, _ = marked[i]
+            row = records[j]
+            identity = _same_bond(mark, row)
+            if not identity:
+                return 0
+            side = filled(mark.get("side")) and bare(mark["side"]) == bare(row.get("side"))
+            return -100 - 10 * side + min(abs(slot - j), 4)
+
+        @lru_cache(maxsize=max(1, 262_144 // cols))
+        def cost_row(r):
+            if transposed:
+                orig_j = rem_r[r]
+                return [_cost(rem_m[c], orig_j) for c in range(cols)]
+            orig_i = rem_m[r]
+            return [_cost(orig_i, rem_r[c]) for c in range(cols)]
+
+        sub_links = minimum_cost_pairs(rows, cols, cost_row)
         if transposed:
-            return [_cost(c, r) for c in range(cols)]
-        return [_cost(r, c) for c in range(cols)]
+            for r_idx, c_idx in sub_links.items():
+                pairs[rem_m[c_idx]] = rem_r[r_idx]
+        else:
+            for r_idx, c_idx in sub_links.items():
+                pairs[rem_m[r_idx]] = rem_r[c_idx]
 
-    links = minimum_cost_pairs(rows, cols, cost_row)
-    return {j: i for i, j in links.items()} if transposed else links
+    # 非同券连边代价为 0，与不配对等价；平局时匈牙利可能任意连上，必须丢弃，避免拿别券的价量展示差异。
+    return {i: j for i, j in pairs.items() if _same_bond(marked[i][1], records[j])}
 
 
 def adjudicate(gold, records, *, direction, failed=False):

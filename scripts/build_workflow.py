@@ -1,10 +1,13 @@
 #!/usr/bin/env python3
 """Build reproducible self-contained Dify DSL; no server mutations."""
 import argparse
+import ast
+import builtins
 import copy
 import hashlib
 import json
 from pathlib import Path
+import re
 import textwrap
 import yaml
 
@@ -13,6 +16,146 @@ ROOT = Path(__file__).resolve().parents[1]
 
 DIFY_118_PROVIDER = 'langgenius/openai_api_compatible/openai_api_compatible'
 DIFY_118_DSL_VERSION = '0.7.0'
+
+# ---------------------------------------------------------------------------
+# Dify 沙箱约定（与 huaxia/* 共用）：代码处于 Dify 沙箱 ⇔
+#   globals().get('_DIFY_SANDBOX') or '__file__' not in globals()
+# 构建期在每个生成的 code 节点顶部（from __future__ 之后）注入 `_DIFY_SANDBOX = True`。
+# ---------------------------------------------------------------------------
+SANDBOX_MARKER_LINE = '_DIFY_SANDBOX = True'
+# 沙箱里禁止尝试导入的模块（按「整名或前缀.」匹配）；urllib.parse 合法，urllib.request 禁止。
+SANDBOX_FORBIDDEN_MODULES = (
+    'huaxia', 'os', 'pathlib', 'logging', 'subprocess', 'socket', 'threading',
+    'multiprocessing', 'shutil', 'tempfile', 'http', 'urllib.request',
+)
+
+
+def strip_future(code: str) -> str:
+    return re.sub(r'^\s*from __future__ import annotations[ \t]*$', '', code, flags=re.M)
+
+
+def inject_sandbox_marker(code: str) -> str:
+    """在代码顶部（所有 from __future__ 语句之后）插入 `_DIFY_SANDBOX = True`；幂等。"""
+    if not isinstance(code, str):
+        return code
+    tree = ast.parse(code)
+    for stmt in tree.body:
+        if (isinstance(stmt, ast.Assign) and len(stmt.targets) == 1 and isinstance(stmt.targets[0], ast.Name)
+                and stmt.targets[0].id == '_DIFY_SANDBOX'):
+            return code
+    insert_after = 0
+    for stmt in tree.body:
+        if isinstance(stmt, ast.ImportFrom) and stmt.module == '__future__':
+            insert_after = stmt.end_lineno
+        elif isinstance(stmt, ast.Expr) and isinstance(getattr(stmt, 'value', None), ast.Constant) and isinstance(stmt.value.value, str) and insert_after == 0 and stmt is tree.body[0]:
+            continue  # 模块文档字符串可以在 __future__ 之前
+        else:
+            break
+    lines = code.splitlines(keepends=True)
+    head = ''.join(lines[:insert_after])
+    if head and not head.endswith('\n'):
+        head += '\n'
+    out = head + SANDBOX_MARKER_LINE + '\n' + ''.join(lines[insert_after:])
+    compile(out, '<dify-sandbox-marker>', 'exec')
+    return out
+
+
+def mark_sandbox_code_nodes(document: dict) -> dict:
+    """给 DSL 内全部 code 节点注入沙箱标记（原地修改并返回）。"""
+    for n in document.get('workflow', {}).get('graph', {}).get('nodes', []):
+        data = n.get('data') or {}
+        if data.get('type') == 'code' and isinstance(data.get('code'), str):
+            data['code'] = inject_sandbox_marker(data['code'])
+    return document
+
+
+class SandboxImportViolation(BaseException):
+    """沙箱自检拦截到禁止导入。继承 BaseException，业务代码里的 `except Exception` 吞不掉。"""
+
+
+def _sandbox_forbidden_name(name, fromlist=(), level=0):
+    if level:
+        return f'<relative level={level}>.{name}'
+    names = [str(name or '')]
+    for item in fromlist or ():
+        names.append(f'{name}.{item}')
+    for candidate in names:
+        for mod in SANDBOX_FORBIDDEN_MODULES:
+            if candidate == mod or candidate.startswith(mod + '.'):
+                return candidate
+    return None
+
+
+def run_code_in_sandbox(label: str, code: str, calls=(), expect_called=()):
+    """按 Dify 1.18 沙箱方式执行 code 节点：`__name__='__main__'`、无 `__file__`，并记录全部禁止导入尝试。
+
+    - huaxia.*：记录后抛 ModuleNotFoundError（与真实沙箱一致，便于观察兜底分支）；
+    - 其余禁止模块：记录后抛 SandboxImportViolation（BaseException），业务 `except Exception` 无法吞掉。
+    calls: [(args, check_fn_or_None), ...]，依次调用 main；args 可为 tuple / dict（关键字参数）/
+           callable(previous_results) -> tuple|dict（用于把上一轮 state_json 串到下一轮）。
+    expect_called: 必须在冒烟调用中至少被调用一次的模块级函数名（用来证明冒烟覆盖到了该路径）。
+    返回 (results, attempts, coverage)；attempts 为 [{'phase', 'module'}]，coverage 为 {函数名: 调用次数}。"""
+    attempts: list[dict] = []
+    phase = {'name': 'module_load'}
+    orig_import = builtins.__import__
+
+    def _sandbox_import(name, globals=None, locals=None, fromlist=(), level=0):
+        bad = _sandbox_forbidden_name(name, fromlist, level)
+        if bad is not None:
+            attempts.append({'phase': phase['name'], 'module': bad})
+            if str(name).split('.', 1)[0] == 'huaxia':
+                raise ModuleNotFoundError(f'No module named {name!r} (Dify sandbox check {label})')
+            raise SandboxImportViolation(f'Dify sandbox forbidden import ({label}/{phase["name"]}): {bad}')
+        return orig_import(name, globals, locals, fromlist, level)
+
+    safe_builtins = dict(vars(builtins))
+    safe_builtins['__import__'] = _sandbox_import
+    ns: dict = {'__name__': '__main__', '__builtins__': safe_builtins}
+    results: list = []
+    coverage = {name: 0 for name in expect_called}
+    try:
+        exec(compile(code, f'<dify-sandbox-{label}>', 'exec'), ns)
+    except SandboxImportViolation:
+        return results, attempts, coverage
+    if ns.get('_DIFY_SANDBOX') is not True:
+        attempts.append({'phase': 'module_load', 'module': '<missing _DIFY_SANDBOX marker>'})
+    for fname in expect_called:
+        fn = ns.get(fname)
+        if not callable(fn):
+            continue
+
+        def _counted(*a, __fn=fn, __name=fname, **kw):
+            coverage[__name] += 1
+            return __fn(*a, **kw)
+
+        ns[fname] = _counted
+    for idx, (args, check_fn) in enumerate(calls):
+        phase['name'] = f'call[{idx}]'
+        if callable(args):
+            args = args(results)
+        try:
+            out = ns['main'](**args) if isinstance(args, dict) else ns['main'](*args)
+        except SandboxImportViolation:
+            results.append(None)
+            continue
+        if not isinstance(out, dict):
+            raise RuntimeError(f'{label}: main() must return dict')
+        if check_fn is not None:
+            check_fn(out)
+        results.append(out)
+    return results, attempts, coverage
+
+
+def verify_sandbox_code(label: str, code: str, calls=(), expect_called=()):
+    """构建期严格沙箱自检：任何禁止导入尝试（含 huaxia.* 回退导入）或冒烟未覆盖指定路径，都使构建失败。"""
+    results, attempts, coverage = run_code_in_sandbox(label, code, calls, expect_called)
+    if attempts:
+        detail = ', '.join(f"{a['phase']}:{a['module']}" for a in attempts)
+        raise RuntimeError(f'Dify sandbox check failed for {label}: forbidden import attempts -> {detail}')
+    missed = [name for name, count in coverage.items() if count == 0]
+    if missed:
+        raise RuntimeError(f'Dify sandbox check failed for {label}: smoke calls did not exercise {missed}')
+    return results
 
 
 def node(ident, kind, title, data, x, y=250):
@@ -274,7 +417,10 @@ def schema(contract):
 def build(provider, text_model, vision_model, dsl_version):
     contract = json.loads((ROOT / 'schemas/contract.json').read_text())
     prompt = (ROOT / 'prompts/extract.txt').read_text().replace('{{CONTRACT}}', json.dumps(contract, ensure_ascii=False, separators=(',', ':')))
-    guard = (ROOT / 'huaxia/prompt_injection.py').read_text() + '\n' + (ROOT / 'huaxia/source_evidence.py').read_text() + '\n' + (ROOT / 'huaxia/entity_resolution.py').read_text() + '\nCONTRACT = ' + repr(contract) + '\n' + (ROOT / 'huaxia/guard.py').read_text()
+    # from __future__ 只能在最前；内联模块各自去掉后统一放在包头
+    guard = 'from __future__ import annotations\n\n' + (ROOT / 'huaxia/prompt_injection.py').read_text() + '\n' + (ROOT / 'huaxia/source_evidence.py').read_text() + '\n' + (ROOT / 'huaxia/entity_resolution.py').read_text() + '\nCONTRACT = ' + repr(contract) + '\n' + (ROOT / 'huaxia/guard.py').read_text()
+    # OCR 同义词归一化（0fr→ofr、5OOO→5000…）：单条图片支路在沙箱内需要 ocr_normalization_trace
+    guard += '\n' + strip_future((ROOT / 'huaxia/ocr_normalize.py').read_text())
     for module, function, binding in [('collateral_rules','parse_collateral','_COLLATERAL_RULE'),('repo_rules','parse_repo','_REPO_RULE')]:
         source=(ROOT / ('huaxia/'+module+'.py')).read_text()
         guard += '\ndef _make_'+module+'():\n'+textwrap.indent(source,'    ')+'\n    return '+function+'\n'+binding+' = _make_'+module+'()\n'
@@ -311,7 +457,7 @@ def main(model_output="", message_id="", raw_text="", message_direction="receive
         if key == 'message_direction': var['options'] = ['sent', 'received']
         variables.append(var)
     variables.append({'variable': 'images', 'label': '当前消息图片', 'type': 'file-list', 'required': False, 'max_length': 16,
-                      'allowed_file_types': ['image'], 'allowed_file_extensions': ['.png', '.jpg', '.jpeg', '.webp'],
+                      'allowed_file_types': ['image'], 'allowed_file_extensions': ['.png', '.jpg', '.jpeg', '.webp', '.gif'],
                       'allowed_file_upload_methods': ['local_file', 'remote_url']})
     outputs = lambda names: {n: {'type': 'string', 'children': None} for n in names}
     def branch(ident, title, source, output, x):
@@ -379,7 +525,7 @@ def main(model_output="", transcription="", message_id="", raw_text="", message_
                       'data': {'sourceType': types[a], 'targetType': types[b], 'isInIteration': False}, 'zIndex': 0})
     raw_doc = {'version': dsl_version, 'kind': 'app', 'dependencies': [], 'app': {'name': '华夏资金单条识别', 'description': '单消息回购报价/要素/对券识别；无会话记忆；方向硬校验；结果供复核', 'mode': 'workflow', 'icon': '📋', 'icon_background': '#E4FBCC', 'use_icon_as_answer_icon': False},
             'workflow': {'conversation_variables': [], 'environment_variables': [],
-                         'features': {'file_upload': {'enabled': False, 'allowed_file_types': ['image'], 'allowed_file_extensions': ['.png','.jpg','.jpeg','.webp'], 'allowed_file_upload_methods': ['local_file','remote_url'], 'number_limits': 16}, 'opening_statement': '', 'retriever_resource': {'enabled': False}, 'sensitive_word_avoidance': {'enabled': False}, 'speech_to_text': {'enabled': False}, 'suggested_questions': [], 'suggested_questions_after_answer': {'enabled': False}, 'text_to_speech': {'enabled': False}},
+                         'features': {'file_upload': {'enabled': False, 'allowed_file_types': ['image'], 'allowed_file_extensions': ['.png','.jpg','.jpeg','.webp','.gif'], 'allowed_file_upload_methods': ['local_file','remote_url'], 'number_limits': 16}, 'opening_statement': '', 'retriever_resource': {'enabled': False}, 'sensitive_word_avoidance': {'enabled': False}, 'speech_to_text': {'enabled': False}, 'suggested_questions': [], 'suggested_questions_after_answer': {'enabled': False}, 'text_to_speech': {'enabled': False}},
                          'graph': {'nodes': nodes, 'edges': edges, 'viewport': {'x': 0, 'y': 0, 'zoom': 0.6}}}}
     unified = unify_single_outlet(
         raw_doc,
@@ -391,7 +537,49 @@ def main(model_output="", transcription="", message_id="", raw_text="", message_
         join_x=2900,
         outlet_x=3250,
     )
+    mark_sandbox_code_nodes(unified)
+    verify_single_message_sandbox(unified)
     return unified, model_schema
+
+
+def single_message_sandbox_calls() -> dict:
+    """单条工作流各 code 节点的沙箱冒烟调用：覆盖文本确定性解析、图片 OCR 归一化（5OOO万/0fr）与图片后备支路。"""
+    ocr_out = json.dumps({'transcription': '借7D 5OOO万 1.85% 押利率'}, ensure_ascii=False)
+    ofr_out = json.dumps({'transcription': '0fr 7D 1.85'}, ensure_ascii=False)
+
+    def _ocr_check(out):
+        doc = json.loads(out['result_json'])
+        if out.get('transcription') != '借7D 5000万 1.85% 押利率' or doc.get('ocr_text_normalized') != '借7D 5000万 1.85% 押利率':
+            raise RuntimeError('single imageguard OCR normalize failed in sandbox: ' + out['result_json'][:300])
+
+    def _ofr_check(out):
+        if 'ofr' not in str(out.get('transcription') or '').lower():
+            raise RuntimeError('single imageguard ofr normalize failed in sandbox')
+
+    return {
+        'pre': [
+            (('smoke-s1', '借7D 5000万 1.85%', 'text', 'sent', None, 'no'), None),
+            (('smoke-s2', '', 'image', 'received', None, 'yes'), None),
+        ],
+        'imgyes': [((), None)],
+        'imgno': [((), None)],
+        'textguard': [({'model_output': '{"intents":["CHAT"],"items":[]}', 'message_id': 'smoke-s3', 'raw_text': '谢谢'}, None)],
+        'imageguard': [
+            ({'model_output': ocr_out, 'message_id': 'smoke-s4', 'raw_text': '', 'message_direction': 'sent', 'content_type': 'image'}, _ocr_check),
+            ({'model_output': ofr_out, 'message_id': 'smoke-s5', 'raw_text': '', 'message_direction': 'received', 'content_type': 'image'}, _ofr_check),
+        ],
+        'imagetextguard': [({'model_output': '{"intents":["CHAT"],"items":[]}', 'transcription': 'ofr 7D 1.85', 'message_id': 'smoke-s6'}, None)],
+    }
+
+
+def verify_single_message_sandbox(document: dict) -> None:
+    calls = single_message_sandbox_calls()
+    for n in document['workflow']['graph']['nodes']:
+        data = n.get('data') or {}
+        if data.get('type') != 'code':
+            continue
+        expect = ('normalize_ocr_text',) if n['id'] == 'imageguard' else ()
+        verify_sandbox_code('single-' + n['id'], data['code'], calls.get(n['id'], []), expect)
 
 
 def main():

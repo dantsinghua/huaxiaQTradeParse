@@ -226,6 +226,10 @@ def check_dify():
         api_key = web.get(prefix + 'API_KEY', '').strip()
         if not url and not raw_path and not api_key:
             continue
+        if not url:
+            print(name, 'error=MissingDifyUrl')
+            failed = True
+            continue
         if api_key:
             k = api_key
         elif raw_path:
@@ -234,12 +238,22 @@ def check_dify():
                 print(name, 'error=KeyFileNotFound')
                 failed = True
                 continue
-            k = key_p.read_text(encoding='utf-8-sig').strip()
+            try:
+                k = key_p.read_text(encoding='utf-8-sig').strip()
+            except (OSError, UnicodeError) as exc:
+                print(name, 'error=KeyFileUnreadable:' + type(exc).__name__)
+                failed = True
+                continue
+            if not k:
+                print(name, 'error=KeyFileEmpty')
+                failed = True
+                continue
         else:
             print(name, 'error=MissingApiKey')
             failed = True
             continue
-        apps.append((name, url, k, None, web.get('HTTP_CA_FILE') or rec.get('HTTP_CA_FILE')))
+        # 跑批由网页服务发起，只能用网页服务自己的 CA；借用接收端 CA 会掩盖网页侧证书缺失。
+        apps.append((name, url, k, None, (web.get('HTTP_CA_FILE') or '').strip() or None))
     if not apps and not failed:
         print('dify=no_remote_app')
         return 3
@@ -776,7 +790,9 @@ def manage(action):
             if unchanged(item.service, item.process):
                 terminate(item)
         raise
-    print(f'ready=yes http://127.0.0.1:{ports["web"]}/  http://127.0.0.1:{ports["web"]}/batch')
+    web_host = _probe_host_for('web')
+    web_host = f'[{web_host}]' if ':' in web_host and not web_host.startswith('[') else web_host
+    print(f'ready=yes http://{web_host}:{ports["web"]}/  http://{web_host}:{ports["web"]}/batch')
     return 0
 
 

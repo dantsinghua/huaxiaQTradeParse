@@ -17,7 +17,9 @@
 from __future__ import annotations
 
 import argparse
-from collections import Counter, defaultdict
+from collections import Counter, defaultdict, deque
+from concurrent.futures import FIRST_COMPLETED, Future, wait as futures_wait
+import contextlib
 from datetime import datetime, timezone
 import hashlib
 import json
@@ -50,7 +52,7 @@ from huaxia.bond_parser import (
 from huaxia.bond_parser.business_sheets import SpotBusinessSheetBuilder
 from huaxia.context_client import DifyContextClient, DifyRunError, workflow_used_model
 from huaxia.es_sync_fuzzy import EsFuzzyService
-from huaxia.session_dispatcher import derive_session_key, make_spot_bond_step_handler, run_spot_bond_sessions
+from huaxia.session_dispatcher import SessionParallelDispatcher, derive_session_key, make_spot_bond_step_handler
 from huaxia.spot_reference import add_reference_risk, prepare_reference
 from scripts.build_and_test_multi_quote_single_reply import build_cases as build_mq_cases, evaluate_cases as evaluate_mq_cases
 from scripts.export_excel_results import NS, RNS, Workbook, colname
@@ -62,6 +64,14 @@ from scripts.export_spot_business_excel import (
 )
 
 CELL_CHAR_LIMIT = 30000
+
+
+def _close_quietly(resource) -> None:
+    """关闭驱动类资源；关闭失败不覆盖主流程异常。"""
+    try:
+        resource.close()
+    except Exception:
+        pass
 
 
 def _rel_or_name(p: Path | None) -> str | None:
@@ -483,6 +493,377 @@ def verify_xlsx(xlsx_path: Path) -> dict:
     return {'valid': True, 'sheets': sheets, 'total_cells': total_cells}
 
 
+_SPOT_CHECKPOINT_SCHEMA_VERSION = 2
+_RESUME_STATE_FILENAME = 'resume_state.json'
+_RESUME_PARTIAL_FILENAME = 'resume_state.partial.jsonl'
+_HEAVY_PROJECTION_SKIP_KEYS = frozenset({
+    'sources',
+    'quotes',
+    'bond_anchors',
+    'message_quote_links',
+    'seen_message_ids',
+    'focus_inquiry_stack',
+    'fuzzy_inquiries',
+    'recent_batch_quote_ids',
+    'recent_batch_inquiry_ids',
+    'recent_directed_quote_ids',
+    'recent_directed_quote_turn',
+    'focus_quote_id',
+    'focus_quote_turn',
+    'active_fuzzy_inquiry_id',
+    'issues',
+    'next_ids',
+})
+
+
+def _normalize_digest_value(val):
+    if isinstance(val, (bytes, bytearray, memoryview)):
+        raw = bytes(val)
+        return {'_bytes_sha256': hashlib.sha256(raw).hexdigest(), '_bytes_len': len(raw)}
+    if isinstance(val, Path):
+        return val.name
+    if isinstance(val, dict):
+        return {str(k): _normalize_digest_value(v) for k, v in sorted(val.items(), key=lambda kv: str(kv[0]))}
+    if isinstance(val, (list, tuple)):
+        return [_normalize_digest_value(x) for x in val]
+    return val
+
+
+def _spot_message_input_digest(message: dict, session_key: str) -> str:
+    payload = {
+        'session_key': str(session_key),
+        'session_id': message.get('session_id'),
+        'conversation_id': message.get('conversation_id'),
+        'message_id': str(message.get('message_id') or ''),
+        'raw_text': message.get('raw_text'),
+        'message_direction': message.get('message_direction'),
+        'message_time': message.get('message_time'),
+        'content_type': message.get('content_type'),
+        'reply_to_message_id': message.get('reply_to_message_id'),
+        'reply_reference': message.get('reply_reference'),
+        'sender_id': message.get('sender_id'),
+        'sender_name': message.get('sender_name'),
+        'source_account_id': message.get('source_account_id'),
+        'our_trader_name': message.get('our_trader_name'),
+        'counterparty_name': message.get('counterparty_name'),
+        'contains_image_placeholder': bool(message.get('contains_image_placeholder', False)),
+        'ocr_text': message.get('ocr_text'),
+        'ocr_text_normalized': message.get('ocr_text_normalized'),
+        'attachments': _normalize_digest_value(message.get('attachments')),
+        'images': _normalize_digest_value(message.get('images')),
+        'image_paths': _normalize_digest_value(message.get('image_paths')),
+        'original_images': _normalize_digest_value(message.get('original_images')),
+    }
+    return hashlib.sha256(
+        json.dumps(payload, sort_keys=True, ensure_ascii=False, separators=(',', ':'), default=str).encode('utf-8')
+    ).hexdigest()
+
+
+def _spot_options_digest(
+    *,
+    effective_mode: str,
+    resolved_url: str,
+    resolved_wf_name: str | None,
+    strict_wf: bool,
+    dify_app_info: dict | None,
+    explicit_workflow_id: str | None,
+    driver_mode: str | None,
+    dsl_sha256: str,
+) -> tuple[str, str, str | None]:
+    app_wf_id = str((dify_app_info or {}).get('workflow_id') or (dify_app_info or {}).get('id') or '').strip() or None
+    eff_explicit_wf_id = str(explicit_workflow_id or '').strip() or app_wf_id
+    app_name = (dify_app_info or {}).get('name')
+    if eff_explicit_wf_id:
+        configured_wf_id = eff_explicit_wf_id
+    elif effective_mode == 'dify':
+        configured_wf_id = f"dify:{app_name or resolved_wf_name or ''}:{dsl_sha256[:16]}"
+    else:
+        configured_wf_id = f"{effective_mode}:{driver_mode or 'embedded'}:{dsl_sha256[:16]}"
+    payload = {
+        'schema_version': _SPOT_CHECKPOINT_SCHEMA_VERSION,
+        'mode': effective_mode,
+        'dify_base_url': resolved_url if effective_mode == 'dify' else None,
+        'dify_workflow_name': resolved_wf_name,
+        'strict_workflow_name': bool(strict_wf),
+        'dify_app_name': app_name,
+        'dify_app_workflow_id': app_wf_id,
+        'explicit_workflow_id': eff_explicit_wf_id,
+        'configured_workflow_id': configured_wf_id,
+        'driver_mode': driver_mode if effective_mode == 'bond_parser' else None,
+        'dsl_sha256': dsl_sha256,
+    }
+    digest = hashlib.sha256(
+        json.dumps(payload, sort_keys=True, ensure_ascii=False, separators=(',', ':')).encode('utf-8')
+    ).hexdigest()
+    return digest, configured_wf_id, eff_explicit_wf_id
+
+
+def _extract_projection_state(state_obj: dict | str | None, result_obj: dict | None, message: dict | None) -> dict:
+    """提取业务投影（build_bond_business_rows / SpotBusinessSheetBuilder）所需的紧凑状态快照。
+
+    丢弃 sources/quotes/bond_anchors/history 等不参与投影的膨胀字段，保留本轮相关询价、成交、
+    全量轻量化券身份与户名映射及少量标量元数据，确保新鲜跑批与续跑投影状态完全一致。
+    """
+    if isinstance(state_obj, str):
+        if not state_obj or state_obj == '{}':
+            return {}
+        try:
+            state_obj = json.loads(state_obj)
+        except Exception:
+            return {}
+    if not isinstance(state_obj, dict) or not state_obj:
+        return {}
+    res = result_obj if isinstance(result_obj, dict) else {}
+    msg = message if isinstance(message, dict) else {}
+    mid = str(msg.get('message_id') or res.get('message_id') or '')
+    analysis = res.get('message_analysis') if isinstance(res.get('message_analysis'), dict) else {}
+
+    touched_iids: set[str] = {str(x) for x in (analysis.get('target_inquiry_ids') or ()) if x}
+    for coll_key in ('current_results', 'final_results'):
+        for it in res.get(coll_key) or ():
+            if isinstance(it, dict) and it.get('inquiry_id'):
+                touched_iids.add(str(it['inquiry_id']))
+    for am in res.get('amendment_results') or ():
+        if isinstance(am, dict) and am.get('inquiry_id'):
+            touched_iids.add(str(am['inquiry_id']))
+    for dl in [*(res.get('deal_results') or ()), *(res.get('deal_supplements') or ())]:
+        if isinstance(dl, dict) and dl.get('inquiry_id'):
+            touched_iids.add(str(dl['inquiry_id']))
+
+    touched_dids: set[str] = set()
+    for coll_key in ('deal_results', 'deal_supplements', 'withdrawn_results', 'amendment_results'):
+        for it in res.get(coll_key) or ():
+            if isinstance(it, dict) and it.get('deal_id'):
+                touched_dids.add(str(it['deal_id']))
+
+    snap: dict = {}
+    if isinstance(state_obj.get('inquiries'), list):
+        slim_inqs = []
+        for inq in state_obj['inquiries']:
+            if not isinstance(inq, dict):
+                continue
+            iid = str(inq.get('inquiry_id') or '')
+            is_touched = (
+                (bool(iid) and iid in touched_iids)
+                or (bool(mid) and str(inq.get('created_message_id') or '') == mid)
+                or (bool(mid) and str(inq.get('updated_message_id') or '') == mid)
+            )
+            if is_touched:
+                slim_inqs.append({k: v for k, v in inq.items() if k != 'history'})
+            else:
+                inf = inq.get('fields') if isinstance(inq.get('fields'), dict) else {}
+                slim_f = {
+                    k: inf[k]
+                    for k in ('bond_code', 'market', 'bond_name', 'our_account_raw', 'account_allocations')
+                    if inf.get(k) not in (None, '', [])
+                }
+                entry: dict = {'inquiry_id': iid, 'fields': slim_f}
+                if inq.get('status') is not None:
+                    entry['status'] = inq['status']
+                if inq.get('version') is not None:
+                    entry['version'] = inq['version']
+                if inq.get('updated_message_id'):
+                    entry['updated_message_id'] = inq['updated_message_id']
+                slim_inqs.append(entry)
+        snap['inquiries'] = slim_inqs
+
+    if isinstance(state_obj.get('deals'), list):
+        slim_deals = []
+        for dl in state_obj['deals']:
+            if not isinstance(dl, dict):
+                continue
+            did = str(dl.get('deal_id') or '')
+            if did and did in touched_dids:
+                slim_deals.append({k: v for k, v in dl.items() if k != 'history'})
+            else:
+                df = dl.get('fields') if isinstance(dl.get('fields'), dict) else {}
+                slim_f = {
+                    k: df[k]
+                    for k in (
+                        'bond_code', 'market', 'bond_name', 'our_account_raw',
+                        'account_allocations', 'account_allocation_message_id',
+                        'yield_pct', 'net_price', 'full_price', 'volume_wan',
+                        'our_direction', 'counterparty_name', 'seller_raw', 'buyer_raw',
+                        'settlement_raw', 'exercise_flag',
+                    )
+                    if df.get(k) not in (None, '', [])
+                }
+                entry = {'deal_id': did, 'fields': slim_f}
+                for dk in ('inquiry_id', 'quote_id', 'status', 'version', 'confirmation_stage'):
+                    if dl.get(dk) is not None:
+                        entry[dk] = dl[dk]
+                slim_deals.append(entry)
+        snap['deals'] = slim_deals
+
+    if isinstance(state_obj.get('market_quotes'), list):
+        seen_mq: set[tuple[str, str, str]] = set()
+        slim_mq = []
+        for mq in state_obj['market_quotes']:
+            if not isinstance(mq, dict):
+                continue
+            f = mq.get('fields') if isinstance(mq.get('fields'), dict) else mq
+            bc = str(f.get('bond_code') or '').strip()
+            mk = str(f.get('market') or '').strip()
+            bn = str(f.get('bond_name') or '').strip()
+            if not (bc or bn):
+                continue
+            sig = (bc, mk, bn)
+            if sig in seen_mq:
+                continue
+            seen_mq.add(sig)
+            slim_mq.append({'fields': {'bond_code': bc or None, 'market': mk or None, 'bond_name': bn or None}})
+        if slim_mq:
+            snap['market_quotes'] = slim_mq
+
+    if isinstance(state_obj.get('bond_aliases'), dict) and state_obj['bond_aliases']:
+        snap['bond_aliases'] = dict(state_obj['bond_aliases'])
+
+    for k, v in state_obj.items():
+        if k in _HEAVY_PROJECTION_SKIP_KEYS or k in ('inquiries', 'deals', 'market_quotes', 'bond_aliases'):
+            continue
+        if v is None or isinstance(v, (bool, int, float)):
+            snap[k] = v
+        elif isinstance(v, str) and len(v) <= 512:
+            snap[k] = v
+        else:
+            try:
+                if len(json.dumps(v, ensure_ascii=False, separators=(',', ':'))) <= 1024:
+                    snap[k] = v
+            except Exception:
+                pass
+    return snap
+
+
+def run_spot_bond_sessions(
+    messages: list[dict],
+    *,
+    max_workers: int = 8,
+    dsl_pre_fn=None,
+    dify_client=None,
+    step_handler=None,
+    master_data_json: str = '[]',
+    session_key_fn=None,
+    on_step_done=None,
+    halt_session_on_error: bool = False,
+    retain_state_json: bool = False,
+    on_session_done=None,
+) -> tuple[list[dict], dict]:
+    """有界提交与消费的现券会话并行调度器：跨会话并行、同会话串行、不留存逐轮大状态并在会话结束时立即淘汰。"""
+    if not messages:
+        return [], {
+            'max_workers': max_workers,
+            'total_sessions': 0,
+            'total_messages': 0,
+            'evicted_sessions': 0,
+            'peak_parallel_sessions': 0,
+            'max_intra_session_concurrency': 0,
+            'intra_session_violations': 0,
+            'failed_messages': 0,
+            'blocked_messages': 0,
+            'faulted_sessions': {},
+            'messages_per_session': {},
+            'execution_order_per_session': {},
+        }
+
+    handler = step_handler or make_spot_bond_step_handler(
+        dsl_pre_fn=dsl_pre_fn,
+        dify_client=dify_client,
+        master_data_json=master_data_json,
+    )
+    key_fn = session_key_fn or derive_session_key
+
+    session_queues: dict[str, deque[tuple[int, dict]]] = {}
+    total_per_session: dict[str, int] = {}
+    for idx, msg in enumerate(messages):
+        skey = key_fn(msg)
+        q = session_queues.get(skey)
+        if q is None:
+            q = deque()
+            session_queues[skey] = q
+            total_per_session[skey] = 0
+        q.append((idx, msg))
+        total_per_session[skey] += 1
+
+    remaining_per_session = dict(total_per_session)
+    pending_sessions = deque(session_queues.keys())
+    outputs: list[dict | None] = [None] * len(messages)
+    faulted_sessions: dict[str, str] = {}
+    pending_evict: set[str] = set()
+    max_active_sessions = max(int(max_workers) * 2, 16)
+
+    with SessionParallelDispatcher(
+        handler,
+        max_workers=max_workers,
+        on_step_done=on_step_done,
+        halt_session_on_error=halt_session_on_error,
+        retain_state_json=retain_state_json,
+    ) as dispatcher:
+        in_flight: dict[Future, tuple[int, str]] = {}
+
+        def _submit_next(skey: str) -> None:
+            orig_idx, msg = session_queues[skey].popleft()
+            fut = dispatcher.submit(msg, session_key=skey)
+            in_flight[fut] = (orig_idx, skey)
+
+        def _try_evict(skey: str, *, wait_briefly: bool = False) -> bool:
+            if dispatcher.evict_session(skey):
+                return True
+            if wait_briefly:
+                for _ in range(100):
+                    time.sleep(0.0005)
+                    if dispatcher.evict_session(skey):
+                        return True
+            return False
+
+        while pending_sessions and len(in_flight) < max_active_sessions:
+            _submit_next(pending_sessions.popleft())
+
+        try:
+            while in_flight:
+                done, _ = futures_wait(in_flight, return_when=FIRST_COMPLETED)
+                for fut in done:
+                    orig_idx, skey = in_flight.pop(fut)
+                    step_payload = fut.result()
+                    outputs[orig_idx] = step_payload
+                    if step_payload.get('execution') == 'failed':
+                        faulted_sessions[skey] = step_payload.get('error') or 'FAILED'
+                    remaining_per_session[skey] -= 1
+                    if session_queues[skey]:
+                        _submit_next(skey)
+                    else:
+                        session_queues.pop(skey, None)
+                        if on_session_done is not None:
+                            try:
+                                on_session_done(skey)
+                            except Exception:
+                                pass
+                        if not _try_evict(skey, wait_briefly=False):
+                            pending_evict.add(skey)
+                        if pending_sessions:
+                            _submit_next(pending_sessions.popleft())
+                if pending_evict:
+                    for ev_key in list(pending_evict):
+                        if _try_evict(ev_key, wait_briefly=False):
+                            pending_evict.discard(ev_key)
+        except BaseException:
+            for fut in in_flight:
+                fut.cancel()
+            raise
+
+        for ev_key in list(pending_evict):
+            if _try_evict(ev_key, wait_briefly=True):
+                pending_evict.discard(ev_key)
+
+        report = dispatcher.stats()
+        report['messages_per_session'] = dict(total_per_session)
+        if faulted_sessions:
+            merged_faults = dict(report.get('faulted_sessions') or {})
+            merged_faults.update(faulted_sessions)
+            report['faulted_sessions'] = merged_faults
+
+    return [o for o in outputs if o is not None], report
+
+
 def _load_saved_spot_steps(output_dir: Path) -> dict[str, dict]:
     by_mid: dict[str, dict] = {}
     for candidate in (output_dir / 'runs.jsonl', output_dir / 'runs.partial.jsonl'):
@@ -504,11 +885,12 @@ def _load_saved_spot_steps(output_dir: Path) -> dict[str, dict]:
             if not is_ok:
                 continue
             res_copy = dict(rec['result'])
-            if (rec.get('workflow_run_id') or rec.get('workflow_id') or 'used_llm' in rec) and '_dify_proof' not in res_copy:
+            has_used_llm = rec.get('used_llm') is not None
+            if (rec.get('workflow_run_id') or rec.get('workflow_id') or has_used_llm) and '_dify_proof' not in res_copy:
                 res_copy['_dify_proof'] = {
                     'workflow_run_id': rec.get('workflow_run_id'),
                     'workflow_id': rec.get('workflow_id'),
-                    **({'used_llm': rec.get('used_llm')} if 'used_llm' in rec else {}),
+                    **({'used_llm': rec.get('used_llm')} if has_used_llm else {}),
                 }
             by_mid[str(mid)] = {
                 'session_key': rec.get('session_key') or rec.get('session_id'),
@@ -522,6 +904,110 @@ def _load_saved_spot_steps(output_dir: Path) -> dict[str, dict]:
     return by_mid
 
 
+def _restore_step_result_proof(rec: dict) -> dict:
+    res_copy = dict(rec['result'])
+    has_used_llm = rec.get('used_llm') is not None
+    if (rec.get('workflow_run_id') or rec.get('workflow_id') or has_used_llm) and '_dify_proof' not in res_copy:
+        res_copy['_dify_proof'] = {
+            'workflow_run_id': rec.get('workflow_run_id'),
+            'workflow_id': rec.get('workflow_id'),
+            **({'used_llm': rec.get('used_llm')} if has_used_llm else {}),
+        }
+    return res_copy
+
+
+def _load_saved_spot_checkpoints(output_dir: Path) -> dict[str, dict]:
+    """从受控续跑伴生文件（resume_state.json 与中断残留的 resume_state.partial.jsonl）加载按会话分组的检查点。
+
+    纯 runs.jsonl 不含可恢复会话状态与输入/选项摘要，严禁将其当作可续跑检查点。
+    """
+    sessions: dict[str, dict] = {}
+    state_file = output_dir / _RESUME_STATE_FILENAME
+    if state_file.is_file():
+        try:
+            doc = json.loads(state_file.read_text(encoding='utf-8'))
+        except Exception:
+            doc = None
+        if isinstance(doc, dict) and doc.get('schema_version') == _SPOT_CHECKPOINT_SCHEMA_VERSION:
+            raw_sessions = doc.get('sessions')
+            if isinstance(raw_sessions, dict):
+                for skey, srec in raw_sessions.items():
+                    if not isinstance(srec, dict):
+                        continue
+                    steps_map: dict[int, dict] = {}
+                    for st in srec.get('steps') or ():
+                        if not isinstance(st, dict):
+                            continue
+                        seq_i = st.get('seq_index')
+                        if isinstance(seq_i, int) and seq_i >= 0 and isinstance(st.get('result'), dict):
+                            steps_map[seq_i] = st
+                    sessions[str(skey)] = {
+                        'session_id': str(srec.get('session_id') or skey),
+                        'session_len': srec.get('session_len'),
+                        'options_digest': srec.get('options_digest'),
+                        'configured_workflow_id': srec.get('configured_workflow_id'),
+                        'has_end_state': bool(srec.get('has_end_state')) and isinstance(srec.get('end_state'), dict),
+                        'end_state': srec.get('end_state') if isinstance(srec.get('end_state'), dict) else None,
+                        'steps': steps_map,
+                    }
+
+    partial_file = output_dir / _RESUME_PARTIAL_FILENAME
+    if partial_file.is_file():
+        for raw_ln in partial_file.read_text(encoding='utf-8').splitlines():
+            ln = raw_ln.strip()
+            if not ln:
+                continue
+            try:
+                rec = json.loads(ln)
+            except Exception:
+                continue
+            if not isinstance(rec, dict) or rec.get('schema_version') != _SPOT_CHECKPOINT_SCHEMA_VERSION:
+                continue
+            skey = str(rec.get('session_id') or '')
+            seq_i = rec.get('seq_index')
+            if not skey or not isinstance(seq_i, int) or seq_i < 0 or not isinstance(rec.get('result'), dict):
+                continue
+            slot = sessions.setdefault(
+                skey,
+                {
+                    'session_id': skey,
+                    'session_len': rec.get('session_len'),
+                    'options_digest': rec.get('options_digest'),
+                    'configured_workflow_id': rec.get('configured_workflow_id'),
+                    'has_end_state': False,
+                    'end_state': None,
+                    'steps': {},
+                },
+            )
+            if rec.get('execution') != 'succeeded':
+                # 若增量日志里该会话出现失败/阻塞，清掉结束状态标记，迫使重跑该会话
+                slot['has_end_state'] = False
+                slot['end_state'] = None
+                slot['steps'].pop(seq_i, None)
+                continue
+            if rec.get('session_len') is not None:
+                slot['session_len'] = rec.get('session_len')
+            if rec.get('options_digest'):
+                slot['options_digest'] = rec.get('options_digest')
+            if rec.get('configured_workflow_id'):
+                slot['configured_workflow_id'] = rec.get('configured_workflow_id')
+            slot['steps'][seq_i] = rec
+            if rec.get('has_end_state') and isinstance(rec.get('session_end_state'), dict):
+                slot['has_end_state'] = True
+                slot['end_state'] = rec['session_end_state']
+    return sessions
+
+
+def _write_resume_state_atomic(resume_state_path: Path, sessions_doc: dict[str, dict]) -> None:
+    tmp_path = resume_state_path.with_name(resume_state_path.name + '.tmp')
+    payload = {
+        'schema_version': _SPOT_CHECKPOINT_SCHEMA_VERSION,
+        'sessions': sessions_doc,
+    }
+    tmp_path.write_text(json.dumps(payload, ensure_ascii=False, allow_nan=False), encoding='utf-8')
+    os.replace(tmp_path, resume_state_path)
+
+
 def run_batch(
     output_dir: Path,
     max_workers: int = 8,
@@ -530,6 +1016,7 @@ def run_batch(
     dify_base_url: str | None = None,
     dify_api_key: str | None = None,
     dify_workflow_name: str | None = None,
+    dify_workflow_id: str | None = None,
     strict_workflow_name: bool = False,
     dify_timeout: int = 120,
     dsl_file: Path | None = None,
@@ -556,6 +1043,7 @@ def run_batch(
     resolved_url = (dify_base_url or os.environ.get('DIFY_SPOT_BOND_BASE_URL') or '').strip()
     resolved_key = (dify_api_key or os.environ.get('DIFY_SPOT_BOND_API_KEY') or '').strip()
     resolved_wf_name = (dify_workflow_name or os.environ.get('DIFY_SPOT_BOND_WORKFLOW_NAME') or '').strip() or None
+    resolved_wf_id_arg = (dify_workflow_id or os.environ.get('DIFY_SPOT_BOND_WORKFLOW_ID') or '').strip() or None
     strict_wf = bool(strict_workflow_name or (os.environ.get('DIFY_STRICT_WORKFLOW_NAME') or '').strip().lower() in ('1', 'true', 'yes'))
     ca_file = os.environ.get('HTTP_CA_FILE', '').strip() or None
 
@@ -575,261 +1063,452 @@ def run_batch(
     dify_app_info = None
     bond_driver = None
     bond_step_handler = None
-    dsl_sha256 = hashlib.sha256(dsl_path.read_bytes()).hexdigest() if dsl_path.is_file() else 'missing'
-    if effective_mode == 'dify':
-        dify_client = SpotBondDifyClient(
-            resolved_url,
-            resolved_key,
-            workflow_name=resolved_wf_name,
-            strict_workflow_name=strict_wf,
-            timeout=dify_timeout,
-            ca_file=ca_file,
-        )
-        dify_app_info = dify_client.verify_app()
-        if dify_app_info.get('_workflow_name_notice'):
-            logger.warning('workflow_name_differs_non_strict | %s (使用已配置 API Key 指向的工作流继续运行)', dify_app_info['_workflow_name_notice'])
-        logger.info(
-            'dify_118_connected | base_url=%s app_name=%r workers=%d timeout=%ds',
-            resolved_url,
-            dify_app_info.get('name'),
-            max_workers,
-            dify_timeout,
-        )
-    elif effective_mode == 'bond_parser':
-        bond_driver = build_bond_parser_driver()
-        bp_histories: dict[str, list[dict]] = {}
-        bp_hist_lock = threading.Lock()
-
-        def _bond_parser_step(message: dict, prev_state_json: str) -> tuple[dict, str]:
-            conv_key = derive_session_key(message)
-            with bp_hist_lock:
-                hist_slice = list(bp_histories.get(conv_key, ()))
-            prev_state = json.loads(prev_state_json) if prev_state_json and prev_state_json != '{}' else {}
-            wire_msg = {k: v for k, v in message.items() if k != 'original_images'}
-            drv_res = bond_driver.parse(wire_msg, prev_state, hist_slice)
-            eng_out = drv_res.engine_out
-            is_blocked = eng_out.get('processing_status') == 'security_blocked'
-            if is_blocked:
-                next_st = prev_state_json or '{}'
-            else:
-                next_st = json.dumps(eng_out.get('state', {}), ensure_ascii=False, allow_nan=False)
-                with bp_hist_lock:
-                    arr = bp_histories.setdefault(conv_key, [])
-                    arr.append(wire_msg)
-                    if len(arr) > 16:
-                        del arr[:-16]
-            clean_res = {k: v for k, v in eng_out.items() if k != 'state'}
-            clean_res['_parser_meta'] = {
-                'parser_trace': drv_res.parser_trace,
-                'review_flags': drv_res.review_flags,
-            }
-            return clean_res, next_st
-
-        bond_step_handler = _bond_parser_step
-        logger.info('bond_parser_engine_ready | driver=%s workers=%d', getattr(bond_driver, 'mode', 'embedded'), max_workers)
-    else:
-        dify_pre_main, dsl_sha256 = _compile_dify_pre_node(dsl_path)
-        logger.info('local_dify_node_engine_ready | dsl=%s sha256=%s workers=%d', dsl_path.name, dsl_sha256[:16], max_workers)
-
-    messages = [
-        json.loads(ln)
-        for ln in messages_path.read_text(encoding='utf-8').splitlines()
-        if ln.strip()
-    ]
-    if sheet_filter:
-        messages = [m for m in messages if m.get('source_sheet') == sheet_filter]
-    if limit is not None and limit > 0:
-        messages = messages[:limit]
-    if not messages:
-        raise ValueError('NO_MESSAGES_SELECTED')
-
-    unique_sessions = len({derive_session_key(m) for m in messages})
-    logger.info(
-        'batch_dispatch_start | mode=%s messages=%d sessions=%d workers=%d file=%s',
-        effective_mode,
-        len(messages),
-        unique_sessions,
-        max_workers,
-        messages_path.name,
-    )
-
-    output_dir.mkdir(parents=True, exist_ok=True)
-    runs_path = output_dir / 'runs.jsonl'
-    partial_runs_path = output_dir / 'runs.partial.jsonl'
-    partial_lock = threading.Lock()
-
-    saved_steps_by_mid = _load_saved_spot_steps(output_dir) if resume else {}
-    if not resume:
-        partial_runs_path.unlink(missing_ok=True)
-
-    run_records: list[dict] = []
-    business_table_rows: list[dict] = []
-    msg_table_rows: list[dict] = []
-    fast_path_msg_count = 0
-    risk_flagged_msg_count = 0
-    es_fuzzy_svc = EsFuzzyService(
-        sync_dir=ROOT / 'datasets/es_sync_samples',
-        storage_path=output_dir / '.batch_es_master_cache.json',
-        preserve_existing=True,
-    )
+    bp_histories: dict[str, list[dict]] | None = None
+    bp_hist_lock: threading.Lock | None = None
+    dify_hist_map: dict[str, list[dict]] | None = None
+    dify_hist_lock: threading.Lock | None = None
+    # 从创建 bond_driver / partial_fp 起即由 ExitStack 托管：分发前任何异常（读消息、NO_MESSAGES_SELECTED、
+    # ES 初始化等）也必须关闭驱动与文件句柄；分发结束后立即释放，不拖到出表阶段。
+    resources = contextlib.ExitStack()
     try:
-        if (es_fuzzy_svc.status_snapshot().get('total_entities') or 0) == 0 and (ROOT / 'datasets/es_sync_samples').is_dir():
-            es_fuzzy_svc.sync_from_directory(replace_type=False, push_remote=False)
-    except Exception:
-        pass
-    sheet_builder = SpotBusinessSheetBuilder(fuzzy_service=es_fuzzy_svc)
-    core_walkthrough_rows: list[dict] = []
-    full30_session_rows: list[dict] = []
-    quote_detail_rows: list[dict] = []
-    amendment_shorthand_rows: list[dict] = []
-    deal_detail_rows: list[dict] = []
-    chunk_rows: list[dict] = []
-    frag_counter = [0]
-    by_sheet_row: dict[tuple[str, int], list[dict]] = defaultdict(list)
-    session_turn_counters: Counter = Counter()
-
-    sheet_stats: dict[str, Counter] = defaultdict(Counter)
-    status_counts: Counter = Counter()
-    exec_counts: Counter = Counter()
-    intent_counts: Counter = Counter()
-    attr_counts: Counter = Counter()
-    shorthand_kind_counts: Counter = Counter()
-
-    t_batch_start = time.perf_counter()
-    progress_lock = threading.Lock()
-    done_counter = [0]
-    total_msgs = len(messages)
-
-    sessions_msgs: dict[str, list[dict]] = defaultdict(list)
-    for m in messages:
-        sessions_msgs[derive_session_key(m)].append(m)
-
-    resumed_step_by_mid: dict[str, dict] = {}
-    if resume and saved_steps_by_mid:
-        for skey, s_msgs in sessions_msgs.items():
-            if all(str(m.get('message_id')) in saved_steps_by_mid for m in s_msgs):
-                for m in s_msgs:
-                    mid_s = str(m['message_id'])
-                    step_saved = dict(saved_steps_by_mid[mid_s])
-                    step_saved['session_key'] = skey
-                    resumed_step_by_mid[mid_s] = step_saved
-        if resumed_step_by_mid:
-            done_counter[0] = len(resumed_step_by_mid)
-            logger.info('spot_resume_loaded | resumed_messages=%d/%d', len(resumed_step_by_mid), total_msgs)
-
-    pending_messages = [m for m in messages if str(m.get('message_id')) not in resumed_step_by_mid]
-
-    # 单个持久文件句柄写 runs.partial.jsonl，避免每条消息重复 open/close，同时补齐 resume 所需的 workflow_id / used_llm
-    partial_fp = partial_runs_path.open('a', encoding='utf-8')
-
-    def _on_step_done(step_payload: dict) -> None:
-        res_obj = step_payload.get('result') or {}
-        proof = res_obj.get('_dify_proof') or {}
-        with partial_lock:
-            partial_fp.write(
-                json.dumps(
-                    {
-                        'session_key': step_payload.get('session_key'),
-                        'message_id': step_payload.get('message_id'),
-                        'execution_status': step_payload.get('execution', 'succeeded'),
-                        'execution': step_payload.get('execution', 'succeeded'),
-                        'error': step_payload.get('error'),
-                        'elapsed_ms': step_payload.get('elapsed_ms', 0.0),
-                        'workflow_run_id': proof.get('workflow_run_id'),
-                        'workflow_id': proof.get('workflow_id'),
-                        **({'used_llm': proof.get('used_llm')} if 'used_llm' in proof else {}),
-                        'result': res_obj,
-                        'state_json': step_payload.get('state_json', '{}'),
-                    },
-                    ensure_ascii=False,
-                )
-                + '\n'
+        dsl_sha256 = hashlib.sha256(dsl_path.read_bytes()).hexdigest() if dsl_path.is_file() else 'missing'
+        if effective_mode == 'dify':
+            dify_client = SpotBondDifyClient(
+                resolved_url,
+                resolved_key,
+                workflow_name=resolved_wf_name,
+                strict_workflow_name=strict_wf,
+                timeout=dify_timeout,
+                ca_file=ca_file,
             )
-            partial_fp.flush()
-        with progress_lock:
-            done_counter[0] += 1
-            idx_done = done_counter[0]
-        if effective_mode == 'dify' or idx_done in (1, total_msgs) or idx_done % 100 == 0:
+            dify_app_info = dify_client.verify_app()
+            if dify_app_info.get('_workflow_name_notice'):
+                logger.warning('workflow_name_differs_non_strict | %s (使用已配置 API Key 指向的工作流继续运行)', dify_app_info['_workflow_name_notice'])
             logger.info(
-                'step_completed | progress=%d/%d session=%s message_id=%s exec=%s status=%s quotes=%d inq=%d run_id=%s elapsed_ms=%.2f',
-                idx_done,
-                total_msgs,
-                step_payload.get('session_key'),
-                step_payload.get('message_id'),
-                step_payload.get('execution', 'succeeded'),
-                res_obj.get('processing_status'),
-                len(res_obj.get('quote_results') or ()),
-                len(res_obj.get('current_results') or ()),
-                proof.get('workflow_run_id') or 'local-node',
-                step_payload.get('elapsed_ms', 0.0),
+                'dify_118_connected | base_url=%s app_name=%r workers=%d timeout=%ds',
+                resolved_url,
+                dify_app_info.get('name'),
+                max_workers,
+                dify_timeout,
             )
+        elif effective_mode == 'bond_parser':
+            bond_driver = build_bond_parser_driver()
+            resources.callback(_close_quietly, bond_driver)
+            bp_histories = {}
+            bp_hist_lock = threading.Lock()
 
-    # 现券 --mode dify 同样启用 prepare_reference / add_reference_risk，保证与 Web 跑批口径完全一致
-    eff_step_handler = bond_step_handler
-    if effective_mode == 'dify' and dify_client is not None and eff_step_handler is None:
-        dify_hist_map: dict[str, list[dict]] = {}
-        dify_hist_lock = threading.Lock()
+            def _bond_parser_step(message: dict, prev_state_json: str) -> tuple[dict, str]:
+                conv_key = derive_session_key(message)
+                assert bp_hist_lock is not None and bp_histories is not None
+                with bp_hist_lock:
+                    hist_slice = list(bp_histories.get(conv_key, ()))
+                prev_state = json.loads(prev_state_json) if prev_state_json and prev_state_json != '{}' else {}
+                wire_msg = {k: v for k, v in message.items() if k != 'original_images'}
+                drv_res = bond_driver.parse(wire_msg, prev_state, hist_slice)
+                eng_out = drv_res.engine_out
+                is_blocked = eng_out.get('processing_status') == 'security_blocked'
+                if is_blocked:
+                    next_st = prev_state_json or '{}'
+                else:
+                    next_st = json.dumps(eng_out.get('state', {}), ensure_ascii=False, allow_nan=False)
+                    with bp_hist_lock:
+                        arr = bp_histories.setdefault(conv_key, [])
+                        arr.append(wire_msg)
+                        if len(arr) > 16:
+                            del arr[:-16]
+                clean_res = {k: v for k, v in eng_out.items() if k != 'state'}
+                clean_res['_parser_meta'] = {
+                    'parser_trace': drv_res.parser_trace,
+                    'review_flags': drv_res.review_flags,
+                }
+                return clean_res, next_st
 
-        def _dify_ref_step(message: dict, prev_state_json: str) -> tuple[dict, str]:
-            conv_key = derive_session_key(message)
-            with dify_hist_lock:
-                hist_slice = list(dify_hist_map.get(conv_key, ()))
-            prev_state = json.loads(prev_state_json) if prev_state_json and prev_state_json != '{}' else {}
-            wire_msg = {k: v for k, v in message.items() if k != 'original_images'}
-            before_st, ref_risk = prepare_reference(wire_msg, prev_state, es_fuzzy_svc, hist_slice)
-            res, proof = dify_client.parse(wire_msg, before_st, hist_slice, [])
-            is_blocked = res.get('processing_status') == 'security_blocked'
-            if is_blocked:
-                next_st = prev_state_json or '{}'
-            else:
-                add_reference_risk(res, ref_risk)
-                next_st = json.dumps(res.get('state', {}), ensure_ascii=False, allow_nan=False)
+            bond_step_handler = _bond_parser_step
+            logger.info('bond_parser_engine_ready | driver=%s workers=%d', getattr(bond_driver, 'mode', 'embedded'), max_workers)
+        else:
+            dify_pre_main, dsl_sha256 = _compile_dify_pre_node(dsl_path)
+            logger.info('local_dify_node_engine_ready | dsl=%s sha256=%s workers=%d', dsl_path.name, dsl_sha256[:16], max_workers)
+
+        options_digest, configured_workflow_id, explicit_workflow_id = _spot_options_digest(
+            effective_mode=effective_mode,
+            resolved_url=resolved_url,
+            resolved_wf_name=resolved_wf_name,
+            strict_wf=strict_wf,
+            dify_app_info=dify_app_info,
+            explicit_workflow_id=resolved_wf_id_arg,
+            driver_mode=getattr(bond_driver, 'mode', None),
+            dsl_sha256=dsl_sha256,
+        )
+
+        messages = [
+            json.loads(ln)
+            for ln in messages_path.read_text(encoding='utf-8').splitlines()
+            if ln.strip()
+        ]
+        if sheet_filter:
+            messages = [m for m in messages if m.get('source_sheet') == sheet_filter]
+        if limit is not None and limit > 0:
+            messages = messages[:limit]
+        if not messages:
+            raise ValueError('NO_MESSAGES_SELECTED')
+
+        unique_sessions = len({derive_session_key(m) for m in messages})
+        logger.info(
+            'batch_dispatch_start | mode=%s messages=%d sessions=%d workers=%d file=%s',
+            effective_mode,
+            len(messages),
+            unique_sessions,
+            max_workers,
+            messages_path.name,
+        )
+
+        output_dir.mkdir(parents=True, exist_ok=True)
+        runs_path = output_dir / 'runs.jsonl'
+        partial_runs_path = output_dir / 'runs.partial.jsonl'
+        resume_state_path = output_dir / _RESUME_STATE_FILENAME
+        resume_partial_path = output_dir / _RESUME_PARTIAL_FILENAME
+        partial_lock = threading.Lock()
+
+        saved_checkpoints = _load_saved_spot_checkpoints(output_dir) if resume else {}
+        if not resume:
+            partial_runs_path.unlink(missing_ok=True)
+            resume_partial_path.unlink(missing_ok=True)
+            resume_state_path.unlink(missing_ok=True)
+
+        business_table_rows: list[dict] = []
+        msg_table_rows: list[dict] = []
+        fast_path_msg_count = 0
+        risk_flagged_msg_count = 0
+        es_fuzzy_svc = EsFuzzyService(
+            sync_dir=ROOT / 'datasets/es_sync_samples',
+            storage_path=output_dir / '.batch_es_master_cache.json',
+            preserve_existing=True,
+        )
+        try:
+            if (es_fuzzy_svc.status_snapshot().get('total_entities') or 0) == 0 and (ROOT / 'datasets/es_sync_samples').is_dir():
+                es_fuzzy_svc.sync_from_directory(replace_type=False, push_remote=False)
+        except Exception:
+            pass
+        sheet_builder = SpotBusinessSheetBuilder(fuzzy_service=es_fuzzy_svc)
+        core_walkthrough_rows: list[dict] = []
+        full30_session_rows: list[dict] = []
+        quote_detail_rows: list[dict] = []
+        amendment_shorthand_rows: list[dict] = []
+        deal_detail_rows: list[dict] = []
+        chunk_rows: list[dict] = []
+        frag_counter = [0]
+        by_sheet_row: dict[tuple[str, int], list[dict]] = defaultdict(list)
+        session_turn_counters: Counter = Counter()
+
+        sheet_stats: dict[str, Counter] = defaultdict(Counter)
+        status_counts: Counter = Counter()
+        exec_counts: Counter = Counter()
+        intent_counts: Counter = Counter()
+        attr_counts: Counter = Counter()
+        shorthand_kind_counts: Counter = Counter()
+
+        t_batch_start = time.perf_counter()
+        progress_lock = threading.Lock()
+        done_counter = [0]
+        total_msgs = len(messages)
+
+        sessions_msgs: dict[str, list[dict]] = defaultdict(list)
+        indexed_messages: list[tuple[str, int, dict]] = []
+        input_digests: dict[tuple[str, int], str] = {}
+        for m in messages:
+            skey = derive_session_key(m)
+            seq_idx = len(sessions_msgs[skey])
+            sessions_msgs[skey].append(m)
+            indexed_messages.append((skey, seq_idx, m))
+            input_digests[(skey, seq_idx)] = _spot_message_input_digest(m, skey)
+        session_lengths = {skey: len(s_msgs) for skey, s_msgs in sessions_msgs.items()}
+
+        resumed_step_by_key: dict[tuple[str, int], dict] = {}
+        resumed_projection_by_key: dict[tuple[str, int], dict] = {}
+        resumed_sessions_doc: dict[str, dict] = {}
+        if resume and saved_checkpoints:
+            for skey, s_msgs in sessions_msgs.items():
+                srec = saved_checkpoints.get(skey)
+                if not srec:
+                    continue
+                if not (srec.get('has_end_state') and isinstance(srec.get('end_state'), dict)):
+                    continue
+                if srec.get('session_len') is not None and srec.get('session_len') != len(s_msgs):
+                    continue
+                saved_steps = srec.get('steps') or {}
+                if len(saved_steps) != len(s_msgs):
+                    continue
+                valid_session = True
+                validated_steps: list[dict] = []
+                for seq_idx, m in enumerate(s_msgs):
+                    st = saved_steps.get(seq_idx)
+                    if not isinstance(st, dict):
+                        valid_session = False
+                        break
+                    if (
+                        st.get('execution') != 'succeeded'
+                        or st.get('session_id') != skey
+                        or str(st.get('message_id') or '') != str(m.get('message_id') or '')
+                        or st.get('seq_index') != seq_idx
+                        or st.get('input_digest') != input_digests[(skey, seq_idx)]
+                        or st.get('options_digest') != options_digest
+                        or st.get('configured_workflow_id') != configured_workflow_id
+                        or (explicit_workflow_id and st.get('workflow_id') != explicit_workflow_id)
+                        or not (st.get('has_state') is True and isinstance(st.get('projection_state'), dict))
+                        or not isinstance(st.get('result'), dict)
+                    ):
+                        valid_session = False
+                        break
+                    validated_steps.append(st)
+                if not valid_session:
+                    continue
+                for seq_idx, st in enumerate(validated_steps):
+                    res_restored = _restore_step_result_proof(st)
+                    resumed_step_by_key[(skey, seq_idx)] = {
+                        'session_key': skey,
+                        'message_id': str(st['message_id']),
+                        'execution': 'succeeded',
+                        'error': None,
+                        'elapsed_ms': float(st.get('elapsed_ms') or 0.0),
+                        'result': res_restored,
+                        'state_json': '{}',
+                    }
+                    resumed_projection_by_key[(skey, seq_idx)] = st['projection_state']
+                resumed_sessions_doc[skey] = {
+                    'session_id': skey,
+                    'session_len': len(s_msgs),
+                    'options_digest': options_digest,
+                    'configured_workflow_id': configured_workflow_id,
+                    'has_end_state': True,
+                    'end_state': srec['end_state'],
+                    'steps': validated_steps,
+                }
+            if resumed_step_by_key:
+                done_counter[0] = len(resumed_step_by_key)
+                logger.info('spot_resume_loaded | resumed_messages=%d/%d', len(resumed_step_by_key), total_msgs)
+
+        pending_messages = [
+            m for skey, seq_idx, m in indexed_messages if (skey, seq_idx) not in resumed_step_by_key
+        ]
+
+        # 单个持久文件句柄写 runs.partial.jsonl 与 resume_state.partial.jsonl，异常路径由 ExitStack 统一关闭
+        partial_fp = resources.enter_context(partial_runs_path.open('a', encoding='utf-8'))
+        resume_partial_fp = resources.enter_context(resume_partial_path.open('a+b'))
+
+        ephemeral_lock = threading.Lock()
+        ephemeral_states: dict[tuple[str, str], deque[tuple[dict, dict | None, int]]] = defaultdict(deque)
+        step_seq_tracker: dict[str, int] = {}
+        on_done_seq_tracker: dict[str, int] = {}
+        fresh_checkpoint_offsets: dict[tuple[str, int], tuple[int, int]] = {}
+        fresh_session_failed: set[str] = set()
+        fresh_session_step_offsets: dict[str, list[tuple[int, int]]] = defaultdict(list)
+        fresh_session_end_offsets: dict[str, tuple[int, int]] = {}
+
+        def _on_step_done(step_payload: dict) -> None:
+            res_obj = step_payload.get('result') or {}
+            proof = res_obj.get('_dify_proof') or {}
+            skey = str(step_payload.get('session_key') or '')
+            mid_s = str(step_payload.get('message_id') or '')
+            exec_val = step_payload.get('execution', 'succeeded')
+            proj_state: dict | None = None
+            end_state_obj: dict | None = None
+            seq_idx: int | None = None
+            with ephemeral_lock:
+                dq = ephemeral_states.get((skey, mid_s))
+                if dq:
+                    proj_state, end_state_obj, seq_idx = dq.popleft()
+                    if not dq:
+                        ephemeral_states.pop((skey, mid_s), None)
+                if seq_idx is None:
+                    seq_idx = on_done_seq_tracker.get(skey, 0)
+                on_done_seq_tracker[skey] = seq_idx + 1
+
+            if proj_state is None and exec_val == 'succeeded':
+                raw_st = step_payload.get('state_json')
+                if isinstance(raw_st, str) and raw_st:
+                    proj_state = _extract_projection_state(raw_st, res_obj, {'message_id': mid_s})
+
+            actual_wf_id = proof.get('workflow_id') or configured_workflow_id
+            step_input_digest = input_digests.get((skey, seq_idx))
+            sess_len = session_lengths.get(skey)
+            has_end_state = bool(exec_val == 'succeeded' and end_state_obj is not None and sess_len is not None and seq_idx == sess_len - 1)
+
+            with partial_lock:
+                partial_fp.write(
+                    json.dumps(
+                        {
+                            'session_key': step_payload.get('session_key'),
+                            'message_id': step_payload.get('message_id'),
+                            'execution_status': exec_val,
+                            'execution': exec_val,
+                            'error': step_payload.get('error'),
+                            'elapsed_ms': step_payload.get('elapsed_ms', 0.0),
+                            'workflow_run_id': proof.get('workflow_run_id'),
+                            'workflow_id': proof.get('workflow_id'),
+                            **({'used_llm': proof.get('used_llm')} if proof.get('used_llm') is not None else {}),
+                            'result': res_obj,
+                            'state_json': '{}',
+                        },
+                        ensure_ascii=False,
+                    )
+                    + '\n'
+                )
+                partial_fp.flush()
+
+                if skey and step_input_digest is not None:
+                    ckpt_rec = {
+                        'schema_version': _SPOT_CHECKPOINT_SCHEMA_VERSION,
+                        'session_id': skey,
+                        'session_len': sess_len,
+                        'message_id': mid_s,
+                        'seq_index': seq_idx,
+                        'input_digest': step_input_digest,
+                        'workflow_id': actual_wf_id,
+                        'configured_workflow_id': configured_workflow_id,
+                        'options_digest': options_digest,
+                        'execution': exec_val,
+                        'error': step_payload.get('error'),
+                        'elapsed_ms': float(step_payload.get('elapsed_ms') or 0.0),
+                        'workflow_run_id': proof.get('workflow_run_id'),
+                        **({'used_llm': proof.get('used_llm')} if proof.get('used_llm') is not None else {}),
+                        'has_state': proj_state is not None,
+                        'projection_state': proj_state if proj_state is not None else {},
+                        'has_end_state': has_end_state,
+                        **({'session_end_state': end_state_obj} if has_end_state else {}),
+                        'result': res_obj,
+                    }
+                    encoded = (json.dumps(ckpt_rec, ensure_ascii=False, allow_nan=False) + '\n').encode('utf-8')
+                    resume_partial_fp.seek(0, os.SEEK_END)
+                    off = resume_partial_fp.tell()
+                    resume_partial_fp.write(encoded)
+                    resume_partial_fp.flush()
+                    if exec_val == 'succeeded':
+                        fresh_checkpoint_offsets[(skey, seq_idx)] = (off, len(encoded))
+                        fresh_session_step_offsets[skey].append((off, len(encoded)))
+                        if has_end_state:
+                            fresh_session_end_offsets[skey] = (off, len(encoded))
+                    else:
+                        fresh_session_failed.add(skey)
+
+            with progress_lock:
+                done_counter[0] += 1
+                idx_done = done_counter[0]
+            if effective_mode == 'dify' or idx_done in (1, total_msgs) or idx_done % 100 == 0:
+                logger.info(
+                    'step_completed | progress=%d/%d session=%s message_id=%s exec=%s status=%s quotes=%d inq=%d run_id=%s elapsed_ms=%.2f',
+                    idx_done,
+                    total_msgs,
+                    step_payload.get('session_key'),
+                    step_payload.get('message_id'),
+                    exec_val,
+                    res_obj.get('processing_status'),
+                    len(res_obj.get('quote_results') or ()),
+                    len(res_obj.get('current_results') or ()),
+                    proof.get('workflow_run_id') or 'local-node',
+                    step_payload.get('elapsed_ms', 0.0),
+                )
+
+        # 现券 --mode dify 同样启用 prepare_reference / add_reference_risk，保证与 Web 跑批口径完全一致
+        eff_step_handler = bond_step_handler
+        if effective_mode == 'dify' and dify_client is not None and eff_step_handler is None:
+            dify_hist_map = {}
+            dify_hist_lock = threading.Lock()
+
+            def _dify_ref_step(message: dict, prev_state_json: str) -> tuple[dict, str]:
+                conv_key = derive_session_key(message)
+                assert dify_hist_lock is not None and dify_hist_map is not None
                 with dify_hist_lock:
-                    arr = dify_hist_map.setdefault(conv_key, [])
-                    arr.append(wire_msg)
-                    if len(arr) > 16:
-                        del arr[:-16]
-            clean_res = {k: v for k, v in res.items() if k != 'state'}
-            clean_res['_dify_proof'] = {
-                'workflow_run_id': proof.get('workflow_run_id'),
-                'workflow_id': proof.get('workflow_id'),
-                'dify_elapsed_seconds': proof.get('dify_elapsed_seconds'),
-                'total_tokens': proof.get('total_tokens'),
-                'used_llm': proof.get('used_llm'),
-                'attempts': len(proof.get('attempts') or ()),
-            }
+                    hist_slice = list(dify_hist_map.get(conv_key, ()))
+                prev_state = json.loads(prev_state_json) if prev_state_json and prev_state_json != '{}' else {}
+                wire_msg = {k: v for k, v in message.items() if k != 'original_images'}
+                before_st, ref_risk = prepare_reference(wire_msg, prev_state, es_fuzzy_svc, hist_slice)
+                res, proof = dify_client.parse(wire_msg, before_st, hist_slice, [])
+                is_blocked = res.get('processing_status') == 'security_blocked'
+                if is_blocked:
+                    next_st = prev_state_json or '{}'
+                else:
+                    add_reference_risk(res, ref_risk)
+                    next_st = json.dumps(res.get('state', {}), ensure_ascii=False, allow_nan=False)
+                    with dify_hist_lock:
+                        arr = dify_hist_map.setdefault(conv_key, [])
+                        arr.append(wire_msg)
+                        if len(arr) > 16:
+                            del arr[:-16]
+                clean_res = {k: v for k, v in res.items() if k != 'state'}
+                clean_res['_dify_proof'] = {
+                    'workflow_run_id': proof.get('workflow_run_id'),
+                    'workflow_id': proof.get('workflow_id'),
+                    'dify_elapsed_seconds': proof.get('dify_elapsed_seconds'),
+                    'total_tokens': proof.get('total_tokens'),
+                    'attempts': len(proof.get('attempts') or ()),
+                }
+                # used_llm 未知（None）时不写入，留给出表阶段 workflow_used_model() 依 token/llm_invoked 判定
+                if proof.get('used_llm') is not None:
+                    clean_res['_dify_proof']['used_llm'] = proof.get('used_llm')
+                return clean_res, next_st
+
+            eff_step_handler = _dify_ref_step
+
+        base_step_handler = eff_step_handler or make_spot_bond_step_handler(
+            dsl_pre_fn=dify_pre_main,
+            dify_client=dify_client,
+        )
+
+        def _tracked_step_handler(message: dict, prev_state_json: str) -> tuple[dict, str]:
+            clean_res, next_st = base_step_handler(message, prev_state_json)
+            skey = derive_session_key(message)
+            mid_s = str(message.get('message_id') or '')
+            try:
+                parsed_st = json.loads(next_st) if next_st and next_st != '{}' else {}
+            except Exception:
+                parsed_st = {}
+            proj_state = _extract_projection_state(parsed_st, clean_res, message)
+            with ephemeral_lock:
+                seq_idx = step_seq_tracker.get(skey, 0)
+                step_seq_tracker[skey] = seq_idx + 1
+                is_last = session_lengths.get(skey) is not None and seq_idx == session_lengths[skey] - 1
+                end_state_obj = parsed_st if is_last else None
+                ephemeral_states[(skey, mid_s)].append((proj_state, end_state_obj, seq_idx))
             return clean_res, next_st
 
-        eff_step_handler = _dify_ref_step
+        def _cleanup_session_history(skey: str) -> None:
+            if dify_hist_map is not None and dify_hist_lock is not None:
+                with dify_hist_lock:
+                    dify_hist_map.pop(skey, None)
+            if bp_histories is not None and bp_hist_lock is not None:
+                with bp_hist_lock:
+                    bp_histories.pop(skey, None)
 
-    # 按会话键 session_id（即 a1-b1 / a1-b2 / a1-b3）并行调度，同一会话内消息流严格串行！
-    try:
+        # 按会话键 session_id（即 a1-b1 / a1-b2 / a1-b3）并行调度，同一会话内消息流严格串行！
         if pending_messages:
             fresh_outputs, concurrency_audit = run_spot_bond_sessions(
                 pending_messages,
                 max_workers=max_workers,
                 dsl_pre_fn=dify_pre_main,
                 dify_client=dify_client,
-                step_handler=eff_step_handler,
+                step_handler=_tracked_step_handler,
                 session_key_fn=derive_session_key,
                 on_step_done=_on_step_done,
                 halt_session_on_error=True,
+                retain_state_json=False,
+                on_session_done=_cleanup_session_history,
             )
             fresh_iter = iter(fresh_outputs)
             dispatched_outputs = [
-                resumed_step_by_mid[str(m['message_id'])]
-                if str(m.get('message_id')) in resumed_step_by_mid
+                resumed_step_by_key[(skey, seq_idx)]
+                if (skey, seq_idx) in resumed_step_by_key
                 else next(fresh_iter)
-                for m in messages
+                for skey, seq_idx, _m in indexed_messages
             ]
             concurrency_audit['total_sessions'] = len(sessions_msgs)
             concurrency_audit['total_messages'] = len(messages)
         else:
-            dispatched_outputs = [resumed_step_by_mid[str(m['message_id'])] for m in messages]
+            dispatched_outputs = [resumed_step_by_key[(skey, seq_idx)] for skey, seq_idx, _m in indexed_messages]
             concurrency_audit = {
                 'max_workers': max_workers,
                 'total_sessions': len(sessions_msgs),
                 'total_messages': len(messages),
+                'evicted_sessions': 0,
                 'peak_parallel_sessions': 0,
                 'max_intra_session_concurrency': 0,
                 'intra_session_violations': 0,
@@ -839,443 +1518,493 @@ def run_batch(
                 'messages_per_session': {k: len(v) for k, v in sessions_msgs.items()},
             }
     finally:
-        try:
-            partial_fp.close()
-        except Exception:
-            pass
-        if bond_driver is not None:
-            try:
-                bond_driver.close()
-            except Exception:
-                pass
-            bond_driver = None
+        resources.close()
+        bond_driver = None
+        if dify_hist_map is not None:
+            dify_hist_map.clear()
+        if bp_histories is not None:
+            bp_histories.clear()
 
-    for msg, step_out in zip(messages, dispatched_outputs):
-        cid = msg.get('conversation_id') or derive_session_key(msg)
-        sess_pair = msg.get('session_pair') or f"{msg.get('our_trader_name', 'local')}-{msg.get('counterparty_name', 'peer')}"
-        sess_id = step_out['session_key']
-        session_turn_counters[sess_id] += 1
-        sess_seq = session_turn_counters[sess_id]
-        elapsed_ms = step_out['elapsed_ms']
-        step_exec = step_out.get('execution', 'succeeded')
-        step_err = step_out.get('error')
-        exec_counts[step_exec] += 1
-        raw_result = step_out['result']
-        dify_proof = raw_result.get('_dify_proof') if isinstance(raw_result, dict) else None
-        parser_meta = raw_result.get('_parser_meta') if isinstance(raw_result, dict) else None
-        result = {k: v for k, v in raw_result.items() if k not in ('_dify_proof', '_parser_meta')}
-        used_llm_flag = (
-            dify_proof.get('used_llm')
-            if isinstance(dify_proof, dict) and 'used_llm' in dify_proof
-            else (workflow_used_model(result, dify_proof) if isinstance(dify_proof, dict) else False)
-        )
-        p_trace = (parser_meta or {}).get('parser_trace') or {'fast_path': not bool(used_llm_flag)}
-        r_flags = (parser_meta or {}).get('review_flags') or []
-        if bool(p_trace.get('fast_path', True)):
-            fast_path_msg_count += 1
-        if r_flags or p_trace.get('risk_flags'):
-            risk_flagged_msg_count += 1
-        try:
-            state_for_biz = json.loads(step_out.get('state_json') or '{}')
-        except Exception:
-            state_for_biz = {}
-        biz_items = build_bond_business_rows(
-            {**result, 'state': state_for_biz},
-            message=msg,
-            parser_trace=p_trace,
-            review_flags=r_flags,
-            fuzzy_service=es_fuzzy_svc,
-        )
-        speaker_lbl = '我方' if msg.get('message_direction') == 'sent' else '对方'
-        sheet_builder.add_message(
-            msg,
-            result,
-            state=state_for_biz,
-            parser_trace=p_trace,
-            review_flags=r_flags,
-            session_key=sess_id,
-            session_seq=sess_seq,
-            session_pair=sess_pair,
-            legacy_rows=biz_items,
-        )
-        for b_it in biz_items:
-            business_table_rows.append({
-                'source_sheet': msg.get('source_sheet') or 'custom',
-                'session_pair': sess_pair,
-                'session_seq': sess_seq,
-                'speaker_role': speaker_lbl,
-                'raw_text': str(msg.get('raw_text') or '')[:CELL_CHAR_LIMIT],
-                **b_it,
-            })
-        analysis = result['message_analysis']
-        sh_name = msg.get('source_sheet') or 'custom'
-        status_counts[result['processing_status']] += 1
+    def _read_checkpoint_at(fp, off_len: tuple[int, int]) -> dict:
+        off, length = off_len
+        fp.seek(off)
+        return json.loads(fp.read(length).decode('utf-8'))
 
-        sheet_stats[sh_name]['messages'] += 1
-        sheet_stats[sh_name]['quotes'] += len(result['quote_results'])
-        sheet_stats[sh_name]['amendments'] += len(result['amendment_results'])
-        sheet_stats[sh_name]['deals'] += len(result['deal_results'])
-        sheet_stats[sh_name]['shorthands'] += len(analysis['shorthand_recognitions'])
+    runs_tmp_path = runs_path.with_name(runs_path.name + '.tmp')
+    with contextlib.ExitStack() as proj_stack:
+        runs_fp = proj_stack.enter_context(runs_tmp_path.open('w', encoding='utf-8'))
+        ckpt_reader = proj_stack.enter_context(resume_partial_path.open('rb')) if resume_partial_path.is_file() else None
 
-        for it in result['message_intents']:
-            intent_counts[it] += 1
-        attr_counts[analysis['attribution_level']] += 1
-        for sh in analysis['shorthand_recognitions']:
-            shorthand_kind_counts[sh['kind']] += 1
-
-        exec_display = (
-            step_exec
-            if step_exec != 'succeeded'
-            else (
-                '已执行（Dify 1.18 HTTP API 会话并发/同会话串行）'
-                if effective_mode == 'dify'
-                else '已执行（会话并发/同会话串行 Dify 1.18 节点）'
+        for idx_msg, ((skey, seq_idx, msg), step_out) in enumerate(zip(indexed_messages, dispatched_outputs)):
+            dispatched_outputs[idx_msg] = None  # 边消费边释放单条结果引用
+            cid = msg.get('conversation_id') or skey
+            sess_pair = msg.get('session_pair') or f"{msg.get('our_trader_name', 'local')}-{msg.get('counterparty_name', 'peer')}"
+            sess_id = step_out['session_key']
+            session_turn_counters[sess_id] += 1
+            sess_seq = session_turn_counters[sess_id]
+            elapsed_ms = step_out['elapsed_ms']
+            step_exec = step_out.get('execution', 'succeeded')
+            step_err = step_out.get('error')
+            exec_counts[step_exec] += 1
+            raw_result = step_out['result']
+            dify_proof = raw_result.get('_dify_proof') if isinstance(raw_result, dict) else None
+            parser_meta = raw_result.get('_parser_meta') if isinstance(raw_result, dict) else None
+            result = {k: v for k, v in raw_result.items() if k not in ('_dify_proof', '_parser_meta')}
+            used_llm_flag = (
+                dify_proof.get('used_llm')
+                if isinstance(dify_proof, dict) and dify_proof.get('used_llm') is not None
+                else (workflow_used_model(result, dify_proof) if isinstance(dify_proof, dict) else False)
             )
-        )
-        run_rec = {
-            'source_sheet': sh_name,
-            'source_cell': msg.get('source_cell', ''),
-            'source_row': msg.get('source_row'),
-            'case_id': msg.get('case_id'),
-            'step_no': msg.get('step_no'),
-            'session_pair': sess_pair,
-            'session_id': sess_id,
-            'session_seq': sess_seq,
-            'message_id': msg['message_id'],
-            'conversation_id': cid,
-            'message_direction': msg.get('message_direction'),
-            'raw_text': msg['raw_text'],
-            'execution_status': step_exec,
-            'execution': exec_display,
-            'error': step_err,
-            'workflow_run_id': dify_proof.get('workflow_run_id') if dify_proof else None,
-            'workflow_id': dify_proof.get('workflow_id') if dify_proof else None,
-            'used_llm': bool(used_llm_flag),
-            'elapsed_ms': elapsed_ms,
-            'result': result,
-        }
-        run_records.append(run_rec)
+            p_trace = (parser_meta or {}).get('parser_trace') or {'fast_path': not bool(used_llm_flag)}
+            r_flags = (parser_meta or {}).get('review_flags') or []
+            if bool(p_trace.get('fast_path', True)):
+                fast_path_msg_count += 1
+            if r_flags or p_trace.get('risk_flags'):
+                risk_flagged_msg_count += 1
 
-        related_ids = list(dict.fromkeys([
-            *analysis.get('target_inquiry_ids', []),
-            *analysis.get('target_fuzzy_inquiry_ids', []),
-            *analysis.get('target_quote_ids', []),
-        ]))
-        sh_summary = '\n'.join(_fmt_shorthand_line(s) for s in analysis['shorthand_recognitions'])
-        q_summary = '\n'.join(_fmt_quote_line(q) for q in result['quote_results'][:12])
-        if len(result['quote_results']) > 12:
-            q_summary += f"\n...（共 {len(result['quote_results'])} 条格式化现券报价，详见“逐笔格式化报价明细”）"
-        inq_summary = '\n'.join(_fmt_inquiry_line(i) for i in result['current_results'])
-        am_summary = '\n'.join(_fmt_amendment_line(a) for a in result['amendment_results'])
-        dl_summary = '\n'.join(_fmt_deal_line(d) for d in result['deal_results'])
+            state_for_biz: dict = {}
+            if (skey, seq_idx) in resumed_projection_by_key:
+                state_for_biz = resumed_projection_by_key[(skey, seq_idx)]
+            elif ckpt_reader is not None and (skey, seq_idx) in fresh_checkpoint_offsets:
+                try:
+                    ckpt_obj = _read_checkpoint_at(ckpt_reader, fresh_checkpoint_offsets[(skey, seq_idx)])
+                    if isinstance(ckpt_obj.get('projection_state'), dict):
+                        state_for_biz = ckpt_obj['projection_state']
+                except Exception:
+                    state_for_biz = {}
+            elif step_out.get('state_json') and step_out.get('state_json') != '{}':
+                state_for_biz = _extract_projection_state(step_out.get('state_json'), result, msg)
 
-        src_cell = msg.get('source_cell', '')
-
-        def _c_txt(val: str, fname: str) -> str:
-            return _chunk_text(
-                str(val or ''),
-                chunks_out=chunk_rows,
-                frag_counter=frag_counter,
-                source_sheet=sh_name,
-                source_cell=src_cell,
-                message_id=msg['message_id'],
-                field_name=fname,
+            biz_items = build_bond_business_rows(
+                {**result, 'state': state_for_biz},
+                message=msg,
+                parser_trace=p_trace,
+                review_flags=r_flags,
+                fuzzy_service=es_fuzzy_svc,
             )
-
-        full_json_str = json.dumps(result, ensure_ascii=False, separators=(',', ':'))
-        chunked_json = _c_txt(full_json_str, 'result_json')
-        chunked_raw_text = _c_txt(msg['raw_text'], 'raw_text')
-        chunked_sh_summary = _c_txt(sh_summary, 'shorthand_summary')
-        chunked_q_summary = _c_txt(q_summary, 'quote_summary')
-        chunked_inq_summary = _c_txt(inq_summary, 'inquiry_snapshot_summary')
-        chunked_am_summary = _c_txt(am_summary, 'amendment_summary')
-        chunked_dl_summary = _c_txt(dl_summary, 'deal_summary')
-        chunked_ref_text = _c_txt(msg.get('reference_test_text') or '', 'reference_test_text')
-        chunked_qa_note = _c_txt(msg.get('qa_note') or '', 'qa_note')
-
-        flat_row = {
-            'source_sheet': sh_name,
-            'source_cell': src_cell,
-            'session_pair': sess_pair,
-            'session_seq': sess_seq,
-            'case_id': msg.get('case_id'),
-            'step_index': msg.get('step_no'),
-            'message_id': msg['message_id'],
-            'message_direction': '本方发送(sent)' if msg.get('message_direction') == 'sent' else '对手接收(received)',
-            'sender_name': msg.get('sender_name') or msg.get('sender_role') or '',
-            'counterparty_name': msg.get('counterparty_name') or '',
-            'message_time': msg.get('message_time') or '',
-            'raw_text': chunked_raw_text,
-            'primary_intent': analysis['primary_intent'],
-            'message_intents': ', '.join(result['message_intents']),
-            'processing_status': result['processing_status'],
-            'related_ids': ', '.join(related_ids),
-            'attribution_level': analysis['attribution_level'],
-            'attribution_reason': _c_txt(analysis['attribution_reason'], 'attribution_reason'),
-            'shorthand_summary': chunked_sh_summary,
-            'quote_summary': chunked_q_summary,
-            'inquiry_snapshot_summary': chunked_inq_summary,
-            'amendment_summary': chunked_am_summary,
-            'deal_summary': chunked_dl_summary,
-            'reference_test_text': chunked_ref_text,
-            'qa_note': chunked_qa_note,
-            'elapsed_ms': elapsed_ms,
-            'result_json': chunked_json,
-            'result_json_short': chunked_json,
-        }
-        msg_table_rows.append(flat_row)
-        if msg.get('source_row'):
-            by_sheet_row[(sh_name, int(msg['source_row']))].append(flat_row)
-
-        # 核心三大多轮会话 Sheet 演进对照表（case1.0-0401 / case2.0-0410 / 全流程3.0case）
-        # 严格按「本消息命中询价单 -> 本消息产出报价单 -> 本消息模糊询盘 -> 本消息成交单 -> 无实体留空」选取主实体，严禁回退覆盖为无关旧活跃询价！
-        if sh_name in ('case1.0-0401', 'case2.0-0410', '全流程3.0case'):
-            matched_inqs: list[dict] = []
-            all_res_inqs = [*result['current_results'], *result['final_results']]
-            seen_walk_iids: set[str] = set()
-            for tid in (analysis.get('target_inquiry_ids') or []):
-                if tid in seen_walk_iids:
-                    continue
-                found_inq = next((x for x in all_res_inqs if x.get('inquiry_id') == tid), None)
-                if found_inq is not None:
-                    matched_inqs.append(found_inq)
-                    seen_walk_iids.add(tid)
-            q_list = result.get('quote_results') or []
-            fz_list = result.get('fuzzy_inquiry_results') or []
-            dl_list = result.get('deal_results') or []
-
-            walk_specs: list[tuple] = []
-            if matched_inqs:
-                for focus_inq in matched_inqs:
-                    ff = focus_inq['fields']
-                    pfid = focus_inq.get('parent_fuzzy_inquiry_id') or ff.get('parent_fuzzy_inquiry_id')
-                    ent_id = f"{focus_inq['inquiry_id']} (源自 {pfid})" if pfid else focus_inq['inquiry_id']
-                    walk_specs.append((
-                        ent_id,
-                        ff.get('bond_code') or '',
-                        ff.get('market') or '',
-                        ff.get('bond_name') or '',
-                        ff.get('our_direction') or '',
-                        ff.get('yield_pct'),
-                        ff.get('counter_yield_pct'),
-                        ff.get('volume_wan'),
-                        ff.get('counter_volume_wan'),
-                        ff.get('filled_volume_wan'),
-                        focus_inq['status'],
-                        ff.get('our_account_raw') or '',
-                        ff.get('settlement_date_display') or ff.get('settlement_raw') or '',
-                    ))
-            elif q_list:
-                q0 = q_list[0]
-                ff = q0['fields']
-                pfid = q0.get('parent_fuzzy_inquiry_id') or ff.get('parent_fuzzy_inquiry_id')
-                if len(q_list) == 1:
-                    ent_id = f"{q0['quote_id']} (关联 {pfid})" if pfid else q0['quote_id']
-                    b_code = ff.get('bond_code') or ''
-                    b_name = ff.get('bond_name') or ''
-                else:
-                    ent_id = f"{q0['quote_id']}..{q_list[-1]['quote_id']} (共{len(q_list)}条)" + (f" [关联 {pfid}]" if pfid else '')
-                    b_code = ', '.join(x['fields'].get('bond_code') or '-' for x in q_list[:3]) + (f' 等{len(q_list)}只' if len(q_list) > 3 else '')
-                    b_name = ', '.join(x['fields'].get('bond_name') or '-' for x in q_list[:3]) + (f' 等{len(q_list)}只' if len(q_list) > 3 else '')
-                walk_specs.append((
-                    ent_id,
-                    b_code,
-                    ff.get('market') or '',
-                    b_name,
-                    ff.get('quote_side') or '',
-                    ff.get('bid_yield_pct'),
-                    ff.get('ofr_yield_pct') if ff.get('ofr_yield_pct') is not None else ff.get('yield_pct'),
-                    ff.get('bid_volume_wan'),
-                    ff.get('ofr_volume_wan') if ff.get('ofr_volume_wan') is not None else ff.get('volume_wan'),
-                    None,
-                    'candidate_quote' if pfid else 'quote_only',
-                    '',
-                    ff.get('settlement_date_display') or ff.get('settlement_raw') or '',
-                ))
-            elif fz_list:
-                fz0 = fz_list[0]
-                ff = fz0['fields']
-                walk_specs.append((
-                    fz0['fuzzy_inquiry_id'],
-                    '',
-                    '',
-                    f"[模糊询盘] 品种:{ff.get('category')} (寻{ff.get('seeking_side')})",
-                    ff.get('our_direction') or '',
-                    None, None, None, None, None,
-                    fz0.get('status') or 'open',
-                    '',
-                    '',
-                ))
-            elif dl_list:
-                for dl_it in dl_list:
-                    ff = dl_it['fields']
-                    walk_specs.append((
-                        dl_it['deal_id'],
-                        ff.get('bond_code') or '',
-                        ff.get('market') or '',
-                        ff.get('bond_name') or '',
-                        ff.get('our_direction') or '',
-                        ff.get('yield_pct'),
-                        None,
-                        ff.get('volume_wan'),
-                        None,
-                        ff.get('volume_wan'),
-                        dl_it.get('status') or 'confirmed',
-                        '',
-                        ff.get('settlement_date_display') or ff.get('clearing_time') or ff.get('settlement_raw') or '',
-                    ))
-            else:
-                walk_specs.append(('', '', '', '', '', None, None, None, None, None, '', '', ''))
-
-            for (ent_id, b_code, b_mkt, b_name, our_d, y_val, cy_val, v_val, cv_val, fv_val, st_val, acc_val, set_val) in walk_specs:
-                walk_row = {
-                    'source_sheet': 'case2.0-0410 (对应case2.0-0401)' if sh_name == 'case2.0-0410' else sh_name,
-                    'source_cell': msg.get('source_cell', ''),
+            speaker_lbl = '我方' if msg.get('message_direction') == 'sent' else '对方'
+            sheet_builder.add_message(
+                msg,
+                result,
+                state=state_for_biz,
+                parser_trace=p_trace,
+                review_flags=r_flags,
+                session_key=sess_id,
+                session_seq=sess_seq,
+                session_pair=sess_pair,
+                legacy_rows=biz_items,
+            )
+            del state_for_biz
+            for b_it in biz_items:
+                business_table_rows.append({
+                    'source_sheet': msg.get('source_sheet') or 'custom',
                     'session_pair': sess_pair,
                     'session_seq': sess_seq,
-                    'case_id': msg.get('case_id'),
-                    'step_index': msg.get('step_no'),
-                    'message_time': msg.get('message_time') or '',
-                    'message_direction': '本方' if msg.get('message_direction') == 'sent' else '对手方',
-                    'raw_text': chunked_raw_text,
-                    'message_intents': ', '.join(result['message_intents']),
-                    'entity_id': ent_id,
-                    'attribution_level': analysis['attribution_level'],
-                    'attribution_reason': flat_row['attribution_reason'],
-                    'bond_code': b_code,
-                    'market': b_mkt,
-                    'bond_name': b_name,
-                    'our_direction': our_d,
-                    'yield_pct': y_val,
-                    'counter_yield_pct': cy_val,
-                    'volume_wan': v_val,
-                    'counter_volume_wan': cv_val,
-                    'filled_volume_wan': fv_val,
-                    'inquiry_status': st_val,
-                    'our_account_raw': acc_val,
-                    'settlement_raw': set_val,
-                    'shorthand_summary': chunked_sh_summary,
-                    'amendment_summary': chunked_am_summary,
-                    'reference_test_text': chunked_ref_text or chunked_qa_note,
-                }
-                core_walkthrough_rows.append(walk_row)
-                if sh_name == '全流程3.0case':
-                    full30_session_rows.append(walk_row)
+                    'speaker_role': speaker_lbl,
+                    'raw_text': str(msg.get('raw_text') or '')[:CELL_CHAR_LIMIT],
+                    **b_it,
+                })
+            analysis = result['message_analysis']
+            sh_name = msg.get('source_sheet') or 'custom'
+            status_counts[result['processing_status']] += 1
 
-        # 逐笔格式化报价明细
-        for idx, q in enumerate(result['quote_results'], 1):
-            qf = q['fields']
-            quote_detail_rows.append({
+            sheet_stats[sh_name]['messages'] += 1
+            sheet_stats[sh_name]['quotes'] += len(result['quote_results'])
+            sheet_stats[sh_name]['amendments'] += len(result['amendment_results'])
+            sheet_stats[sh_name]['deals'] += len(result['deal_results'])
+            sheet_stats[sh_name]['shorthands'] += len(analysis['shorthand_recognitions'])
+
+            for it in result['message_intents']:
+                intent_counts[it] += 1
+            attr_counts[analysis['attribution_level']] += 1
+            for sh in analysis['shorthand_recognitions']:
+                shorthand_kind_counts[sh['kind']] += 1
+
+            exec_display = (
+                step_exec
+                if step_exec != 'succeeded'
+                else (
+                    '已执行（Dify 1.18 HTTP API 会话并发/同会话串行）'
+                    if effective_mode == 'dify'
+                    else '已执行（会话并发/同会话串行 Dify 1.18 节点）'
+                )
+            )
+            run_rec = {
                 'source_sheet': sh_name,
                 'source_cell': msg.get('source_cell', ''),
+                'source_row': msg.get('source_row'),
                 'case_id': msg.get('case_id'),
+                'step_no': msg.get('step_no'),
+                'session_pair': sess_pair,
+                'session_id': sess_id,
+                'session_seq': sess_seq,
                 'message_id': msg['message_id'],
-                'item_no': idx,
-                'quote_id': q['quote_id'],
-                'version': q['version'],
-                'status': q['status'],
-                'bond_code': qf.get('bond_code'),
-                'market': qf.get('market'),
-                'bond_name': qf.get('bond_name'),
-                'tenor_raw': qf.get('tenor_raw'),
-                'exercise_flag': qf.get('exercise_flag'),
-                'quote_side': qf.get('quote_side'),
-                'bid_yield_pct': qf.get('bid_yield_pct'),
-                'ofr_yield_pct': qf.get('ofr_yield_pct'),
-                'bid_volume_wan': qf.get('bid_volume_wan'),
-                'ofr_volume_wan': qf.get('ofr_volume_wan'),
-                'discount_pct': qf.get('discount_pct'),
-                'discounted_volume_wan': qf.get('discounted_volume_wan'),
-                'eligibility': qf.get('eligibility') or '',
-                'valuation_cnbd': qf.get('valuation_cnbd'),
-                'valuation_csi': qf.get('valuation_csi'),
-                'coupon_pct': qf.get('coupon_pct'),
-                'rating_raw': qf.get('rating_raw'),
-                'settlement_raw': qf.get('settlement_raw'),
-                'broker_raw': qf.get('broker_raw'),
-                'tags': ', '.join(qf.get('tags') or []),
-                'evidence_text': _c_txt(q.get('evidence_text') or '', f'quote_evidence_{idx}'),
-            })
+                'conversation_id': cid,
+                'message_direction': msg.get('message_direction'),
+                'raw_text': msg['raw_text'],
+                'execution_status': step_exec,
+                'execution': exec_display,
+                'error': step_err,
+                'workflow_run_id': dify_proof.get('workflow_run_id') if dify_proof else None,
+                'workflow_id': dify_proof.get('workflow_id') if dify_proof else None,
+                'used_llm': bool(used_llm_flag),
+                'elapsed_ms': elapsed_ms,
+                'result': result,
+            }
+            runs_fp.write(json.dumps(run_rec, ensure_ascii=False, allow_nan=False) + '\n')
 
-        # 报价修改与非标数字明细
-        for sh in analysis['shorthand_recognitions']:
-            amendment_shorthand_rows.append({
-                'record_kind': '非规范性数字识别',
+            related_ids = list(dict.fromkeys([
+                *analysis.get('target_inquiry_ids', []),
+                *analysis.get('target_fuzzy_inquiry_ids', []),
+                *analysis.get('target_quote_ids', []),
+            ]))
+            sh_summary = '\n'.join(_fmt_shorthand_line(s) for s in analysis['shorthand_recognitions'])
+            q_summary = '\n'.join(_fmt_quote_line(q) for q in result['quote_results'][:12])
+            if len(result['quote_results']) > 12:
+                q_summary += f"\n...（共 {len(result['quote_results'])} 条格式化现券报价，详见“逐笔格式化报价明细”）"
+            inq_summary = '\n'.join(_fmt_inquiry_line(i) for i in result['current_results'])
+            am_summary = '\n'.join(_fmt_amendment_line(a) for a in result['amendment_results'])
+            dl_summary = '\n'.join(_fmt_deal_line(d) for d in result['deal_results'])
+
+            src_cell = msg.get('source_cell', '')
+
+            def _c_txt(val: str, fname: str) -> str:
+                return _chunk_text(
+                    str(val or ''),
+                    chunks_out=chunk_rows,
+                    frag_counter=frag_counter,
+                    source_sheet=sh_name,
+                    source_cell=src_cell,
+                    message_id=msg['message_id'],
+                    field_name=fname,
+                )
+
+            full_json_str = json.dumps(result, ensure_ascii=False, separators=(',', ':'))
+            chunked_json = _c_txt(full_json_str, 'result_json')
+            chunked_raw_text = _c_txt(msg['raw_text'], 'raw_text')
+            chunked_sh_summary = _c_txt(sh_summary, 'shorthand_summary')
+            chunked_q_summary = _c_txt(q_summary, 'quote_summary')
+            chunked_inq_summary = _c_txt(inq_summary, 'inquiry_snapshot_summary')
+            chunked_am_summary = _c_txt(am_summary, 'amendment_summary')
+            chunked_dl_summary = _c_txt(dl_summary, 'deal_summary')
+            chunked_ref_text = _c_txt(msg.get('reference_test_text') or '', 'reference_test_text')
+            chunked_qa_note = _c_txt(msg.get('qa_note') or '', 'qa_note')
+
+            flat_row = {
                 'source_sheet': sh_name,
                 'source_cell': src_cell,
+                'session_pair': sess_pair,
+                'session_seq': sess_seq,
                 'case_id': msg.get('case_id'),
+                'step_index': msg.get('step_no'),
                 'message_id': msg['message_id'],
+                'message_direction': '本方发送(sent)' if msg.get('message_direction') == 'sent' else '对手接收(received)',
+                'sender_name': msg.get('sender_name') or msg.get('sender_role') or '',
+                'counterparty_name': msg.get('counterparty_name') or '',
+                'message_time': msg.get('message_time') or '',
                 'raw_text': chunked_raw_text,
-                'target_id': ', '.join(related_ids),
+                'primary_intent': analysis['primary_intent'],
+                'message_intents': ', '.join(result['message_intents']),
+                'processing_status': result['processing_status'],
+                'related_ids': ', '.join(related_ids),
                 'attribution_level': analysis['attribution_level'],
-                'bond_code': sh.get('bond_code') or '',
-                'bond_name': sh.get('bond_name') or '',
-                'field_or_kind': sh.get('kind'),
-                'raw_token': sh.get('raw_token'),
-                'old_or_anchor': sh.get('anchor_yield_pct'),
-                'new_or_resolved': sh.get('resolved_value'),
-                'delta': None,
-                'unit': sh.get('unit') or '',
-                'explanation': _c_txt(sh.get('explanation') or '', 'shorthand_explanation'),
-            })
-        for am in result['amendment_results']:
-            for op in am.get('operations', []):
+                'attribution_reason': _c_txt(analysis['attribution_reason'], 'attribution_reason'),
+                'shorthand_summary': chunked_sh_summary,
+                'quote_summary': chunked_q_summary,
+                'inquiry_snapshot_summary': chunked_inq_summary,
+                'amendment_summary': chunked_am_summary,
+                'deal_summary': chunked_dl_summary,
+                'reference_test_text': chunked_ref_text,
+                'qa_note': chunked_qa_note,
+                'elapsed_ms': elapsed_ms,
+                'result_json': chunked_json,
+                'result_json_short': chunked_json,
+            }
+            msg_table_rows.append(flat_row)
+            if msg.get('source_row'):
+                by_sheet_row[(sh_name, int(msg['source_row']))].append(flat_row)
+
+            # 核心三大多轮会话 Sheet 演进对照表（case1.0-0401 / case2.0-0410 / 全流程3.0case）
+            # 严格按「本消息命中询价单 -> 本消息产出报价单 -> 本消息模糊询盘 -> 本消息成交单 -> 无实体留空」选取主实体，严禁回退覆盖为无关旧活跃询价！
+            if sh_name in ('case1.0-0401', 'case2.0-0410', '全流程3.0case'):
+                matched_inqs: list[dict] = []
+                all_res_inqs = [*result['current_results'], *result['final_results']]
+                seen_walk_iids: set[str] = set()
+                for tid in (analysis.get('target_inquiry_ids') or []):
+                    if tid in seen_walk_iids:
+                        continue
+                    found_inq = next((x for x in all_res_inqs if x.get('inquiry_id') == tid), None)
+                    if found_inq is not None:
+                        matched_inqs.append(found_inq)
+                        seen_walk_iids.add(tid)
+                q_list = result.get('quote_results') or []
+                fz_list = result.get('fuzzy_inquiry_results') or []
+                dl_list = result.get('deal_results') or []
+
+                walk_specs: list[tuple] = []
+                if matched_inqs:
+                    for focus_inq in matched_inqs:
+                        ff = focus_inq['fields']
+                        pfid = focus_inq.get('parent_fuzzy_inquiry_id') or ff.get('parent_fuzzy_inquiry_id')
+                        ent_id = f"{focus_inq['inquiry_id']} (源自 {pfid})" if pfid else focus_inq['inquiry_id']
+                        walk_specs.append((
+                            ent_id,
+                            ff.get('bond_code') or '',
+                            ff.get('market') or '',
+                            ff.get('bond_name') or '',
+                            ff.get('our_direction') or '',
+                            ff.get('yield_pct'),
+                            ff.get('counter_yield_pct'),
+                            ff.get('volume_wan'),
+                            ff.get('counter_volume_wan'),
+                            ff.get('filled_volume_wan'),
+                            focus_inq['status'],
+                            ff.get('our_account_raw') or '',
+                            ff.get('settlement_date_display') or ff.get('settlement_raw') or '',
+                        ))
+                elif q_list:
+                    q0 = q_list[0]
+                    ff = q0['fields']
+                    pfid = q0.get('parent_fuzzy_inquiry_id') or ff.get('parent_fuzzy_inquiry_id')
+                    if len(q_list) == 1:
+                        ent_id = f"{q0['quote_id']} (关联 {pfid})" if pfid else q0['quote_id']
+                        b_code = ff.get('bond_code') or ''
+                        b_name = ff.get('bond_name') or ''
+                    else:
+                        ent_id = f"{q0['quote_id']}..{q_list[-1]['quote_id']} (共{len(q_list)}条)" + (f" [关联 {pfid}]" if pfid else '')
+                        b_code = ', '.join(x['fields'].get('bond_code') or '-' for x in q_list[:3]) + (f' 等{len(q_list)}只' if len(q_list) > 3 else '')
+                        b_name = ', '.join(x['fields'].get('bond_name') or '-' for x in q_list[:3]) + (f' 等{len(q_list)}只' if len(q_list) > 3 else '')
+                    walk_specs.append((
+                        ent_id,
+                        b_code,
+                        ff.get('market') or '',
+                        b_name,
+                        ff.get('quote_side') or '',
+                        ff.get('bid_yield_pct'),
+                        ff.get('ofr_yield_pct') if ff.get('ofr_yield_pct') is not None else ff.get('yield_pct'),
+                        ff.get('bid_volume_wan'),
+                        ff.get('ofr_volume_wan') if ff.get('ofr_volume_wan') is not None else ff.get('volume_wan'),
+                        None,
+                        'candidate_quote' if pfid else 'quote_only',
+                        '',
+                        ff.get('settlement_date_display') or ff.get('settlement_raw') or '',
+                    ))
+                elif fz_list:
+                    fz0 = fz_list[0]
+                    ff = fz0['fields']
+                    walk_specs.append((
+                        fz0['fuzzy_inquiry_id'],
+                        '',
+                        '',
+                        f"[模糊询盘] 品种:{ff.get('category')} (寻{ff.get('seeking_side')})",
+                        ff.get('our_direction') or '',
+                        None, None, None, None, None,
+                        fz0.get('status') or 'open',
+                        '',
+                        '',
+                    ))
+                elif dl_list:
+                    for dl_it in dl_list:
+                        ff = dl_it['fields']
+                        walk_specs.append((
+                            dl_it['deal_id'],
+                            ff.get('bond_code') or '',
+                            ff.get('market') or '',
+                            ff.get('bond_name') or '',
+                            ff.get('our_direction') or '',
+                            ff.get('yield_pct'),
+                            None,
+                            ff.get('volume_wan'),
+                            None,
+                            ff.get('volume_wan'),
+                            dl_it.get('status') or 'confirmed',
+                            '',
+                            ff.get('settlement_date_display') or ff.get('clearing_time') or ff.get('settlement_raw') or '',
+                        ))
+                else:
+                    walk_specs.append(('', '', '', '', '', None, None, None, None, None, '', '', ''))
+
+                for (ent_id, b_code, b_mkt, b_name, our_d, y_val, cy_val, v_val, cv_val, fv_val, st_val, acc_val, set_val) in walk_specs:
+                    walk_row = {
+                        'source_sheet': 'case2.0-0410 (对应case2.0-0401)' if sh_name == 'case2.0-0410' else sh_name,
+                        'source_cell': msg.get('source_cell', ''),
+                        'session_pair': sess_pair,
+                        'session_seq': sess_seq,
+                        'case_id': msg.get('case_id'),
+                        'step_index': msg.get('step_no'),
+                        'message_time': msg.get('message_time') or '',
+                        'message_direction': '本方' if msg.get('message_direction') == 'sent' else '对手方',
+                        'raw_text': chunked_raw_text,
+                        'message_intents': ', '.join(result['message_intents']),
+                        'entity_id': ent_id,
+                        'attribution_level': analysis['attribution_level'],
+                        'attribution_reason': flat_row['attribution_reason'],
+                        'bond_code': b_code,
+                        'market': b_mkt,
+                        'bond_name': b_name,
+                        'our_direction': our_d,
+                        'yield_pct': y_val,
+                        'counter_yield_pct': cy_val,
+                        'volume_wan': v_val,
+                        'counter_volume_wan': cv_val,
+                        'filled_volume_wan': fv_val,
+                        'inquiry_status': st_val,
+                        'our_account_raw': acc_val,
+                        'settlement_raw': set_val,
+                        'shorthand_summary': chunked_sh_summary,
+                        'amendment_summary': chunked_am_summary,
+                        'reference_test_text': chunked_ref_text or chunked_qa_note,
+                    }
+                    core_walkthrough_rows.append(walk_row)
+                    if sh_name == '全流程3.0case':
+                        full30_session_rows.append(walk_row)
+
+            # 逐笔格式化报价明细
+            for idx, q in enumerate(result['quote_results'], 1):
+                qf = q['fields']
+                quote_detail_rows.append({
+                    'source_sheet': sh_name,
+                    'source_cell': msg.get('source_cell', ''),
+                    'case_id': msg.get('case_id'),
+                    'message_id': msg['message_id'],
+                    'item_no': idx,
+                    'quote_id': q['quote_id'],
+                    'version': q['version'],
+                    'status': q['status'],
+                    'bond_code': qf.get('bond_code'),
+                    'market': qf.get('market'),
+                    'bond_name': qf.get('bond_name'),
+                    'tenor_raw': qf.get('tenor_raw'),
+                    'exercise_flag': qf.get('exercise_flag'),
+                    'quote_side': qf.get('quote_side'),
+                    'bid_yield_pct': qf.get('bid_yield_pct'),
+                    'ofr_yield_pct': qf.get('ofr_yield_pct'),
+                    'bid_volume_wan': qf.get('bid_volume_wan'),
+                    'ofr_volume_wan': qf.get('ofr_volume_wan'),
+                    'discount_pct': qf.get('discount_pct'),
+                    'discounted_volume_wan': qf.get('discounted_volume_wan'),
+                    'eligibility': qf.get('eligibility') or '',
+                    'valuation_cnbd': qf.get('valuation_cnbd'),
+                    'valuation_csi': qf.get('valuation_csi'),
+                    'coupon_pct': qf.get('coupon_pct'),
+                    'rating_raw': qf.get('rating_raw'),
+                    'settlement_raw': qf.get('settlement_raw'),
+                    'broker_raw': qf.get('broker_raw'),
+                    'tags': ', '.join(qf.get('tags') or []),
+                    'evidence_text': _c_txt(q.get('evidence_text') or '', f'quote_evidence_{idx}'),
+                })
+
+            # 报价修改与非标数字明细
+            for sh in analysis['shorthand_recognitions']:
                 amendment_shorthand_rows.append({
-                    'record_kind': '报价_询价要素修改',
+                    'record_kind': '非规范性数字识别',
                     'source_sheet': sh_name,
                     'source_cell': src_cell,
                     'case_id': msg.get('case_id'),
                     'message_id': msg['message_id'],
                     'raw_text': chunked_raw_text,
-                    'target_id': am.get('inquiry_id') or am.get('quote_id') or '',
-                    'attribution_level': am.get('attribution_level'),
-                    'bond_code': am.get('bond_code') or '',
-                    'bond_name': am.get('bond_name') or '',
-                    'field_or_kind': op.get('field'),
-                    'raw_token': op.get('raw_token') or '',
-                    'old_or_anchor': op.get('old_value'),
-                    'new_or_resolved': op.get('new_value'),
-                    'delta': op.get('delta'),
-                    'unit': op.get('delta_unit') or op.get('unit') or '',
-                    'explanation': f"版本 v{am.get('base_version')} -> v{am.get('version')} ({op.get('operation')})",
+                    'target_id': ', '.join(related_ids),
+                    'attribution_level': analysis['attribution_level'],
+                    'bond_code': sh.get('bond_code') or '',
+                    'bond_name': sh.get('bond_name') or '',
+                    'field_or_kind': sh.get('kind'),
+                    'raw_token': sh.get('raw_token'),
+                    'old_or_anchor': sh.get('anchor_yield_pct'),
+                    'new_or_resolved': sh.get('resolved_value'),
+                    'delta': None,
+                    'unit': sh.get('unit') or '',
+                    'explanation': _c_txt(sh.get('explanation') or '', 'shorthand_explanation'),
+                })
+            for am in result['amendment_results']:
+                for op in am.get('operations', []):
+                    amendment_shorthand_rows.append({
+                        'record_kind': '报价_询价要素修改',
+                        'source_sheet': sh_name,
+                        'source_cell': src_cell,
+                        'case_id': msg.get('case_id'),
+                        'message_id': msg['message_id'],
+                        'raw_text': chunked_raw_text,
+                        'target_id': am.get('inquiry_id') or am.get('quote_id') or '',
+                        'attribution_level': am.get('attribution_level'),
+                        'bond_code': am.get('bond_code') or '',
+                        'bond_name': am.get('bond_name') or '',
+                        'field_or_kind': op.get('field'),
+                        'raw_token': op.get('raw_token') or '',
+                        'old_or_anchor': op.get('old_value'),
+                        'new_or_resolved': op.get('new_value'),
+                        'delta': op.get('delta'),
+                        'unit': op.get('delta_unit') or op.get('unit') or '',
+                        'explanation': f"版本 v{am.get('base_version')} -> v{am.get('version')} ({op.get('operation')})",
+                    })
+
+            # 成交与二次确认明细
+            for d in result['deal_results']:
+                df = d['fields']
+                deal_detail_rows.append({
+                    'source_sheet': sh_name,
+                    'source_cell': msg.get('source_cell', ''),
+                    'case_id': msg.get('case_id'),
+                    'message_id': msg['message_id'],
+                    'deal_id': d['deal_id'],
+                    'inquiry_id': d.get('inquiry_id') or '',
+                    'quote_id': d.get('quote_id') or '',
+                    'status': d['status'],
+                    'confirmation_stage': d.get('confirmation_stage'),
+                    'broker_raw': df.get('broker_raw') or '',
+                    'bond_code': df.get('bond_code') or '',
+                    'market': df.get('market') or '',
+                    'bond_name': df.get('bond_name') or '',
+                    'tenor_raw': df.get('tenor_raw') or '',
+                    'our_direction': df.get('our_direction') or '',
+                    'yield_pct': df.get('yield_pct'),
+                    'exercise_flag': df.get('exercise_flag') or '',
+                    'net_price': df.get('net_price'),
+                    'volume_wan': df.get('volume_wan'),
+                    'settlement_raw': df.get('settlement_raw') or '',
+                    'seller_raw': df.get('seller_raw') or '',
+                    'buyer_raw': df.get('buyer_raw') or '',
+                    'evidence_text': _c_txt(d.get('evidence_text') or '', 'deal_evidence'),
                 })
 
-        # 成交与二次确认明细
-        for d in result['deal_results']:
-            df = d['fields']
-            deal_detail_rows.append({
-                'source_sheet': sh_name,
-                'source_cell': msg.get('source_cell', ''),
-                'case_id': msg.get('case_id'),
-                'message_id': msg['message_id'],
-                'deal_id': d['deal_id'],
-                'inquiry_id': d.get('inquiry_id') or '',
-                'quote_id': d.get('quote_id') or '',
-                'status': d['status'],
-                'confirmation_stage': d.get('confirmation_stage'),
-                'broker_raw': df.get('broker_raw') or '',
-                'bond_code': df.get('bond_code') or '',
-                'market': df.get('market') or '',
-                'bond_name': df.get('bond_name') or '',
-                'tenor_raw': df.get('tenor_raw') or '',
-                'our_direction': df.get('our_direction') or '',
-                'yield_pct': df.get('yield_pct'),
-                'exercise_flag': df.get('exercise_flag') or '',
-                'net_price': df.get('net_price'),
-                'volume_wan': df.get('volume_wan'),
-                'settlement_raw': df.get('settlement_raw') or '',
-                'seller_raw': df.get('seller_raw') or '',
-                'buyer_raw': df.get('buyer_raw') or '',
-                'evidence_text': _c_txt(d.get('evidence_text') or '', 'deal_evidence'),
-            })
+        # 合并本轮完整成功的会话检查点并持久化到 resume_state.json（不随 runs.partial.jsonl 删除，供后续 --resume 校验与恢复投影状态）
+        final_resume_sessions: dict[str, dict] = dict(resumed_sessions_doc)
+        if ckpt_reader is not None:
+            for skey, s_msgs in sessions_msgs.items():
+                if skey in final_resume_sessions:
+                    continue
+                if skey in fresh_session_failed:
+                    continue
+                step_offs = fresh_session_step_offsets.get(skey) or []
+                end_off = fresh_session_end_offsets.get(skey)
+                if len(step_offs) != len(s_msgs) or end_off is None:
+                    continue
+                end_obj = _read_checkpoint_at(ckpt_reader, end_off)
+                if not (end_obj.get('has_end_state') and isinstance(end_obj.get('session_end_state'), dict)):
+                    continue
+                steps_clean = []
+                for off_len in step_offs:
+                    st_obj = _read_checkpoint_at(ckpt_reader, off_len)
+                    st_obj.pop('session_end_state', None)
+                    st_obj.pop('has_end_state', None)
+                    steps_clean.append(st_obj)
+                steps_clean.sort(key=lambda item: int(item.get('seq_index', 0)))
+                final_resume_sessions[skey] = {
+                    'session_id': skey,
+                    'session_len': len(s_msgs),
+                    'options_digest': options_digest,
+                    'configured_workflow_id': configured_workflow_id,
+                    'has_end_state': True,
+                    'end_state': end_obj['session_end_state'],
+                    'steps': steps_clean,
+                }
 
     total_elapsed_s = round(time.perf_counter() - t_batch_start, 3)
 
-    # 流式写入 runs.jsonl（避免大列表 '\n'.join 瞬间翻倍内存）并清理增量检查点
-    with runs_path.open('w', encoding='utf-8') as rfp:
-        for r in run_records:
-            rfp.write(json.dumps(r, ensure_ascii=False, allow_nan=False) + '\n')
+    # 原子提交精简 runs.jsonl 与伴生 resume_state.json，仅清理过程增量文件
+    os.replace(runs_tmp_path, runs_path)
+    _write_resume_state_atomic(resume_state_path, final_resume_sessions)
     partial_runs_path.unlink(missing_ok=True)
+    resume_partial_path.unlink(missing_ok=True)
 
     # 同步执行 20 组『多报价->单券回复』专项验证集并写入主表专页
     if run_multi_quote_eval:
@@ -1647,8 +2376,6 @@ def run_batch(
         title='华夏理财现券业务可感知解析结果',
     )
     verify_biz_report = verify_xlsx(biz_report_xlsx)
-    if bond_driver is not None:
-        bond_driver.close()
     try:
         (output_dir / '.batch_es_master_cache.json').unlink(missing_ok=True)
     except Exception:
@@ -1683,7 +2410,7 @@ def run_batch(
         'succeeded_messages': exec_counts['succeeded'],
         'failed_messages': exec_counts['failed'] + exec_counts['blocked_after_failed_message'],
         'blocked_messages': exec_counts['blocked_after_failed_message'],
-        'resumed_messages': len(resumed_step_by_mid),
+        'resumed_messages': len(resumed_step_by_key),
         'execution_status_distribution': dict(exec_counts),
         'total_formatted_quotes': len(quote_detail_rows),
         'total_amendments': sum(st['amendments'] for st in sheet_stats.values()),

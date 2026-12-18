@@ -55,13 +55,17 @@ def _open(raw, *, cache=False):
     return load_workbook(io.BytesIO(raw), read_only=True, data_only=cache, keep_links=False, keep_vba=False)
 
 
+_MAX_ROWS = 100_000
+
+
 def _text(cell, cached):
     value = cell.value
     if cell.data_type == 'f':
         _check(isinstance(value, str))
-        if cached.data_type == 'e':
+        # 缓存表只保留非空/错误格；缺失即视为无缓存值。
+        if cached is not None and cached.data_type == 'e':
             return value, 'formula_error_literal'
-        if cached.value is None:
+        if cached is None or cached.value is None:
             return value, 'formula_uncached_literal'
         return str(cached.value), 'formula_cached'
     if value is None:
@@ -72,18 +76,36 @@ def _text(cell, cached):
     return value, 'string'
 
 
+def _cached_col8(cached, sheet):
+    """单次流式扫描某 sheet 第 8 列缓存值，只保留非空/错误格。
+
+    `<dimension>` 可伪造，reset 后真实行号由 XML 决定；必须带 `max_row` 上限，
+    否则稀疏行号（如 r=500000）会让只读迭代补出几十万空行进内存。
+    """
+    cws = cached.worksheets[sheet - 1]
+    cws.reset_dimensions()
+    sheet_map = {}
+    for r_idx, c_row in enumerate(cws.iter_rows(min_row=2, max_row=_MAX_ROWS + 1, min_col=8, max_col=8), 2):
+        _check(r_idx <= _MAX_ROWS)
+        cell = c_row[0] if c_row else None
+        if cell is not None and (cell.value is not None or cell.data_type == 'e'):
+            sheet_map[r_idx] = cell
+    return sheet_map
+
+
 def _sheet_rows(raw, member):
     with ZipFile(io.BytesIO(raw)) as book:
         _members(book, workbook=True)
     workbook = _open(raw)
     cached = None
-    cached_col8_by_sheet = {}
     try:
         _check(bool(workbook.worksheets))
         for sheet, ws in enumerate(workbook.worksheets, 1):
-            _check((ws.max_column or 0) <= 64 and (ws.max_row or 0) <= 100_000)
+            _check((ws.max_column or 0) <= 64 and (ws.max_row or 0) <= _MAX_ROWS)
             ws.reset_dimensions()
-            rows = iter(ws.iter_rows())
+            # 每个 sheet 独立缓存第 8 列，切 sheet 即释放，不跨 sheet 保留。
+            sheet_map = None
+            rows = iter(ws.iter_rows(max_row=_MAX_ROWS + 1))
             header = next(rows, ())
             _check(
                 len(header) == len(_COLUMNS)
@@ -92,9 +114,11 @@ def _sheet_rows(raw, member):
                 )
             )
             for row, cells in enumerate(rows, 2):
+                # 先查行号再跳空行：伪造的稀疏远端行号不能靠空行静默走完。
+                _check(row <= _MAX_ROWS)
                 if all(c.value is None for c in cells):
                     continue
-                _check(row <= 100_000 and 7 <= len(cells) <= len(_COLUMNS))
+                _check(7 <= len(cells) <= len(_COLUMNS))
                 _check(all(c.data_type == 's' or c.value is None for c in cells[:6]))
                 side, our, peer_type, peer, remark, org, when = (c.value for c in cells[:7])
                 _check(isinstance(when, datetime) and when.tzinfo is None)
@@ -109,17 +133,8 @@ def _sheet_rows(raw, member):
                         if cached is None:
                             cached = _open(raw, cache=True)
                         # 单次流式扫描第 8 列缓存值，避免只读工作表 .cell(row, 8) 每行从头重扫 O(R^2)
-                        sheet_map = cached_col8_by_sheet.get(sheet)
                         if sheet_map is None:
-                            cws = cached.worksheets[sheet - 1]
-                            cws.reset_dimensions()
-                            sheet_map = {
-                                r_idx: (c_row[0] if c_row else None)
-                                for r_idx, c_row in enumerate(
-                                    cws.iter_rows(min_row=2, min_col=8, max_col=8), 2
-                                )
-                            }
-                            cached_col8_by_sheet[sheet] = sheet_map
+                            sheet_map = _cached_col8(cached, sheet)
                         cache_cell = sheet_map.get(row)
                     text, kind = _text(cells[7], cache_cell)
                 yield {

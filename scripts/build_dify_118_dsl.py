@@ -6,12 +6,16 @@ placeholders, and every branch returns the same output names through one
 variable aggregator and one end node.
 """
 import copy
+import sys
 import uuid
 from pathlib import Path
 
 import yaml
 
 ROOT = Path(__file__).resolve().parents[1]
+if str(ROOT) not in sys.path:
+    sys.path.insert(0, str(ROOT))
+from scripts.build_workflow import mark_sandbox_code_nodes  # noqa: E402
 SOURCE = ROOT / "dify" / "huaxia-context.yml"
 TARGET = ROOT / "examples" / "dify" / "huaxia-context-dify-1.18.yml"
 
@@ -223,6 +227,8 @@ def main(quiet: bool = False):
             }
         )
         graph["edges"] = edges
+    # Dify 沙箱约定：每个 code 节点（含无模型占位节点）顶部注入 _DIFY_SANDBOX = True
+    mark_sandbox_code_nodes(document)
     document["version"] = "0.7.0"
     document["kind"] = "app"
     document["dependencies"] = []

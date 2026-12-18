@@ -7,9 +7,19 @@ import re
 import unicodedata
 from typing import Any
 
-try:
-    from huaxia.fuzzy_errors import EsResponseError, MasterRefreshError, MatchDeadline
-except ImportError:  # Dify Python3 隔离沙箱内不访问远端 ES
+def _bond_identity_in_sandbox() -> bool:
+    """Dify 沙箱约定：构建期注入 _DIFY_SANDBOX=True，或代码没有 __file__（内联到 code 节点）。"""
+    return bool(globals().get('_DIFY_SANDBOX')) or '__file__' not in globals()
+
+
+_BOND_IDENTITY_FUZZY_ERRORS = None
+if not _bond_identity_in_sandbox():
+    try:
+        from huaxia.fuzzy_errors import EsResponseError, MasterRefreshError, MatchDeadline
+        _BOND_IDENTITY_FUZZY_ERRORS = True
+    except ImportError:
+        pass
+if not _BOND_IDENTITY_FUZZY_ERRORS:  # Dify Python3 隔离沙箱内不访问远端 ES，也不尝试导入 huaxia.*
     class MatchDeadline(TimeoutError):  # type: ignore[no-redef]
         reason = 'MATCH_DEADLINE'
 
@@ -21,7 +31,9 @@ except ImportError:  # Dify Python3 隔离沙箱内不访问远端 ES
 
 
 def _log_warning(msg: str, *args: Any) -> None:
-    """惰性日志：避免顶层 import logging 触发 Dify 1.18 沙箱 seccomp 拦截。"""
+    """惰性日志：避免顶层 import logging 触发 Dify 1.18 沙箱 seccomp 拦截；沙箱内直接不记日志。"""
+    if _bond_identity_in_sandbox():
+        return
     try:
         import logging as _logging  # noqa: PLC0415
         _logging.getLogger(__name__).warning(msg, *args)

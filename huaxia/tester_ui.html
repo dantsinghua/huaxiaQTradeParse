@@ -3452,6 +3452,8 @@
 
     function onStepDelayChange() {
       playback.stepDelayMs = Number(document.getElementById('step-delay-select').value) || 0;
+      // 用户手动选过步进后，健康轮询不再用服务端默认值覆盖。
+      window._stepDelayInitialized = true;
     }
 
     function togglePlaybackPause() {
@@ -4711,11 +4713,29 @@
       }
     }
 
+    function _compareTesterMqEvent(a, b) {
+      return (Number(a.sendTime || 0) - Number(b.sendTime || 0)) || (Number(a.seq || 0) - Number(b.seq || 0));
+    }
+
     function _insertTesterMqSorted(ev) {
       if (!ev || !ev.mq_message_id || testerMqSeen.has(ev.mq_message_id)) return;
       testerMqSeen.add(ev.mq_message_id);
-      testerMqOrdered.push(ev);
-      testerMqOrdered.sort((a, b) => (Number(a.sendTime || 0) - Number(b.sendTime || 0)) || (Number(a.seq || 0) - Number(b.seq || 0)));
+      const n = testerMqOrdered.length;
+      if (n === 0 || _compareTesterMqEvent(testerMqOrdered[n - 1], ev) <= 0) {
+        testerMqOrdered.push(ev);
+      } else {
+        let lo = 0;
+        let hi = n;
+        while (lo < hi) {
+          const mid = (lo + hi) >>> 1;
+          if (_compareTesterMqEvent(testerMqOrdered[mid], ev) <= 0) {
+            lo = mid + 1;
+          } else {
+            hi = mid;
+          }
+        }
+        testerMqOrdered.splice(lo, 0, ev);
+      }
       if (testerMqOrdered.length > 1500) {
         const dropped = testerMqOrdered.splice(0, testerMqOrdered.length - 1500);
         for (const d of dropped) {
@@ -5059,7 +5079,6 @@
     let esInitialQueryPending = true;
 
     document.getElementById('es-query-input')?.addEventListener('input', invalidateEsQuery);
-    document.querySelector('#es-workspace .send-actions .btn-quick-pair')?.addEventListener('click', invalidateEsQuery);
     document.getElementById('es-query-input')?.addEventListener('keydown', (e) => {
       if ((e.ctrlKey || e.metaKey) && e.key === 'Enter') {
         e.preventDefault();
@@ -5117,7 +5136,24 @@
       }
     }
 
+    // ES 写操作（保存配置 / 目录抓取 / 示例重载 / 上传同步）共用一把互斥锁，任一进行中时 4 个按钮全部禁用。
+    let esMutationBusy = false;
+    function esMutationButtons() {
+      return document.querySelectorAll('#btn-es-upload, [onclick*="syncFromConfiguredDir"], [onclick*="saveEsConnectionConfig"], [onclick*="reloadSampleEsFiles"], [onclick*="uploadEsSyncFiles"]');
+    }
+    function beginEsMutation() {
+      if (esMutationBusy) return false;
+      esMutationBusy = true;
+      esMutationButtons().forEach(b => { b.disabled = true; });
+      return true;
+    }
+    function endEsMutation() {
+      esMutationBusy = false;
+      esMutationButtons().forEach(b => { b.disabled = false; });
+    }
+
     async function saveEsConnectionConfig() {
+      if (!beginEsMutation()) return;
       const msgEl = document.getElementById('es-cfg-msg');
       msgEl.textContent = '正在保存配置...';
       try {
@@ -5147,14 +5183,15 @@
         await runEsFuzzyQuery(true);
       } catch (err) {
         msgEl.textContent = '❌ ' + err;
+      } finally {
+        endEsMutation();
       }
     }
 
     async function syncFromConfiguredDir() {
       const toast = document.getElementById('es-sync-toast');
       const dirVal = document.getElementById('es-cfg-dir')?.value?.trim() || '';
-      const esBtns = document.querySelectorAll('#btn-es-upload, [onclick*="syncFromConfiguredDir"], [onclick*="saveEsConnectionConfig"]');
-      esBtns.forEach(b => { b.disabled = true; });
+      if (!beginEsMutation()) return;
       toast.textContent = `⏳ 正在从配置目录 ${dirVal || 'ES_SYNC_DIR'} 抓取最新同步文件...`;
       try {
         const resp = await fetch('/api/es/sync', {
@@ -5173,11 +5210,12 @@
       } catch (err) {
         toast.textContent = '❌ 同步异常: ' + err;
       } finally {
-        esBtns.forEach(b => { b.disabled = false; });
+        endEsMutation();
       }
     }
 
     async function reloadSampleEsFiles() {
+      if (!beginEsMutation()) return;
       const toast = document.getElementById('es-sync-toast');
       toast.textContent = '⏳ 正在同步 4 类标准示例 txt 文件至 ES...';
       try {
@@ -5196,6 +5234,8 @@
         await runEsFuzzyQuery();
       } catch (err) {
         toast.textContent = '❌ 同步异常: ' + err;
+      } finally {
+        endEsMutation();
       }
     }
 
@@ -5206,8 +5246,7 @@
         alert('请选择 1~4 个 hx_yingmi_{bond|org|plan|prod}_es_sync_${yyyymmdd}.txt 文件（或直接选择整包 .zip 压缩包）');
         return;
       }
-      const uploadBtn = document.getElementById('btn-es-upload');
-      if (uploadBtn) uploadBtn.disabled = true;
+      if (!beginEsMutation()) return;
       const files = Array.from(inp.files);
       toast.textContent = `⏳ 正在上传并同步 ${files.length} 个文件...`;
       try {
@@ -5250,7 +5289,7 @@
       } catch (err) {
         toast.textContent = '❌ 上传异常: ' + err;
       } finally {
-        if (uploadBtn) uploadBtn.disabled = false;
+        endEsMutation();
       }
     }
 
@@ -5321,9 +5360,10 @@
       badge.textContent = message;
       badge.style.whiteSpace = failed ? 'normal' : '';
       badge.style.overflowWrap = failed ? 'anywhere' : '';
-      for (const id of ['es-highlighted-text', 'es-matches-summary', 'es-matches-tbody', 'es-raw-json']) {
+      for (const id of ['es-highlighted-text', 'es-matches-summary', 'es-matches-tbody']) {
         document.getElementById(id).textContent = '';
       }
+      document.getElementById('es-raw-json').textContent = '{}';
     }
 
     function invalidateEsQuery() {

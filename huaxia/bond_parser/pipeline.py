@@ -96,7 +96,7 @@ class BondParseResponse:
             'state': self.state,
             'mq_messages': copy.deepcopy(self.mq_messages),
             'business_rows': list(self.business_rows),
-            'es_resolved': copy.deepcopy(self.es_resolved),
+            'es_resolved': copy.deepcopy({k: v for k, v in (self.es_resolved or {}).items() if k != '_bond_id_cache'}),
             'parser_trace': self.parser_trace.to_dict(),
             'review_flags': list(self.review_flags),
             'review_pending': bool(self.review_pending),
@@ -459,7 +459,7 @@ class BondPipeline(SpotPipeline):
         if ocr_norm and ocr_norm not in str(msg.get('raw_text') or ''):
             eff_msg = {
                 **msg,
-                'source_raw_text': msg.get('raw_text', ''),
+                'source_raw_text': msg.get('source_raw_text') or msg.get('raw_text', ''),
                 'raw_text': (str(msg.get('raw_text') or '') + '\n' + ocr_norm).strip(),
                 'ocr_text_normalized': ocr_norm,
                 'transcription': ocr_norm,
@@ -557,7 +557,7 @@ class BondPipeline(SpotPipeline):
                 fb_tag = f'es_fuzzy:{w_code}'
                 if fb_tag not in trace.setdefault('fallbacks', []):
                     trace['fallbacks'].append(fb_tag)
-                rf_item = {'source': 'es_fuzzy', 'code': w_code, 'reason': str(es_w.get('message') or w_code)}
+                rf_item = {'source': 'es_fuzzy', 'code': w_code, 'reason': str(es_w.get('reason') or es_w.get('message') or w_code)}
                 if rf_item not in review_flags:
                     review_flags.append(rf_item)
                 if rf_item not in trace.setdefault('risk_flags', []):
@@ -570,6 +570,8 @@ class BondPipeline(SpotPipeline):
             fuzzy_service=eff_fuzzy,
             es_resolved=es_resolved,
         )
+        # 券身份共享缓存只服务本轮 Quebee 与业务视图，不进入任何对外输出。
+        es_resolved.pop('_bond_id_cache', None)
         return BondParseResponse(
             result=enriched,
             state=state_after,

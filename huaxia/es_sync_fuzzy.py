@@ -1183,10 +1183,10 @@ _FULL_CORP_ENTITY_SUFFIX_RE = re.compile(
     r'(?:股份有限公司|有限责任公司|有限公司|货币经纪(?:有限公司)?)$'
 )
 _STRONG_INST_CORP_SUFFIX_RE = re.compile(
-    r'(?:股份有限公司|有限责任公司|有限公司|证券|银行|理财|信托|资产管理|基金管理|期货|保险|产险|寿险|财务|货币经纪)$'
+    r'(?:股份有限公司|有限责任公司|有限公司|证券|银行|理财|信托|资产管理|基金管理|期货|保险|产险|寿险|人寿|财险|健康险|养老险|财务|货币经纪)$'
 )
 _EXPLICIT_INST_CORP_SUFFIX_RE = re.compile(
-    r'(?:股份有限公司|有限责任公司|有限公司|证券|银行|理财|信托|基金|资管|资产管理|基金管理|期货|保险|产险|寿险|财务|货币经纪)$'
+    r'(?:股份有限公司|有限责任公司|有限公司|证券|银行|理财|信托|基金|资管|资产管理|基金管理|期货|保险|产险|寿险|人寿|财险|健康险|养老险|财务|货币经纪)$'
 )
 
 
@@ -1475,11 +1475,149 @@ STANDARD_BOILERPLATE_TEMPLATES: tuple[str, ...] = (
 )
 
 
-BARE_SERIAL_OR_VARIETY_ONLY_RE = re.compile(
+# 语言定义（仅作文档/对拍参考，禁止直接用于匹配：外层 (...)+ 的分支之间存在重叠，回溯为指数级 ReDoS）
+BARE_SERIAL_OR_VARIETY_ONLY_PATTERN = (
     r'^(?:第?\s*(?:\d+|[零〇一二两三四五六七八九十百千万半双单]+)\s*(?:号|期|天|日|周|个月|月|年|[dwmy])|'
     r'0*\d{1,3}\s*(?:优先级|优先|次级|优|次)[a-z0-9]{0,2}|'
     r'品种\s*[一二三四五六七八九十1-9a-z]+|[a-z]\s*(?:款|类|份额|级)?|[\s\-—–―−~～·•・_#＃（）()【】\[\]])+$'
 )
+
+_BSV_CN_NUM_CHARS = frozenset('零〇一二两三四五六七八九十百千万半双单')
+_BSV_UNIT_CHARS = frozenset('号期天日周月年dwmy')
+_BSV_VARIETY_CHARS = frozenset('一二三四五六七八九十123456789abcdefghijklmnopqrstuvwxyz')
+_BSV_ASCII_LOWER = frozenset('abcdefghijklmnopqrstuvwxyz')
+_BSV_ASCII_LOWER_DIGIT = frozenset('abcdefghijklmnopqrstuvwxyz0123456789')
+_BSV_SEP_CHARS = frozenset('-—–―−~～·•・_#＃（）()【】[]')
+_BSV_SHARE_SUFFIX_1 = frozenset('款类级')
+
+
+class _LinearMatch:
+    """``re.Match`` 的最小兼容替身（只支持 group()/span()/bool）。"""
+
+    __slots__ = ('string', '_end')
+
+    def __init__(self, string: str, end: int) -> None:
+        self.string = string
+        self._end = end
+
+    def group(self, idx: int = 0) -> str:
+        if idx != 0:
+            raise IndexError('no such group')
+        return self.string[: self._end]
+
+    def span(self, idx: int = 0) -> tuple[int, int]:
+        return (0, self._end)
+
+    def start(self, idx: int = 0) -> int:
+        return 0
+
+    def end(self, idx: int = 0) -> int:
+        return self._end
+
+
+class _BareSerialOrVarietyMatcher:
+    """``BARE_SERIAL_OR_VARIETY_ONLY_PATTERN`` 的线性时间等价实现。
+
+    做法：先 O(n) 预计算各类字符游程终点，再对可达位置做 DP，枚举每个分支在该位置的全部可能终点。
+    每个分支的终点个数要么 ≤ 9（序号/优先级），要么落在互不重叠的游程里（品种、字母+空白），总代价 O(n)。
+    对外保持 ``.match`` / ``.fullmatch`` / ``.search`` 接口（整串匹配语义，与原 ``^...$`` 一致）。
+    """
+
+    pattern = BARE_SERIAL_OR_VARIETY_ONLY_PATTERN
+
+    @staticmethod
+    def _run_ends(s: str, pred) -> list[int]:
+        n = len(s)
+        out = [n] * (n + 1)
+        for i in range(n - 1, -1, -1):
+            out[i] = out[i + 1] if pred(s[i]) else i
+        return out
+
+    def _accepts(self, s: str) -> bool:
+        n = len(s)
+        if n == 0:
+            return False
+        ws_end = self._run_ends(s, str.isspace)
+        dec_end = self._run_ends(s, str.isdecimal)
+        zero_end = self._run_ends(s, lambda c: c == '0')
+        cn_end = self._run_ends(s, lambda c: c in _BSV_CN_NUM_CHARS)
+        var_end = self._run_ends(s, lambda c: c in _BSV_VARIETY_CHARS)
+        dp = bytearray(n + 1)
+        dp[0] = 1
+        for i in range(n):
+            if not dp[i]:
+                continue
+            ch = s[i]
+            # 分支 E：单个分隔符/空白
+            if ch.isspace() or ch in _BSV_SEP_CHARS:
+                dp[i + 1] = 1
+            # 分支 A：第?\s*(\d+|中文数字+)\s*(单位)  —— 唯一终点
+            j = i + 1 if ch == '第' else i
+            j = ws_end[j] if j < n else j
+            if j < n:
+                if dec_end[j] > j:
+                    j = dec_end[j]
+                elif cn_end[j] > j:
+                    j = cn_end[j]
+                else:
+                    j = -1
+                if j >= 0:
+                    j = ws_end[j] if j < n else j
+                    if j + 1 < n and s[j] == '个' and s[j + 1] == '月':
+                        dp[j + 2] = 1
+                    elif j < n and s[j] in _BSV_UNIT_CHARS:
+                        dp[j + 1] = 1
+            # 分支 B：0*\d{1,3}\s*(优先级|优先|次级|优|次)[a-z0-9]{0,2}
+            if dec_end[i] > i:
+                run_end = dec_end[i]
+                zeros = min(zero_end[i], run_end) - i
+                if (run_end - i) - zeros <= 3:
+                    k = ws_end[run_end] if run_end < n else run_end
+                    kw_ends: list[int] = []
+                    if k < n and s[k] == '优':
+                        kw_ends.append(k + 1)
+                        if k + 1 < n and s[k + 1] == '先':
+                            kw_ends.append(k + 2)
+                            if k + 2 < n and s[k + 2] == '级':
+                                kw_ends.append(k + 3)
+                    elif k < n and s[k] == '次':
+                        kw_ends.append(k + 1)
+                        if k + 1 < n and s[k + 1] == '级':
+                            kw_ends.append(k + 2)
+                    for e in kw_ends:
+                        dp[e] = 1
+                        if e < n and s[e] in _BSV_ASCII_LOWER_DIGIT:
+                            dp[e + 1] = 1
+                            if e + 1 < n and s[e + 1] in _BSV_ASCII_LOWER_DIGIT:
+                                dp[e + 2] = 1
+            # 分支 C：品种\s*[一..十1-9a-z]+  —— 终点为游程内任意位置
+            if ch == '品' and i + 1 < n and s[i + 1] == '种':
+                k = ws_end[i + 2] if i + 2 < n else i + 2
+                if k < n:
+                    for e in range(k + 1, var_end[k] + 1):
+                        dp[e] = 1
+            # 分支 D：[a-z]\s*(款|类|份额|级)?
+            if ch in _BSV_ASCII_LOWER:
+                k = ws_end[i + 1] if i + 1 < n else i + 1
+                for e in range(i + 1, k + 1):
+                    dp[e] = 1
+                if k < n and s[k] in _BSV_SHARE_SUFFIX_1:
+                    dp[k + 1] = 1
+                elif k + 1 < n and s[k] == '份' and s[k + 1] == '额':
+                    dp[k + 2] = 1
+        return bool(dp[n])
+
+    def fullmatch(self, string: str) -> _LinearMatch | None:
+        if not isinstance(string, str):
+            raise TypeError('expected string')
+        return _LinearMatch(string, len(string)) if self._accepts(string) else None
+
+    # 原正则自带 ^...$ 锚点，match/search 与 fullmatch 等价（结尾 '\n' 本身也是分隔符分支，可被吃掉）
+    match = fullmatch
+    search = fullmatch
+
+
+BARE_SERIAL_OR_VARIETY_ONLY_RE = _BareSerialOrVarietyMatcher()
 
 
 CHAT_ACK_AND_QUOTE_NOISE_SPANS: frozenset[str] = frozenset({
@@ -2726,6 +2864,193 @@ class NoRedirectHandler(urllib.request.HTTPRedirectHandler):
         return None
 
 
+_REQUIRED_ADDITIVE_KEYWORD_FIELDS: tuple[str, ...] = ('primary_key', 'business_id')
+_MAPPING_TYPE_CONFLICT_MARKERS: tuple[str, ...] = (
+    'cannot be changed from type',
+    'of different type',
+    'tried to parse field',
+)
+
+
+def is_mapping_type_conflict_text(error_text: str) -> bool:
+    """判断 ES 400 错误正文是否明确报告了映射类型冲突。"""
+    low = (error_text or '').lower()
+    if not low:
+        return False
+    return any(marker in low for marker in _MAPPING_TYPE_CONFLICT_MARKERS)
+
+
+def _read_http_error_text(exc: urllib.error.HTTPError, max_bytes: int = 4096) -> str:
+    try:
+        raw = exc.read(max_bytes)
+        return raw.decode('utf-8', 'replace').strip() if raw else ''
+    except Exception:
+        return ''
+    finally:
+        try:
+            exc.close()
+        except Exception:
+            pass
+
+
+def _extract_remote_mapping_props_list(mapping_resp: object) -> list[dict]:
+    if not isinstance(mapping_resp, dict) or not mapping_resp:
+        return []
+    out: list[dict] = []
+    for idx_val in mapping_resp.values():
+        if not isinstance(idx_val, dict):
+            continue
+        mappings = idx_val.get('mappings')
+        if not isinstance(mappings, dict):
+            continue
+        props = mappings.get('properties')
+        if isinstance(props, dict):
+            out.append(props)
+            continue
+        for sub in mappings.values():
+            if isinstance(sub, dict) and isinstance(sub.get('properties'), dict):
+                out.append(sub['properties'])
+    return out
+
+
+def _is_safe_additive_field_spec(spec: dict) -> bool:
+    if not isinstance(spec, dict):
+        return False
+    return spec.get('type') in ('keyword', 'boolean', 'integer', 'long', 'double', 'float')
+
+
+def inspect_remote_mapping_compatibility(mapping_resp: object, target_props: dict) -> dict:
+    """核验远端 GET /<index>/_mapping 返回的存量映射是否与目标 schema 兼容。
+
+    - 任一已有字段（含 metadata 子字段）存在 type 冲突 -> conflict=True；
+    - 响应空或不含 mappings.properties -> conflict=True；
+    - 无类型冲突但缺少 primary_key / business_id（及 metadata 内同名字段） -> compatible=False 且给出 missing_safe_props；
+    - 必需字段均存在且类型为 keyword 且无类型冲突 -> compatible=True。
+    """
+    props_list = _extract_remote_mapping_props_list(mapping_resp)
+    if not props_list:
+        return {
+            'compatible': False,
+            'conflict': True,
+            'conflict_detail': 'mapping_response_empty_or_invalid',
+            'missing_required': list(_REQUIRED_ADDITIVE_KEYWORD_FIELDS),
+            'missing_safe_props': {},
+        }
+
+    missing_required: list[str] = []
+    missing_safe_props: dict = {}
+    meta_target = (
+        target_props['metadata'].get('properties')
+        if isinstance(target_props.get('metadata'), dict)
+        else None
+    )
+
+    for remote_props in props_list:
+        for fname, exp_spec in target_props.items():
+            if fname not in remote_props or not isinstance(exp_spec, dict):
+                continue
+            act_spec = remote_props[fname]
+            if not isinstance(act_spec, dict):
+                return {
+                    'compatible': False,
+                    'conflict': True,
+                    'conflict_detail': f'invalid_mapping_spec:{fname}',
+                    'missing_required': [],
+                    'missing_safe_props': {},
+                }
+            exp_type = exp_spec.get('type')
+            act_type = act_spec.get('type')
+            if exp_type:
+                if act_type and act_type != exp_type:
+                    return {
+                        'compatible': False,
+                        'conflict': True,
+                        'conflict_detail': f'type_conflict:{fname}:{act_type}!={exp_type}',
+                        'missing_required': [],
+                        'missing_safe_props': {},
+                    }
+                if not act_type and isinstance(act_spec.get('properties'), dict):
+                    return {
+                        'compatible': False,
+                        'conflict': True,
+                        'conflict_detail': f'type_conflict:{fname}:object!={exp_type}',
+                        'missing_required': [],
+                        'missing_safe_props': {},
+                    }
+            if fname == 'metadata' and isinstance(meta_target, dict):
+                act_meta_props = act_spec.get('properties')
+                if isinstance(act_meta_props, dict):
+                    for mname, mexp in meta_target.items():
+                        if mname not in act_meta_props or not isinstance(mexp, dict):
+                            continue
+                        mact = act_meta_props[mname]
+                        if not isinstance(mact, dict):
+                            return {
+                                'compatible': False,
+                                'conflict': True,
+                                'conflict_detail': f'invalid_mapping_spec:metadata.{mname}',
+                                'missing_required': [],
+                                'missing_safe_props': {},
+                            }
+                        if mexp.get('type') and mact.get('type') != mexp.get('type'):
+                            return {
+                                'compatible': False,
+                                'conflict': True,
+                                'conflict_detail': f'type_conflict:metadata.{mname}:{mact.get("type")}!={mexp.get("type")}',
+                                'missing_required': [],
+                                'missing_safe_props': {},
+                            }
+
+        for req_field in _REQUIRED_ADDITIVE_KEYWORD_FIELDS:
+            if req_field not in target_props:
+                continue
+            spec = remote_props.get(req_field)
+            if not isinstance(spec, dict) or spec.get('type') != 'keyword':
+                if req_field not in missing_required:
+                    missing_required.append(req_field)
+
+        for fname, exp_spec in target_props.items():
+            if fname not in remote_props and _is_safe_additive_field_spec(exp_spec):
+                missing_safe_props[fname] = exp_spec
+
+        if 'metadata' in remote_props and isinstance(remote_props['metadata'], dict) and isinstance(meta_target, dict):
+            act_meta_props = remote_props['metadata'].get('properties')
+            if isinstance(act_meta_props, dict):
+                for req_field in _REQUIRED_ADDITIVE_KEYWORD_FIELDS:
+                    if req_field not in meta_target:
+                        continue
+                    mspec = act_meta_props.get(req_field)
+                    if not isinstance(mspec, dict) or mspec.get('type') != 'keyword':
+                        mkey = f'metadata.{req_field}'
+                        if mkey not in missing_required:
+                            missing_required.append(mkey)
+                missing_meta = {
+                    mname: mexp
+                    for mname, mexp in meta_target.items()
+                    if mname not in act_meta_props and _is_safe_additive_field_spec(mexp)
+                }
+                if missing_meta:
+                    missing_safe_props.setdefault('metadata', {'properties': {}})['properties'].update(missing_meta)
+
+    return {
+        'compatible': len(missing_required) == 0,
+        'conflict': False,
+        'conflict_detail': '',
+        'missing_required': missing_required,
+        'missing_safe_props': missing_safe_props,
+    }
+
+
+def _call_resolve_bond_identity(service, code: str, market: str, name: str, warnings: list[dict] | None):
+    """兼容未接收 warnings= 关键字参数的测试替身/旧版回调。"""
+    try:
+        return resolve_bond_identity(service, code, market, name, warnings=warnings)
+    except TypeError as exc:
+        if 'warnings' not in str(exc):
+            raise
+        return resolve_bond_identity(service, code, market, name)
+
+
 _FORBIDDEN_SYNC_PREFIXES: tuple[str, ...] = ('/etc', '/proc', '/sys', '/dev', '/boot', '/root', '/var/spool')
 
 
@@ -2843,19 +3168,38 @@ class EsCircuitBreaker:
         self._half_open_probe = False
         self._last_reason = ''
 
-    def allow_request(self) -> bool:
+    def try_acquire(self) -> tuple[bool, bool]:
+        """申请一次请求许可，返回 ``(allowed, is_probe)``。
+
+        ``is_probe=True`` 表示本次调用拿到了半开探针（探针归属方），只有它才可以 ``release_probe(owned=True)``
+        或以 ``record_failure(..., probe_owned=True)`` 重开熔断窗口；其他线程的失败/早退不得清掉别人的探针。
+        """
         if self.failure_threshold <= 0:
-            return True
+            return True, False
         now = time.monotonic()
         with self._lock:
             if self._opened_until <= 0.0:
-                return True
+                return True, False
             if now < self._opened_until:
-                return False
+                return False, False
             if self._half_open_probe:
-                return False
+                return False, False
             self._half_open_probe = True
-            return True
+            return True, True
+
+    def allow_request(self) -> bool:
+        """兼容旧接口：只返回是否放行（拿到的探针归属请用 :meth:`try_acquire`）。"""
+        return self.try_acquire()[0]
+
+    def is_open(self) -> bool:
+        """非消耗式探查：熔断窗口内或半开探针已被占用时返回 True（不申请探针）。"""
+        if self.failure_threshold <= 0:
+            return False
+        now = time.monotonic()
+        with self._lock:
+            if self._opened_until <= 0.0:
+                return False
+            return now < self._opened_until or self._half_open_probe
 
     def record_success(self) -> None:
         with self._lock:
@@ -2864,23 +3208,41 @@ class EsCircuitBreaker:
             self._half_open_probe = False
             self._last_reason = ''
 
-    def release_probe(self) -> None:
-        """异常早退（如输入非法或刷新失败）时释放半开探针，避免 ES 熔断器永久锁死。"""
+    def release_probe(self, owned: bool = True) -> None:
+        """探针归属方异常早退（如输入非法或刷新失败）且未结算时释放半开探针，避免 ES 熔断器永久锁死。
+
+        ``owned=False`` 时为空操作：非探针请求绝不能清掉其他线程正在进行的半开探针。
+        """
+        if not owned:
+            return
         with self._lock:
             self._half_open_probe = False
 
-    def record_failure(self, reason: str = '') -> None:
+    def record_failure(self, reason: str = '', *, probe_owned: bool | None = None) -> None:
+        """记录一次失败。
+
+        - ``probe_owned=True``：本次是半开探针，可熔断类失败立即重开窗口，其他失败仅释放探针；
+        - ``probe_owned=False``：非探针请求；若熔断器此时已处于开路/半开（opened_until>0），这是开路前就发出的
+          陈旧请求，不得改动探针或延长窗口；闭合态下正常累计失败；
+        - ``probe_owned=None``：旧调用方，保持历史语义。
+        """
         if self.failure_threshold <= 0:
             return
         if reason and reason not in _CB_TRIP_REASONS:
+            if probe_owned is False:
+                return
             with self._lock:
                 self._half_open_probe = False
             return
         now = time.monotonic()
         with self._lock:
-            self._failures += 1
             self._last_reason = reason or 'ES_UNAVAILABLE'
-            if self._half_open_probe or self._failures >= self.failure_threshold:
+            if probe_owned is False and self._opened_until > 0.0:
+                return
+            self._failures += 1
+            if probe_owned is True or self._failures >= self.failure_threshold or (
+                probe_owned is None and self._half_open_probe
+            ):
                 self._opened_until = now + self.open_seconds
                 self._half_open_probe = False
 
@@ -2977,6 +3339,8 @@ class EsFuzzyService:
         self._lock = threading.RLock()
         self._sync_io_lock = threading.Lock()
         self._db_refresh_lock = threading.Lock()
+        # fuzzy_match_cached → fuzzy_match 的线程内旗标（如：缓存前已做过 db_direct 刷新，fuzzy_match 不再重复刷新）
+        self._match_tls = threading.local()
         clean_es_url = validate_outbound_http_url(es_base_url, allow_empty=True).rstrip('/')
         self.es_base_url = clean_es_url
         self.es_index = (es_index or 'huaxia_entity_master').strip()
@@ -3172,6 +3536,14 @@ class EsFuzzyService:
         cached_scheme = getattr(self._local_tls, 'scheme', None)
         op = getattr(self._local_tls, 'opener', None)
         if op is None or cached_scheme != use_https:
+            prev_handler = getattr(self._local_tls, 'search_handler', None)
+            if prev_handler is not None:
+                try:
+                    prev_handler.close()
+                except Exception:
+                    pass
+                with self._lock:
+                    self.__dict__.get('_search_handlers', set()).discard(prev_handler)
             handlers: list[urllib.request.BaseHandler] = [
                 urllib.request.ProxyHandler({}),
                 NoRedirectHandler(),
@@ -3180,11 +3552,33 @@ class EsFuzzyService:
                 with self._ssl_lock:
                     if self._es_ssl_context is None:
                         self._es_ssl_context = ssl.create_default_context(cafile=self.ca_file)
-            handlers.append(SearchHandler(self._es_ssl_context if use_https else None))
+            sh = SearchHandler(self._es_ssl_context if use_https else None)
+            handlers.append(sh)
             op = urllib.request.build_opener(*handlers)
             self._local_tls.opener = op
             self._local_tls.scheme = use_https
+            self._local_tls.search_handler = sh
+            with self._lock:
+                self.__dict__.setdefault('_search_handlers', set()).add(sh)
         return op
+
+    def close(self) -> None:
+        """关闭本服务在各线程持有的 ES HTTP Keep-Alive 连接。"""
+        with self._lock:
+            handlers = list(self.__dict__.get('_search_handlers', ()))
+            self.__dict__.get('_search_handlers', set()).clear()
+        cur_handler = getattr(getattr(self, '_local_tls', None), 'search_handler', None)
+        if cur_handler is not None and cur_handler not in handlers:
+            handlers.append(cur_handler)
+        if hasattr(self, '_local_tls'):
+            self._local_tls.opener = None
+            self._local_tls.scheme = None
+            self._local_tls.search_handler = None
+        for h in handlers:
+            try:
+                h.close()
+            except Exception:
+                pass
 
     def _es_headers(self, content_type: str | None = None, *, api_key: str | None = None) -> dict[str, str]:
         hdrs: dict[str, str] = {'Accept': 'application/json'}
@@ -3237,7 +3631,7 @@ class EsFuzzyService:
             return json.loads(self.index_schema_path.read_text(encoding='utf-8'))
         return self._default_index_mapping()
 
-    def ensure_remote_index(self) -> str:
+    def _ensure_remote_index_raw(self) -> str:
         req = urllib.request.Request(
             f'{self.es_base_url}/{self.es_index}',
             headers=self._es_headers(),
@@ -3254,31 +3648,111 @@ class EsFuzzyService:
         self._es_request(f'/{self.es_index}', body=schema, method='PUT')
         return 'created'
 
-    def ensure_remote_mapping_additive(self) -> dict:
-        """无损初始化或增量演进远端 ES 索引：
-        - 索引不存在：PUT 创建完整 settings + mappings；
-        - 索引已存在：绝不删除或重建索引，仅通过 PUT /<index>/_mapping 增量补齐新增字段定义，100% 保留已有 ES 数据。
-        """
-        idx_state = self.ensure_remote_index()
-        if idx_state == 'created':
-            return {'index_status': 'created', 'mapping_status': 'created_with_index', 'es_index': self.es_index}
+    def _additive_mapping_key(self) -> tuple[str, str]:
+        return (self.es_base_url, self.es_index)
+
+    def _mark_additive_mapping_done(self) -> None:
+        with self._lock:
+            self.__dict__.setdefault('_additive_mapping_done', set()).add(self._additive_mapping_key())
+
+    def _additive_mapping_is_done(self) -> bool:
+        with self._lock:
+            return self._additive_mapping_key() in self.__dict__.get('_additive_mapping_done', set())
+
+    def _raise_mapping_conflict(self, detail: str) -> None:
+        err = EsResponseError('ES_HTTP_ERROR', 400)
+        err.mapping_conflict = True
+        err.conflict_detail = detail
+        raise err
+
+    def _put_additive_mapping(self) -> dict:
         schema = self._load_target_index_schema()
         mappings = schema.get('mappings') if isinstance(schema, dict) else None
         props = mappings.get('properties') if isinstance(mappings, dict) else None
         if not isinstance(props, dict) or not props:
-            return {'index_status': 'exists', 'mapping_status': 'noop', 'es_index': self.es_index}
+            return {'ok': True, 'index_status': 'exists', 'mapping_status': 'noop', 'es_index': self.es_index}
         try:
             self._es_request(f'/{self.es_index}/_mapping', body={'properties': props}, method='PUT')
-            return {'index_status': 'exists', 'mapping_status': 'updated_additive', 'es_index': self.es_index}
+            return {'ok': True, 'index_status': 'exists', 'mapping_status': 'updated_additive', 'es_index': self.es_index}
         except urllib.error.HTTPError as he:
-            if he.code == 400:
+            if he.code != 400:
+                raise
+            err_text = _read_http_error_text(he)
+            if is_mapping_type_conflict_text(err_text):
+                self._raise_mapping_conflict(err_text[:240])
+            # HTTP 400 非显式类型冲突（如老索引缺少自定义 analyzer）时，必须通过 GET /<index>/_mapping 核验字段类型，
+            # 绝不盲目把任意 HTTP 400 标记为兼容。
+            try:
+                remote_mapping = self._es_request(f'/{self.es_index}/_mapping', method='GET')
+            except Exception as get_exc:
+                self._raise_mapping_conflict(f'mapping_verify_failed:{type(get_exc).__name__}')
+            check = inspect_remote_mapping_compatibility(remote_mapping, props)
+            if check['conflict']:
+                self._raise_mapping_conflict(check['conflict_detail'])
+            if check['compatible']:
                 return {
+                    'ok': True,
                     'index_status': 'exists',
                     'mapping_status': 'kept_existing_compatible',
                     'es_index': self.es_index,
                     'http_status': 400,
                 }
-            raise
+            missing_safe = check.get('missing_safe_props') or {}
+            if missing_safe:
+                try:
+                    self._es_request(f'/{self.es_index}/_mapping', body={'properties': missing_safe}, method='PUT')
+                    return {
+                        'ok': True,
+                        'index_status': 'exists',
+                        'mapping_status': 'updated_additive',
+                        'es_index': self.es_index,
+                    }
+                except urllib.error.HTTPError as he2:
+                    err2 = _read_http_error_text(he2)
+                    self._raise_mapping_conflict(err2[:240] or f'missing_fields_put_http_{he2.code}')
+                except Exception as put_exc:
+                    self._raise_mapping_conflict(f'missing_fields_put_failed:{type(put_exc).__name__}')
+            self._raise_mapping_conflict('missing_required_fields:' + ','.join(check.get('missing_required') or ()))
+
+    def _ensure_additive_mapping_once(self) -> None:
+        """既有索引（多为老版本 dynamic:strict）写入前，每个 (base_url, index) 只做一次增量补映射。
+
+        只新增字段、绝不删改已有字段或数据；无 manage 权限等 HTTP 拒绝只告警一次不阻断写入，
+        真正的映射类型冲突（EsResponseError）与网络类故障照常上抛，绝不静默掩盖。
+        """
+        if self._additive_mapping_is_done():
+            return
+        try:
+            res = self._put_additive_mapping()
+        except urllib.error.HTTPError as he:
+            logging.getLogger(__name__).warning('es_mapping_additive_skipped index=%s http_status=%s', self.es_index, he.code)
+            self._mark_additive_mapping_done()
+            return
+        logging.getLogger(__name__).info('es_mapping_additive index=%s status=%s', self.es_index, res.get('mapping_status'))
+        self._mark_additive_mapping_done()
+
+    def ensure_remote_index(self) -> str:
+        """确保远端索引可写：不存在则按完整 schema 创建；已存在则（每个 base_url+index 一次）增量补映射。"""
+        state = self._ensure_remote_index_raw()
+        if state == 'created':
+            self._mark_additive_mapping_done()
+        else:
+            self._ensure_additive_mapping_once()
+        return state
+
+    def ensure_remote_mapping_additive(self) -> dict:
+        """无损初始化或增量演进远端 ES 索引：
+        - 索引不存在：PUT 创建完整 settings + mappings；
+        - 索引已存在：绝不删除或重建索引，仅通过 PUT /<index>/_mapping 增量补齐新增字段定义，100% 保留已有 ES 数据；
+        - 若发生真实字段类型冲突或必需字段缺失，抛出 EsResponseError，绝不把任意 HTTP 400 误标为兼容。
+        """
+        idx_state = self._ensure_remote_index_raw()
+        if idx_state == 'created':
+            self._mark_additive_mapping_done()
+            return {'ok': True, 'index_status': 'created', 'mapping_status': 'created_with_index', 'es_index': self.es_index}
+        res = self._put_additive_mapping()
+        self._mark_additive_mapping_done()
+        return res
 
     def remote_document_count(self) -> int:
         resp = self._es_request(f'/{self.es_index}/_count', method='GET')
@@ -3750,6 +4224,8 @@ class EsFuzzyService:
                 }
                 has_remote = bool(self.es_base_url)
 
+            allow_delete = (os.environ.get('ES_ALLOW_DELETE') or '').strip().lower() in ('1', 'true', 'yes', 'on')
+            preserve_local = bool(self.preserve_existing and not allow_delete)
             staged_upserts_by_type: dict[str, dict[str, dict]] = {}
             staged_history: dict[str, dict] = {}
             touched_types: list[str] = []
@@ -3757,7 +4233,7 @@ class EsFuzzyService:
             for etype, meta_summary, new_map in parsed_items:
                 if etype not in touched_types:
                     touched_types.append(etype)
-                if replace_type:
+                if replace_type and not preserve_local:
                     staged_docs_by_type[etype] = new_map
                     staged_upserts_by_type[etype] = new_map
                 else:
@@ -3768,7 +4244,7 @@ class EsFuzzyService:
             all_new_docs: list[dict] = []
             delete_ids: list[str] = []
             for etype in touched_types:
-                if replace_type:
+                if replace_type and not preserve_local:
                     old_ids = existing_keys_by_type[etype] - set(staged_docs_by_type[etype].keys())
                     delete_ids.extend(sorted(old_ids))
                 all_new_docs.extend(staged_upserts_by_type.get(etype, {}).values())
@@ -4045,15 +4521,26 @@ class EsFuzzyService:
 
         with self._sync_io_lock:
             with self._lock:
-                existing_keys_by_type = {t: set(self._docs[t].keys()) for t in ENABLED_ENTITY_TYPES}
+                existing_docs_by_type = {t: dict(self._docs[t]) for t in ENABLED_ENTITY_TYPES}
+                existing_keys_by_type = {t: set(existing_docs_by_type[t].keys()) for t in ENABLED_ENTITY_TYPES}
                 has_remote = bool(self.es_base_url)
 
+            allow_delete = (os.environ.get('ES_ALLOW_DELETE') or '').strip().lower() in ('1', 'true', 'yes', 'on')
+            preserve_local = bool(self.preserve_existing and not allow_delete)
+
+            merged_docs_by_type: dict[str, dict[str, dict]] = {}
             all_new_docs: list[dict] = []
             delete_ids: list[str] = []
             for etype in ENABLED_ENTITY_TYPES:
-                new_map = docs_by_type.get(etype) or {}
-                old_ids = existing_keys_by_type[etype] - set(new_map.keys())
-                delete_ids.extend(sorted(old_ids))
+                new_map = dict(docs_by_type.get(etype) or {})
+                if preserve_local:
+                    merged = dict(existing_docs_by_type[etype])
+                    merged.update(new_map)
+                    merged_docs_by_type[etype] = merged
+                else:
+                    merged_docs_by_type[etype] = new_map
+                    old_ids = existing_keys_by_type[etype] - set(new_map.keys())
+                    delete_ids.extend(sorted(old_ids))
                 all_new_docs.extend(new_map.values())
 
             remote_result = {'mode': 'local_index_only'}
@@ -4075,24 +4562,24 @@ class EsFuzzyService:
                     raise EsResponseError(detail['reason'], detail.get('upstream_status')) from exc
 
             staged_inv = {
-                etype: self._build_inverted_index(docs_by_type.get(etype) or {}, etype, has_remote_es=has_remote)
+                etype: self._build_inverted_index(merged_docs_by_type[etype], etype, has_remote_es=has_remote)
                 for etype in ENABLED_ENTITY_TYPES
             }
 
             snapshot_payload: dict | None = None
             with self._lock:
                 for etype in ENABLED_ENTITY_TYPES:
-                    new_map = docs_by_type.get(etype) or {}
-                    self._docs[etype] = new_map
+                    final_map = merged_docs_by_type[etype]
+                    self._docs[etype] = final_map
                     self._inv[etype] = staged_inv[etype]
-                    self._remote_counts[etype] = len(new_map)
-                    self._remote_previews[etype] = list(new_map.values())[:16]
+                    self._remote_counts[etype] = len(final_map)
+                    self._remote_previews[etype] = list(final_map.values())[:16]
                     self._sync_history[etype] = {
                         'entity_type': etype,
                         'entity_type_label': ENTITY_TYPE_LABELS[etype],
                         'filename': f"db://{self.db_source.dialect}/{self.db_source.table_mappings[etype]['table']}",
                         'sync_date': sync_date,
-                        'indexed_count': len(new_map),
+                        'indexed_count': len(final_map),
                         'synced_at': now_iso,
                     }
                 self._last_remote_sync_status = remote_result
@@ -4239,23 +4726,23 @@ class EsFuzzyService:
                 'previews': previews,
             }
 
+    def _db_direct_refresh_needed(self) -> bool:
+        if self.source_mode != 'db_direct' or not self.db_source.is_configured():
+            return False
+        ttl = self.db_source.cache_ttl_seconds
+        return (
+            (ttl == 0)
+            or (self._last_db_direct_refresh_ts <= 0.0)
+            or ((time.monotonic() - self._last_db_direct_refresh_ts) >= ttl)
+        )
+
     def _ensure_db_direct_fresh(self) -> None:
         """数据库直查模式下的单飞（single-flight）TTL 刷新，杜绝多线程并发缓存击穿。"""
-        if self.source_mode != 'db_direct' or not self.db_source.is_configured():
+        if not self._db_direct_refresh_needed():
             return
         ttl = self.db_source.cache_ttl_seconds
-
-        def _needs() -> bool:
-            return (
-                (ttl == 0)
-                or (self._last_db_direct_refresh_ts <= 0.0)
-                or ((time.monotonic() - self._last_db_direct_refresh_ts) >= ttl)
-            )
-
-        if not _needs():
-            return
         with self._db_refresh_lock:
-            if not _needs():
+            if not self._db_direct_refresh_needed():
                 return
             try:
                 self.sync_from_database(push_remote=bool(self.es_base_url), force_refresh=(ttl == 0), _for_match=True)
@@ -4296,37 +4783,63 @@ class EsFuzzyService:
         else:
             raise MatchInputError('MATCH_SIZE_INVALID')
 
-        # db_direct 模式必须先按 MASTER_DB_CACHE_TTL_SECONDS 刷新，再判断是否命中查询缓存
-        if self.source_mode == 'db_direct':
-            self._ensure_db_direct_fresh()
+        is_db_direct = self.source_mode == 'db_direct'
+        cache_allowed = not is_db_direct or self.db_source.cache_ttl_seconds > 0
+        cb = self.circuit_breaker
+        pre_es_url = self._snapshot_remote_config()[0]
+        cb_checked = bool(respect_circuit_breaker and pre_es_url)
+        cb_state = {'acquired': False, 'probe': False, 'settled': False}
 
-        es_url, es_idx, _, start_rev = self._snapshot_remote_config()
-        cache_key = (text, tuple(requested_types), top_k, start_rev, es_url, es_idx, self.source_mode)
-        cache_allowed = self.source_mode != 'db_direct' or self.db_source.cache_ttl_seconds > 0
-        if cache_allowed:
-            cached = self._query_cache.get(cache_key)
-            if cached is not None:
-                cached['cache_hit'] = True
-                return cached
+        def _cb_enter() -> None:
+            # 只在真正要碰远端 ES（db_direct 刷新推送或检索）时才申请许可；开路时直接拒绝，绝不穿透
+            if not cb_checked or cb_state['acquired']:
+                return
+            allowed, is_probe = cb.try_acquire()
+            if not allowed:
+                raise EsResponseError('ES_CIRCUIT_OPEN')
+            cb_state['acquired'] = True
+            cb_state['probe'] = is_probe
 
-        cb_checked = bool(respect_circuit_breaker and es_url)
-        if cb_checked and not self.circuit_breaker.allow_request():
-            raise EsResponseError('ES_CIRCUIT_OPEN')
-
-        cb_settled = False
         try:
-            res = self.fuzzy_match(payload)
-        except (MatchDeadline, EsResponseError) as exc:
+            # db_direct 且启用查询缓存：必须先按 MASTER_DB_CACHE_TTL_SECONDS 刷新，再判断是否命中查询缓存。
+            # TTL=0（缓存关闭）时不在此刷新，交由 fuzzy_match() 内部刷新一次，避免单次查询两次全库同步。
+            if is_db_direct and cache_allowed and self._db_direct_refresh_needed():
+                if self.es_base_url:
+                    _cb_enter()
+                self._ensure_db_direct_fresh()
+
+            es_url, es_idx, _, start_rev = self._snapshot_remote_config()
+            cache_key = (text, tuple(requested_types), top_k, start_rev, es_url, es_idx, self.source_mode)
+            if cache_allowed:
+                cached = self._query_cache.get(cache_key)
+                if cached is not None:
+                    if cb_state['acquired']:
+                        # 刷新时已成功推送远端 ES：作为一次成功结算（同时结束半开探针）
+                        cb.record_success()
+                        cb_state['settled'] = True
+                    cached['cache_hit'] = True
+                    return cached
+
+            _cb_enter()
+            tls = self.__dict__.setdefault('_match_tls', threading.local())
+            prev_skip = getattr(tls, 'skip_db_refresh', False)
+            tls.skip_db_refresh = bool(is_db_direct and cache_allowed)
+            try:
+                res = self.fuzzy_match(payload)
+            finally:
+                tls.skip_db_refresh = prev_skip
             if es_url:
-                self.circuit_breaker.record_failure(getattr(exc, 'reason', ''))
-                cb_settled = True
+                cb.record_success()
+                cb_state['settled'] = True
+        except (MatchDeadline, EsResponseError) as exc:
+            reason = getattr(exc, 'reason', '')
+            if reason != 'ES_CIRCUIT_OPEN' and pre_es_url and (cb_state['acquired'] or not respect_circuit_breaker):
+                cb.record_failure(reason, probe_owned=cb_state['probe'])
+                cb_state['settled'] = True
             raise
         finally:
-            if cb_checked and not cb_settled:
-                self.circuit_breaker.release_probe()
-        if es_url:
-            self.circuit_breaker.record_success()
-            cb_settled = True
+            if cb_state['probe'] and not cb_state['settled']:
+                cb.release_probe(owned=True)
         _, _, _, end_rev = self._snapshot_remote_config()
         if end_rev == start_rev and cache_allowed:
             ttl_ov = (
@@ -4370,7 +4883,9 @@ class EsFuzzyService:
         spans, truncated = segment_query_spans(text)
 
         # 若配置为【数据库直查 db_direct】且业务库已就绪，按 TTL（TTL=0 时每次直查）单飞刷新主数据与业务主键
-        self._ensure_db_direct_fresh()
+        # （由 fuzzy_match_cached 在缓存前已刷新过时跳过，避免单次查询两次全库同步）
+        if not getattr(getattr(self, '_match_tls', None), 'skip_db_refresh', False):
+            self._ensure_db_direct_fresh()
 
         es_url, es_idx, _, _ = self._snapshot_remote_config()
         if es_url:
@@ -4554,13 +5069,26 @@ class EsFuzzyService:
                             continue
                         for didx in postings:
                             hit_counts[didx] += 2 if len(g) == 2 else 1
-                    if not hit_counts and skipped_high_freq:
-                        # 仅当全查询所有 gram 均为高频词时，对最短倒排表做有界前 2000 兜底
-                        skipped_high_freq.sort(key=lambda item: len(item[1]))
-                        for g, postings in skipped_high_freq[:2]:
-                            for didx in postings[:2000]:
-                                hit_counts[didx] += 2 if len(g) == 2 else 1
                     min_score = 2
+                    if skipped_high_freq and not any(sc >= min_score for sc in hit_counts.values()):
+                        # 低频 gram 没有任何文档达到 min_score（含“只命中了一个无关单字”的情况）时，启用高频兜底：
+                        # ① 先用已有低频命中文档、以及两条最短高频倒排的交集作为种子，按集合成员关系加分——
+                        #    不受倒排表插入顺序截断影响，相关文档排在 2000 名之后也不会丢；
+                        # ② 再叠加对最短倒排表的有界前 2000 扫描（与旧行为一致，保证召回只增不减；种子分数更高、排序靠前）。
+                        skipped_high_freq.sort(key=lambda item: len(item[1]))
+                        fb_lists = skipped_high_freq[:2]
+                        fb_sets = [(2 if len(g) == 2 else 1, set(postings)) for g, postings in fb_lists]
+                        seeds: set[int] = set(hit_counts)
+                        if len(fb_sets) == 2:
+                            seeds |= fb_sets[0][1] & fb_sets[1][1]
+                        if seeds:
+                            for w, pset in fb_sets:
+                                for didx in seeds & pset:
+                                    hit_counts[didx] += w
+                        for (g, postings), (w, _pset) in zip(fb_lists, fb_sets):
+                            for didx in postings[:2000]:
+                                if didx not in seeds:
+                                    hit_counts[didx] += w
                     cand_doc_indices = [didx for didx, sc_cnt in hit_counts.most_common(96) if sc_cnt >= min_score]
 
                 for doc_idx in cand_doc_indices:
@@ -4639,7 +5167,8 @@ class EsFuzzyService:
         mention = (raw_mention or '').strip()
         if not mention or len(mention) < 2 or is_generic_boilerplate_span(mention):
             return None
-        eff_types = self._prune_preferred_types_for_mention(mention, tuple(preferred_types))
+        # 保留调用方允许的全部实体类型及优先顺序，不在精确首轮前按启发式硬裁剪，防止跨类精确主数据漏查。
+        eff_types = tuple(dict.fromkeys(t for t in preferred_types if t in ENABLED_ENTITY_TYPES)) or ENABLED_ENTITY_TYPES
         try:
             res = self.fuzzy_match_cached(
                 {'text': mention, 'entity_types': list(eff_types), 'size': 20},
@@ -4783,7 +5312,7 @@ class EsFuzzyService:
                     cache_hits += 1
                 else:
                     es_calls += 1
-                    bond_cache[bkey] = resolve_bond_identity(self, code, market, name, warnings=warnings)
+                    bond_cache[bkey] = _call_resolve_bond_identity(self, code, market, name, warnings)
                 hit, risk = bond_cache[bkey]
                 results[ref] = hit
                 if risk:
@@ -4792,7 +5321,7 @@ class EsFuzzyService:
                 if not raw_text or broker_label_id(raw_text):
                     results[ref] = None
                     continue
-                eff_types = EsFuzzyService._prune_preferred_types_for_mention(raw_text, etypes)
+                eff_types = tuple(dict.fromkeys(t for t in etypes if t in ENABLED_ENTITY_TYPES)) or ENABLED_ENTITY_TYPES
                 skey = (raw_text, eff_types)
                 if skey in slot_cache:
                     cache_hits += 1
@@ -4870,7 +5399,7 @@ class EsFuzzyService:
             m = (mention or '').strip()
             if not m:
                 return None
-            eff_types = EsFuzzyService._prune_preferred_types_for_mention(m, preferred_types)
+            eff_types = tuple(dict.fromkeys(t for t in preferred_types if t in ENABLED_ENTITY_TYPES)) or ENABLED_ENTITY_TYPES
             skey = (m, eff_types)
             if skey not in slot_cache:
                 if isinstance(self, EsFuzzyService):
@@ -4888,7 +5417,7 @@ class EsFuzzyService:
             key = code, market, name
             registered_bond_keys.add(key)
             if key not in bond_cache:
-                bond_cache[key] = resolve_bond_identity(self, code, market, name, warnings=es_warnings)
+                bond_cache[key] = _call_resolve_bond_identity(self, code, market, name, es_warnings)
             hit, risk = bond_cache[key]
             if risk and ref:
                 risk_flags.append({**risk, 'target_ref': ref})
@@ -5581,13 +6110,13 @@ class EsFuzzyService:
             if strict and not is_strong:
                 return requested_types
             if intent == 'institution':
-                narrowed = [t for t in ('institution',) if t in requested_types]
+                narrowed = [t for t in requested_types if t == 'institution']
                 return narrowed or requested_types
             if intent == 'bond':
-                narrowed = [t for t in ('bond',) if t in requested_types]
+                narrowed = [t for t in requested_types if t == 'bond']
                 return narrowed or requested_types
             if intent == 'product_or_plan':
-                narrowed = [t for t in ('plan', 'product') if t in requested_types]
+                narrowed = [t for t in requested_types if t in ('plan', 'product')]
                 return narrowed or requested_types
             return requested_types
 
@@ -5839,13 +6368,19 @@ class EsFuzzyService:
             budget.grams = 'yes' if available else 'no'
             return available
 
-        def _fallback_keys(unresolved: list[dict]) -> list[tuple[dict, str, list[dict]]]:
+        def _fallback_keys(
+            unresolved: list[dict],
+            *,
+            preferred_only: bool = False,
+            exclude: set[tuple[int, int, str]] | None = None,
+        ) -> list[tuple[dict, str, list[dict]]]:
             # 机构 + 产品简称：沿用已确认的机构锚点，按原文位置关联。
             inst_hits = sorted(
                 (h for h in found if h['entity_type'] == 'institution' and h['matched_on'] != 'code' and h['score'] >= 0.88),
                 key=lambda h: -h['score'],
             )
             covered_ranges = [(h['start'], h['end']) for h in found if h['score'] >= 0.80]
+            excl = exclude or set()
             keys = []
             for sp in unresolved[:20]:
                 start, end = sp['start'], sp['end']
@@ -5862,9 +6397,16 @@ class EsFuzzyService:
                         and ng['end'] - ng['start'] >= min_length and not is_generic_boilerplate_span(ng['text'])
                     ]
                     inner = sorted(inner, key=lambda ng: (ng['start'] - ng['end'], ng['start']))[:18]
-                # 强约束类型（如带编号资管产品/明确债券/明确公司后缀机构）在回退层亦严格裁剪；弱/模糊词片恢复全范围。
-                for et in _preferred_types(sp, strict=True):
-                    keys.append((sp, et, inner))
+                # 模糊回退优先按首选类型检索；未限定 preferred_only 时按调用方 requested_types 顺序补齐剩余类型。
+                pref = _target_types(sp)
+                if preferred_only:
+                    cand_types = pref
+                else:
+                    pref_set = set(pref)
+                    cand_types = [*pref, *(t for t in requested_types if t not in pref_set)]
+                for et in cand_types:
+                    if (start, end, et) not in excl:
+                        keys.append((sp, et, inner))
             return keys
 
         primary_sources = {'composite_code', 'code_token', 'space_phrase', 'segment', 'clause'}
@@ -5877,7 +6419,8 @@ class EsFuzzyService:
             return []
         routing = {s: classify_span_entity_routing(s) for s in dict.fromkeys(sp['text'] for sp in primary_spans)}
         intents = {s: r[0] for s, r in routing.items()}
-        primary_keys = [(sp, et) for sp in primary_spans for et in _preferred_types(sp, strict=True)]
+        # Pass 1 精确匹配必须覆盖调用方允许的全部 requested_types，禁止按启发式硬裁剪漏掉跨类精确主数据。
+        primary_keys = [(sp, et) for sp in primary_spans for et in requested_types]
         found: list[dict] = []
 
         # 单个带编号的计划、产品简称没有跨词片依赖。首轮并查分词字段，
@@ -5911,12 +6454,12 @@ class EsFuzzyService:
         budget.phase = 'prefix'
         missing_names = _uncovered_names()
         prefix_keys = [(sp, et) for sp in missing_names for et in _target_types(sp)]
-        # 不带市场后缀的代码可跨类型重叠，某一类精确命中不能阻止其余类别的包含匹配；.IB 复合码仅限债券。
+        # 不带市场后缀的代码可跨类型重叠，某一类精确命中不能阻止其余类别的包含匹配；.IB 复合码优先查债券，零命中再兜底其余允许类型。
         exact_codes = {(h['start'], h['end'], h['entity_type']) for h in found if h['matched_on'] == 'code'}
         for sp in primary_spans:
             if not sp.get('code_token') or len(normalize_entity_code(sp['text'])) < 4:
                 continue
-            code_types = _preferred_types(sp, strict=True)
+            code_types = _target_types(sp)
             missing = [et for et in code_types if (sp['start'], sp['end'], et) not in exact_codes]
             if sp.get('source') != 'composite_code' or len(missing) == len(code_types):
                 prefix_keys.extend((sp, et) for et in missing)
@@ -5931,10 +6474,10 @@ class EsFuzzyService:
                 # 探测为预取项。定向查询若能覆盖就不依赖它，否则在真正扩查时抛原错误。
                 grams = None
             if grams:
-                fallback_keys = _fallback_keys(missing_names)
+                fallback_keys = _fallback_keys(missing_names, preferred_only=True)
                 prefix_bodies.extend(_expanded(sp, et, inner=parts, use_grams=True) for sp, et, parts in fallback_keys)
             elif grams is False and numbered_name and _same_index():
-                keys = _fallback_keys(missing_names)
+                keys = _fallback_keys(missing_names, preferred_only=True)
                 bodies = [_expanded(sp, et, inner=parts) for sp, et, parts in keys]
                 probe = _legacy_name_probe(bodies)
                 if probe:
@@ -5948,25 +6491,49 @@ class EsFuzzyService:
         for (sp, et), row in zip(prefix_keys, prefix_rows):
             found.extend(self._parse_es_row_hits(sp, et, row, 'auto'))
 
+        # 若代码类词片在优先类型（如 .IB -> bond）零命中，补查调用方允许的剩余类型。
+        hit_code_spans = {(h['start'], h['end']) for h in found if h['matched_on'] == 'code'}
+        code_fallback_keys = []
+        for sp in primary_spans:
+            if not sp.get('code_token') or len(normalize_entity_code(sp['text'])) < 4:
+                continue
+            if (sp['start'], sp['end']) in hit_code_spans:
+                continue
+            tried_code_types = set(_target_types(sp))
+            rem_code_types = [et for et in requested_types if et not in tried_code_types]
+            if rem_code_types:
+                code_fallback_keys.extend((sp, et) for et in rem_code_types)
+        if code_fallback_keys:
+            code_fallback_keys = _prune_empty_code_groups(code_fallback_keys)
+            if code_fallback_keys:
+                cf_rows = _msearch([_expanded(sp, et) for sp, et in code_fallback_keys])
+                for (sp, et), row in zip(code_fallback_keys, cf_rows):
+                    found.extend(self._parse_es_row_hits(sp, et, row, 'auto'))
+
         _remaining()
         unresolved = _uncovered_names()
         if not unresolved:
             return found
         budget.phase = 'fallback'
+        tried_fallback: set[tuple[int, int, str]] = set()
+        use_grams_eff = False
         if legacy_bodies:
             fallback_rows = _msearch(_narrow_name_queries(legacy_bodies, prefix_rows[-1]))
         elif fallback_keys:
+            use_grams_eff = True
             fallback_rows = prefix_rows[len(prefix_keys):]
             for row in fallback_rows:
                 _check_row(row)
         else:
-            # 多词片先等机构与覆盖关系确定。空索引或旧索引保留有上限的容错查询。
-            use_grams = _has_grams(probe_row)
-            fallback_keys = _fallback_keys(unresolved)
+            # 多词片先等机构与覆盖关系确定。空索引或旧索引保留有上限的容错查询；
+            # 优先类型排前、剩余调用方允许类型排后（按调用方 requested_types 顺序）。
+            use_grams_eff = _has_grams(probe_row)
+            fallback_keys = _fallback_keys(unresolved, preferred_only=False)
             fallback_rows = _msearch([
-                _expanded(sp, et, inner=parts, use_grams=use_grams) for sp, et, parts in fallback_keys
+                _expanded(sp, et, inner=parts, use_grams=use_grams_eff) for sp, et, parts in fallback_keys
             ])
         for (sp, et, inner), row in zip(fallback_keys, fallback_rows):
+            tried_fallback.add((sp['start'], sp['end'], et))
             full_hits = self._parse_es_row_hits(sp, et, row, 'auto')
             found.extend(full_hits)
             # 完整名称已被覆盖时，内部片段只保留精确证据。避免同一文档的通用
@@ -5975,6 +6542,22 @@ class EsFuzzyService:
             for ng in inner:
                 found.extend(self._parse_es_row_hits(ng, et, row, stage))
             _remaining()
+
+        # 优先类型在 Pass 2/3 模糊查询均零命中时，按调用方 requested_types 优先顺序补查剩余允许类型。
+        still_unresolved = _uncovered_names()
+        if still_unresolved:
+            rem_fallback_keys = _fallback_keys(still_unresolved, preferred_only=False, exclude=tried_fallback)
+            if rem_fallback_keys:
+                rem_rows = _msearch([
+                    _expanded(sp, et, inner=parts, use_grams=use_grams_eff) for sp, et, parts in rem_fallback_keys
+                ])
+                for (sp, et, inner), row in zip(rem_fallback_keys, rem_rows):
+                    full_hits = self._parse_es_row_hits(sp, et, row, 'auto')
+                    found.extend(full_hits)
+                    stage = 'exact' if any(h['score'] >= 0.80 for h in full_hits) else 'auto'
+                    for ng in inner:
+                        found.extend(self._parse_es_row_hits(ng, et, row, stage))
+                    _remaining()
         return found
 
     def _parse_es_row_hits(self, span: dict, entity_type: str, row: dict, stage: str) -> list[dict]:

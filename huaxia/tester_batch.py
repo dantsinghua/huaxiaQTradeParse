@@ -18,7 +18,7 @@ from pathlib import Path
 from huaxia.bond_parser.business_sheets import SpotBusinessSheetBuilder
 from huaxia.context_client import DifyContextClient, DifyRunError, workflow_used_model
 from huaxia.context_engine import _scope_date
-from huaxia.es_sync_fuzzy import EsFuzzyService
+from huaxia.es_sync_fuzzy import EsFuzzyService, discover_sync_txt_files, validate_es_sync_dir
 from huaxia.fuzzy_errors import fuzzy_error_response
 from huaxia.money_fields import MONEY_DOMAIN, money_detail
 from huaxia.money_scoring import money_compare
@@ -42,6 +42,162 @@ from scripts.spot_eval.original import business_rows, pair_details, projection_c
 
 _LABELS = dict(zip(KEYS[4:], HEADERS[4:], strict=True))
 _FIELDS = {**_LABELS, 'code': '证券代码或简称'}
+
+# 日志里可能带出凭证片段，一律脱敏；批次错误日志仅记录白名单分类与运行号，不落盘原始响应正文。
+_SECRET_RE = re.compile(r'(?i)\b(app|sk)-[A-Za-z0-9_\-]{4,}|\bBearer\s+[^\s,;"\']+')
+_SAFE_RUN_ID_RE = re.compile(r'^[A-Za-z0-9._:-]{1,128}$')
+_SAFE_DIFY_CODES = frozenset({
+    'unauthorized',
+    'invalid_api_key',
+    'access_denied',
+    'forbidden',
+    'not_found',
+    'bad_request',
+    'invalid_param',
+    'app_unavailable',
+    'workflow_not_found',
+    'workflow_not_published',
+    'workflow_failed',
+    'workflow_not_succeeded',
+    'workflow_request_error',
+    'completion_request_error',
+    'provider_not_initialize',
+    'provider_quota_exceeded',
+    'model_currently_not_support',
+    'too_many_requests',
+    'rate_limit_exceeded',
+    'quota_exceeded',
+    'internal_server_error',
+    'bad_gateway',
+    'service_unavailable',
+    'gateway_timeout',
+    'payload_too_large',
+    'file_too_large',
+    'unsupported_file_type',
+    'circuit_open',
+    'dify_circuit_open',
+    'dify_circuit_half_open_busy',
+    'dify_run_id_missing',
+    'dify_invalid_response_body',
+    'dify_upload_id_missing',
+    'invalid_business_input',
+    'timeout',
+})
+_BATCH_ROW_FILTERS = frozenset({'all', 'failed', 'passed', 'pending', 'skipped'})
+
+
+def _redact_secrets(text):
+    def repl(m):
+        if m.group(1):
+            return m.group(1) + '-***'
+        return 'Bearer ***'
+    return _SECRET_RE.sub(repl, str(text or ''))
+
+
+def _classify_batch_exception(exc):
+    """把批次执行异常映射为白名单安全分类与运行号，禁止透传原始响应体或业务文本。"""
+    raw_status = getattr(exc, 'http_status', None)
+    if raw_status is None:
+        raw_status = getattr(exc, 'code', None)
+    http_status = (
+        raw_status
+        if isinstance(raw_status, int) and not isinstance(raw_status, bool) and 100 <= raw_status <= 599
+        else None
+    )
+    raw_code = str(getattr(exc, 'dify_code', '') or '').strip().lower()
+    dify_code = raw_code if raw_code in _SAFE_DIFY_CODES else ''
+
+    raw_run_id = getattr(exc, 'run_id', None)
+    if not raw_run_id and isinstance(getattr(exc, 'attempts', None), list):
+        for att in reversed(exc.attempts):
+            if isinstance(att, dict) and att.get('workflow_run_id'):
+                raw_run_id = att['workflow_run_id']
+                break
+    run_id_cand = str(raw_run_id or '').strip()
+    run_id = run_id_cand if _SAFE_RUN_ID_RE.fullmatch(run_id_cand) else '-'
+
+    if http_status in (401, 403) or dify_code in ('unauthorized', 'invalid_api_key', 'access_denied', 'forbidden'):
+        category = 'auth_failed'
+    elif http_status == 404 or dify_code in ('not_found', 'workflow_not_found', 'workflow_not_published', 'app_unavailable'):
+        category = 'workflow_unavailable'
+    elif http_status == 429 or dify_code in ('too_many_requests', 'rate_limit_exceeded', 'quota_exceeded', 'provider_quota_exceeded'):
+        category = 'rate_limited'
+    elif http_status and 400 <= http_status < 500:
+        category = 'client_error'
+    elif http_status and 500 <= http_status <= 599:
+        category = 'upstream_http_error'
+    elif isinstance(exc, DifyRunError):
+        status_tag = str(getattr(exc, 'status', '') or '').strip().lower()
+        msg_code = str(exc).strip().lower()
+        if status_tag == 'circuit_open' or msg_code in ('dify_circuit_open', 'dify_circuit_half_open_busy'):
+            category = 'circuit_open'
+        elif msg_code == 'dify_run_id_missing':
+            category = 'run_id_missing'
+        elif msg_code == 'dify_invalid_response_body':
+            category = 'invalid_response'
+        elif msg_code in _SAFE_DIFY_CODES:
+            category = msg_code
+        else:
+            category = 'workflow_failed'
+    elif isinstance(exc, TimeoutError):
+        category = 'request_timeout'
+    elif isinstance(exc, ValueError) and str(exc) in (
+        'workflow_blocked', 'workflow_identity', 'MONEY_WORKFLOW_RESULT_INVALID'
+    ):
+        category = str(exc).lower()
+    elif isinstance(exc, (http.client.HTTPException, ConnectionError, OSError)):
+        category = 'network_error'
+    else:
+        category = 'parse_exception'
+
+    diag_tag = ''
+    if http_status:
+        diag_tag = f'（HTTP {http_status}{(" " + dify_code) if dify_code else ""}）'
+    elif isinstance(exc, DifyRunError):
+        diag_tag = f'（Dify {dify_code or category}）'
+    elif isinstance(exc, TimeoutError):
+        diag_tag = '（请求超时）'
+    elif isinstance(exc, ValueError) and str(exc) in (
+        'workflow_blocked', 'workflow_identity', 'MONEY_WORKFLOW_RESULT_INVALID'
+    ):
+        diag_tag = f'（{exc}）'
+
+    return http_status, dify_code, run_id, category, diag_tag
+
+
+_MONEY_LOCAL_KINDS = ('org', 'bond', 'plan', 'prod')
+_MONEY_LOCAL_LOCK = threading.Lock()
+_MONEY_LOCAL_CACHE = {}
+
+
+def _load_money_local_service(repo):
+    try:
+        directory = validate_es_sync_dir(repo / 'datasets/es_sync_samples')
+        found = discover_sync_txt_files(directory)
+        files = []
+        for kind in _MONEY_LOCAL_KINDS:
+            path = found.get(kind)
+            if not path or path.is_symlink() or not path.stat().st_size:
+                continue
+            files.append({'filename': path.name, 'content': path.read_bytes(), 'file_kind': kind})
+        if not files:
+            return None
+        service = EsFuzzyService(preserve_existing=True, use_env_credentials=False)
+        service.sync_files_payload(files, push_remote=False)
+    except (OSError, ValueError):
+        logging.getLogger(__name__).warning('[BATCH] money local master data load failed', exc_info=True)
+        return None
+    return service if any(service.counts_by_type().values()) else None
+
+
+def money_local_fuzzy_service(root=None):
+    """资金独立降级：一次性加载机构/债券/资管计划/产品四类本地示例，进程内单例复用（只读检索）。"""
+    repo = (Path(__file__).resolve().parents[1] if root is None else Path(root)).resolve()
+    key = str(repo)
+    with _MONEY_LOCAL_LOCK:
+        if key not in _MONEY_LOCAL_CACHE:
+            _MONEY_LOCAL_CACHE[key] = _load_money_local_service(repo)
+        return _MONEY_LOCAL_CACHE[key]
 
 
 class BatchError(Exception):
@@ -467,13 +623,14 @@ class _TesterBondLookup:
         with self._cache_lock:
             if text in self.cache:
                 self.cache.move_to_end(text)
-                return self.cache[text]
+                return deepcopy(self.cache[text])
         answer = _gateway_match(self, {'text': text, 'entity_types': ['bond'], 'size': 100})
         if answer is None:
             return {'matches': []}
         result = {'matches': answer.get('matches', [])}
         with self._cache_lock:
-            self.cache[text] = result
+            self.cache[text] = deepcopy(result)
+            self.cache.move_to_end(text)
             if len(self.cache) > 2048:
                 self.cache.popitem(last=False)
         return result
@@ -499,7 +656,7 @@ def configured_parser(*, tester_gateway=None, domain='spot_bond'):
             )
         except (OSError, ValueError):
             raise BatchError(503, '资金跑批密钥文件不可读或为空。') from None
-        entities = _MoneyLookup(tester_gateway) if tester_gateway else local_fuzzy_service()
+        entities = _MoneyLookup(tester_gateway) if tester_gateway else money_local_fuzzy_service()
         return MoneyWorkflowParser(client, workflow_id, entities)
     if domain != 'spot_bond':
         raise BatchError(400, '跑批类型无效。')
@@ -705,6 +862,7 @@ class BatchJob:
         self.lock = threading.RLock()
         self.finished_event = threading.Event()
         self.last_access = time.monotonic()
+        self._row_budget = None
 
     def _update(self, key):
         self.version += 1
@@ -756,9 +914,64 @@ class BatchJob:
             },
         }
 
-    def snapshot(self, since=None):
+    def _row_matches_filter(self, row, filter_name):
+        if filter_name == 'all':
+            return True
+        if filter_name == 'failed':
+            return row.get('state') == 'failed' or row.get('verdict') == 'fail'
+        if filter_name == 'passed':
+            return row.get('verdict') == 'pass' or (self.mode != 'gold' and row.get('state') == 'done')
+        if filter_name == 'pending':
+            return row.get('state') in ('pending', 'running')
+        if filter_name == 'skipped':
+            return row.get('state') == 'skipped_after_error'
+        return False
+
+    def snapshot(self, since=None, *, page=None, page_size=None, filter=None):
+        paginated = page is not None or page_size is not None or filter is not None
+        filter_norm = 'all'
+        page_val = 1
+        page_size_val = 100
+        if paginated:
+            filter_norm = 'all' if filter is None or str(filter).strip() == '' else str(filter).strip().lower()
+            if filter_norm not in _BATCH_ROW_FILTERS:
+                raise BatchError(400, '筛选参数无效，仅支持 all、failed、passed、pending、skipped。')
+            if page is not None:
+                if isinstance(page, bool) or not isinstance(page, int) or page < 1:
+                    raise BatchError(400, '页码必须为正整数。')
+                page_val = page
+            if page_size is not None:
+                if isinstance(page_size, bool) or not isinstance(page_size, int) or not 1 <= page_size <= 1000:
+                    raise BatchError(400, '每页条数须在 1 到 1000 之间。')
+                page_size_val = page_size
         with self.lock:
             self.last_access = time.monotonic()
+            if paginated:
+                filtered = [row for row in self.rows.values() if self._row_matches_filter(row, filter_norm)]
+                total_filtered = len(filtered)
+                total_pages = (total_filtered + page_size_val - 1) // page_size_val
+                start = (page_val - 1) * page_size_val
+                page_rows = [dict(row) for row in filtered[start:start + page_size_val]]
+                return {
+                    'id': self.id,
+                    'phase': self.phase,
+                    'mode': self.mode,
+                    **({'domain': self.domain} if self.domain == MONEY_DOMAIN else {}),
+                    'engine': self.engine,
+                    **({'workflow_id': self.workflow_id} if self.workflow_id else {}),
+                    'version': self.version,
+                    'reset': True,
+                    'rows': page_rows,
+                    'pagination': {
+                        'page': page_val,
+                        'page_size': page_size_val,
+                        'total_filtered': total_filtered,
+                        'total_pages': total_pages,
+                        'filter': filter_norm,
+                    },
+                    'metrics': self._metrics(),
+                    'error': self.error,
+                }
             reset = (
                 since is None
                 or not self.reset_version <= since <= self.version
@@ -833,6 +1046,7 @@ class BatchJob:
             self.engine = 'dsl' if self.local_dsl else 'dify'
             self.workflow_id = str(getattr(parser, 'workflow_id', '') or '')
             self.phase = 'running' if acquired_now else 'queued'
+            self.last_access = time.monotonic()
             self._update(None)
             try:
                 threading.Thread(
@@ -856,17 +1070,31 @@ class BatchJob:
         sess_key = item['session']
         if sess_key in broken_sessions and self.halt_session_on_error:
             skip_err = '前序消息解析失败，同会话后续消息已跳过。'
-            skip_details = (
-                self._grade(item, item['gold'], [])
-                if self.mode == 'gold' else _plain([], fields=self.fields)
-            )
-            skip_biz = business_rows({'records': []}) if self.domain == 'spot_bond' else None
+            try:
+                skip_details = (
+                    self._grade(item, item['gold'], [])
+                    if self.mode == 'gold' else _plain([], fields=self.fields)
+                )
+            except Exception as grade_exc:  # noqa: BLE001
+                logging.getLogger(__name__).warning(
+                    '[BATCH] id=%s domain=%s mid=%s skip_grade_exception=%s',
+                    self.id[:12], self.domain, key, type(grade_exc).__name__)
+                skip_details = _plain([], fields=self.fields)
+            try:
+                skip_biz = business_rows({'records': []}) if self.domain == 'spot_bond' else None
+            except Exception:  # noqa: BLE001
+                skip_biz = None
             skip_totals = Counter()
             skip_row_patch = {'state': 'skipped_after_error', 'seconds': 0.0, 'error': skip_err}
             if self.mode == 'gold':
-                _mark(skip_row_patch, skip_details, skip_totals)
-                if self.domain == 'spot_bond':
-                    _review_spot(skip_row_patch, item, item, skip_biz, skip_totals)
+                try:
+                    _mark(skip_row_patch, skip_details, skip_totals)
+                    if self.domain == 'spot_bond':
+                        _review_spot(skip_row_patch, item, item, skip_biz, skip_totals)
+                except Exception as rev_exc:  # noqa: BLE001
+                    logging.getLogger(__name__).warning(
+                        '[BATCH] id=%s domain=%s mid=%s skip_review_exception=%s',
+                        self.id[:12], self.domain, key, type(rev_exc).__name__)
             with self.lock:
                 row = self.rows[key]
                 self.results[key], self.run_ids[key] = [], ''
@@ -917,30 +1145,17 @@ class BatchJob:
             fatal, error = exc, str(exc)
             records, rid = [], ''
         except (OSError, http.client.HTTPException, DifyRunError, ValueError, KeyError, TypeError) as exc:
-            http_status = getattr(exc, 'http_status', None) or getattr(exc, 'code', None)
-            dify_code = re.sub(r'[\r\n]+', ' ', str(getattr(exc, 'dify_code', '') or '')).strip()[:64]
-            dify_msg = re.sub(r'[\r\n]+', ' ', str(getattr(exc, 'dify_message', '') or '')).strip()[:160]
+            http_status, dify_code, run_id, category, diag_tag = _classify_batch_exception(exc)
             logging.getLogger(__name__).warning(
-                '[BATCH] id=%s domain=%s row=%d exception=%s http_status=%s dify_code=%s detail=%s ms=%.1f',
-                self.id[:12], self.domain, ordinal, type(exc).__name__,
-                http_status or '-', dify_code or '-', dify_msg or '-', (time.monotonic() - then) * 1000)
-            diag_tag = ''
-            if http_status:
-                diag_tag = f'（HTTP {http_status}{(" " + dify_code) if dify_code else ""}）'
-            elif isinstance(exc, DifyRunError):
-                diag_tag = f'（Dify {dify_code or "workflow_failed"}）'
-            elif isinstance(exc, TimeoutError):
-                diag_tag = '（请求超时）'
-            elif isinstance(exc, ValueError) and str(exc) in (
-                'workflow_blocked', 'workflow_identity', 'MONEY_WORKFLOW_RESULT_INVALID'
-            ):
-                diag_tag = f'（{exc}）'
+                '[BATCH] id=%s domain=%s row=%d run_id=%s exception=%s http_status=%s dify_code=%s category=%s ms=%.1f',
+                self.id[:12], self.domain, ordinal, run_id, type(exc).__name__,
+                http_status or '-', dify_code or '-', category, (time.monotonic() - then) * 1000)
             error = (
                 f'本条解析失败{diag_tag}，同会话后续消息将跳过。'
                 if self.halt_session_on_error
                 else f'本条解析失败{diag_tag}，后续消息沿用上一条成功状态。'
             )
-            records, rid = [], ''
+            records, rid = [], ('' if run_id == '-' else run_id)
             broken_sessions.add(sess_key)
         seconds = time.monotonic() - then
         try:
@@ -1020,6 +1235,7 @@ class BatchJob:
                 if self.phase != 'running':
                     self.phase = 'running'
                     self._update(None)
+                self.last_access = time.monotonic()
             start = time.monotonic()
             # 仅在使用真实 Dify HTTP 客户端且存在多个独立会话时启用跨会话并发；单会话或测试桩严格按原表顺序串行。
             session_groups: OrderedDict[str, list[tuple[int, dict]]] = OrderedDict()
@@ -1064,6 +1280,7 @@ class BatchJob:
                 raise fatal_holder[0]
             with self.lock:
                 self.phase = 'completed'
+                self.last_access = time.monotonic()
                 self._update(None)
         except Exception as exc:  # noqa: BLE001 - 后台线程必须收口到终态，避免返回带语料的内部错误。
             logging.getLogger(__name__).error(
@@ -1071,6 +1288,7 @@ class BatchJob:
                 self.id[:12], self.domain, self.finished, self.failed, type(exc).__name__)
             with self.lock:
                 self.phase = 'failed'
+                self.last_access = time.monotonic()
                 self.error = str(exc) if isinstance(exc, BatchError) else '批次执行中断，已完成的结果可以继续查看。'
                 for key, row in self.rows.items():
                     if row['state'] == 'running':
@@ -1135,6 +1353,28 @@ class BatchJob:
                     'observed_bad': [], 'replay': '未关联',
                     'basis': '没有找到对应的原始消息，单列为未解析，不计入行方分母',
                 }
+        budget = self._row_budget
+        if budget is not None:
+            with budget.lock:
+                with self.lock:
+                    if self.phase != 'completed' or self.version != start_version:
+                        raise BatchError(409, '批次状态在核对期间发生变化，请重试。')
+                    new_count = len(rows)
+                    if new_count > budget.max_total_rows:
+                        raise BatchError(
+                            400,
+                            f'核对后总行数（{new_count}）超过系统允许的总行数上限（{budget.max_total_rows}），请拆分标注文件后再核对。',
+                        )
+                    delta = new_count - len(self.rows)
+                    if delta > 0 and budget.contains_job_locked(self):
+                        budget.ensure_capacity_locked(delta, exclude_job=self)
+                    self.rows, self.details, self.totals = rows, details, totals
+                    self.mode = 'gold'
+                    self.version += 1
+                    self.reset_version = self.version
+                    self.log.clear()
+                    self.last_access = time.monotonic()
+                    return self.snapshot()
         with self.lock:
             if self.phase != 'completed' or self.version != start_version:
                 raise BatchError(409, '批次状态在核对期间发生变化，请重试。')
@@ -1147,42 +1387,154 @@ class BatchJob:
             return self.snapshot()
 
 
+class BatchRowBudget:
+    """跨业务域共享的 Web 批次总行数预算与统一淘汰协调器。"""
+
+    def __init__(self, max_total_rows: int | None = None):
+        if max_total_rows is None:
+            limit = max(1000, int(os.environ.get('BATCH_MAX_TOTAL_ROWS') or 100_000))
+        else:
+            limit = max(1, int(max_total_rows))
+        self._max_total_rows = limit
+        self.lock = threading.RLock()
+        self._services: list[BatchService] = []
+
+    @property
+    def max_total_rows(self) -> int:
+        return self._max_total_rows
+
+    @max_total_rows.setter
+    def max_total_rows(self, value: int) -> None:
+        self._max_total_rows = max(1, int(value))
+
+    def register(self, service: BatchService) -> None:
+        with self.lock:
+            if service not in self._services:
+                self._services.append(service)
+
+    def contains_job_locked(self, job: BatchJob) -> bool:
+        return any(svc.jobs.get(job.id) is job for svc in self._services)
+
+    def total_rows_locked(self) -> int:
+        return sum(len(job.rows) for svc in self._services for job in svc.jobs.values())
+
+    def pinned_rows_locked(self, *, exclude_job: BatchJob | None = None) -> int:
+        return sum(
+            len(job.rows)
+            for svc in self._services
+            for job in svc.jobs.values()
+            if job is exclude_job or job.phase not in ('completed', 'failed', 'ready')
+        )
+
+    def evict_expired_locked(self, *, exclude_job: BatchJob | None = None) -> None:
+        now = time.monotonic()
+        for svc in self._services:
+            expired = [
+                k for k, j in svc.jobs.items()
+                if j is not exclude_job
+                and j.phase in ('completed', 'failed', 'ready')
+                and (now - j.last_access) > svc.idle_ttl_seconds
+            ]
+            for k in expired:
+                svc.jobs.pop(k, None)
+
+    def _pick_evictable_locked(self, *, exclude_job: BatchJob | None = None):
+        for phases in (('completed', 'failed'), ('ready',)):
+            best = None
+            best_access = None
+            for svc in self._services:
+                for k, job in svc.jobs.items():
+                    if job is exclude_job or job.phase not in phases:
+                        continue
+                    access = job.last_access
+                    if best is None or access < best_access:
+                        best = (svc, k)
+                        best_access = access
+            if best is not None:
+                return best
+        return None
+
+    def ensure_capacity_locked(self, incoming_rows: int, *, exclude_job: BatchJob | None = None) -> None:
+        self.evict_expired_locked(exclude_job=exclude_job)
+        if self.pinned_rows_locked(exclude_job=exclude_job) + incoming_rows > self._max_total_rows:
+            raise BatchError(
+                409,
+                f'当前运行中或排队批次已占用过多行数，暂无法容纳新增 {incoming_rows} 行（总上限 {self._max_total_rows} 行），请等待现有批次完成后再试。',
+            )
+        while self.total_rows_locked() + incoming_rows > self._max_total_rows:
+            victim = self._pick_evictable_locked(exclude_job=exclude_job)
+            if victim is None:
+                break
+            victim_svc, victim_key = victim
+            victim_svc.jobs.pop(victim_key, None)
+        if self.total_rows_locked() + incoming_rows > self._max_total_rows:
+            raise BatchError(
+                409,
+                f'当前运行中或排队批次已占用过多行数，暂无法容纳新增 {incoming_rows} 行（总上限 {self._max_total_rows} 行），请等待现有批次完成后再试。',
+            )
+
+
 class BatchService:
-    def __init__(self, parser_factory=None, limit=8, *, domain='spot_bond', max_concurrent=None, halt_session_on_error=None):
+    def __init__(
+        self,
+        parser_factory=None,
+        limit=8,
+        *,
+        domain='spot_bond',
+        max_concurrent=None,
+        halt_session_on_error=None,
+        row_budget: BatchRowBudget | None = None,
+        max_total_rows: int | None = None,
+    ):
         self.domain = domain
         self.factory = parser_factory or (lambda: configured_parser(domain=domain))
         self.limit = limit
         self.halt_session_on_error = halt_session_on_error
         self.jobs = OrderedDict()
-        self.lock = threading.Lock()
+        self._row_budget = row_budget if row_budget is not None else BatchRowBudget(max_total_rows=max_total_rows)
+        self.lock = self._row_budget.lock
         conc = max_concurrent if max_concurrent is not None else int(os.environ.get('BATCH_MAX_CONCURRENT_JOBS') or 2)
         self.serial = threading.Semaphore(max(1, conc))
         self.idle_ttl_seconds = max(60.0, float(os.environ.get('BATCH_IDLE_TTL_SECONDS') or 1800))
-        self.max_total_rows = max(1000, int(os.environ.get('BATCH_MAX_TOTAL_ROWS') or 100_000))
+        self._row_budget.register(self)
+
+    @property
+    def max_total_rows(self) -> int:
+        return self._row_budget.max_total_rows
+
+    @max_total_rows.setter
+    def max_total_rows(self, value: int) -> None:
+        self._row_budget.max_total_rows = value
 
     def _evict_expired_locked(self):
-        now = time.monotonic()
-        expired = [
-            k for k, j in self.jobs.items()
-            if j.phase in ('completed', 'failed', 'ready') and (now - j.last_access) > self.idle_ttl_seconds
-        ]
-        for k in expired:
-            self.jobs.pop(k, None)
+        self._row_budget.evict_expired_locked()
 
     def _evict_for_capacity_locked(self, incoming_rows: int):
-        self._evict_expired_locked()
-        while len(self.jobs) >= self.limit or (
-            self.jobs and (sum(len(j.rows) for j in self.jobs.values()) + incoming_rows) > self.max_total_rows
-        ):
-            # 优先淘汰已完成/已失败/未开始批次，仅当所有槽位均在真实运行或排队时才报 409。
+        if incoming_rows > self._row_budget.max_total_rows:
+            raise BatchError(
+                400,
+                f'单批消息行数（{incoming_rows}）超过系统允许的总行数上限（{self._row_budget.max_total_rows}），请拆分后再导入。',
+            )
+        self._row_budget.evict_expired_locked()
+        active_slots = sum(1 for j in self.jobs.values() if j.phase not in ('completed', 'failed', 'ready'))
+        if active_slots >= self.limit:
+            raise BatchError(409, '现有测试批次都在执行，请稍后再试。')
+        if self._row_budget.pinned_rows_locked() + incoming_rows > self._row_budget.max_total_rows:
+            raise BatchError(
+                409,
+                f'当前运行中或排队批次已占用过多行数，暂无法容纳新增 {incoming_rows} 行（总上限 {self._row_budget.max_total_rows} 行），请等待现有批次完成后再试。',
+            )
+        while len(self.jobs) >= self.limit:
+            # 优先淘汰本域已完成/已失败/未开始批次，仅当所有槽位均在真实运行或排队时才报 409。
             key = next((k for k, prior in self.jobs.items() if prior.phase in ('completed', 'failed')), None)
             if key is None:
                 key = next((k for k, prior in self.jobs.items() if prior.phase == 'ready'), None)
             if key is None:
-                if len(self.jobs) >= self.limit:
-                    raise BatchError(409, '现有测试批次都在执行，请稍后再试。')
-                break
+                raise BatchError(409, '现有测试批次都在执行，请稍后再试。')
             self.jobs.pop(key)
+        self._row_budget.ensure_capacity_locked(incoming_rows)
+        if len(self.jobs) >= self.limit:
+            raise BatchError(409, '现有测试批次都在执行，请稍后再试。')
 
     def load(self, filename, data, mode='auto', trader=''):
         job = BatchJob(
@@ -1190,6 +1542,7 @@ class BatchService:
             domain=self.domain,
             halt_session_on_error=self.halt_session_on_error,
         )
+        job._row_budget = self._row_budget
         with self.lock:
             self._evict_for_capacity_locked(len(job.rows))
             self.jobs[job.id] = job
@@ -1201,8 +1554,11 @@ class BatchService:
             if ident not in self.jobs:
                 raise BatchError(404, '本批已失效，请重新上传。')
             self.jobs.move_to_end(ident)
-            self.jobs[ident].last_access = time.monotonic()
-            return self.jobs[ident]
+            job = self.jobs[ident]
+            job.last_access = time.monotonic()
+            if job._row_budget is None:
+                job._row_budget = self._row_budget
+            return job
 
     def start(self, ident):
         return self.get(ident).start(self.factory, self.serial)

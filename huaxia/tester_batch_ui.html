@@ -549,7 +549,7 @@
     const rows = new Map();
     const isActivePhase = p => p === 'running' || p === 'queued';
     const phases = {ready:['待开始',''], queued:['排队中','live'], running:['解析中','live'], completed:['已完成','good'], failed:['批次失败','bad']};
-    const states = {pending:['未开始',''], running:['解析中','live'], done:['已完成','good'], failed:['失败','bad'], skipped_after_error:['已跳过','warn'], missing:['未解析','warn']};
+    const states = {pending:['未开始',''], running:['解析中','live'], done:['已完成','good'], failed:['失败','bad'], skipped_after_error:['已跳过','bad'], missing:['未解析','warn']};
     const verdicts = {pass:['一致','good'], fail:['不一致','bad'], unlabeled:['未标注','warn'], unparsed:['未解析','warn'], excluded:['不计分','']};
     const bankVerdicts = {passed:['行方计正确','good'], failed:['行方计错','bad'], unparsed:['行方未关联','warn']};
     const detailStates = {
@@ -559,6 +559,22 @@
     const fields = money ? window.TesterMoney.fields : ['意图','证券代码','证券简称','本方方向','本方价格','本方数量','市场bid','市场bid量','市场ofr','市场ofr量','成交价','清算日期','对手方'];
     let task = null, filter = 'all', following = true, current = null, pollRetryCount = 0;
     let keys = [], pageKeys = [], page = 0, activeKey = null;
+    const rowIndex = {
+      order: new Map(),
+      allKeys: [],
+      matched: new Set(),
+      unlabeled: new Set(),
+      unparsed: new Set(),
+      fail: new Set(),
+      bank: new Set(),
+      remaining: new Set(),
+      running: new Set(),
+      finished: new Set(),
+      lastFinished: null,
+      initialized: false,
+      keysFilter: null,
+      keysPhase: null,
+    };
     let busy = false, checking = null, timer = 0, detailId = 0, detailRequest;
     let deferredPoll = null, deferredDetails = false;
 
@@ -669,24 +685,107 @@
     function group(row) {
       return ['unlabeled','unparsed'].includes(row.verdict) ? row.verdict : 'matched';
     }
-    function indexRows() {
-      const matched = [], unlabeled = [], unparsed = [], differences = [];
-      const groups = {matched, unlabeled, unparsed, fail:differences, bank:[], remaining:[]};
-      let last = null;
-      let firstRunning = null;
-      activeKey = null;
-      for (const row of rows.values()) {
-        groups[group(row)].push(row.key);
-        if (row.verdict === 'fail') differences.push(row.key);
-        if (row.bank_review?.status === 'failed') groups.bank.push(row.key);
-        if (row.bank_review?.replay === '仍有差异') groups.remaining.push(row.key);
-        if (row.state === 'running' && firstRunning === null) firstRunning = row.key;
-        if (row.state === 'done' || row.state === 'failed' || row.state === 'skipped_after_error') last = row.key;
+    function resetRowIndex() {
+      rowIndex.order.clear();
+      rowIndex.allKeys = [];
+      rowIndex.matched.clear();
+      rowIndex.unlabeled.clear();
+      rowIndex.unparsed.clear();
+      rowIndex.fail.clear();
+      rowIndex.bank.clear();
+      rowIndex.remaining.clear();
+      rowIndex.running.clear();
+      rowIndex.finished.clear();
+      rowIndex.lastFinished = null;
+      rowIndex.initialized = false;
+      rowIndex.keysFilter = null;
+      rowIndex.keysPhase = null;
+    }
+    function syncSet(set, key, include) {
+      if (include) {
+        if (set.has(key)) return false;
+        set.add(key);
+        return true;
+      }
+      return set.delete(key);
+    }
+    function orderedKeys(set) {
+      const arr = Array.from(set);
+      if (arr.length > 1) arr.sort((a, b) => rowIndex.order.get(a) - rowIndex.order.get(b));
+      return arr;
+    }
+    function indexSingleRow(row) {
+      const k = row.key;
+      let added = false;
+      if (!rowIndex.order.has(k)) {
+        rowIndex.order.set(k, rowIndex.allKeys.length);
+        rowIndex.allKeys.push(k);
+        added = true;
+      }
+      const g = group(row);
+      const groupChanged =
+        syncSet(rowIndex.matched, k, g === 'matched') |
+        syncSet(rowIndex.unlabeled, k, g === 'unlabeled') |
+        syncSet(rowIndex.unparsed, k, g === 'unparsed');
+      const failChanged = syncSet(rowIndex.fail, k, row.verdict === 'fail');
+      const bankChanged = syncSet(rowIndex.bank, k, row.bank_review?.status === 'failed');
+      const remChanged = syncSet(rowIndex.remaining, k, row.bank_review?.replay === '仍有差异');
+      syncSet(rowIndex.running, k, row.state === 'running');
+      const isFin = row.state === 'done' || row.state === 'failed' || row.state === 'skipped_after_error';
+      const finChanged = syncSet(rowIndex.finished, k, isFin);
+      if (isFin) {
+        const ord = rowIndex.order.get(k);
+        const curOrd = rowIndex.lastFinished != null ? rowIndex.order.get(rowIndex.lastFinished) : -1;
+        if (ord >= curOrd) rowIndex.lastFinished = k;
+      } else if (finChanged && rowIndex.lastFinished === k) {
+        let best = null, bestOrd = -1;
+        for (const fk of rowIndex.finished) {
+          const ord = rowIndex.order.get(fk);
+          if (ord > bestOrd) { best = fk; bestOrd = ord; }
+        }
+        rowIndex.lastFinished = best;
+      }
+      if (added) return true;
+      if (filter === 'all') return task.phase === 'completed' && Boolean(groupChanged);
+      if (filter === 'matched' || filter === 'unlabeled' || filter === 'unparsed') return Boolean(groupChanged);
+      if (filter === 'fail') return failChanged;
+      if (filter === 'bank') return bankChanged;
+      if (filter === 'remaining') return remChanged;
+      return true;
+    }
+    function indexRows(data) {
+      let keysDirty = false;
+      const incremental = Boolean(data && !data.reset && Array.isArray(data.rows) && rowIndex.initialized);
+      if (incremental) {
+        // 增量快照只更新本次变化的键，避免每次轮询全量重扫 rows。
+        for (const row of data.rows) {
+          if (indexSingleRow(row)) keysDirty = true;
+        }
+      } else if (data || !rowIndex.initialized) {
+        resetRowIndex();
+        for (const row of rows.values()) indexSingleRow(row);
+        rowIndex.initialized = true;
+        keysDirty = true;
+      }
+      let firstRunning = null, firstOrd = Infinity;
+      for (const rk of rowIndex.running) {
+        const ord = rowIndex.order.get(rk);
+        if (ord < firstOrd) { firstRunning = rk; firstOrd = ord; }
       }
       // 并发多会话执行时优先保持当前聚焦的运行中消息，避免列表频繁跳页抖动
-      activeKey = (current && rows.get(current)?.state === 'running') ? current : (firstRunning ?? last);
-      if (filter !== 'all') keys = groups[filter];
-      else keys = task.phase === 'completed' ? matched.concat(unlabeled, unparsed) : Array.from(rows.keys());
+      activeKey = (current && rows.get(current)?.state === 'running') ? current : (firstRunning ?? rowIndex.lastFinished);
+      const completed = task.phase === 'completed';
+      if (keysDirty || rowIndex.keysFilter !== filter || rowIndex.keysPhase !== completed) {
+        if (filter !== 'all') {
+          keys = orderedKeys(rowIndex[filter]);
+        } else if (completed && (rowIndex.unlabeled.size || rowIndex.unparsed.size)) {
+          keys = orderedKeys(rowIndex.matched).concat(orderedKeys(rowIndex.unlabeled), orderedKeys(rowIndex.unparsed));
+        } else {
+          keys = rowIndex.allKeys;
+        }
+        rowIndex.keysFilter = filter;
+        rowIndex.keysPhase = completed;
+      }
       for (const button of $('filters').children) button.setAttribute('aria-pressed', button.dataset.filter === filter);
       $('count').textContent = keys.length + ' 条';
     }
@@ -707,7 +806,7 @@
       if (row.bank_review) {
         const review = row.bank_review;
         const [label, tone] = bankVerdicts[review.status];
-        status.append(tag([label, row.state === 'failed' ? '' : tone]));
+        status.append(tag([label, (row.state === 'failed' || row.state === 'skipped_after_error') ? '' : tone]));
         if (review.status === 'failed' && row.state === 'done') {
           status.append(tag(['复跑' + review.replay, review.recovered ? 'good' : 'warn']));
         }
@@ -1055,6 +1154,7 @@
           pollRequest = null;
         }
         checking = deferredPoll = null;
+        pollRetryCount = 0;
         clearTimeout(timer);
         $('filename').textContent = filename || (money ? '资金解析批次' : '现券解析批次');
         $('filename').title = filename || '';
@@ -1072,7 +1172,7 @@
       if (task.error) notice(task.error,true);
       summary();
       if (!reset && changes.length === 0 && action === 'poll' && wasRunning === isActivePhase(task.phase)) return;
-      indexRows();
+      indexRows({reset, rows: changes});
       const track = following && (isActivePhase(task.phase) || wasRunning) && activeKey;
       const updated = reset ? null : new Set(changes.map(row => row.key));
       select(track || current,updated,Boolean(track && track !== previous));
@@ -1085,6 +1185,7 @@
     function recheck(id,reason = '') {
       if (task?.id !== id || checking) return;
       checking = {version:task.version,reason};
+      pollRetryCount = 0;
       controls();
       $('phase').textContent = '状态回查中';
       $('phase').className = 'tag live';
@@ -1096,6 +1197,7 @@
     function expire(message) {
       clearTimeout(timer);
       deferredPoll = checking = null;
+      pollRetryCount = 0;
       deferredDetails = false;
       ++detailId;
       detailRequest?.abort();
@@ -1103,6 +1205,7 @@
       remember(null);
       task = current = null;
       rows.clear();
+      resetRowIndex();
       $('rows').replaceChildren();
       $('details').replaceChildren();
       $('export').removeAttribute('href');

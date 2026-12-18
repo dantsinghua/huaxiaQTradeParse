@@ -114,7 +114,7 @@ def cg_target_selector(text):
     """只用动作之前的既有要素定位，修改后的账户或期限是新值。"""
     # “只改甲户那笔”中的甲户是目标。“改为甲户”中的甲户是新值。
     text = _cg_re.sub(r'^(?:只|仅)?改(?!\s*(?:[成为到至\d]|隔夜|O/N|ON|(?:本方|我方|对手)?(?:户|户名|账户)[为成]))', '', text)
-    return _cg_re.split(r'改|更正|调整|换成|减至|降至|加到|变为|增加|减少|合计|总计', text, 1)[0]
+    return _cg_re.split(r'改|更正|调整|换成|减至|降至|加到|变为|增加|减少|合计|总计', text, maxsplit=1)[0]
 
 
 def cg_nonassertive_instruction(raw):
@@ -369,12 +369,19 @@ def cg_full_restatement(inquiry, message, engine):
 # modification; anything else -> no business effect.
 # ---------------------------------------------------------------------------
 CG_BROKER_NAMES = r'(?:国利|国际|中诚|平安利顺|平安|利顺|信唐|上田八木|上田)'
+# 编号后的冒号只有不接数字时才算中介编号分隔符：「国利 10:30 出隔夜」里的 10:30 是时间，不能剥。
+CG_BROKER_NUM_SEP = r'(?:[)）]|[:：](?!\s*\d))'
 CG_BROKER_PREFIX = _cg_re.compile(
-    r'^\s*(?:[【\[]\s*' + CG_BROKER_NAMES + r'\s*[】\]]|' + CG_BROKER_NAMES + r'\s*\d{0,3}\s*[)）:：]|' + CG_BROKER_NAMES + r'\s+(?=\S))\s*')
-CG_AFTER_BROKER_NUM = _cg_re.compile(r'^\s*\d{1,3}\s*[)）:：]\s*')
+    r'^\s*(?:[【\[]\s*' + CG_BROKER_NAMES + r'\s*[】\]]|' + CG_BROKER_NAMES
+    + r'\s*(?:\d{1,3}\s*' + CG_BROKER_NUM_SEP + r'|[)）:：])|' + CG_BROKER_NAMES + r'(?=\s*\d{1,2}\s*[:：]\s*\d)|'
+    + CG_BROKER_NAMES + r'\s+(?=\S))\s*')
+CG_AFTER_BROKER_NUM = _cg_re.compile(r'^\s*\d{1,3}\s*' + CG_BROKER_NUM_SEP + r'\s*')
 CG_FACE = r'\[/face/[^\]]*\]'
 CG_DECOR = r'(?:' + CG_FACE + r'|[\s,，.。!！~～、…·:：;；\-—^_]|[哈呀啊哦噢呢啦嘞滴哒吧嗷呐呗嘛])'
-CG_ACK_WORD = r'(?:好[的滴嘞哒吧呀]?|ok[的a]?|1|嗯|行|可以|收到|没问题|是[的滴]|对[的滴]?|欧克)'
+# 应答词的可选尾字不能与 CG_DECOR 重叠，否则「好滴好滴…X」每段有两种拆法，回溯呈 O(2^N)。
+# 滴嘞哒吧呀 等语气字已在 CG_DECOR 中，「好滴」「对滴」由 好/对 + 装饰匹配；
+# 「是」单独不算应答，只有「是的」「是滴」才算；滴由 CG_DECOR 消费，这里只用前瞻避免重叠。
+CG_ACK_WORD = r'(?:好(?:的)?|ok(?:的|a)?|1|嗯|行|可以|收到|没问题|是(?:的|(?=滴))|对(?:的)?|欧克)'
 CG_ACK = _cg_re.compile(r'(?:' + CG_DECOR + r')*' + CG_ACK_WORD + r'(?:(?:' + CG_DECOR + r')*' + CG_ACK_WORD + r')*(?:' + CG_DECOR + r')*', _cg_re.I)
 CG_DECORATION_ONLY = _cg_re.compile(r'(?:' + CG_DECOR + r')*')
 CG_DEAL_INTENT = _cg_re.compile(
@@ -386,13 +393,11 @@ CG_NUMERIC_TOKEN = _cg_re.compile(r'[0-9０-９]+(?:\.[0-9]+)?\s*(?:%|bp|BP|kw|K
 def cg_strip_broker(raw):
     """A broker name / numbered broker prefix is decoration (AGENTS.md)."""
     text = str(raw or '').replace('\xa0', ' ')
-    stripped_broker = False
     previous = None
     while previous != text:
         previous = text
         nxt = CG_BROKER_PREFIX.sub('', text, count=1)
         if nxt != text:
-            stripped_broker = True
             text = nxt
             text = CG_AFTER_BROKER_NUM.sub('', text, count=1)
     return text.strip()
@@ -406,6 +411,9 @@ def cg_is_ack(raw):
     # 长度熔断 + 连续重复应答词字符归一化，彻底消除 O(2^N) ReDoS
     no_face = _cg_re.sub(CG_FACE, ' ', text)
     if len(no_face) > 64:
+        return False
+    # 7 位以上连续的 1 是数字（量/编号），不是应答「1」，须在折叠前拦截。
+    if _cg_re.search(r'1{7,}', text):
         return False
     folded = _cg_re.sub(r'嗯+', '嗯', text)
     folded = _cg_re.sub(r'1+', '1', folded)

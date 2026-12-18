@@ -12,10 +12,14 @@ if 'SETTLEMENT_TERM' not in globals():
 if 'CG_NONASSERTIVE' not in globals():
     from huaxia.context_guards import CG_NONASSERTIVE, cg_action_clauses, cg_nonassertive_instruction, cg_strip_broker
 if 'prepare_context' not in globals():
-    try:
-        from huaxia.context_workflow import prepare_context
-    except ImportError:
+    # 内联进 Dify 沙箱时（注入 _DIFY_SANDBOX 或无 __file__）不得尝试任何 huaxia.* 导入；prepare_context 由后续内联代码定义。
+    if globals().get('_DIFY_SANDBOX') or '__file__' not in globals():
         prepare_context = None  # type: ignore[assignment]
+    else:
+        try:
+            from huaxia.context_workflow import prepare_context
+        except ImportError:
+            prepare_context = None  # type: ignore[assignment]
 if 'inquiry_targets' not in globals():
     from huaxia.repo_parser.targets import inquiry_targets, money_effect_blocked, pending_amendment
 if 'collateral_inquiry_id' not in globals():
@@ -23,8 +27,12 @@ if 'collateral_inquiry_id' not in globals():
 
 
 def _read_deal_condition_env() -> str:
-    """沙箱安全读取成交条件开关，避免顶层 import os/pathlib 触发 Dify 1.18 seccomp 拒绝。"""
-    if '__dify_sandbox__' in str(globals().get('__name__', '')):
+    """沙箱安全读取成交条件开关，避免顶层 import os/pathlib 触发 Dify 1.18 seccomp 拒绝。
+
+    构建期在内联代码顶部注入 `_DIFY_SANDBOX = True`；真实 Dify 沙箱内 `__name__ == '__main__'` 且没有 `__file__`，
+    两者任一成立即视为沙箱，完全不尝试导入 os。
+    """
+    if globals().get('_DIFY_SANDBOX') or '__file__' not in globals():
         return ''
     try:
         import os as _os  # noqa: PLC0415
@@ -291,10 +299,15 @@ def sync_repo_deals(
     """在保持询价单 `i-...` 原生契约不变的前提下，维护独立成交账本 `state['deals']` 与本轮 `result['deal_results']`。"""
     if isinstance(result, dict) and result.get('deals_synced') and not force:
         return list(result.get('deal_results') or [])
-    try:
-        from huaxia.repo_parser.mq_format import evaluate_repo_deal_condition
-    except ImportError:
-        evaluate_repo_deal_condition = _eval_repo_deal_condition
+    evaluate_repo_deal_condition = globals().get('evaluate_repo_deal_condition')
+    if evaluate_repo_deal_condition is None:
+        if globals().get('_DIFY_SANDBOX') or '__file__' not in globals():
+            evaluate_repo_deal_condition = _eval_repo_deal_condition
+        else:
+            try:
+                from huaxia.repo_parser.mq_format import evaluate_repo_deal_condition
+            except ImportError:
+                evaluate_repo_deal_condition = _eval_repo_deal_condition
 
     conv_id = str(message.get('conversation_id') or state.get('conversation_id') or 'repo')
     mid = str(message.get('message_id') or '')
@@ -678,6 +691,22 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parents[2] if '__file__' in globals() else Path('.')
 
 
+def _restore_pre_side_outputs(res_obj: dict[str, Any], packed_out: dict[str, Any]) -> dict[str, Any]:
+    """与 DifyDslExecutor 的 _restore_side_outputs 同口径：结果里缺失时从 *_json 侧路输出回填。"""
+    for field_k, json_k in (
+        ('entity_lookup_requests', 'entity_lookup_requests_json'),
+        ('deal_results', 'deal_results_json'),
+    ):
+        if field_k not in res_obj and packed_out.get(json_k):
+            try:
+                parsed_v = json.loads(packed_out[json_k])
+            except (TypeError, ValueError):
+                continue
+            if isinstance(parsed_v, list):
+                res_obj[field_k] = parsed_v
+    return res_obj
+
+
 @dataclasses.dataclass
 class RepoRuleOutcome:
     result: dict[str, Any]
@@ -738,9 +767,13 @@ class RepoRuleEngine:
             is_fast_pre = (prep.get('fast') == 'yes')
 
         if is_fast_pre and prep.get('result_json'):
-            res = json.loads(prep['result_json'])
+            # 与 execute_money_market 的 #pre 快路保持一致：恢复打包的侧路输出，再做共用的目标归属核验。
+            res = _restore_pre_side_outputs(json.loads(prep['result_json']), prep)
             st_after = json.loads(prep['state_json'])
             res['state'] = st_after
+            from huaxia.repo_parser.targets import reconcile_money_target  # noqa: PLC0415
+            res = reconcile_money_target(msg, pre_state or None, res)
+            st_after = res.get('state') if isinstance(res.get('state'), dict) else st_after
             dsl_tag = f'dify-dsl:{self._dsl_path.name}#pre'
         else:
             # 2. 慢路径时运行本地 DSL 节点链执行 grounded 规则归约
@@ -754,6 +787,9 @@ class RepoRuleEngine:
                 ocr_output=eff_ocr,
             )
             st_after = res.get('state') if isinstance(res.get('state'), dict) else {}
+            # 编译执行器内 #pre 快路（闲聊/应答/重复/安全拦截）同样是确定性结论，不得再送大模型。
+            if '#pre' in str(dsl_tag or '') or res.get('processing_status') in ('security_blocked', 'duplicate'):
+                is_fast_pre = True
 
         # 3. 同步独立资金成交单（若工作流内已同步则幂等复用）
         sync_repo_deals(
@@ -773,6 +809,8 @@ class RepoRuleEngine:
             and (res.get('changes') or res.get('quote_results') or res.get('collateral_results') or res.get('deal_results'))
         )
         fast_path = bool(not has_untranscribed_image and (is_fast_pre or grounded_resolved))
+        if res.get('processing_status') == 'security_blocked':
+            fast_path = True
         fast_reason = 'PRE_FAST_RULE' if fast_path and is_fast_pre else ('GROUNDED_RULE_RESOLVED' if grounded_resolved else 'NEEDS_LLM_ASSIST')
 
         return RepoRuleOutcome(

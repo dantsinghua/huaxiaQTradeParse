@@ -110,6 +110,17 @@ class RunStore:
         out.mkdir(parents=True, exist_ok=True, mode=0o700)
         self.db = sqlite3.connect(out / 'runs.sqlite', timeout=60, check_same_thread=False)
         self.mu = threading.Lock()
+        try:
+            self._init_schema(source_hash)
+        except BaseException:
+            # 初始化失败（input_changed、库损坏、磁盘满…）不得泄漏 sqlite 句柄与 WAL 锁
+            try:
+                self.db.close()
+            except Exception:
+                pass
+            raise
+
+    def _init_schema(self, source_hash):
         self.db.executescript("""
         pragma journal_mode=wal;
         create table if not exists manifest(key text primary key, value text);
@@ -213,9 +224,12 @@ def run(args):
     references = standard_references(ordered)
     securities = local_fuzzy_service()
     key = args.key_file.read_text(encoding='utf-8').strip()
-    store = RunStore(args.output, hashlib.sha256(raw).hexdigest())
+    with RunStore(args.output, hashlib.sha256(raw).hexdigest()) as store:
+        return _run_with_store(args, store, groups, seen, references, securities, key)
+
+
+def _run_with_store(args, store, groups, seen, references, securities, key):
     if store.db.execute('select 1 from ok where workflow<>? or workflow is null limit 1', (args.workflow,)).fetchone():
-        store.db.close()
         raise ValueError('resume_workflow_changed')
     blocked = threading.Event()
     workers = 1 if args.model == 'shim' else args.workers
@@ -303,7 +317,7 @@ def run(args):
                 except (TimeoutError, ConnectionError, http.client.HTTPException, urllib.error.URLError) as e:
                     why = 'transient'
                     info = type(e).__name__
-                except (KeyError, ValueError, TypeError) as e:
+                except (KeyError, ValueError, TypeError, AttributeError) as e:
                     why = 'response'
                     info = type(e).__name__
                 store.record(mid, wf, rid, args.model, why, time.monotonic() - tt, tok, info)
@@ -327,7 +341,6 @@ def run(args):
         dict(store.db.execute('select category,count(*) from trace where ok=0 group by category')),
         flush=True,
     )
-    store.db.close()
     return 0 if store.done == len(seen) else 2
 
 

@@ -150,17 +150,15 @@ class _BondSearch:
     def fuzzy_match(self, request):
         key = request['text']
         if key not in self.cache:
-            if hasattr(self.service, 'fuzzy_match_cached'):
-                resp = self.service.fuzzy_match_cached(
-                    request.get('text') or '',
-                    entity_types=request.get('entity_types'),
-                    top_k=int(request.get('top_k') or 8),
-                    min_score=float(request.get('min_score') or 0.55),
-                    respect_circuit_breaker=True,
-                )
+            # EsFuzzyService.fuzzy_match_cached(payload: dict, *, respect_circuit_breaker=True) 只收单个请求字典；
+            # 只暴露 fuzzy_match(dict) 的检索后端走兜底。
+            payload = dict(request)
+            cached_fn = getattr(self.service, 'fuzzy_match_cached', None)
+            if callable(cached_fn):
+                resp = cached_fn(payload, respect_circuit_breaker=True)
             else:
-                resp = self.service.fuzzy_match(request)
-            answers = resp.get('matches') or []
+                resp = self.service.fuzzy_match(payload)
+            answers = (resp.get('matches') if isinstance(resp, dict) else None) or []
             self.cache[key] = {'matches': [_combined(hit) for hit in answers]}
         return self.cache[key]
 

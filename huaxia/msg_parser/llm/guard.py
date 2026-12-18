@@ -73,25 +73,48 @@ class CircuitBreaker:
         with self._lock:
             return self._state
 
-    def allow(self) -> bool:
+    def try_acquire(self) -> tuple[bool, bool]:
+        """申请一次放行许可，返回 ``(allowed, is_probe)``。
+
+        ``is_probe=True`` 表示本次调用占用了一个半开探针名额（探针归属方），只有它才可以
+        ``release_probe(owned=True)`` 归还名额，或以 ``record_failure(probe_owned=True)`` 重开熔断。
+        """
         with self._lock:
             now = self._clock()
             if self._state == 'closed':
-                return True
+                return True, False
             if self._state == 'open':
                 if (now - self._opened_at) >= self._open_seconds:
                     self._state = 'half_open'
                     self._half_open_inflight = 1
-                    return True
-                return False
+                    return True, True
+                return False, False
             # half_open
             if self._half_open_inflight < self._half_open_max:
                 self._half_open_inflight += 1
-                return True
-            return False
+                return True, True
+            return False, False
 
-    def release_probe(self) -> None:
-        """半开探针因超时/信号量失败提前退出时归还名额，防止永久锁死。"""
+    def allow(self) -> bool:
+        """兼容旧接口：只返回是否放行（需要探针归属时请用 :meth:`try_acquire`）。"""
+        return self.try_acquire()[0]
+
+    def would_reject(self) -> bool:
+        """非消耗式快速判定：开路窗口内或半开探针已满时返回 True；不改变状态、不占用探针名额。"""
+        with self._lock:
+            if self._state == 'closed':
+                return False
+            if self._state == 'open':
+                return (self._clock() - self._opened_at) < self._open_seconds
+            return self._half_open_inflight >= self._half_open_max
+
+    def release_probe(self, owned: bool = True) -> None:
+        """半开探针因超时/信号量失败提前退出时归还名额，防止永久锁死。
+
+        ``owned=False`` 为空操作：非探针调用绝不能归还（清掉）其他调用持有的探针名额。
+        """
+        if not owned:
+            return
         with self._lock:
             if self._state == 'half_open' and self._half_open_inflight > 0:
                 self._half_open_inflight -= 1
@@ -102,9 +125,17 @@ class CircuitBreaker:
             self._failures = 0
             self._half_open_inflight = 0
 
-    def record_failure(self) -> None:
+    def record_failure(self, probe_owned: bool | None = None) -> None:
+        """记录一次失败。
+
+        - ``probe_owned=True``：半开探针失败，立即重开熔断窗口；
+        - ``probe_owned=False``：非探针调用；熔断器已不在 closed 态时视为开路前发出的陈旧调用，忽略；
+        - ``probe_owned=None``：旧调用方，保持历史语义。
+        """
         with self._lock:
             now = self._clock()
+            if probe_owned is False and self._state != 'closed':
+                return
             if self._state == 'half_open':
                 self._state = 'open'
                 self._opened_at = now

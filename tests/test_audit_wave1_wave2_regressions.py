@@ -19,22 +19,71 @@ import yaml
 ROOT = Path(__file__).resolve().parents[1]
 
 
+_SANDBOX_FORBIDDEN = (
+    'os', 'pathlib', 'logging', 'subprocess', 'socket', 'threading',
+    'multiprocessing', 'shutil', 'tempfile', 'http', 'urllib.request',
+)
+
+
+class _SandboxViolation(BaseException):
+    """继承 BaseException：节点里的 `except Exception` 吞不掉，违规导入必然暴露。"""
+
+
+class _StrictDifySandbox:
+    """模拟 Dify 1.18 dify-sandbox 执行 code 节点：`__name__='__main__'`、无 `__file__`。
+
+    - huaxia.*：真实沙箱里不存在，按 ModuleNotFoundError 抛出（节点自带内联回退），另行记录；
+    - os/pathlib/logging/urllib.request 等受限标准库：记录并抛 `_SandboxViolation`，含函数内延迟导入。
+    """
+
+    def __init__(self):
+        self.violations: list[tuple[str, str]] = []
+        self.huaxia_attempts: list[tuple[str, str]] = []
+
+    def load(self, label: str, code: str) -> dict:
+        real_import = builtins.__import__
+
+        def guarded_import(name, globals=None, locals=None, fromlist=(), level=0):
+            name = str(name or '')
+            if level:
+                self.violations.append((label, f'<relative>.{name}'))
+                raise _SandboxViolation(name)
+            if name.split('.', 1)[0] == 'huaxia':
+                self.huaxia_attempts.append((label, name))
+                raise ModuleNotFoundError(f'No module named {name!r}')
+            for cand in [name, *(f'{name}.{x}' for x in (fromlist or ()))]:
+                if any(cand == m or cand.startswith(m + '.') for m in _SANDBOX_FORBIDDEN):
+                    self.violations.append((label, cand))
+                    raise _SandboxViolation(cand)
+            return real_import(name, globals, locals, fromlist, level)
+
+        ns = {'__name__': '__main__', '__builtins__': {**vars(builtins), '__import__': guarded_import}}
+        try:
+            exec(compile(code, f'<dify-sandbox-{label}>', 'exec'), ns)
+        except _SandboxViolation:
+            return {}
+        return ns
+
+    def call(self, ns: dict, label: str, *args):
+        try:
+            out = ns['main'](*args)
+        except _SandboxViolation:
+            return None
+        if not isinstance(out, dict):
+            raise AssertionError(f'{label}: main() must return dict')
+        return out
+
+
+def _dsl_code_nodes(path: str) -> dict:
+    doc = yaml.safe_load((ROOT / path).read_text(encoding='utf-8'))
+    return {n['id']: n['data']['code'] for n in doc['workflow']['graph']['nodes'] if n['data'].get('type') == 'code'}
+
+
 def _run_in_strict_dify_sandbox(code: str, fn_name: str, *args, **kwargs):
-    """模拟 Dify 1.18 dify-sandbox：禁止导入 huaxia.* 与所有受限标准库（os/pathlib/logging/...）。"""
-    forbidden = frozenset({
-        'os', 'pathlib', 'logging', 'subprocess', 'socket',
-        'threading', 'multiprocessing', 'shutil', 'tempfile', 'http',
-    })
-    real_import = builtins.__import__
-
-    def guarded_import(name, globals=None, locals=None, fromlist=(), level=0):
-        top = str(name or '').split('.', 1)[0]
-        if top == 'huaxia' or top in forbidden:
-            raise ImportError(f'SANDBOX_FORBIDDEN:{name}')
-        return real_import(name, globals, locals, fromlist, level)
-
-    ns = {'__builtins__': {**vars(builtins), '__import__': guarded_import}}
-    exec(compile(code, '<dify-sandbox>', 'exec'), ns)
+    sb = _StrictDifySandbox()
+    ns = sb.load('adhoc', code)
+    if sb.violations:
+        raise AssertionError(f'sandbox violations: {sb.violations}')
     return ns[fn_name](*args, **kwargs)
 
 
@@ -42,12 +91,76 @@ class AuditWave1Wave2RegressionTests(unittest.TestCase):
     # =========================================================================
     # 1. Dify 1.18 沙箱严格隔离（禁止 os/pathlib/logging/huaxia 泄漏）
     # =========================================================================
-    def test_both_dify_dsls_execute_under_strict_sandbox(self):
-        money_doc = yaml.safe_load((ROOT / 'dify/huaxia-context.yml').read_text(encoding='utf-8'))
-        spot_doc = yaml.safe_load((ROOT / 'dify/huaxia-spot-bond-context.yml').read_text(encoding='utf-8'))
+    def test_all_dify_code_nodes_execute_under_strict_sandbox(self):
+        """两份 DSL 的全部 code 节点按图上下游串联执行（含 OCR / 模型合并分支），受限标准库导入尝试必须为零。"""
+        sb = _StrictDifySandbox()
+        # ---- 资金：pre/preimg → textprompt/imageprompt → *merge / *collateralmerge
+        mm_nodes = _dsl_code_nodes('dify/huaxia-context.yml')
+        self.assertTrue({'pre', 'preimg', 'textprompt', 'textmerge', 'textcollateralmerge', 'imageprompt',
+                         'imagemerge', 'imagecollateralmerge'} <= set(mm_nodes), sorted(mm_nodes))
+        mm = {k: sb.load('money:' + k, v) for k, v in mm_nodes.items()}
+        executed = set()
+        msg = {
+            'message_id': 'sb-mm-2', 'conversation_id': 'sb-room', 'source_account_id': 'ours', 'sender_id': 'peer-1',
+            'message_direction': 'received', 'message_time': '2026-12-18T10:00:00+08:00',
+            'raw_text': '那个隔夜你们今天还有没有，大概什么价位能做', 'content_type': 'text', 'source_text_complete': True,
+        }
+        model = json.dumps({'events': [{'event_type': 'inquiry', 'fields': {'funding_direction': '借', 'tenor': '1D'}}]},
+                           ensure_ascii=False)
+        pre = sb.call(mm['pre'], 'pre', json.dumps(msg, ensure_ascii=False), '{}', '[]', '[]', False)
+        if pre:
+            executed.add('money:pre')
+            tp = sb.call(mm['textprompt'], 'textprompt', pre['message_json'], pre['state_json'], pre['history_json'], '',
+                         pre['security_base_state_json'])
+            if tp:
+                executed.add('money:textprompt')
+                for k in ('textmerge', 'textcollateralmerge'):
+                    if sb.call(mm[k], k, model, tp['message_json'], pre['state_json'], pre['master_data_json'],
+                               pre['security_base_state_json']):
+                        executed.add('money:' + k)
+        imsg = dict(msg, message_id='sb-mm-3', raw_text='[/pic/a.png]', content_type='image')
+        pi = sb.call(mm['preimg'], 'preimg', json.dumps(imsg, ensure_ascii=False), '{}', '[]', '[]', True)
+        if pi:
+            executed.add('money:preimg')
+            ip = sb.call(mm['imageprompt'], 'imageprompt', pi['message_json'], pi['state_json'], pi['history_json'],
+                         json.dumps({'transcription': '借7D 5OOO万 1.85%'}, ensure_ascii=False), pi['security_base_state_json'])
+            if ip:
+                executed.add('money:imageprompt')
+                for k in ('imagemerge', 'imagecollateralmerge'):
+                    if sb.call(mm[k], k, model, ip['message_json'], pi['state_json'], pi['master_data_json'],
+                               pi['security_base_state_json']):
+                        executed.add('money:' + k)
+        # ---- 现券：imgyes/imgno → pre → textprompt/imageprompt → textmerge/imagemerge
+        sp_nodes = _dsl_code_nodes('dify/huaxia-spot-bond-context.yml')
+        self.assertTrue({'pre', 'textprompt', 'textmerge', 'imageprompt', 'imagemerge'} <= set(sp_nodes), sorted(sp_nodes))
+        sp = {k: sb.load('spot:' + k, v) for k, v in sp_nodes.items()}
+        for k in ('imgyes', 'imgno'):
+            if k in sp and sb.call(sp[k], k):
+                executed.add('spot:' + k)
+        smsg = {'message_id': 'sb-sp-2', 'conversation_id': 'sb-spot', 'sender_id': 'peer-1',
+                'message_direction': 'received', 'message_time': '2026-12-18T10:00:00+08:00',
+                'raw_text': '那只国开你们看看今天还能不能做一点'}
+        smodel = json.dumps({'events': []})
+        spre = sb.call(sp['pre'], 'spot:pre', json.dumps(smsg, ensure_ascii=False), '{}', '[]', False, '[]')
+        if spre:
+            executed.add('spot:pre')
+            for prompt, merge, ocr in (('textprompt', 'textmerge', ''),
+                                       ('imageprompt', 'imagemerge',
+                                        json.dumps({'transcription': '24国开10 2.15 0fr 3000万'}, ensure_ascii=False))):
+                tp = sb.call(sp[prompt], prompt, spre['message_json'], spre['state_json'], spre['history_json'], ocr,
+                             spre['security_base_state_json'])
+                if tp:
+                    executed.add('spot:' + prompt)
+                    if sb.call(sp[merge], merge, smodel, tp['message_json'], spre['state_json'], spre['master_data_json'],
+                               spre['security_base_state_json']):
+                        executed.add('spot:' + merge)
+        self.assertEqual(sb.violations, [], '受限标准库导入在真实 Dify 1.18 沙箱内会被拦截（P0-1）')
+        expected = {f'money:{k}' for k in mm_nodes} | {f'spot:{k}' for k in sp_nodes}
+        self.assertEqual(expected - executed, set(), '全部 code 节点都必须被实际执行一次')
 
-        money_nodes = {n['id']: n['data']['code'] for n in money_doc['workflow']['graph']['nodes'] if n['data'].get('type') == 'code'}
-        spot_nodes = {n['id']: n['data']['code'] for n in spot_doc['workflow']['graph']['nodes'] if n['data'].get('type') == 'code'}
+    def test_both_dify_dsls_execute_under_strict_sandbox(self):
+        money_nodes = _dsl_code_nodes('dify/huaxia-context.yml')
+        spot_nodes = _dsl_code_nodes('dify/huaxia-spot-bond-context.yml')
         self.assertGreaterEqual(len(money_nodes), 5)
         self.assertGreaterEqual(len(spot_nodes), 4)
 
@@ -163,12 +276,39 @@ class AuditWave1Wave2RegressionTests(unittest.TestCase):
         from huaxia.es_sync_fuzzy import EsCircuitBreaker, EsFuzzyService
 
         svc = EsFuzzyService(use_env_credentials=False, preserve_existing=True)
-        svc._circuit_breaker = EsCircuitBreaker(failure_threshold=1, open_seconds=0.01)
-        svc._circuit_breaker.record_failure('ES_TIMEOUT')
-        time.sleep(0.02)
+        # 只有配置了远端 ES 才会走熔断器；不发真实请求（fuzzy_match 被替身接管）。
+        svc.es_base_url = 'http://es.invalid:9200'
+        cb = EsCircuitBreaker(failure_threshold=1, open_seconds=1.0)
+        svc.circuit_breaker = cb  # 真实属性名
+        cb.record_failure('ES_IO_TIMEOUT')
+        self.assertTrue(cb.is_open(), '可熔断类失败达到阈值后必须开路')
+        with cb._lock:
+            cb._opened_until = time.monotonic() - 0.001  # 强制进入半开窗口
+        self.assertFalse(cb._half_open_probe)
+
+        seen = {}
+
+        def exploding_match(payload):
+            seen['probe_held'] = cb._half_open_probe
+            seen['payload'] = payload
+            raise RuntimeError('unexpected failure after probe acquisition')
+
+        payload = {'text': '24国开10', 'entity_types': ['bond']}
+        with patch.object(svc, 'fuzzy_match', side_effect=exploding_match):
+            with self.assertRaises(RuntimeError):
+                svc.fuzzy_match_cached(payload, respect_circuit_breaker=True)
+        self.assertIs(seen.get('probe_held'), True, '调用期间必须已拿到半开探针')
+        self.assertEqual(seen['payload'], payload)
+        self.assertFalse(cb._half_open_probe, '意外异常后探针必须释放，否则熔断器永久锁死')
+        self.assertTrue(cb.allow_request(), '释放后下一个调用方必须能重新拿到探针')
+        cb.record_success()
+        self.assertFalse(cb.is_open())
+
+        # 输入校验失败发生在申请探针之前：不得占用或改动熔断器。
         with self.assertRaises(ValueError):
-            svc.fuzzy_match_cached('bad\x00input', respect_circuit_breaker=True)
-        self.assertFalse(svc._circuit_breaker._half_open_probe)
+            svc.fuzzy_match_cached({'text': 'bad\x00input'}, respect_circuit_breaker=True)
+        self.assertFalse(cb._half_open_probe)
+        self.assertFalse(cb.is_open())
 
     def test_llm_guard_circuit_breaker_release_probe(self):
         from huaxia.msg_parser.llm.guard import CircuitBreaker
@@ -367,19 +507,37 @@ class AuditWave1Wave2RegressionTests(unittest.TestCase):
         self.assertIn({'message_id': 'mm-ocr-bad', 'code': 'OCR_FAILED'}, res['issues'])
 
     def test_pipeline_finish_normalizes_ocr_synonyms(self):
-        from huaxia.pipeline import finish
+        from huaxia.pipeline import finish, finish_image
 
+        # 1) 可解析的 OCR 转录：归一化后的文本进确定性解析，留痕挂在校验后的结果上，原文保留。
         out = finish(
-            json.dumps({'transcription': '7D 0fr 1.65% 3000万'}),
+            json.dumps({'transcription': '借7D 5OOO万 1.85%'}, ensure_ascii=False),
             message_id='p-ocr-1',
             raw_text='',
             message_direction='received',
             content_type='image',
         )
-        self.assertNotEqual(out['processing_status'], 'security_blocked')
+        self.assertEqual(out['processing_status'], 'success')
         res = json.loads(out['result_json'])
-        if 'ocr_text_normalized' in res:
-            self.assertIn('ofr', res['ocr_text_normalized'].lower())
+        self.assertEqual(res['extraction_engine'], 'qwen_vision_and_deterministic_parser')
+        self.assertEqual(res['ocr_text_raw'], '借7D 5OOO万 1.85%')
+        self.assertEqual(res['ocr_text_normalized'], '借7D 5000万 1.85%')
+        self.assertEqual([r['original'] for r in res['ocr_replacements']], ['O', 'O', 'O'])
+
+        # 2) 同义词 0fr→ofr：即使规则层未能解析，留痕仍要挂上；后备文本模型拿到归一化转录。
+        out2 = finish_image(
+            json.dumps({'transcription': '7D 0fr 1.65% 3000万'}, ensure_ascii=False),
+            message_id='p-ocr-2',
+            raw_text='',
+            message_direction='received',
+        )
+        self.assertNotEqual(out2['processing_status'], 'security_blocked')
+        res2 = json.loads(out2['result_json'])
+        self.assertEqual(res2['ocr_text_raw'], '7D 0fr 1.65% 3000万')
+        self.assertEqual(res2['ocr_text_normalized'], '7D ofr 1.65% 3000万')
+        self.assertEqual(out2['transcription'], '7D ofr 1.65% 3000万')
+        if out2['processing_status'] == 'parse_error':
+            self.assertEqual(out2['fallback'], 'yes')
 
     def test_collateral_binding_publish_turn_uses_ok_status(self):
         from huaxia.repo_parser.collateral_binding import _publish_turn
@@ -422,11 +580,16 @@ class AuditWave1Wave2RegressionTests(unittest.TestCase):
         from huaxia.context_workflow import prepare_context
 
         state_json = '{}'
-        long_msg_1 = None
+        msgs = {}
+        long_turn = 140
+        # 长正文用多期限报价（仍走快路并写入 sources），保证阶段 4 确实截断它的 sources 正文。
+        long_text = '；'.join(f'出{d}天 1.{50 + d}% {1000 + d * 10}万' for d in range(1, 18))
+        self.assertGreater(len(long_text), 240)
+        recorded = 0
         for i in range(1, 151):
             hh = 9 + (i // 60)
             mm = i % 60
-            pad = ('补充说明' * 80) if i == 1 else ''
+            text = long_text if i == long_turn else f'出7天 {1.50 + (i % 9) * 0.01:.2f}% {1000 + i * 10}万'
             msg = {
                 'message_id': f'long-m-{i}',
                 'conversation_id': 'long-conv',
@@ -434,23 +597,32 @@ class AuditWave1Wave2RegressionTests(unittest.TestCase):
                 'sender_id': 'peer',
                 'message_direction': 'received',
                 'message_time': f'2026-12-18T{hh:02d}:{mm:02d}:00+08:00',
-                'raw_text': f'出7天 {1.50 + (i % 9) * 0.01:.2f}% {1000 + i * 10}万 {pad}'.strip(),
+                'raw_text': text,
                 'content_type': 'text',
                 'source_text_complete': True,
             }
-            if i == 1:
-                long_msg_1 = msg
+            msgs[i] = msg
             out = prepare_context(json.dumps(msg, ensure_ascii=False), state_json)
             self.assertNotEqual(out['processing_status'], 'security_blocked', f'Unexpected security block at turn {i}')
             state_json = out['state_json']
             self.assertLessEqual(len(state_json), 74000, f'state_json exceeded 74KB at turn {i}: {len(state_json)}')
-        # 验证被阶段 4 截断后重放同 message_id 不误报 MESSAGE_ID_CONTENT_CONFLICT
-        assert long_msg_1 is not None
+            recorded += f'long-m-{i}' in json.loads(state_json).get('sources', {})
+        self.assertEqual(recorded, 150, '每轮都必须走快路并进入 sources，否则下面的幂等断言是空跑')
         st_obj = json.loads(state_json)
-        if 'long-m-1' in st_obj.get('sources', {}):
-            replay = prepare_context(json.dumps(long_msg_1, ensure_ascii=False), state_json)
-            res_r = json.loads(replay['result_json'])
-            self.assertEqual(res_r['processing_status'], 'duplicate')
+        src = st_obj['sources'].get(f'long-m-{long_turn}')
+        self.assertIsNotNone(src, '长正文消息应仍保留在最近 sources 内')
+        self.assertTrue(src.get('_raw_text_sha256'), '阶段 4 应已截断该条正文并记录原文摘要')
+        self.assertLess(len(src['raw_text']), len(long_text))
+        # 被截断的消息、已移出 sources 的早期消息、保留的最近消息，原样重放都是 duplicate（不误报内容冲突）。
+        for i in (long_turn, 2, 150):
+            with self.subTest(replay=i):
+                replay = prepare_context(json.dumps(msgs[i], ensure_ascii=False), state_json)
+                self.assertEqual(replay['processing_status'], 'duplicate')
+                self.assertEqual(json.loads(replay['result_json'])['processing_status'], 'duplicate')
+        # 同一编号换正文：截断后仍靠摘要识别，不得当作 duplicate 吞掉。
+        tampered = dict(msgs[long_turn], raw_text=long_text.replace('1.51%', '1.99%'))
+        replay_t = prepare_context(json.dumps(tampered, ensure_ascii=False), state_json)
+        self.assertNotEqual(replay_t['processing_status'], 'duplicate')
 
     def test_spot_compaction_survives_many_active_inquiries(self):
         from huaxia.spot_bond_context import _compact_spot_state
@@ -530,6 +702,33 @@ class AuditWave1Wave2RegressionTests(unittest.TestCase):
         r1['matches'].clear()  # mutating caller copy must not corrupt cached list
         r2 = lookup.fuzzy_match({'text': '24国开01', 'entity_types': ['bond']})
         self.assertEqual(len(r2['matches']), 1)
+        self.assertEqual(lookup.bond_hits, 1, '缓存命中不得重复计数')
+
+        # 并发覆盖：外层查询在网关返回前，另一调用已把同键写入缓存（2 条），外层再覆盖为 1 条。
+        class _RacingGw:
+            def __init__(self):
+                self.calls = 0
+                self.lookup = None
+
+            def call(self, method, path, payload):
+                self.calls += 1
+                if self.calls == 1:
+                    inner = self.lookup.fuzzy_match({'text': '24国开02', 'entity_types': ['bond']})
+                    assert len(inner['matches']) == 2
+                    return 200, {'matches': [{'code': '240002.IB', 'name': '24国开02'}]}
+                return 200, {'matches': [{'code': '240002.IB', 'name': '24国开02'},
+                                         {'code': '240002.SH', 'name': '24国开02'}]}
+
+        gw = _RacingGw()
+        racing = _MoneyLookup(gw)
+        gw.lookup = racing
+        racing.fuzzy_match({'text': '24国开02', 'entity_types': ['bond']})
+        self.assertEqual(gw.calls, 2)
+        self.assertEqual(len(racing.bonds), 1)
+        self.assertEqual(racing.bond_hits, 1, '覆盖写入时必须先扣除旧条目的命中数')
+        self.assertEqual(racing.bond_hits, sum(len(v['matches']) for v in racing.bonds.values()))
+        racing.fuzzy_match({'text': '24国开03', 'entity_types': ['bond']})
+        self.assertEqual(racing.bond_hits, sum(len(v['matches']) for v in racing.bonds.values()))
 
     def test_rectangular_hungarian_500x1_under_100ms(self):
         from scripts.spot_eval.bank_review import _match_slots
@@ -547,8 +746,31 @@ class AuditWave1Wave2RegressionTests(unittest.TestCase):
         elapsed_ms = (time.perf_counter() - t0) * 1000.0
         self.assertLess(elapsed_ms, 100.0, f'500x1 Hungarian scoring took {elapsed_ms:.2f}ms')
         self.assertEqual(len(p1), 500)
+        self.assertEqual([i for i, (g, a) in enumerate(p1) if a is not None], [250])
+        self.assertIs(p1[250][0], g500[250])
+        self.assertIs(p1[250][1], a1[0])
         self.assertEqual(len(p2), 500)
-        self.assertIn(250, p3)
+        self.assertEqual([i for i, d in enumerate(p2) if d.get('actual')], [250])
+        self.assertEqual(p2[250]['bad'], [])
+        self.assertEqual(p3, {250: 0})
+
+        # 非转置 1x500：唯一标注仍锁定同券那一档。
+        a500 = [dict(g) for g in g500]
+        self.assertEqual(_match_slots([(0, g500[250], '本方行情')], a500), {0: 250})
+        p4 = assign([g500[250]], a500)
+        self.assertEqual([(g['code'], a['code']) for g, a in p4 if g is not None and a is not None],
+                         [('2400250.IB', '2400250.IB')])
+        self.assertEqual(sum(1 for g, a in p4 if g is None), 499)
+
+        # unscored：未列入 unscored 的标注优先配对；同券标注 250 在优先集合时仍拿到唯一实测。
+        for unscored in ({0}, set(range(500)) - {250}):
+            p5 = assign(g500, a1, unscored=unscored)
+            self.assertEqual([i for i, (g, a) in enumerate(p5) if a is not None], [250], len(unscored))
+
+        # 无同券实测时，连边代价为 0 的非同券配对必须丢弃，不得拿别券展示差异。
+        ghost = {'code': '999999.IB', 'name': '不存在'}
+        self.assertEqual(_match_slots([(0, ghost, '本方行情')], a1), {})
+        self.assertEqual(_match_slots([(i, ghost, '本方行情') for i in range(5)], a1), {})
 
     def test_excel_cell_ref_bomb_and_doctype_and_spoofed_zip_rejected(self):
         from huaxia.corpus_io import _xlsx_matrix
@@ -565,13 +787,87 @@ class AuditWave1Wave2RegressionTests(unittest.TestCase):
             _xlsx_matrix(buf.getvalue())
         self.assertLess((time.perf_counter() - t0) * 1000.0, 50.0)
 
-        # 2) tester_batch_io._chunks 实测解压字节上限拦截
+        # 2) <!DOCTYPE / <!ENTITY（实体炸弹入口）必须拒绝，含跨 chunk 边界与不同大小写法的组合。
+        workbook_xml = '<workbook xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships"><sheets><sheet name="S1" sheetId="1" r:id="rId1"/></sheets></workbook>'
+        rels_xml = '<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/worksheet" Target="worksheets/sheet1.xml"/></Relationships>'
+        sheet_ok = '<worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><sheetData><row r="1"><c r="A1" t="inlineStr"><is><t>ok</t></is></c></row></sheetData></worksheet>'
+        bomb_doctype = '<?xml version="1.0"?><!DOCTYPE lolz [<!ENTITY lol "lol"><!ENTITY lol2 "&lol;&lol;&lol;&lol;">]>'
+
+        def _book(sheet_xml, workbook=workbook_xml):
+            b = io.BytesIO()
+            with zipfile.ZipFile(b, 'w', zipfile.ZIP_DEFLATED) as z:
+                z.writestr('xl/workbook.xml', workbook)
+                z.writestr('xl/_rels/workbook.xml.rels', rels_xml)
+                z.writestr('xl/worksheets/sheet1.xml', sheet_xml)
+            return b.getvalue()
+
+        self.assertEqual(_xlsx_matrix(_book(sheet_ok)), [['ok']], '对照组：合法工作簿必须能读')
+        for label, raw in {
+            'sheet_doctype': _book(bomb_doctype + sheet_ok.replace('>ok<', '>&lol2;<')),
+            'sheet_entity_only': _book('<!ENTITY x "y">' + sheet_ok),
+            'workbook_doctype': _book(sheet_ok, workbook=bomb_doctype + workbook_xml),
+            'doctype_across_chunk': _book(' ' * (65536 - 4) + bomb_doctype + sheet_ok),
+        }.items():
+            with self.subTest(xml=label):
+                t0 = time.perf_counter()
+                with self.assertRaises((ValueError, zipfile.BadZipFile)):
+                    _xlsx_matrix(raw)
+                self.assertLess((time.perf_counter() - t0) * 1000.0, 200.0)
+
+        # 3) 伪造 ZIP 头：中央目录/本地头少报解压后大小，绕过「声明大小」预检后也不能读出超限数据。
+        real_sheet = ('<worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><sheetData>'
+                      + '<row r="1"><c r="A1" t="inlineStr"><is><t>' + 'A' * 300_000 + '</t></is></c></row>'
+                      + '</sheetData></worksheet>').encode()
+        spoofed = bytearray(_book(real_sheet.decode()))
+        with zipfile.ZipFile(io.BytesIO(bytes(spoofed))) as z:
+            info = z.getinfo('xl/worksheets/sheet1.xml')
+            header_offset, real_size = info.header_offset, info.file_size
+        self.assertEqual(real_size, len(real_sheet))
+        size_le = struct.pack('<I', real_size)
+        spoof_le = struct.pack('<I', 64)
+        # 本地头偏移 22 为 uncompressed size；中央目录里同一字段用同值替换。
+        self.assertEqual(bytes(spoofed[header_offset + 22:header_offset + 26]), size_le)
+        spoofed[header_offset + 22:header_offset + 26] = spoof_le
+        # 中央目录项偏移 24 为 uncompressed size。
+        cd_entries = [i for i in range(len(spoofed) - 4) if bytes(spoofed[i:i + 4]) == b'PK\x01\x02']
+        patched_cd = False
+        for off in cd_entries:
+            if bytes(spoofed[off + 24:off + 28]) == size_le:
+                spoofed[off + 24:off + 28] = spoof_le
+                patched_cd = True
+        self.assertTrue(patched_cd)
+        with zipfile.ZipFile(io.BytesIO(bytes(spoofed))) as z:
+            self.assertEqual(z.getinfo('xl/worksheets/sheet1.xml').file_size, 64, '头部确已被伪造')
+        t0 = time.perf_counter()
+        with self.assertRaises((ValueError, zipfile.BadZipFile)):
+            _xlsx_matrix(bytes(spoofed))
+        self.assertLess((time.perf_counter() - t0) * 1000.0, 500.0)
+        with zipfile.ZipFile(io.BytesIO(bytes(spoofed))) as z:
+            got = 0
+            with self.assertRaises((ValueError, zipfile.BadZipFile)):
+                for chunk in _chunks(z, 'xl/worksheets/sheet1.xml', max_bytes=100_000):
+                    got += len(chunk)
+            self.assertLessEqual(got, 100_000, '伪造头不得让超限数据绕过实测上限流出')
+
+        # 4) tester_batch_io._chunks 实测解压字节上限拦截（单部件 + 整本工作簿累计）
         zbuf = io.BytesIO()
         with zipfile.ZipFile(zbuf, 'w', zipfile.ZIP_DEFLATED) as zf:
             zf.writestr('payload.xml', b'A' * 200_000)
+            zf.writestr('a.xml', b'B' * 60_000)
+            zf.writestr('b.xml', b'C' * 60_000)
+            zf.writestr('dtd.xml', b'<?xml version="1.0"?><!DOCTYPE x [<!ENTITY a "b">]><x/>')
         with zipfile.ZipFile(zbuf, 'r') as zf:
             with self.assertRaises(ValueError):
                 list(_chunks(zf, 'payload.xml', max_bytes=100_000))
+            with self.assertRaises(ValueError):
+                list(_chunks(zf, 'dtd.xml'))
+        from huaxia import tester_batch_io as tbio
+        if hasattr(tbio, '_attach_budget'):
+            with zipfile.ZipFile(zbuf, 'r') as zf:
+                tbio._attach_budget(zf, 100_000)
+                self.assertEqual(sum(map(len, _chunks(zf, 'a.xml', max_bytes=100_000))), 60_000)
+                with self.assertRaises(ValueError, msg='各部件单独未超限，但整本累计超限必须拦截'):
+                    list(_chunks(zf, 'b.xml', max_bytes=100_000))
 
     def test_ws_client_rejects_oversized_frame_and_preserves_partial_on_timeout(self):
         from huaxia.ws_hub import SimpleWebSocketClient, ws_encode_text
@@ -582,6 +878,12 @@ class AuditWave1Wave2RegressionTests(unittest.TestCase):
             ws._sock = s_client
             ws._leftover = bytearray()
             ws._max_frame_bytes = 1024
+            # 绕过握手构造：补齐 __init__ 里的连接状态与收发锁（明文 ws://，收发锁分离）
+            ws._closed = False
+            ws._tls = False
+            ws._state_lock = threading.Lock()
+            ws._send_lock = threading.Lock()
+            ws._recv_lock = threading.Lock()
 
             # 发送半帧 -> 触发超时 -> 再发后半帧，验证不破坏帧边界
             frame = ws_encode_text(json.dumps({'ok': True}))

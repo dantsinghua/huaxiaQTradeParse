@@ -1,14 +1,17 @@
 """Real Dify client. Original images are uploaded byte-for-byte."""
 import hashlib
 import http.client
+import io
 import json
 import os
 from pathlib import Path
 import re
+import socket
 import ssl
 import threading
 import time
 import urllib.error
+import urllib.parse
 import urllib.request
 import uuid
 
@@ -130,21 +133,35 @@ class DifyCircuitBreaker:
             self._opened_until = 0.0
             self._half_open_probe = False
 
-    def release_probe(self) -> None:
-        """异常早退未记成功/失败时归还半开探针名额，防止熔断器永久锁死。"""
+    def release_probe(self, owned: bool = True) -> None:
+        """探针归属方异常早退、未记成功/失败时归还半开探针名额，防止熔断器永久锁死。
+
+        ``owned=False`` 为空操作：非探针请求绝不能清掉其他线程正在进行的半开探针。
+        """
+        if not owned:
+            return
         with self._lock:
             self._half_open_probe = False
 
-    def record_failure(self, *, is_transport_failure: bool) -> None:
+    def record_failure(self, *, is_transport_failure: bool, probe_owned: bool | None = None) -> None:
+        """记录一次失败。
+
+        - ``probe_owned=True``：本次调用持有半开探针；传输类失败立即重开熔断窗口，其余失败只归还探针；
+        - ``probe_owned=False``：非探针请求；熔断器已开路/半开（opened_until>0）时视为开路前发出的陈旧请求，
+          不动探针、不延长窗口；闭合态下传输类失败正常累计；
+        - ``probe_owned=None``：旧调用方，保持历史语义。
+        """
         now = time.monotonic()
         with self._lock:
             if not is_transport_failure:
-                if self._half_open_probe:
+                if probe_owned is not False and self._half_open_probe:
                     self._half_open_probe = False
                 return
-            if self._half_open_probe:
+            if probe_owned is True or (probe_owned is None and self._half_open_probe):
                 self._half_open_probe = False
                 self._opened_until = now + self.open_seconds
+                return
+            if probe_owned is False and self._opened_until > 0.0:
                 return
             self._failures += 1
             if self._failures >= self.failure_threshold:
@@ -173,20 +190,68 @@ def _is_transient_transport_error(exc: Exception) -> bool:
     )
 
 
-def _extract_dify_http_error(exc: urllib.error.HTTPError) -> tuple[str, str]:
-    """安全提取 Dify HTTPError 的脱敏 code/message 并关闭响应句柄防 FD 泄漏。"""
+_SECRET_TOKEN_RES = (
+    re.compile(r'(?i)\bBearer\s+[A-Za-z0-9._~+/=\-]+'),
+    re.compile(r'(?i)(?<![A-Za-z0-9])(?:app|sk)-[A-Za-z0-9_\-]{4,}'),
+)
+_REDACTED = '***'
+
+
+def _redact_secrets(text, secrets=()) -> str:
+    """脱敏日志/证据里的凭证：``Bearer …``、``app-…``、``sk-…`` 以及客户端自己的密钥（含被截断的密钥前缀）。"""
+    out = str(text or '')
+    if not out:
+        return out
+    for secret in secrets or ():
+        secret = str(secret or '').strip()
+        if len(secret) < 6:
+            continue
+        out = out.replace(secret, _REDACTED)
+        # 响应体按字节截断时可能只剩密钥前缀：结尾若是密钥的 ≥6 字符前缀也一并脱敏
+        for cut in range(min(len(secret) - 1, len(out)), 5, -1):
+            if out.endswith(secret[:cut]):
+                out = out[: len(out) - cut] + _REDACTED
+                break
+    for pat in _SECRET_TOKEN_RES:
+        out = pat.sub(_REDACTED, out)
+    return out
+
+
+def _extract_dify_http_error(exc: urllib.error.HTTPError, secrets=()) -> tuple[str, str]:
+    """安全提取 Dify HTTPError 的脱敏 code/message 并关闭响应句柄防 FD 泄漏。
+
+    非 JSON / 非字典错误正文绝不回写原始内容，只映射为受控白名单分类，防止透传 HTML/内部正文或敏感信息。
+    """
     code, msg = '', ''
+    status = int(getattr(exc, 'code', 0) or 0)
+    non_json_msg = f'HTTP {status} non-JSON response' if status else 'non-JSON error response'
     try:
-        raw = exc.read(512)
+        raw = exc.read(4096)
         if raw:
             text = raw.decode('utf-8', 'replace').strip()
-            try:
-                body = json.loads(text)
-                if isinstance(body, dict):
-                    code = str(body.get('code') or '').strip()[:64]
-                    msg = str(body.get('message') or body.get('error') or '').strip()[:160]
-            except (TypeError, ValueError):
-                msg = text[:160]
+            if text:
+                try:
+                    body = json.loads(text)
+                except (TypeError, ValueError):
+                    return 'non_json_error', non_json_msg
+                if not isinstance(body, dict):
+                    return 'non_json_error', non_json_msg
+                raw_code = body.get('code')
+                raw_msg = body.get('message')
+                if raw_msg is None and 'error' in body:
+                    err_val = body.get('error')
+                    if isinstance(err_val, dict):
+                        if raw_code is None:
+                            raw_code = err_val.get('code')
+                        raw_msg = err_val.get('message')
+                    elif isinstance(err_val, str):
+                        raw_msg = err_val
+                if isinstance(raw_code, (str, int, float)) and not isinstance(raw_code, bool):
+                    clean_code = re.sub(r'[\r\n\t]+', ' ', str(raw_code)).strip()
+                    code = _redact_secrets(clean_code, secrets)[:64]
+                if isinstance(raw_msg, str):
+                    clean_msg = re.sub(r'[\r\n\t]+', ' ', raw_msg).strip()
+                    msg = _redact_secrets(clean_msg, secrets)[:160]
     except Exception:  # noqa: BLE001
         pass
     finally:
@@ -195,6 +260,30 @@ def _extract_dify_http_error(exc: urllib.error.HTTPError) -> tuple[str, str]:
         except Exception:  # noqa: BLE001
             pass
     return code, msg
+
+
+_STALE_KEEPALIVE_ERRORS = (
+    http.client.RemoteDisconnected,
+    http.client.BadStatusLine,
+    http.client.CannotSendRequest,
+    http.client.ResponseNotReady,
+    BrokenPipeError,
+    ConnectionResetError,
+    ConnectionAbortedError,
+)
+_MAX_DIFY_ERROR_DRAIN_BYTES = 65536
+
+
+_DIFY_CALL_ERRORS = (
+    urllib.error.HTTPError,
+    TimeoutError,
+    urllib.error.URLError,
+    http.client.HTTPException,
+    ConnectionError,
+    ssl.SSLError,
+    json.JSONDecodeError,
+    DifyRunError,
+)
 
 
 def _is_transient_parse_error(exc: Exception) -> bool:
@@ -223,11 +312,13 @@ class DifyContextClient:
     ):
         self.base_url = str(base_url).rstrip('/')
         if api_key is not None:
-            self.key = str(api_key).strip()
+            raw_key = str(api_key).strip()
         elif key_file is not None:
-            self.key = Path(key_file).read_text(encoding='utf-8-sig').strip()
+            raw_key = Path(key_file).read_text(encoding='utf-8-sig').strip()
         else:
-            self.key = ''
+            raw_key = ''
+        raw_key = re.sub(r'^bearer(?:\s+|$)', '', raw_key, flags=re.IGNORECASE).strip()
+        self.key = raw_key
         self.timeout = int(timeout)
         if not self.key:
             raise ValueError('DIFY_KEY_EMPTY')
@@ -235,7 +326,17 @@ class DifyContextClient:
         self.ca_file = (str(ca_file).strip() if ca_file else '') or env_ca or None
         self.require_run_id = bool(require_run_id)
         self._local = threading.local()
-        self._circuit_breaker = DifyCircuitBreaker() if circuit_breaker else None
+        self._conns_lock = threading.Lock()
+        self._live_conns: set[http.client.HTTPConnection] = set()
+        self._ssl_lock = threading.Lock()
+        self._ssl_ctx = None
+        self._ssl_ca_used = None
+        if isinstance(circuit_breaker, DifyCircuitBreaker):
+            self._circuit_breaker = circuit_breaker
+        elif circuit_breaker:
+            self._circuit_breaker = DifyCircuitBreaker()
+        else:
+            self._circuit_breaker = None
 
     def _opener(self):
         local = getattr(self, '_local', None)
@@ -254,21 +355,210 @@ class DifyContextClient:
             local.opener = op
         return op
 
-    def _request(self, route, data, content_type='application/json'):
-        headers = {'Authorization': 'Bearer ' + self.key, 'Accept': 'application/json'}
+    def _get_ssl_context(self):
+        ca_file = getattr(self, 'ca_file', None) or (os.environ.get('HTTP_CA_FILE') or '').strip() or None
+        ssl_lock = getattr(self, '_ssl_lock', None)
+        if ssl_lock is None:
+            ssl_lock = threading.Lock()
+            self._ssl_lock = ssl_lock
+        with ssl_lock:
+            ctx = getattr(self, '_ssl_ctx', None)
+            if ctx is None or getattr(self, '_ssl_ca_used', None) != ca_file:
+                ctx = ssl.create_default_context(cafile=ca_file)
+                self._ssl_ctx = ctx
+                self._ssl_ca_used = ca_file
+            return ctx
+
+    def _ensure_conn_tracking(self):
+        local = getattr(self, '_local', None)
+        if local is None:
+            local = threading.local()
+            self._local = local
+        lock = getattr(self, '_conns_lock', None)
+        if lock is None:
+            lock = threading.Lock()
+            self._conns_lock = lock
+        live = getattr(self, '_live_conns', None)
+        if live is None:
+            live = set()
+            self._live_conns = live
+        return local, lock, live
+
+    def _discard_keepalive_conn(self, conn) -> None:
+        if conn is None:
+            return
+        lock = getattr(self, '_conns_lock', None)
+        live = getattr(self, '_live_conns', None)
+        if lock is not None and live is not None:
+            with lock:
+                live.discard(conn)
+        try:
+            conn.close()
+        except Exception:  # noqa: BLE001
+            pass
+
+    def close(self) -> None:
+        """关闭本客户端在各线程持有的全部 Keep-Alive TCP 连接。"""
+        lock = getattr(self, '_conns_lock', None)
+        live = getattr(self, '_live_conns', None)
+        conns = []
+        if lock is not None and live is not None:
+            with lock:
+                conns.extend(live)
+                live.clear()
+        local = getattr(self, '_local', None)
+        if local is not None:
+            cur = getattr(local, 'ka_conn', None)
+            if cur is not None:
+                conns.append(cur)
+            local.ka_conn = None
+            local.ka_key = None
+        seen = set()
+        for c in conns:
+            cid = id(c)
+            if cid in seen:
+                continue
+            seen.add(cid)
+            try:
+                c.close()
+            except Exception:  # noqa: BLE001
+                pass
+
+    def _use_keepalive_transport(self) -> bool:
+        if '_opener' in self.__dict__:
+            return False
+        cls = type(self)
+        if cls._opener is _DEFAULT_DIFY_OPENER:
+            return True
+        if cls.__name__ == 'LiveDify118Client' and getattr(cls._opener, '__qualname__', '') == 'LiveDify118Client._opener':
+            return True
+        return False
+
+    def _request_keepalive(self, route, data, content_type='application/json'):
+        full_url = self.base_url + route
+        parsed = urllib.parse.urlsplit(full_url)
+        scheme = parsed.scheme.lower()
+        if scheme not in ('http', 'https') or not parsed.hostname:
+            raise urllib.error.URLError(f'unsupported url scheme: {scheme}')
+        secure = scheme == 'https'
+        host = parsed.hostname
+        port = parsed.port or (443 if secure else 80)
+        target = (parsed.path or '/') + (f'?{parsed.query}' if parsed.query else '')
+        key = (scheme, host, port)
+        method = 'POST' if data is not None else 'GET'
+        headers = {
+            'Authorization': 'Bearer ' + self.key,
+            'Accept': 'application/json',
+            'Connection': 'keep-alive',
+        }
         if data is not None:
             headers['Content-Type'] = content_type
-        request = urllib.request.Request(
-            self.base_url + route,
-            data=data,
-            headers=headers,
-            method='POST' if data is not None else 'GET',
-        )
+
+        local, lock, live = self._ensure_conn_tracking()
+        for attempt in range(2):
+            conn = None
+            reused = False
+            cached_conn = getattr(local, 'ka_conn', None)
+            cached_key = getattr(local, 'ka_key', None)
+            local.ka_conn = None
+            local.ka_key = None
+            if cached_conn is not None:
+                if cached_key == key and cached_conn.sock is not None:
+                    conn = cached_conn
+                    reused = True
+                else:
+                    self._discard_keepalive_conn(cached_conn)
+            if conn is None:
+                if secure:
+                    conn = http.client.HTTPSConnection(host, port, timeout=self.timeout, context=self._get_ssl_context())
+                else:
+                    conn = http.client.HTTPConnection(host, port, timeout=self.timeout)
+                with lock:
+                    live.add(conn)
+
+            try:
+                conn.timeout = self.timeout
+                if conn.sock is not None:
+                    conn.sock.settimeout(self.timeout)
+                conn.request(method, target, body=data, headers=headers)
+                resp = conn.getresponse()
+                status = resp.status
+                reason = resp.reason
+                resp_headers = resp.headers
+
+                if 300 <= status < 400:
+                    raw_err = resp.read(4096)
+                    self._discard_keepalive_conn(conn)
+                    raise urllib.error.HTTPError(
+                        full_url,
+                        status,
+                        f'REDIRECT_BLOCKED: {reason}',
+                        resp_headers,
+                        io.BytesIO(raw_err),
+                    )
+                if status >= 400:
+                    cl_raw = resp_headers.get('Content-Length')
+                    try:
+                        cl = int(cl_raw) if cl_raw is not None else None
+                    except ValueError:
+                        cl = None
+                    if cl is not None and 0 <= cl <= _MAX_DIFY_ERROR_DRAIN_BYTES and not resp.will_close:
+                        raw_err = resp.read()
+                        close_after = resp.will_close
+                    else:
+                        raw_err = resp.read(4096)
+                        close_after = True
+                    if close_after or conn.sock is None:
+                        self._discard_keepalive_conn(conn)
+                    else:
+                        local.ka_key = key
+                        local.ka_conn = conn
+                    raise urllib.error.HTTPError(
+                        full_url,
+                        status,
+                        reason,
+                        resp_headers,
+                        io.BytesIO(raw_err),
+                    )
+
+                raw = resp.read()
+                if resp.will_close or conn.sock is None:
+                    self._discard_keepalive_conn(conn)
+                else:
+                    local.ka_key = key
+                    local.ka_conn = conn
+                return json.loads(raw.decode('utf-8'))
+            except urllib.error.HTTPError:
+                raise
+            except _STALE_KEEPALIVE_ERRORS:
+                self._discard_keepalive_conn(conn)
+                if reused and attempt == 0:
+                    continue
+                raise
+            except (TimeoutError, ssl.SSLError, ConnectionError, http.client.HTTPException):
+                self._discard_keepalive_conn(conn)
+                raise
+            except OSError as exc:
+                self._discard_keepalive_conn(conn)
+                raise urllib.error.URLError(exc) from exc
+
+    def _request(self, route, data, content_type='application/json'):
         try:
+            if self._use_keepalive_transport():
+                return self._request_keepalive(route, data, content_type)
+            headers = {'Authorization': 'Bearer ' + self.key, 'Accept': 'application/json'}
+            if data is not None:
+                headers['Content-Type'] = content_type
+            request = urllib.request.Request(
+                self.base_url + route,
+                data=data,
+                headers=headers,
+                method='POST' if data is not None else 'GET',
+            )
             with self._opener().open(request, timeout=self.timeout) as r:
                 return json.load(r)
         except urllib.error.HTTPError as exc:
-            dify_code, dify_msg = _extract_dify_http_error(exc)
+            dify_code, dify_msg = _extract_dify_http_error(exc, secrets=(getattr(self, 'key', ''),))
             exc.http_status = int(getattr(exc, 'code', 0) or 0)
             exc.dify_code = dify_code
             exc.dify_message = dify_msg
@@ -328,13 +618,17 @@ class DifyContextClient:
                     transient = _is_transient_transport_error(exc)
                     if not transient or attempt >= DIFY_MAX_ATTEMPTS - 1:
                         if cb is not None:
-                            cb.record_failure(is_transport_failure=transient)
+                            cb.record_failure(is_transport_failure=transient, probe_owned=probe_owned)
                             settled = True
+                        try:
+                            exc.upload_attempts = attempt + 1
+                        except Exception:  # noqa: BLE001
+                            pass
                         raise
                     time.sleep(_retry_delay(attempt))
         finally:
             if cb is not None and probe_owned and not settled:
-                cb.release_probe()
+                cb.release_probe(owned=True)
         return (
             {'type': 'image', 'transfer_method': 'local_file', 'upload_file_id': response['id']},
             {'sha256': digest, 'bytes': len(raw), 'resized': False},
@@ -350,8 +644,30 @@ class DifyContextClient:
         try:
             files = []
             image_evidence = []
+            attempts = []
             for path in image_paths or []:
-                file_item, proof = self.upload(path, _skip_cb=True)
+                # 图片上传与工作流调用共用本次 parse 的熔断许可：上传失败同样计入闭合态失败数，
+                # 半开探针上传失败则重开熔断窗口（而不是只归还探针）。
+                try:
+                    file_item, proof = self.upload(path, _skip_cb=True)
+                except _DIFY_CALL_ERRORS as exc:
+                    is_transport = _is_transient_transport_error(exc)
+                    attempts.append({
+                        'attempt': len(attempts) + 1,
+                        'stage': 'upload',
+                        'status': 'failed',
+                        'error_type': type(exc).__name__,
+                        'http_status': getattr(exc, 'code', None),
+                        'dify_code': getattr(exc, 'dify_code', None),
+                        'upload_attempts': getattr(exc, 'upload_attempts', None),
+                        'transient': is_transport,
+                    })
+                    if cb is not None:
+                        cb.record_failure(is_transport_failure=is_transport, probe_owned=probe_owned)
+                        settled = True
+                    exc.attempts = list(attempts)
+                    exc.elapsed_seconds = time.monotonic() - started
+                    raise
                 files.append(file_item)
                 image_evidence.append(proof)
             # 宿主专用 _repo_mq_ledger 绝不送入 Dify 工作流输入，避免扩大 state_json 与泄露内部账本。
@@ -369,9 +685,10 @@ class DifyContextClient:
             if master_data is not None:
                 inputs['master_data_json'] = json.dumps(master_data, ensure_ascii=False)
             payload = json.dumps({'inputs': inputs, 'response_mode': 'blocking', 'user': 'huaxia-native-context'}, ensure_ascii=False).encode()
-            attempts = []
             model_retries = DIFY_MODEL_OUTPUT_RETRIES
             attempt = 0
+            out = None
+            result = None
             while True:
                 try:
                     body = self._request('/workflows/run', payload)
@@ -387,13 +704,30 @@ class DifyContextClient:
                     run_id = body.get('workflow_run_id') or data.get('id')
                     if getattr(self, 'require_run_id', False) and not str(run_id or '').strip():
                         raise DifyRunError('DIFY_RUN_ID_MISSING', run_id=None, status='failed')
-                    attempts.append({'attempt': len(attempts) + 1, 'status': 'succeeded', 'workflow_run_id': run_id})
+                    out = data.get('outputs')
+                    if not isinstance(out, dict):
+                        raise DifyRunError('DIFY_OUTPUTS_INVALID', run_id=run_id, status='failed')
+                    raw_result_json = out.get('result_json')
+                    raw_state_json = out.get('state_json')
+                    if not isinstance(raw_result_json, str) or not isinstance(raw_state_json, str):
+                        raise DifyRunError('DIFY_OUTPUTS_JSON_MISSING', run_id=run_id, status='failed')
+                    parsed_result = json.loads(raw_result_json)
+                    parsed_state = json.loads(raw_state_json)
+                    if not isinstance(parsed_result, dict) or not isinstance(parsed_state, dict):
+                        raise DifyRunError('DIFY_OUTPUTS_OBJECT_REQUIRED', run_id=run_id, status='failed')
+                    parsed_result['state'] = parsed_state
                     # A run that succeeded but whose model output could not be parsed is re-run once (stateless input).
-                    if model_retries > 0 and _model_output_invalid(data.get('outputs') or {}):
+                    if model_retries > 0 and _model_output_invalid(out):
                         model_retries -= 1
-                        attempts[-1]['status'] = 'model_output_invalid'
-                        attempts[-1]['retried'] = True
+                        attempts.append({
+                            'attempt': len(attempts) + 1,
+                            'status': 'model_output_invalid',
+                            'workflow_run_id': run_id,
+                            'retried': True,
+                        })
                         continue
+                    result = parsed_result
+                    attempts.append({'attempt': len(attempts) + 1, 'status': 'succeeded', 'workflow_run_id': run_id})
                     if cb is not None:
                         cb.record_success()
                         settled = True
@@ -427,7 +761,7 @@ class DifyContextClient:
                     })
                     if not transient or attempt >= DIFY_MAX_ATTEMPTS - 1:
                         if cb is not None:
-                            cb.record_failure(is_transport_failure=is_transport)
+                            cb.record_failure(is_transport_failure=is_transport, probe_owned=probe_owned)
                             settled = True
                         exc.attempts = list(attempts)
                         exc.elapsed_seconds = time.monotonic() - started
@@ -436,10 +770,7 @@ class DifyContextClient:
                     attempt += 1
         finally:
             if cb is not None and probe_owned and not settled:
-                cb.release_probe()
-        out = data['outputs']
-        result = json.loads(out['result_json'])
-        result['state'] = json.loads(out['state_json'])
+                cb.release_probe(owned=True)
         # 透传工作流显式输出的裁剪 ES 请求与独立成交记录（若有），避免宿主再次正则推导
         if 'entity_lookup_requests' not in result and out.get('entity_lookup_requests_json'):
             try:
@@ -470,3 +801,6 @@ class DifyContextClient:
             evidence['total_tokens'] = data['total_tokens']
         evidence['used_llm'] = workflow_used_model(result, evidence)
         return result, evidence
+
+
+_DEFAULT_DIFY_OPENER = DifyContextClient._opener

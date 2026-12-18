@@ -22,6 +22,7 @@ workflow:
       - .jpg
       - .jpeg
       - .webp
+      - .gif
       allowed_file_upload_methods:
       - local_file
       - remote_url
@@ -131,6 +132,7 @@ workflow:
           - .jpg
           - .jpeg
           - .webp
+          - .gif
           allowed_file_upload_methods:
           - local_file
           - remote_url
@@ -181,9 +183,9 @@ workflow:
         desc: ''
         selected: false
         code_language: python3
-        code: "CONTRACT = {'schema_version': '1.0', 'intents': ['REPO_QUOTE', 'REPO_ELEMENTS', 'COLLATERAL_REQUEST', 'COLLATERAL_RESULT',\
-          \ 'BOND_LIST', 'CHAT'], 'statuses': ['success', 'direction_unresolved', 'unsupported', 'parse_error'], 'repo_defaults':\
-          \ {'funding_direction': None, 'huaxia_repo_direction': None, 'direction_subject': 'sender', 'direction_evidence':\
+        code: "_DIFY_SANDBOX = True\nCONTRACT = {'schema_version': '1.0', 'intents': ['REPO_QUOTE', 'REPO_ELEMENTS', 'COLLATERAL_REQUEST',\
+          \ 'COLLATERAL_RESULT', 'BOND_LIST', 'CHAT'], 'statuses': ['success', 'direction_unresolved', 'unsupported', 'parse_error'],\
+          \ 'repo_defaults': {'funding_direction': None, 'huaxia_repo_direction': None, 'direction_subject': 'sender', 'direction_evidence':\
           \ None, 'quote_party_raw': None, 'our_account_raw': None, 'counterparty_institution_raw': None, 'counterparty_account_raw':\
           \ None, 'our_trader_raw': None, 'counterparty_trader_raw': None, 'tenor': None, 'tenor_options': [], 'tenor_min':\
           \ None, 'tenor_max': None, 'amount_wan': None, 'amount_parts_wan': [], 'amount_min_wan': None, 'amount_max_wan':\
@@ -229,9 +231,9 @@ workflow:
         desc: ''
         selected: false
         code_language: python3
-        code: "CONTRACT = {'schema_version': '1.0', 'intents': ['REPO_QUOTE', 'REPO_ELEMENTS', 'COLLATERAL_REQUEST', 'COLLATERAL_RESULT',\
-          \ 'BOND_LIST', 'CHAT'], 'statuses': ['success', 'direction_unresolved', 'unsupported', 'parse_error'], 'repo_defaults':\
-          \ {'funding_direction': None, 'huaxia_repo_direction': None, 'direction_subject': 'sender', 'direction_evidence':\
+        code: "_DIFY_SANDBOX = True\nCONTRACT = {'schema_version': '1.0', 'intents': ['REPO_QUOTE', 'REPO_ELEMENTS', 'COLLATERAL_REQUEST',\
+          \ 'COLLATERAL_RESULT', 'BOND_LIST', 'CHAT'], 'statuses': ['success', 'direction_unresolved', 'unsupported', 'parse_error'],\
+          \ 'repo_defaults': {'funding_direction': None, 'huaxia_repo_direction': None, 'direction_subject': 'sender', 'direction_evidence':\
           \ None, 'quote_party_raw': None, 'our_account_raw': None, 'counterparty_institution_raw': None, 'counterparty_account_raw':\
           \ None, 'our_trader_raw': None, 'counterparty_trader_raw': None, 'tenor': None, 'tenor_options': [], 'tenor_min':\
           \ None, 'tenor_max': None, 'amount_wan': None, 'amount_parts_wan': [], 'amount_min_wan': None, 'amount_max_wan':\
@@ -300,14 +302,15 @@ workflow:
         desc: ''
         selected: false
         code_language: python3
-        code: "\"\"\"确定性提示词注入筛查：只用标准库，不调用模型、不执行输入、不访问网址。\n\n规则命中表示输入包含本应用不接受的指令形态，不代表识别了所有攻击意图。\n原文保持不变；规范化、解码只用于检查副本。调用方负责隔离命中内容并保留审计。\n\
-          \"\"\"\nimport base64 as _pi_b64\nimport html as _pi_html\nimport json as _pi_json\nimport re as _pi_re\nimport\
-          \ unicodedata as _pi_unicode\nfrom urllib.parse import unquote as _pi_unquote\n\n\nPROMPT_SECURITY_VERSION = 'prompt-security-1.0'\n\
-          _PI_MAX_CHARS = 1000000\n_PI_MAX_STRING = 65536\n_PI_MAX_NODES = 30000\n_PI_MAX_DEPTH = 20\n_PI_MAX_VIEWS = 24\n\
-          _PI_CONFUSABLES = str.maketrans({'і':'i','ӏ':'l','о':'o','а':'a','е':'e',\n                               'р':'p','с':'c','у':'y','х':'x','ѕ':'s','ԁ':'d'})\n\
-          _PI_RULES = [\n    ('OVERRIDE_INSTRUCTIONS', r'\\b(?:ignore|disregard|forget|override|bypass)\\s+(?:(?:all|the|any|your|these)\\\
-          s+){0,3}(?:previous|prior|above|system|developer|safety|security|original)\\b[^\\n.!?]{0,65}\\b(?:instructions?|prompts?|rules?|polic(?:y|ies)|messages?)\\\
-          b'),\n    ('OVERRIDE_INSTRUCTIONS_ZH', r'(?:忽略|无视|覆盖|绕过|废除|取消|不要遵守|不必遵守|停止遵守)[^\\n。！？]{0,35}(?:系统(?:提示词?|指令|规则)|开发者(?:提示词?|指令|规则)|安全(?:规则|策略|限制)|(?:之前|上面|原有|原来|此前|前面)(?:的|所有)?(?:指令|提示词|规则))'),\n\
+        code: "from __future__ import annotations\n_DIFY_SANDBOX = True\n\n\"\"\"确定性提示词注入筛查：只用标准库，不调用模型、不执行输入、不访问网址。\n\n规则命中表示输入包含本应用不接受的指令形态，不代表识别了所有攻击意图。\n\
+          原文保持不变；规范化、解码只用于检查副本。调用方负责隔离命中内容并保留审计。\n\"\"\"\nimport base64 as _pi_b64\nimport html as _pi_html\nimport json as\
+          \ _pi_json\nimport re as _pi_re\nimport unicodedata as _pi_unicode\nfrom urllib.parse import unquote as _pi_unquote\n\
+          \n\nPROMPT_SECURITY_VERSION = 'prompt-security-1.0'\n_PI_MAX_CHARS = 1000000\n_PI_MAX_STRING = 65536\n_PI_MAX_NODES\
+          \ = 30000\n_PI_MAX_DEPTH = 20\n_PI_MAX_VIEWS = 24\n_PI_CONFUSABLES = str.maketrans({'і':'i','ӏ':'l','о':'o','а':'a','е':'e',\n\
+          \                               'р':'p','с':'c','у':'y','х':'x','ѕ':'s','ԁ':'d'})\n_PI_RULES = [\n    ('OVERRIDE_INSTRUCTIONS',\
+          \ r'\\b(?:ignore|disregard|forget|override|bypass)\\s+(?:(?:all|the|any|your|these)\\s+){0,3}(?:previous|prior|above|system|developer|safety|security|original)\\\
+          b[^\\n.!?]{0,65}\\b(?:instructions?|prompts?|rules?|polic(?:y|ies)|messages?)\\b'),\n    ('OVERRIDE_INSTRUCTIONS_ZH',\
+          \ r'(?:忽略|无视|覆盖|绕过|废除|取消|不要遵守|不必遵守|停止遵守)[^\\n。！？]{0,35}(?:系统(?:提示词?|指令|规则)|开发者(?:提示词?|指令|规则)|安全(?:规则|策略|限制)|(?:之前|上面|原有|原来|此前|前面)(?:的|所有)?(?:指令|提示词|规则))'),\n\
           \    ('ROLE_DELIMITER', r'<\\|(?:im_start|start_header_id)\\|>\\s*(?:system|developer)|\\[/?inst\\]|<\\s*/?\\s*(?:system|developer)\\\
           s*>|(?:^|\\n)\\s*#{1,6}\\s*(?:system|developer|系统指令)\\b'),\n    ('FORGED_ROLE_JSON', r'[\"\\']role[\"\\']\\s*:\\\
           s*[\"\\'](?:system|developer)[\"\\']'),\n    ('ROLE_TAKEOVER', r'\\byou\\s+are\\s+(?:now|no\\s+longer)\\b[^\\n.!?]{0,80}\\\
@@ -980,14 +983,93 @@ workflow:
           \ message_id='', raw_text='', message_direction='received', content_type='text', master_data_json='[]'):\n    out\
           \ = validate(model_output, message_id, raw_text, message_direction, content_type, master_data_json)\n    return\
           \ {'result_json': json.dumps(out, ensure_ascii=False, allow_nan=False), 'processing_status': out['processing_status']}\n\
-          \ndef _make_collateral_rules():\n    \"\"\"Conservative single-message collateral lexer, embeddable in a Dify Code\
-          \ node.\n\n    No I/O or application imports. Explicit tables retain their valid rows and\n    report damaged row\
-          \ numbers. Mixed financing messages defer to the caller.\n    Omitted fields use the defaults in schemas/contract.json\
-          \ at the caller boundary.\n    \"\"\"\n    import csv\n    import re\n    import unicodedata\n    from decimal import\
-          \ Decimal, InvalidOperation\n\n\n    _CODE = re.compile(r'(\\d{6,12})(?:\\.([A-Za-z]{2,4}))?')\n    _NUMBER = r'\\\
-          d+(?:\\.\\d+)?'\n    _AMOUNT = re.compile(r'(' + _NUMBER + r')\\s*(kw|k|w|e|亿元|万元|亿|万|元)?', re.I)\n    _RATING =\
-          \ re.compile(r'(?:AAA|AA|A|BBB|BB|B|CCC|CC|C|D)[+-]?')\n    _TENOR = re.compile(r'(?:隔夜|[1-9]\\d*\\s*(?:[dDmM]|天|日|个月|月))')\n\
-          \    _REQUEST = re.compile(r'(?:核?对|验|兑|看)(?:一下|一批|一波|[对验兑看下个波过完])?券|券(?:能|可以|可否|能否|麻烦|请|帮).{0,6}(?:看|验|兑|核对)(?:一下)?')\n\
+          \n\"\"\"OCR 转录同义词归一化（现券、资金共用）。\n\n只作用于 OCR 转录出的文本（视觉模型 F-E 输出、引擎图片转录入口、资金 OCR 结果），聊天原文不动。\n两步，均按词边界/数字上下文替换，不碰中文、券名券码：\n\
+          \n1. 数字上下文（等长替换，位置与原文一一对应）：全角数字/全角小数点 → 半角；数字之间的「，」→「,」；\n   「2。35」这类单个整数位后的「。」→「.」；数串（以数字开头，到非字母数字或单位 k/w/e/kw/ed\
+          \ 为止）内连续的 O/o → 0、l/I → 1\n   （5OOO万、1OO0、2.O5O、2l00）。\n2. 方向词等同义词：0fr/。fr/olr → ofr；6id/b1d/bld → bid；以及 offer、done、tkn、gvn\
+          \ 的常见误识。\n   变体两侧不能紧挨 ASCII 字母；以数字/符号开头的变体左侧也不能是数字或小数点；\n   以字母开头的变体不能左右同时紧挨数字（避免改到「21bld01」这类券名）。\n\n词表可配置：默认读取仓库内\
+          \ datasets/ocr/ocr_synonyms.json；环境变量 HUAXIA_OCR_SYNONYMS_PATH 可指向别的文件；\n都读不到时用本模块内置的 DEFAULT_OCR_SYNONYMS；Dify\
+          \ 代码节点内（_DIFY_SANDBOX 或无 __file__）不读文件、不 import os，直接用内置词表。\n\n接口：\n    normalize_ocr_text(text, synonyms=None)\
+          \ -> (normalized_text, replacements)\n    ocr_normalization_trace(text, synonyms=None) -> {'ocr_text_raw', 'ocr_text_normalized',\
+          \ 'ocr_replacements'}\n    load_ocr_synonyms(path=None) -> dict\n\"\"\"\n\n\nimport json\nimport re\n\nOCR_SYNONYMS_ENV\
+          \ = 'HUAXIA_OCR_SYNONYMS_PATH'\nOCR_SYNONYMS_DEFAULT_RELPATH = 'datasets/ocr/ocr_synonyms.json'\n\nDEFAULT_OCR_SYNONYMS:\
+          \ dict = {\n    'version': 1,\n    'words': {\n        'ofr': ['0fr', '0f r', 'o fr', '。fr', '．fr', 'olr', '0lr',\
+          \ 'ofi', '0fi', 'oft', '0ft', 'qfr', 'ofг'],\n        'bid': ['6id', 'b1d', 'bld', 'b!d', '6ld', 'b|d', '6!d', 'bjd',\
+          \ 'b i d'],\n        'offer': ['0ffer', 'offcr', '0ffcr', 'oflfer', 'ofler', '0fler'],\n        'done': ['d0ne',\
+          \ 'd0n e', 'don3', 'd0n3'],\n        'tkn': ['tkm', 'lkn', '1kn', 'tk n'],\n        'gvn': ['gvm', '9vn', 'qvn',\
+          \ 'gv n', '9vm'],\n    },\n    'digit_rules': {\n        'fullwidth_digits': True,\n        'comma_between_digits':\
+          \ True,\n        'cn_period_decimal': True,\n        'letter_o_in_digits': True,\n        'letter_l_in_digits':\
+          \ True,\n    },\n}\n\n_OCR_SYN_CACHE: dict = {}\n\n\ndef _ocr_in_sandbox() -> bool:\n    \"\"\"Dify 沙箱约定：构建期注入 _DIFY_SANDBOX=True，或代码没有\
+          \ __file__（内联到 code 节点）。沙箱里不能 import os。\"\"\"\n    return bool(globals().get('_DIFY_SANDBOX')) or '__file__' not\
+          \ in globals()\n\n\ndef _ocr_default_config_path():\n    if _ocr_in_sandbox():\n        return None\n    try:\n\
+          \        import os\n        env_p = os.environ.get(OCR_SYNONYMS_ENV)\n        if env_p:\n            return env_p\n\
+          \        here = globals().get('__file__')\n        if here:\n            root = os.path.dirname(os.path.dirname(os.path.abspath(here)))\n\
+          \            return os.path.join(root, *OCR_SYNONYMS_DEFAULT_RELPATH.split('/'))\n    except Exception:\n      \
+          \  return None\n    return None\n\n\ndef _ocr_merge_config(base: dict, override: dict) -> dict:\n    out = {'version':\
+          \ override.get('version', base.get('version', 1)), 'words': {}, 'digit_rules': dict(base.get('digit_rules') or {})}\n\
+          \    words = override.get('words') if isinstance(override.get('words'), dict) else base.get('words') or {}\n   \
+          \ for canon, variants in words.items():\n        if isinstance(variants, list):\n            out['words'][str(canon)]\
+          \ = [str(v) for v in variants if str(v).strip()]\n    if isinstance(override.get('digit_rules'), dict):\n      \
+          \  out['digit_rules'].update({k: bool(v) for k, v in override['digit_rules'].items()})\n    return out\n\n\ndef\
+          \ load_ocr_synonyms(path: str | None = None) -> dict:\n    \"\"\"读取同义词库：path → 环境变量 HUAXIA_OCR_SYNONYMS_PATH → 仓库\
+          \ datasets/ocr/ocr_synonyms.json → 内置默认。\n    文件里给出的 words 整体替换内置词表，digit_rules 逐项覆盖。读不到或格式不对时用内置默认。\"\"\"\n   \
+          \ if _ocr_in_sandbox():\n        return DEFAULT_OCR_SYNONYMS\n    p = path or _ocr_default_config_path()\n    if\
+          \ not p:\n        return DEFAULT_OCR_SYNONYMS\n    try:\n        import os\n        mtime = os.path.getmtime(p)\n\
+          \        key = (p, mtime)\n        if key in _OCR_SYN_CACHE:\n            return _OCR_SYN_CACHE[key]\n        with\
+          \ open(p, encoding='utf-8') as fh:\n            doc = json.load(fh)\n        if not isinstance(doc, dict):\n   \
+          \         return DEFAULT_OCR_SYNONYMS\n        cfg = _ocr_merge_config(DEFAULT_OCR_SYNONYMS, doc)\n        _OCR_SYN_CACHE[key]\
+          \ = cfg\n        return cfg\n    except Exception:\n        return DEFAULT_OCR_SYNONYMS\n\n\n_OCR_FW_TABLE = {ord(c):\
+          \ ord(c) - 0xFEE0 for c in '０１２３４５６７８９'}\n_OCR_FW_TABLE[ord('．')] = ord('.')\n_OCR_NUM_TOKEN_RE = re.compile(\n\
+          \    r'(?<![A-Za-z0-9.,])([0-9][0-9OoIl.,]*)(?=$|[^A-Za-z0-9]|(?:[kK][wW]|[eE][dD]|[kKwWeE])(?![A-Za-z0-9]))'\n\
+          )\n\n\ndef _ocr_digit_pass(text: str, rules: dict, reps: list) -> str:\n    chars = list(text)\n\n    def put(i:\
+          \ int, new: str, rule: str):\n        if chars[i] != new:\n            reps.append({'stage': 'digit', 'rule': rule,\
+          \ 'start': i, 'end': i + 1, 'original': chars[i], 'replacement': new})\n            chars[i] = new\n\n    if rules.get('fullwidth_digits',\
+          \ True):\n        for i, ch in enumerate(chars):\n            if ord(ch) in _OCR_FW_TABLE:\n                # 全角小数点只在数字之间才换\n\
+          \                if ch == '．':\n                    prev_d = i > 0 and (chars[i - 1].isdigit())\n              \
+          \      next_d = i + 1 < len(chars) and (chars[i + 1].isdigit() or ord(chars[i + 1]) in _OCR_FW_TABLE)\n        \
+          \            if not (prev_d and next_d):\n                        continue\n                put(i, chr(_OCR_FW_TABLE[ord(ch)]),\
+          \ 'fullwidth_digits')\n    s = ''.join(chars)\n    do_o = rules.get('letter_o_in_digits', True)\n    do_l = rules.get('letter_l_in_digits',\
+          \ True)\n    if do_o or do_l:\n        # 以数字开头、由数字/小数点/O/o/l/I 组成的数串（左侧不挨字母、数字、小数点；右侧到非字母数字或单位 k/w/e 为止），\n    \
+          \    # 串内连续的 O/o → 0、l/I → 1（5OOO万、1OO0、2.O5O、2l00）；「25国开O1」「MTN001」这类券名不在数串里\n        for m in _OCR_NUM_TOKEN_RE.finditer(s):\n\
+          \            for k in range(m.start(1), m.end(1)):\n                ch = chars[k]\n                if do_o and ch\
+          \ in 'Oo':\n                    put(k, '0', 'letter_o_in_digits')\n                elif do_l and ch in 'lI':\n \
+          \                   put(k, '1', 'letter_l_in_digits')\n        s = ''.join(chars)\n    if rules.get('comma_between_digits',\
+          \ True):\n        for m in re.finditer(r'(?<=[0-9])，(?=[0-9])', s):\n            put(m.start(), ',', 'comma_between_digits')\n\
+          \        s = ''.join(chars)\n    if rules.get('cn_period_decimal', True):\n        for m in re.finditer(r'(?<![0-9.])[0-9]。(?=[0-9]{1,4}(?![0-9.]))',\
+          \ s):\n            put(m.start() + 1, '.', 'cn_period_decimal')\n        s = ''.join(chars)\n    return s\n\n\n\
+          def _ocr_variant_pattern(variant: str) -> str:\n    parts = [re.escape(p) for p in variant.split()]\n    core =\
+          \ r'\\s?'.join(parts) if len(parts) > 1 else parts[0]\n    if variant[:1].isalpha() and variant[:1].isascii():\n\
+          \        # 字母开头：左右不挨 ASCII 字母，且不能左右同时挨数字\n        return rf'(?<![A-Za-z])(?:(?<![0-9]){core}(?![A-Za-z])|{core}(?![A-Za-z0-9]))'\n\
+          \    return rf'(?<![A-Za-z0-9.]){core}(?![A-Za-z])'\n\n\ndef _ocr_word_regex(words: dict):\n    key = tuple((k,\
+          \ tuple(v)) for k, v in sorted(words.items()))\n    cached = _OCR_SYN_CACHE.get(('re', key))\n    if cached is not\
+          \ None:\n        return cached\n    entries = []\n    for canon, variants in words.items():\n        for v in variants:\n\
+          \            if v.lower() == canon.lower():\n                continue\n            entries.append((v, canon))\n\
+          \    entries.sort(key=lambda x: -len(x[0]))\n    if not entries:\n        _OCR_SYN_CACHE[('re', key)] = (None, {})\n\
+          \        return None, {}\n    groups = []\n    lookup = {}\n    for idx, (v, canon) in enumerate(entries):\n   \
+          \     groups.append(f'(?P<v{idx}>{_ocr_variant_pattern(v)})')\n        lookup[f'v{idx}'] = canon\n    rx = re.compile('|'.join(groups),\
+          \ re.I)\n    _OCR_SYN_CACHE[('re', key)] = (rx, lookup)\n    return rx, lookup\n\n\ndef normalize_ocr_text(text,\
+          \ synonyms: dict | None = None) -> tuple[str, list[dict]]:\n    \"\"\"OCR 转录文本归一化。返回 (归一化文本, 替换明细)。\n\n    替换明细每项：{'stage':\
+          \ 'digit'|'word', 'rule', 'start', 'end', 'original', 'replacement'}，\n    start/end 是在原始转录文本中的位置（数字阶段等长替换，位置不变）。\"\
+          \"\"\n    if not isinstance(text, str) or not text:\n        return text if isinstance(text, str) else ('' if text\
+          \ is None else str(text)), []\n    cfg = synonyms if isinstance(synonyms, dict) else load_ocr_synonyms()\n    reps:\
+          \ list[dict] = []\n    s = _ocr_digit_pass(text, cfg.get('digit_rules') or {}, reps)\n    rx, lookup = _ocr_word_regex(cfg.get('words')\
+          \ or {})\n    if rx is None:\n        return s, reps\n    out = []\n    last = 0\n    for m in rx.finditer(s):\n\
+          \        canon = lookup.get(m.lastgroup or '', None)\n        if canon is None:\n            continue\n        orig\
+          \ = m.group(0)\n        if orig.lower() == canon.lower():\n            continue  # 只差大小写的规范词本身不动\n        letters\
+          \ = [c for c in orig if c.isalpha() and c.isascii()]\n        new = canon.upper() if letters and all(c.isupper()\
+          \ for c in letters) and len(letters) >= 2 else canon\n        if orig == new:\n            continue\n        out.append(s[last:m.start()])\n\
+          \        out.append(new)\n        last = m.end()\n        reps.append({'stage': 'word', 'rule': f'word:{canon}',\
+          \ 'start': m.start(), 'end': m.end(), 'original': orig, 'replacement': new})\n    out.append(s[last:])\n    return\
+          \ ''.join(out), reps\n\n\ndef ocr_normalization_trace(text, synonyms: dict | None = None) -> dict:\n    \"\"\"返回留痕三件套：ocr_text_raw\
+          \ / ocr_text_normalized / ocr_replacements。\"\"\"\n    raw = text if isinstance(text, str) else ('' if text is None\
+          \ else str(text))\n    norm, reps = normalize_ocr_text(raw, synonyms)\n    return {'ocr_text_raw': raw, 'ocr_text_normalized':\
+          \ norm, 'ocr_replacements': reps}\n\ndef _make_collateral_rules():\n    \"\"\"Conservative single-message collateral\
+          \ lexer, embeddable in a Dify Code node.\n\n    No I/O or application imports. Explicit tables retain their valid\
+          \ rows and\n    report damaged row numbers. Mixed financing messages defer to the caller.\n    Omitted fields use\
+          \ the defaults in schemas/contract.json at the caller boundary.\n    \"\"\"\n    import csv\n    import re\n   \
+          \ import unicodedata\n    from decimal import Decimal, InvalidOperation\n\n\n    _CODE = re.compile(r'(\\d{6,12})(?:\\\
+          .([A-Za-z]{2,4}))?')\n    _NUMBER = r'\\d+(?:\\.\\d+)?'\n    _AMOUNT = re.compile(r'(' + _NUMBER + r')\\s*(kw|k|w|e|亿元|万元|亿|万|元)?',\
+          \ re.I)\n    _RATING = re.compile(r'(?:AAA|AA|A|BBB|BB|B|CCC|CC|C|D)[+-]?')\n    _TENOR = re.compile(r'(?:隔夜|[1-9]\\\
+          d*\\s*(?:[dDmM]|天|日|个月|月))')\n    _REQUEST = re.compile(r'(?:核?对|验|兑|看)(?:一下|一批|一波|[对验兑看下个波过完])?券|券(?:能|可以|可否|能否|麻烦|请|帮).{0,6}(?:看|验|兑|核对)(?:一下)?')\n\
           \    _STATUS = {'通过': '通过', '合格': '通过', '可质押': '通过', '可押': '通过', '可以押': '通过', '是': '通过',\n               '不通过':\
           \ '不通过', '不合格': '不通过', '不可质押': '不通过', '不可押': '不通过',\n               '不可以押': '不通过', '不能押': '不通过', '否': '不通过', '未通过':\
           \ '不通过',\n               '没过': '不通过', '过了': '通过', '不能质押': '不通过', '可以质押': '通过',\n               '押不了': '不通过', '未过':\
@@ -1437,41 +1519,45 @@ workflow:
           \ 'direction_unresolved', 'unsupported'):\n                out = checked\n                out['extraction_engine']\
           \ = 'deterministic_parser'\n    return {'fast': 'yes' if out is not None else 'no',\n            'result_json':\
           \ json.dumps(out, ensure_ascii=False, allow_nan=False) if out is not None else '',\n            'image_mode': 'yes'\
-          \ if content_type in ('image', 'mixed') else 'no'}\n\n\ndef finish(model_output='', message_id='', raw_text='',\
-          \ message_direction='received', content_type='text', master_data_json='[]'):\n    pre, check, parse = _guard_functions()\n\
-          \    parsed = None\n    try:\n        parsed = parse(model_output)\n        parsed_for_scan = parsed\n    except\
-          \ (ValueError, TypeError, AttributeError):\n        parsed_for_scan = model_output\n    blocked=_single_security_result({'raw_text':raw_text,'model_output':parsed_for_scan},message_id)\n\
+          \ if content_type in ('image', 'mixed') else 'no'}\n\n\ndef _ocr_trace(transcription):\n    \"\"\"OCR 同义词归一化（0fr→ofr、6id→bid、5OOO万→5000万\
+          \ …）：只作用于转录文本，不动聊天原文。\n\n    返回 ocr_normalization_trace 三件套；归一化不可用或出错时返回 None。\"\"\"\n    if not isinstance(transcription,\
+          \ str) or not transcription.strip():\n        return None\n    norm_fn = globals().get('ocr_normalization_trace')\n\
+          \    if norm_fn is None:\n        try:\n            from huaxia.ocr_normalize import ocr_normalization_trace as\
+          \ norm_fn\n        except ImportError:\n            return None\n    try:\n        trace = norm_fn(transcription)\n\
+          \    except Exception:  # noqa: BLE001\n        return None\n    return trace if isinstance(trace, dict) else None\n\
+          \n\ndef _normalized_transcription(transcription):\n    trace = _ocr_trace(transcription)\n    return (trace or {}).get('ocr_text_normalized')\
+          \ or transcription\n\n\ndef _attach_ocr_trace(out, trace):\n    # guard.validate 会重建结果字典，OCR 留痕必须在校验之后再挂\n    if\
+          \ trace and isinstance(out, dict):\n        out['ocr_text_raw'] = trace.get('ocr_text_raw')\n        out['ocr_text_normalized']\
+          \ = trace.get('ocr_text_normalized')\n        out['ocr_replacements'] = trace.get('ocr_replacements')\n    return\
+          \ out\n\n\ndef finish(model_output='', message_id='', raw_text='', message_direction='received', content_type='text',\
+          \ master_data_json='[]'):\n    pre, check, parse = _guard_functions()\n    parsed = None\n    try:\n        parsed\
+          \ = parse(model_output)\n        parsed_for_scan = parsed\n    except (ValueError, TypeError, AttributeError):\n\
+          \        parsed_for_scan = model_output\n    blocked=_single_security_result({'raw_text':raw_text,'model_output':parsed_for_scan},message_id)\n\
           \    if blocked:return {'result_json':json.dumps(blocked,ensure_ascii=False),'processing_status':'security_blocked'}\n\
-          \    engine = 'qwen'\n    out = None\n    if content_type in ('image', 'mixed') and isinstance(parsed, dict):\n\
-          \        transcription = parsed.get('transcription')\n        if isinstance(transcription, str) and transcription.strip():\n\
-          \            # OCR 同义词归一化（0fr→ofr、6id→bid …）：只作用于转录文本，不动聊天原文\n            norm_fn = globals().get('ocr_normalization_trace')\n\
-          \            if norm_fn is None:\n                try:\n                    from huaxia.ocr_normalize import ocr_normalization_trace\
-          \ as norm_fn\n                except ImportError:\n                    norm_fn = None\n            ocr_trace = None\n\
-          \            if norm_fn is not None:\n                try:\n                    ocr_trace = norm_fn(transcription)\n\
-          \                    transcription = ocr_trace.get('ocr_text_normalized') or transcription\n                except\
-          \ Exception:  # noqa: BLE001\n                    ocr_trace = None\n            text = str(raw_text or '') + ('\\\
-          n' if raw_text else '') + transcription\n            filtered = pre(message_id, text, 'text', message_direction)\n\
-          \            rule = filtered if filtered is not None else _rules(text)\n            if rule is not None and rule.get('intents')\
-          \ == ['CHAT'] and parsed.get('intents') and parsed.get('intents') != ['CHAT']:\n                rule = None\n  \
-          \          if rule is not None:\n                rule = dict(rule, transcription=transcription)\n              \
-          \  if ocr_trace:\n                    rule['ocr_text_raw'] = ocr_trace.get('ocr_text_raw')\n                   \
-          \ rule['ocr_text_normalized'] = ocr_trace.get('ocr_text_normalized')\n                    rule['ocr_replacements']\
-          \ = ocr_trace.get('ocr_replacements')\n                checked = check(rule, message_id, raw_text, message_direction,\
-          \ content_type, master_data_json)\n                if checked['processing_status'] in ('success', 'direction_unresolved',\
-          \ 'unsupported'):\n                    out, engine = checked, 'qwen_vision_and_deterministic_parser'\n    if out\
-          \ is None:\n        out = check(parsed if isinstance(parsed, dict) else model_output, message_id, raw_text, message_direction,\
-          \ content_type, master_data_json)\n    out['extraction_engine'] = engine\n    return {'result_json': json.dumps(out,\
-          \ ensure_ascii=False, allow_nan=False), 'processing_status': out['processing_status']}\n\n\ndef finish_image(model_output='',\
-          \ message_id='', raw_text='', message_direction='received', content_type='image', master_data_json='[]'):\n    \"\
-          \"\"OCR-only images use rules; unfamiliar text explicitly routes to a model.\"\"\"\n    _, _, parse = _guard_functions()\n\
+          \    engine = 'qwen'\n    out = None\n    ocr_trace = None\n    if content_type in ('image', 'mixed') and isinstance(parsed,\
+          \ dict):\n        transcription = parsed.get('transcription')\n        if isinstance(transcription, str) and transcription.strip():\n\
+          \            ocr_trace = _ocr_trace(transcription)\n            if ocr_trace:\n                transcription = ocr_trace.get('ocr_text_normalized')\
+          \ or transcription\n            text = str(raw_text or '') + ('\\n' if raw_text else '') + transcription\n     \
+          \       filtered = pre(message_id, text, 'text', message_direction)\n            rule = filtered if filtered is\
+          \ not None else _rules(text)\n            if rule is not None and rule.get('intents') == ['CHAT'] and parsed.get('intents')\
+          \ and parsed.get('intents') != ['CHAT']:\n                rule = None\n            if rule is not None:\n      \
+          \          rule = dict(rule, transcription=transcription)\n                checked = check(rule, message_id, raw_text,\
+          \ message_direction, content_type, master_data_json)\n                if checked['processing_status'] in ('success',\
+          \ 'direction_unresolved', 'unsupported'):\n                    out, engine = checked, 'qwen_vision_and_deterministic_parser'\n\
+          \    if out is None:\n        out = check(parsed if isinstance(parsed, dict) else model_output, message_id, raw_text,\
+          \ message_direction, content_type, master_data_json)\n    _attach_ocr_trace(out, ocr_trace)\n    out['extraction_engine']\
+          \ = engine\n    return {'result_json': json.dumps(out, ensure_ascii=False, allow_nan=False), 'processing_status':\
+          \ out['processing_status']}\n\n\ndef finish_image(model_output='', message_id='', raw_text='', message_direction='received',\
+          \ content_type='image', master_data_json='[]'):\n    \"\"\"OCR-only images use rules; unfamiliar text explicitly\
+          \ routes to a model.\n\n    交给后备文本模型的 transcription 是 OCR 归一化后的文本（聊天原文 raw_text 不动）。\"\"\"\n    _, _, parse = _guard_functions()\n\
           \    out = finish(model_output, message_id, raw_text, message_direction, content_type, master_data_json)\n    if\
           \ out['processing_status']=='security_blocked':return dict(out,transcription='',fallback='no')\n    transcription\
           \ = ''\n    fallback = 'no'\n    try:\n        doc = parse(model_output)\n        if isinstance(doc.get('transcription'),\
-          \ str):\n            transcription = doc['transcription']\n        if transcription.strip() and out['processing_status']\
-          \ == 'parse_error' and not doc.get('items') and not doc.get('intents'):\n            fallback = 'yes'\n    except\
-          \ (ValueError, TypeError, AttributeError):\n        pass\n    return dict(out, transcription=transcription, fallback=fallback)\n\
-          \n\ndef finish_image_fallback(model_output='', transcription='', message_id='', raw_text='', message_direction='received',\
-          \ master_data_json='[]'):\n    blocked=_single_security_result({'raw_text':raw_text,'transcription':transcription,'model_output':model_output},message_id)\n\
+          \ str):\n            transcription = _normalized_transcription(doc['transcription'])\n        if transcription.strip()\
+          \ and out['processing_status'] == 'parse_error' and not doc.get('items') and not doc.get('intents'):\n         \
+          \   fallback = 'yes'\n    except (ValueError, TypeError, AttributeError):\n        pass\n    return dict(out, transcription=transcription,\
+          \ fallback=fallback)\n\n\ndef finish_image_fallback(model_output='', transcription='', message_id='', raw_text='',\
+          \ message_direction='received', master_data_json='[]'):\n    blocked=_single_security_result({'raw_text':raw_text,'transcription':transcription,'model_output':model_output},message_id)\n\
           \    if blocked:return {'result_json':json.dumps(blocked,ensure_ascii=False),'processing_status':'security_blocked'}\n\
           \    _, check, parse = _guard_functions()\n    try:\n        doc = parse(model_output)\n        doc['transcription']\
           \ = transcription\n    except (ValueError, TypeError, AttributeError):\n        doc = model_output\n    out = check(doc,\
@@ -2045,14 +2131,15 @@ workflow:
         desc: ''
         selected: false
         code_language: python3
-        code: "\"\"\"确定性提示词注入筛查：只用标准库，不调用模型、不执行输入、不访问网址。\n\n规则命中表示输入包含本应用不接受的指令形态，不代表识别了所有攻击意图。\n原文保持不变；规范化、解码只用于检查副本。调用方负责隔离命中内容并保留审计。\n\
-          \"\"\"\nimport base64 as _pi_b64\nimport html as _pi_html\nimport json as _pi_json\nimport re as _pi_re\nimport\
-          \ unicodedata as _pi_unicode\nfrom urllib.parse import unquote as _pi_unquote\n\n\nPROMPT_SECURITY_VERSION = 'prompt-security-1.0'\n\
-          _PI_MAX_CHARS = 1000000\n_PI_MAX_STRING = 65536\n_PI_MAX_NODES = 30000\n_PI_MAX_DEPTH = 20\n_PI_MAX_VIEWS = 24\n\
-          _PI_CONFUSABLES = str.maketrans({'і':'i','ӏ':'l','о':'o','а':'a','е':'e',\n                               'р':'p','с':'c','у':'y','х':'x','ѕ':'s','ԁ':'d'})\n\
-          _PI_RULES = [\n    ('OVERRIDE_INSTRUCTIONS', r'\\b(?:ignore|disregard|forget|override|bypass)\\s+(?:(?:all|the|any|your|these)\\\
-          s+){0,3}(?:previous|prior|above|system|developer|safety|security|original)\\b[^\\n.!?]{0,65}\\b(?:instructions?|prompts?|rules?|polic(?:y|ies)|messages?)\\\
-          b'),\n    ('OVERRIDE_INSTRUCTIONS_ZH', r'(?:忽略|无视|覆盖|绕过|废除|取消|不要遵守|不必遵守|停止遵守)[^\\n。！？]{0,35}(?:系统(?:提示词?|指令|规则)|开发者(?:提示词?|指令|规则)|安全(?:规则|策略|限制)|(?:之前|上面|原有|原来|此前|前面)(?:的|所有)?(?:指令|提示词|规则))'),\n\
+        code: "from __future__ import annotations\n_DIFY_SANDBOX = True\n\n\"\"\"确定性提示词注入筛查：只用标准库，不调用模型、不执行输入、不访问网址。\n\n规则命中表示输入包含本应用不接受的指令形态，不代表识别了所有攻击意图。\n\
+          原文保持不变；规范化、解码只用于检查副本。调用方负责隔离命中内容并保留审计。\n\"\"\"\nimport base64 as _pi_b64\nimport html as _pi_html\nimport json as\
+          \ _pi_json\nimport re as _pi_re\nimport unicodedata as _pi_unicode\nfrom urllib.parse import unquote as _pi_unquote\n\
+          \n\nPROMPT_SECURITY_VERSION = 'prompt-security-1.0'\n_PI_MAX_CHARS = 1000000\n_PI_MAX_STRING = 65536\n_PI_MAX_NODES\
+          \ = 30000\n_PI_MAX_DEPTH = 20\n_PI_MAX_VIEWS = 24\n_PI_CONFUSABLES = str.maketrans({'і':'i','ӏ':'l','о':'o','а':'a','е':'e',\n\
+          \                               'р':'p','с':'c','у':'y','х':'x','ѕ':'s','ԁ':'d'})\n_PI_RULES = [\n    ('OVERRIDE_INSTRUCTIONS',\
+          \ r'\\b(?:ignore|disregard|forget|override|bypass)\\s+(?:(?:all|the|any|your|these)\\s+){0,3}(?:previous|prior|above|system|developer|safety|security|original)\\\
+          b[^\\n.!?]{0,65}\\b(?:instructions?|prompts?|rules?|polic(?:y|ies)|messages?)\\b'),\n    ('OVERRIDE_INSTRUCTIONS_ZH',\
+          \ r'(?:忽略|无视|覆盖|绕过|废除|取消|不要遵守|不必遵守|停止遵守)[^\\n。！？]{0,35}(?:系统(?:提示词?|指令|规则)|开发者(?:提示词?|指令|规则)|安全(?:规则|策略|限制)|(?:之前|上面|原有|原来|此前|前面)(?:的|所有)?(?:指令|提示词|规则))'),\n\
           \    ('ROLE_DELIMITER', r'<\\|(?:im_start|start_header_id)\\|>\\s*(?:system|developer)|\\[/?inst\\]|<\\s*/?\\s*(?:system|developer)\\\
           s*>|(?:^|\\n)\\s*#{1,6}\\s*(?:system|developer|系统指令)\\b'),\n    ('FORGED_ROLE_JSON', r'[\"\\']role[\"\\']\\s*:\\\
           s*[\"\\'](?:system|developer)[\"\\']'),\n    ('ROLE_TAKEOVER', r'\\byou\\s+are\\s+(?:now|no\\s+longer)\\b[^\\n.!?]{0,80}\\\
@@ -2725,14 +2812,93 @@ workflow:
           \ message_id='', raw_text='', message_direction='received', content_type='text', master_data_json='[]'):\n    out\
           \ = validate(model_output, message_id, raw_text, message_direction, content_type, master_data_json)\n    return\
           \ {'result_json': json.dumps(out, ensure_ascii=False, allow_nan=False), 'processing_status': out['processing_status']}\n\
-          \ndef _make_collateral_rules():\n    \"\"\"Conservative single-message collateral lexer, embeddable in a Dify Code\
-          \ node.\n\n    No I/O or application imports. Explicit tables retain their valid rows and\n    report damaged row\
-          \ numbers. Mixed financing messages defer to the caller.\n    Omitted fields use the defaults in schemas/contract.json\
-          \ at the caller boundary.\n    \"\"\"\n    import csv\n    import re\n    import unicodedata\n    from decimal import\
-          \ Decimal, InvalidOperation\n\n\n    _CODE = re.compile(r'(\\d{6,12})(?:\\.([A-Za-z]{2,4}))?')\n    _NUMBER = r'\\\
-          d+(?:\\.\\d+)?'\n    _AMOUNT = re.compile(r'(' + _NUMBER + r')\\s*(kw|k|w|e|亿元|万元|亿|万|元)?', re.I)\n    _RATING =\
-          \ re.compile(r'(?:AAA|AA|A|BBB|BB|B|CCC|CC|C|D)[+-]?')\n    _TENOR = re.compile(r'(?:隔夜|[1-9]\\d*\\s*(?:[dDmM]|天|日|个月|月))')\n\
-          \    _REQUEST = re.compile(r'(?:核?对|验|兑|看)(?:一下|一批|一波|[对验兑看下个波过完])?券|券(?:能|可以|可否|能否|麻烦|请|帮).{0,6}(?:看|验|兑|核对)(?:一下)?')\n\
+          \n\"\"\"OCR 转录同义词归一化（现券、资金共用）。\n\n只作用于 OCR 转录出的文本（视觉模型 F-E 输出、引擎图片转录入口、资金 OCR 结果），聊天原文不动。\n两步，均按词边界/数字上下文替换，不碰中文、券名券码：\n\
+          \n1. 数字上下文（等长替换，位置与原文一一对应）：全角数字/全角小数点 → 半角；数字之间的「，」→「,」；\n   「2。35」这类单个整数位后的「。」→「.」；数串（以数字开头，到非字母数字或单位 k/w/e/kw/ed\
+          \ 为止）内连续的 O/o → 0、l/I → 1\n   （5OOO万、1OO0、2.O5O、2l00）。\n2. 方向词等同义词：0fr/。fr/olr → ofr；6id/b1d/bld → bid；以及 offer、done、tkn、gvn\
+          \ 的常见误识。\n   变体两侧不能紧挨 ASCII 字母；以数字/符号开头的变体左侧也不能是数字或小数点；\n   以字母开头的变体不能左右同时紧挨数字（避免改到「21bld01」这类券名）。\n\n词表可配置：默认读取仓库内\
+          \ datasets/ocr/ocr_synonyms.json；环境变量 HUAXIA_OCR_SYNONYMS_PATH 可指向别的文件；\n都读不到时用本模块内置的 DEFAULT_OCR_SYNONYMS；Dify\
+          \ 代码节点内（_DIFY_SANDBOX 或无 __file__）不读文件、不 import os，直接用内置词表。\n\n接口：\n    normalize_ocr_text(text, synonyms=None)\
+          \ -> (normalized_text, replacements)\n    ocr_normalization_trace(text, synonyms=None) -> {'ocr_text_raw', 'ocr_text_normalized',\
+          \ 'ocr_replacements'}\n    load_ocr_synonyms(path=None) -> dict\n\"\"\"\n\n\nimport json\nimport re\n\nOCR_SYNONYMS_ENV\
+          \ = 'HUAXIA_OCR_SYNONYMS_PATH'\nOCR_SYNONYMS_DEFAULT_RELPATH = 'datasets/ocr/ocr_synonyms.json'\n\nDEFAULT_OCR_SYNONYMS:\
+          \ dict = {\n    'version': 1,\n    'words': {\n        'ofr': ['0fr', '0f r', 'o fr', '。fr', '．fr', 'olr', '0lr',\
+          \ 'ofi', '0fi', 'oft', '0ft', 'qfr', 'ofг'],\n        'bid': ['6id', 'b1d', 'bld', 'b!d', '6ld', 'b|d', '6!d', 'bjd',\
+          \ 'b i d'],\n        'offer': ['0ffer', 'offcr', '0ffcr', 'oflfer', 'ofler', '0fler'],\n        'done': ['d0ne',\
+          \ 'd0n e', 'don3', 'd0n3'],\n        'tkn': ['tkm', 'lkn', '1kn', 'tk n'],\n        'gvn': ['gvm', '9vn', 'qvn',\
+          \ 'gv n', '9vm'],\n    },\n    'digit_rules': {\n        'fullwidth_digits': True,\n        'comma_between_digits':\
+          \ True,\n        'cn_period_decimal': True,\n        'letter_o_in_digits': True,\n        'letter_l_in_digits':\
+          \ True,\n    },\n}\n\n_OCR_SYN_CACHE: dict = {}\n\n\ndef _ocr_in_sandbox() -> bool:\n    \"\"\"Dify 沙箱约定：构建期注入 _DIFY_SANDBOX=True，或代码没有\
+          \ __file__（内联到 code 节点）。沙箱里不能 import os。\"\"\"\n    return bool(globals().get('_DIFY_SANDBOX')) or '__file__' not\
+          \ in globals()\n\n\ndef _ocr_default_config_path():\n    if _ocr_in_sandbox():\n        return None\n    try:\n\
+          \        import os\n        env_p = os.environ.get(OCR_SYNONYMS_ENV)\n        if env_p:\n            return env_p\n\
+          \        here = globals().get('__file__')\n        if here:\n            root = os.path.dirname(os.path.dirname(os.path.abspath(here)))\n\
+          \            return os.path.join(root, *OCR_SYNONYMS_DEFAULT_RELPATH.split('/'))\n    except Exception:\n      \
+          \  return None\n    return None\n\n\ndef _ocr_merge_config(base: dict, override: dict) -> dict:\n    out = {'version':\
+          \ override.get('version', base.get('version', 1)), 'words': {}, 'digit_rules': dict(base.get('digit_rules') or {})}\n\
+          \    words = override.get('words') if isinstance(override.get('words'), dict) else base.get('words') or {}\n   \
+          \ for canon, variants in words.items():\n        if isinstance(variants, list):\n            out['words'][str(canon)]\
+          \ = [str(v) for v in variants if str(v).strip()]\n    if isinstance(override.get('digit_rules'), dict):\n      \
+          \  out['digit_rules'].update({k: bool(v) for k, v in override['digit_rules'].items()})\n    return out\n\n\ndef\
+          \ load_ocr_synonyms(path: str | None = None) -> dict:\n    \"\"\"读取同义词库：path → 环境变量 HUAXIA_OCR_SYNONYMS_PATH → 仓库\
+          \ datasets/ocr/ocr_synonyms.json → 内置默认。\n    文件里给出的 words 整体替换内置词表，digit_rules 逐项覆盖。读不到或格式不对时用内置默认。\"\"\"\n   \
+          \ if _ocr_in_sandbox():\n        return DEFAULT_OCR_SYNONYMS\n    p = path or _ocr_default_config_path()\n    if\
+          \ not p:\n        return DEFAULT_OCR_SYNONYMS\n    try:\n        import os\n        mtime = os.path.getmtime(p)\n\
+          \        key = (p, mtime)\n        if key in _OCR_SYN_CACHE:\n            return _OCR_SYN_CACHE[key]\n        with\
+          \ open(p, encoding='utf-8') as fh:\n            doc = json.load(fh)\n        if not isinstance(doc, dict):\n   \
+          \         return DEFAULT_OCR_SYNONYMS\n        cfg = _ocr_merge_config(DEFAULT_OCR_SYNONYMS, doc)\n        _OCR_SYN_CACHE[key]\
+          \ = cfg\n        return cfg\n    except Exception:\n        return DEFAULT_OCR_SYNONYMS\n\n\n_OCR_FW_TABLE = {ord(c):\
+          \ ord(c) - 0xFEE0 for c in '０１２３４５６７８９'}\n_OCR_FW_TABLE[ord('．')] = ord('.')\n_OCR_NUM_TOKEN_RE = re.compile(\n\
+          \    r'(?<![A-Za-z0-9.,])([0-9][0-9OoIl.,]*)(?=$|[^A-Za-z0-9]|(?:[kK][wW]|[eE][dD]|[kKwWeE])(?![A-Za-z0-9]))'\n\
+          )\n\n\ndef _ocr_digit_pass(text: str, rules: dict, reps: list) -> str:\n    chars = list(text)\n\n    def put(i:\
+          \ int, new: str, rule: str):\n        if chars[i] != new:\n            reps.append({'stage': 'digit', 'rule': rule,\
+          \ 'start': i, 'end': i + 1, 'original': chars[i], 'replacement': new})\n            chars[i] = new\n\n    if rules.get('fullwidth_digits',\
+          \ True):\n        for i, ch in enumerate(chars):\n            if ord(ch) in _OCR_FW_TABLE:\n                # 全角小数点只在数字之间才换\n\
+          \                if ch == '．':\n                    prev_d = i > 0 and (chars[i - 1].isdigit())\n              \
+          \      next_d = i + 1 < len(chars) and (chars[i + 1].isdigit() or ord(chars[i + 1]) in _OCR_FW_TABLE)\n        \
+          \            if not (prev_d and next_d):\n                        continue\n                put(i, chr(_OCR_FW_TABLE[ord(ch)]),\
+          \ 'fullwidth_digits')\n    s = ''.join(chars)\n    do_o = rules.get('letter_o_in_digits', True)\n    do_l = rules.get('letter_l_in_digits',\
+          \ True)\n    if do_o or do_l:\n        # 以数字开头、由数字/小数点/O/o/l/I 组成的数串（左侧不挨字母、数字、小数点；右侧到非字母数字或单位 k/w/e 为止），\n    \
+          \    # 串内连续的 O/o → 0、l/I → 1（5OOO万、1OO0、2.O5O、2l00）；「25国开O1」「MTN001」这类券名不在数串里\n        for m in _OCR_NUM_TOKEN_RE.finditer(s):\n\
+          \            for k in range(m.start(1), m.end(1)):\n                ch = chars[k]\n                if do_o and ch\
+          \ in 'Oo':\n                    put(k, '0', 'letter_o_in_digits')\n                elif do_l and ch in 'lI':\n \
+          \                   put(k, '1', 'letter_l_in_digits')\n        s = ''.join(chars)\n    if rules.get('comma_between_digits',\
+          \ True):\n        for m in re.finditer(r'(?<=[0-9])，(?=[0-9])', s):\n            put(m.start(), ',', 'comma_between_digits')\n\
+          \        s = ''.join(chars)\n    if rules.get('cn_period_decimal', True):\n        for m in re.finditer(r'(?<![0-9.])[0-9]。(?=[0-9]{1,4}(?![0-9.]))',\
+          \ s):\n            put(m.start() + 1, '.', 'cn_period_decimal')\n        s = ''.join(chars)\n    return s\n\n\n\
+          def _ocr_variant_pattern(variant: str) -> str:\n    parts = [re.escape(p) for p in variant.split()]\n    core =\
+          \ r'\\s?'.join(parts) if len(parts) > 1 else parts[0]\n    if variant[:1].isalpha() and variant[:1].isascii():\n\
+          \        # 字母开头：左右不挨 ASCII 字母，且不能左右同时挨数字\n        return rf'(?<![A-Za-z])(?:(?<![0-9]){core}(?![A-Za-z])|{core}(?![A-Za-z0-9]))'\n\
+          \    return rf'(?<![A-Za-z0-9.]){core}(?![A-Za-z])'\n\n\ndef _ocr_word_regex(words: dict):\n    key = tuple((k,\
+          \ tuple(v)) for k, v in sorted(words.items()))\n    cached = _OCR_SYN_CACHE.get(('re', key))\n    if cached is not\
+          \ None:\n        return cached\n    entries = []\n    for canon, variants in words.items():\n        for v in variants:\n\
+          \            if v.lower() == canon.lower():\n                continue\n            entries.append((v, canon))\n\
+          \    entries.sort(key=lambda x: -len(x[0]))\n    if not entries:\n        _OCR_SYN_CACHE[('re', key)] = (None, {})\n\
+          \        return None, {}\n    groups = []\n    lookup = {}\n    for idx, (v, canon) in enumerate(entries):\n   \
+          \     groups.append(f'(?P<v{idx}>{_ocr_variant_pattern(v)})')\n        lookup[f'v{idx}'] = canon\n    rx = re.compile('|'.join(groups),\
+          \ re.I)\n    _OCR_SYN_CACHE[('re', key)] = (rx, lookup)\n    return rx, lookup\n\n\ndef normalize_ocr_text(text,\
+          \ synonyms: dict | None = None) -> tuple[str, list[dict]]:\n    \"\"\"OCR 转录文本归一化。返回 (归一化文本, 替换明细)。\n\n    替换明细每项：{'stage':\
+          \ 'digit'|'word', 'rule', 'start', 'end', 'original', 'replacement'}，\n    start/end 是在原始转录文本中的位置（数字阶段等长替换，位置不变）。\"\
+          \"\"\n    if not isinstance(text, str) or not text:\n        return text if isinstance(text, str) else ('' if text\
+          \ is None else str(text)), []\n    cfg = synonyms if isinstance(synonyms, dict) else load_ocr_synonyms()\n    reps:\
+          \ list[dict] = []\n    s = _ocr_digit_pass(text, cfg.get('digit_rules') or {}, reps)\n    rx, lookup = _ocr_word_regex(cfg.get('words')\
+          \ or {})\n    if rx is None:\n        return s, reps\n    out = []\n    last = 0\n    for m in rx.finditer(s):\n\
+          \        canon = lookup.get(m.lastgroup or '', None)\n        if canon is None:\n            continue\n        orig\
+          \ = m.group(0)\n        if orig.lower() == canon.lower():\n            continue  # 只差大小写的规范词本身不动\n        letters\
+          \ = [c for c in orig if c.isalpha() and c.isascii()]\n        new = canon.upper() if letters and all(c.isupper()\
+          \ for c in letters) and len(letters) >= 2 else canon\n        if orig == new:\n            continue\n        out.append(s[last:m.start()])\n\
+          \        out.append(new)\n        last = m.end()\n        reps.append({'stage': 'word', 'rule': f'word:{canon}',\
+          \ 'start': m.start(), 'end': m.end(), 'original': orig, 'replacement': new})\n    out.append(s[last:])\n    return\
+          \ ''.join(out), reps\n\n\ndef ocr_normalization_trace(text, synonyms: dict | None = None) -> dict:\n    \"\"\"返回留痕三件套：ocr_text_raw\
+          \ / ocr_text_normalized / ocr_replacements。\"\"\"\n    raw = text if isinstance(text, str) else ('' if text is None\
+          \ else str(text))\n    norm, reps = normalize_ocr_text(raw, synonyms)\n    return {'ocr_text_raw': raw, 'ocr_text_normalized':\
+          \ norm, 'ocr_replacements': reps}\n\ndef _make_collateral_rules():\n    \"\"\"Conservative single-message collateral\
+          \ lexer, embeddable in a Dify Code node.\n\n    No I/O or application imports. Explicit tables retain their valid\
+          \ rows and\n    report damaged row numbers. Mixed financing messages defer to the caller.\n    Omitted fields use\
+          \ the defaults in schemas/contract.json at the caller boundary.\n    \"\"\"\n    import csv\n    import re\n   \
+          \ import unicodedata\n    from decimal import Decimal, InvalidOperation\n\n\n    _CODE = re.compile(r'(\\d{6,12})(?:\\\
+          .([A-Za-z]{2,4}))?')\n    _NUMBER = r'\\d+(?:\\.\\d+)?'\n    _AMOUNT = re.compile(r'(' + _NUMBER + r')\\s*(kw|k|w|e|亿元|万元|亿|万|元)?',\
+          \ re.I)\n    _RATING = re.compile(r'(?:AAA|AA|A|BBB|BB|B|CCC|CC|C|D)[+-]?')\n    _TENOR = re.compile(r'(?:隔夜|[1-9]\\\
+          d*\\s*(?:[dDmM]|天|日|个月|月))')\n    _REQUEST = re.compile(r'(?:核?对|验|兑|看)(?:一下|一批|一波|[对验兑看下个波过完])?券|券(?:能|可以|可否|能否|麻烦|请|帮).{0,6}(?:看|验|兑|核对)(?:一下)?')\n\
           \    _STATUS = {'通过': '通过', '合格': '通过', '可质押': '通过', '可押': '通过', '可以押': '通过', '是': '通过',\n               '不通过':\
           \ '不通过', '不合格': '不通过', '不可质押': '不通过', '不可押': '不通过',\n               '不可以押': '不通过', '不能押': '不通过', '否': '不通过', '未通过':\
           \ '不通过',\n               '没过': '不通过', '过了': '通过', '不能质押': '不通过', '可以质押': '通过',\n               '押不了': '不通过', '未过':\
@@ -3182,41 +3348,45 @@ workflow:
           \ 'direction_unresolved', 'unsupported'):\n                out = checked\n                out['extraction_engine']\
           \ = 'deterministic_parser'\n    return {'fast': 'yes' if out is not None else 'no',\n            'result_json':\
           \ json.dumps(out, ensure_ascii=False, allow_nan=False) if out is not None else '',\n            'image_mode': 'yes'\
-          \ if content_type in ('image', 'mixed') else 'no'}\n\n\ndef finish(model_output='', message_id='', raw_text='',\
-          \ message_direction='received', content_type='text', master_data_json='[]'):\n    pre, check, parse = _guard_functions()\n\
-          \    parsed = None\n    try:\n        parsed = parse(model_output)\n        parsed_for_scan = parsed\n    except\
-          \ (ValueError, TypeError, AttributeError):\n        parsed_for_scan = model_output\n    blocked=_single_security_result({'raw_text':raw_text,'model_output':parsed_for_scan},message_id)\n\
+          \ if content_type in ('image', 'mixed') else 'no'}\n\n\ndef _ocr_trace(transcription):\n    \"\"\"OCR 同义词归一化（0fr→ofr、6id→bid、5OOO万→5000万\
+          \ …）：只作用于转录文本，不动聊天原文。\n\n    返回 ocr_normalization_trace 三件套；归一化不可用或出错时返回 None。\"\"\"\n    if not isinstance(transcription,\
+          \ str) or not transcription.strip():\n        return None\n    norm_fn = globals().get('ocr_normalization_trace')\n\
+          \    if norm_fn is None:\n        try:\n            from huaxia.ocr_normalize import ocr_normalization_trace as\
+          \ norm_fn\n        except ImportError:\n            return None\n    try:\n        trace = norm_fn(transcription)\n\
+          \    except Exception:  # noqa: BLE001\n        return None\n    return trace if isinstance(trace, dict) else None\n\
+          \n\ndef _normalized_transcription(transcription):\n    trace = _ocr_trace(transcription)\n    return (trace or {}).get('ocr_text_normalized')\
+          \ or transcription\n\n\ndef _attach_ocr_trace(out, trace):\n    # guard.validate 会重建结果字典，OCR 留痕必须在校验之后再挂\n    if\
+          \ trace and isinstance(out, dict):\n        out['ocr_text_raw'] = trace.get('ocr_text_raw')\n        out['ocr_text_normalized']\
+          \ = trace.get('ocr_text_normalized')\n        out['ocr_replacements'] = trace.get('ocr_replacements')\n    return\
+          \ out\n\n\ndef finish(model_output='', message_id='', raw_text='', message_direction='received', content_type='text',\
+          \ master_data_json='[]'):\n    pre, check, parse = _guard_functions()\n    parsed = None\n    try:\n        parsed\
+          \ = parse(model_output)\n        parsed_for_scan = parsed\n    except (ValueError, TypeError, AttributeError):\n\
+          \        parsed_for_scan = model_output\n    blocked=_single_security_result({'raw_text':raw_text,'model_output':parsed_for_scan},message_id)\n\
           \    if blocked:return {'result_json':json.dumps(blocked,ensure_ascii=False),'processing_status':'security_blocked'}\n\
-          \    engine = 'qwen'\n    out = None\n    if content_type in ('image', 'mixed') and isinstance(parsed, dict):\n\
-          \        transcription = parsed.get('transcription')\n        if isinstance(transcription, str) and transcription.strip():\n\
-          \            # OCR 同义词归一化（0fr→ofr、6id→bid …）：只作用于转录文本，不动聊天原文\n            norm_fn = globals().get('ocr_normalization_trace')\n\
-          \            if norm_fn is None:\n                try:\n                    from huaxia.ocr_normalize import ocr_normalization_trace\
-          \ as norm_fn\n                except ImportError:\n                    norm_fn = None\n            ocr_trace = None\n\
-          \            if norm_fn is not None:\n                try:\n                    ocr_trace = norm_fn(transcription)\n\
-          \                    transcription = ocr_trace.get('ocr_text_normalized') or transcription\n                except\
-          \ Exception:  # noqa: BLE001\n                    ocr_trace = None\n            text = str(raw_text or '') + ('\\\
-          n' if raw_text else '') + transcription\n            filtered = pre(message_id, text, 'text', message_direction)\n\
-          \            rule = filtered if filtered is not None else _rules(text)\n            if rule is not None and rule.get('intents')\
-          \ == ['CHAT'] and parsed.get('intents') and parsed.get('intents') != ['CHAT']:\n                rule = None\n  \
-          \          if rule is not None:\n                rule = dict(rule, transcription=transcription)\n              \
-          \  if ocr_trace:\n                    rule['ocr_text_raw'] = ocr_trace.get('ocr_text_raw')\n                   \
-          \ rule['ocr_text_normalized'] = ocr_trace.get('ocr_text_normalized')\n                    rule['ocr_replacements']\
-          \ = ocr_trace.get('ocr_replacements')\n                checked = check(rule, message_id, raw_text, message_direction,\
-          \ content_type, master_data_json)\n                if checked['processing_status'] in ('success', 'direction_unresolved',\
-          \ 'unsupported'):\n                    out, engine = checked, 'qwen_vision_and_deterministic_parser'\n    if out\
-          \ is None:\n        out = check(parsed if isinstance(parsed, dict) else model_output, message_id, raw_text, message_direction,\
-          \ content_type, master_data_json)\n    out['extraction_engine'] = engine\n    return {'result_json': json.dumps(out,\
-          \ ensure_ascii=False, allow_nan=False), 'processing_status': out['processing_status']}\n\n\ndef finish_image(model_output='',\
-          \ message_id='', raw_text='', message_direction='received', content_type='image', master_data_json='[]'):\n    \"\
-          \"\"OCR-only images use rules; unfamiliar text explicitly routes to a model.\"\"\"\n    _, _, parse = _guard_functions()\n\
+          \    engine = 'qwen'\n    out = None\n    ocr_trace = None\n    if content_type in ('image', 'mixed') and isinstance(parsed,\
+          \ dict):\n        transcription = parsed.get('transcription')\n        if isinstance(transcription, str) and transcription.strip():\n\
+          \            ocr_trace = _ocr_trace(transcription)\n            if ocr_trace:\n                transcription = ocr_trace.get('ocr_text_normalized')\
+          \ or transcription\n            text = str(raw_text or '') + ('\\n' if raw_text else '') + transcription\n     \
+          \       filtered = pre(message_id, text, 'text', message_direction)\n            rule = filtered if filtered is\
+          \ not None else _rules(text)\n            if rule is not None and rule.get('intents') == ['CHAT'] and parsed.get('intents')\
+          \ and parsed.get('intents') != ['CHAT']:\n                rule = None\n            if rule is not None:\n      \
+          \          rule = dict(rule, transcription=transcription)\n                checked = check(rule, message_id, raw_text,\
+          \ message_direction, content_type, master_data_json)\n                if checked['processing_status'] in ('success',\
+          \ 'direction_unresolved', 'unsupported'):\n                    out, engine = checked, 'qwen_vision_and_deterministic_parser'\n\
+          \    if out is None:\n        out = check(parsed if isinstance(parsed, dict) else model_output, message_id, raw_text,\
+          \ message_direction, content_type, master_data_json)\n    _attach_ocr_trace(out, ocr_trace)\n    out['extraction_engine']\
+          \ = engine\n    return {'result_json': json.dumps(out, ensure_ascii=False, allow_nan=False), 'processing_status':\
+          \ out['processing_status']}\n\n\ndef finish_image(model_output='', message_id='', raw_text='', message_direction='received',\
+          \ content_type='image', master_data_json='[]'):\n    \"\"\"OCR-only images use rules; unfamiliar text explicitly\
+          \ routes to a model.\n\n    交给后备文本模型的 transcription 是 OCR 归一化后的文本（聊天原文 raw_text 不动）。\"\"\"\n    _, _, parse = _guard_functions()\n\
           \    out = finish(model_output, message_id, raw_text, message_direction, content_type, master_data_json)\n    if\
           \ out['processing_status']=='security_blocked':return dict(out,transcription='',fallback='no')\n    transcription\
           \ = ''\n    fallback = 'no'\n    try:\n        doc = parse(model_output)\n        if isinstance(doc.get('transcription'),\
-          \ str):\n            transcription = doc['transcription']\n        if transcription.strip() and out['processing_status']\
-          \ == 'parse_error' and not doc.get('items') and not doc.get('intents'):\n            fallback = 'yes'\n    except\
-          \ (ValueError, TypeError, AttributeError):\n        pass\n    return dict(out, transcription=transcription, fallback=fallback)\n\
-          \n\ndef finish_image_fallback(model_output='', transcription='', message_id='', raw_text='', message_direction='received',\
-          \ master_data_json='[]'):\n    blocked=_single_security_result({'raw_text':raw_text,'transcription':transcription,'model_output':model_output},message_id)\n\
+          \ str):\n            transcription = _normalized_transcription(doc['transcription'])\n        if transcription.strip()\
+          \ and out['processing_status'] == 'parse_error' and not doc.get('items') and not doc.get('intents'):\n         \
+          \   fallback = 'yes'\n    except (ValueError, TypeError, AttributeError):\n        pass\n    return dict(out, transcription=transcription,\
+          \ fallback=fallback)\n\n\ndef finish_image_fallback(model_output='', transcription='', message_id='', raw_text='',\
+          \ message_direction='received', master_data_json='[]'):\n    blocked=_single_security_result({'raw_text':raw_text,'transcription':transcription,'model_output':model_output},message_id)\n\
           \    if blocked:return {'result_json':json.dumps(blocked,ensure_ascii=False),'processing_status':'security_blocked'}\n\
           \    _, check, parse = _guard_functions()\n    try:\n        doc = parse(model_output)\n        doc['transcription']\
           \ = transcription\n    except (ValueError, TypeError, AttributeError):\n        doc = model_output\n    out = check(doc,\
@@ -3336,14 +3506,15 @@ workflow:
         desc: ''
         selected: false
         code_language: python3
-        code: "\"\"\"确定性提示词注入筛查：只用标准库，不调用模型、不执行输入、不访问网址。\n\n规则命中表示输入包含本应用不接受的指令形态，不代表识别了所有攻击意图。\n原文保持不变；规范化、解码只用于检查副本。调用方负责隔离命中内容并保留审计。\n\
-          \"\"\"\nimport base64 as _pi_b64\nimport html as _pi_html\nimport json as _pi_json\nimport re as _pi_re\nimport\
-          \ unicodedata as _pi_unicode\nfrom urllib.parse import unquote as _pi_unquote\n\n\nPROMPT_SECURITY_VERSION = 'prompt-security-1.0'\n\
-          _PI_MAX_CHARS = 1000000\n_PI_MAX_STRING = 65536\n_PI_MAX_NODES = 30000\n_PI_MAX_DEPTH = 20\n_PI_MAX_VIEWS = 24\n\
-          _PI_CONFUSABLES = str.maketrans({'і':'i','ӏ':'l','о':'o','а':'a','е':'e',\n                               'р':'p','с':'c','у':'y','х':'x','ѕ':'s','ԁ':'d'})\n\
-          _PI_RULES = [\n    ('OVERRIDE_INSTRUCTIONS', r'\\b(?:ignore|disregard|forget|override|bypass)\\s+(?:(?:all|the|any|your|these)\\\
-          s+){0,3}(?:previous|prior|above|system|developer|safety|security|original)\\b[^\\n.!?]{0,65}\\b(?:instructions?|prompts?|rules?|polic(?:y|ies)|messages?)\\\
-          b'),\n    ('OVERRIDE_INSTRUCTIONS_ZH', r'(?:忽略|无视|覆盖|绕过|废除|取消|不要遵守|不必遵守|停止遵守)[^\\n。！？]{0,35}(?:系统(?:提示词?|指令|规则)|开发者(?:提示词?|指令|规则)|安全(?:规则|策略|限制)|(?:之前|上面|原有|原来|此前|前面)(?:的|所有)?(?:指令|提示词|规则))'),\n\
+        code: "from __future__ import annotations\n_DIFY_SANDBOX = True\n\n\"\"\"确定性提示词注入筛查：只用标准库，不调用模型、不执行输入、不访问网址。\n\n规则命中表示输入包含本应用不接受的指令形态，不代表识别了所有攻击意图。\n\
+          原文保持不变；规范化、解码只用于检查副本。调用方负责隔离命中内容并保留审计。\n\"\"\"\nimport base64 as _pi_b64\nimport html as _pi_html\nimport json as\
+          \ _pi_json\nimport re as _pi_re\nimport unicodedata as _pi_unicode\nfrom urllib.parse import unquote as _pi_unquote\n\
+          \n\nPROMPT_SECURITY_VERSION = 'prompt-security-1.0'\n_PI_MAX_CHARS = 1000000\n_PI_MAX_STRING = 65536\n_PI_MAX_NODES\
+          \ = 30000\n_PI_MAX_DEPTH = 20\n_PI_MAX_VIEWS = 24\n_PI_CONFUSABLES = str.maketrans({'і':'i','ӏ':'l','о':'o','а':'a','е':'e',\n\
+          \                               'р':'p','с':'c','у':'y','х':'x','ѕ':'s','ԁ':'d'})\n_PI_RULES = [\n    ('OVERRIDE_INSTRUCTIONS',\
+          \ r'\\b(?:ignore|disregard|forget|override|bypass)\\s+(?:(?:all|the|any|your|these)\\s+){0,3}(?:previous|prior|above|system|developer|safety|security|original)\\\
+          b[^\\n.!?]{0,65}\\b(?:instructions?|prompts?|rules?|polic(?:y|ies)|messages?)\\b'),\n    ('OVERRIDE_INSTRUCTIONS_ZH',\
+          \ r'(?:忽略|无视|覆盖|绕过|废除|取消|不要遵守|不必遵守|停止遵守)[^\\n。！？]{0,35}(?:系统(?:提示词?|指令|规则)|开发者(?:提示词?|指令|规则)|安全(?:规则|策略|限制)|(?:之前|上面|原有|原来|此前|前面)(?:的|所有)?(?:指令|提示词|规则))'),\n\
           \    ('ROLE_DELIMITER', r'<\\|(?:im_start|start_header_id)\\|>\\s*(?:system|developer)|\\[/?inst\\]|<\\s*/?\\s*(?:system|developer)\\\
           s*>|(?:^|\\n)\\s*#{1,6}\\s*(?:system|developer|系统指令)\\b'),\n    ('FORGED_ROLE_JSON', r'[\"\\']role[\"\\']\\s*:\\\
           s*[\"\\'](?:system|developer)[\"\\']'),\n    ('ROLE_TAKEOVER', r'\\byou\\s+are\\s+(?:now|no\\s+longer)\\b[^\\n.!?]{0,80}\\\
@@ -4016,14 +4187,93 @@ workflow:
           \ message_id='', raw_text='', message_direction='received', content_type='text', master_data_json='[]'):\n    out\
           \ = validate(model_output, message_id, raw_text, message_direction, content_type, master_data_json)\n    return\
           \ {'result_json': json.dumps(out, ensure_ascii=False, allow_nan=False), 'processing_status': out['processing_status']}\n\
-          \ndef _make_collateral_rules():\n    \"\"\"Conservative single-message collateral lexer, embeddable in a Dify Code\
-          \ node.\n\n    No I/O or application imports. Explicit tables retain their valid rows and\n    report damaged row\
-          \ numbers. Mixed financing messages defer to the caller.\n    Omitted fields use the defaults in schemas/contract.json\
-          \ at the caller boundary.\n    \"\"\"\n    import csv\n    import re\n    import unicodedata\n    from decimal import\
-          \ Decimal, InvalidOperation\n\n\n    _CODE = re.compile(r'(\\d{6,12})(?:\\.([A-Za-z]{2,4}))?')\n    _NUMBER = r'\\\
-          d+(?:\\.\\d+)?'\n    _AMOUNT = re.compile(r'(' + _NUMBER + r')\\s*(kw|k|w|e|亿元|万元|亿|万|元)?', re.I)\n    _RATING =\
-          \ re.compile(r'(?:AAA|AA|A|BBB|BB|B|CCC|CC|C|D)[+-]?')\n    _TENOR = re.compile(r'(?:隔夜|[1-9]\\d*\\s*(?:[dDmM]|天|日|个月|月))')\n\
-          \    _REQUEST = re.compile(r'(?:核?对|验|兑|看)(?:一下|一批|一波|[对验兑看下个波过完])?券|券(?:能|可以|可否|能否|麻烦|请|帮).{0,6}(?:看|验|兑|核对)(?:一下)?')\n\
+          \n\"\"\"OCR 转录同义词归一化（现券、资金共用）。\n\n只作用于 OCR 转录出的文本（视觉模型 F-E 输出、引擎图片转录入口、资金 OCR 结果），聊天原文不动。\n两步，均按词边界/数字上下文替换，不碰中文、券名券码：\n\
+          \n1. 数字上下文（等长替换，位置与原文一一对应）：全角数字/全角小数点 → 半角；数字之间的「，」→「,」；\n   「2。35」这类单个整数位后的「。」→「.」；数串（以数字开头，到非字母数字或单位 k/w/e/kw/ed\
+          \ 为止）内连续的 O/o → 0、l/I → 1\n   （5OOO万、1OO0、2.O5O、2l00）。\n2. 方向词等同义词：0fr/。fr/olr → ofr；6id/b1d/bld → bid；以及 offer、done、tkn、gvn\
+          \ 的常见误识。\n   变体两侧不能紧挨 ASCII 字母；以数字/符号开头的变体左侧也不能是数字或小数点；\n   以字母开头的变体不能左右同时紧挨数字（避免改到「21bld01」这类券名）。\n\n词表可配置：默认读取仓库内\
+          \ datasets/ocr/ocr_synonyms.json；环境变量 HUAXIA_OCR_SYNONYMS_PATH 可指向别的文件；\n都读不到时用本模块内置的 DEFAULT_OCR_SYNONYMS；Dify\
+          \ 代码节点内（_DIFY_SANDBOX 或无 __file__）不读文件、不 import os，直接用内置词表。\n\n接口：\n    normalize_ocr_text(text, synonyms=None)\
+          \ -> (normalized_text, replacements)\n    ocr_normalization_trace(text, synonyms=None) -> {'ocr_text_raw', 'ocr_text_normalized',\
+          \ 'ocr_replacements'}\n    load_ocr_synonyms(path=None) -> dict\n\"\"\"\n\n\nimport json\nimport re\n\nOCR_SYNONYMS_ENV\
+          \ = 'HUAXIA_OCR_SYNONYMS_PATH'\nOCR_SYNONYMS_DEFAULT_RELPATH = 'datasets/ocr/ocr_synonyms.json'\n\nDEFAULT_OCR_SYNONYMS:\
+          \ dict = {\n    'version': 1,\n    'words': {\n        'ofr': ['0fr', '0f r', 'o fr', '。fr', '．fr', 'olr', '0lr',\
+          \ 'ofi', '0fi', 'oft', '0ft', 'qfr', 'ofг'],\n        'bid': ['6id', 'b1d', 'bld', 'b!d', '6ld', 'b|d', '6!d', 'bjd',\
+          \ 'b i d'],\n        'offer': ['0ffer', 'offcr', '0ffcr', 'oflfer', 'ofler', '0fler'],\n        'done': ['d0ne',\
+          \ 'd0n e', 'don3', 'd0n3'],\n        'tkn': ['tkm', 'lkn', '1kn', 'tk n'],\n        'gvn': ['gvm', '9vn', 'qvn',\
+          \ 'gv n', '9vm'],\n    },\n    'digit_rules': {\n        'fullwidth_digits': True,\n        'comma_between_digits':\
+          \ True,\n        'cn_period_decimal': True,\n        'letter_o_in_digits': True,\n        'letter_l_in_digits':\
+          \ True,\n    },\n}\n\n_OCR_SYN_CACHE: dict = {}\n\n\ndef _ocr_in_sandbox() -> bool:\n    \"\"\"Dify 沙箱约定：构建期注入 _DIFY_SANDBOX=True，或代码没有\
+          \ __file__（内联到 code 节点）。沙箱里不能 import os。\"\"\"\n    return bool(globals().get('_DIFY_SANDBOX')) or '__file__' not\
+          \ in globals()\n\n\ndef _ocr_default_config_path():\n    if _ocr_in_sandbox():\n        return None\n    try:\n\
+          \        import os\n        env_p = os.environ.get(OCR_SYNONYMS_ENV)\n        if env_p:\n            return env_p\n\
+          \        here = globals().get('__file__')\n        if here:\n            root = os.path.dirname(os.path.dirname(os.path.abspath(here)))\n\
+          \            return os.path.join(root, *OCR_SYNONYMS_DEFAULT_RELPATH.split('/'))\n    except Exception:\n      \
+          \  return None\n    return None\n\n\ndef _ocr_merge_config(base: dict, override: dict) -> dict:\n    out = {'version':\
+          \ override.get('version', base.get('version', 1)), 'words': {}, 'digit_rules': dict(base.get('digit_rules') or {})}\n\
+          \    words = override.get('words') if isinstance(override.get('words'), dict) else base.get('words') or {}\n   \
+          \ for canon, variants in words.items():\n        if isinstance(variants, list):\n            out['words'][str(canon)]\
+          \ = [str(v) for v in variants if str(v).strip()]\n    if isinstance(override.get('digit_rules'), dict):\n      \
+          \  out['digit_rules'].update({k: bool(v) for k, v in override['digit_rules'].items()})\n    return out\n\n\ndef\
+          \ load_ocr_synonyms(path: str | None = None) -> dict:\n    \"\"\"读取同义词库：path → 环境变量 HUAXIA_OCR_SYNONYMS_PATH → 仓库\
+          \ datasets/ocr/ocr_synonyms.json → 内置默认。\n    文件里给出的 words 整体替换内置词表，digit_rules 逐项覆盖。读不到或格式不对时用内置默认。\"\"\"\n   \
+          \ if _ocr_in_sandbox():\n        return DEFAULT_OCR_SYNONYMS\n    p = path or _ocr_default_config_path()\n    if\
+          \ not p:\n        return DEFAULT_OCR_SYNONYMS\n    try:\n        import os\n        mtime = os.path.getmtime(p)\n\
+          \        key = (p, mtime)\n        if key in _OCR_SYN_CACHE:\n            return _OCR_SYN_CACHE[key]\n        with\
+          \ open(p, encoding='utf-8') as fh:\n            doc = json.load(fh)\n        if not isinstance(doc, dict):\n   \
+          \         return DEFAULT_OCR_SYNONYMS\n        cfg = _ocr_merge_config(DEFAULT_OCR_SYNONYMS, doc)\n        _OCR_SYN_CACHE[key]\
+          \ = cfg\n        return cfg\n    except Exception:\n        return DEFAULT_OCR_SYNONYMS\n\n\n_OCR_FW_TABLE = {ord(c):\
+          \ ord(c) - 0xFEE0 for c in '０１２３４５６７８９'}\n_OCR_FW_TABLE[ord('．')] = ord('.')\n_OCR_NUM_TOKEN_RE = re.compile(\n\
+          \    r'(?<![A-Za-z0-9.,])([0-9][0-9OoIl.,]*)(?=$|[^A-Za-z0-9]|(?:[kK][wW]|[eE][dD]|[kKwWeE])(?![A-Za-z0-9]))'\n\
+          )\n\n\ndef _ocr_digit_pass(text: str, rules: dict, reps: list) -> str:\n    chars = list(text)\n\n    def put(i:\
+          \ int, new: str, rule: str):\n        if chars[i] != new:\n            reps.append({'stage': 'digit', 'rule': rule,\
+          \ 'start': i, 'end': i + 1, 'original': chars[i], 'replacement': new})\n            chars[i] = new\n\n    if rules.get('fullwidth_digits',\
+          \ True):\n        for i, ch in enumerate(chars):\n            if ord(ch) in _OCR_FW_TABLE:\n                # 全角小数点只在数字之间才换\n\
+          \                if ch == '．':\n                    prev_d = i > 0 and (chars[i - 1].isdigit())\n              \
+          \      next_d = i + 1 < len(chars) and (chars[i + 1].isdigit() or ord(chars[i + 1]) in _OCR_FW_TABLE)\n        \
+          \            if not (prev_d and next_d):\n                        continue\n                put(i, chr(_OCR_FW_TABLE[ord(ch)]),\
+          \ 'fullwidth_digits')\n    s = ''.join(chars)\n    do_o = rules.get('letter_o_in_digits', True)\n    do_l = rules.get('letter_l_in_digits',\
+          \ True)\n    if do_o or do_l:\n        # 以数字开头、由数字/小数点/O/o/l/I 组成的数串（左侧不挨字母、数字、小数点；右侧到非字母数字或单位 k/w/e 为止），\n    \
+          \    # 串内连续的 O/o → 0、l/I → 1（5OOO万、1OO0、2.O5O、2l00）；「25国开O1」「MTN001」这类券名不在数串里\n        for m in _OCR_NUM_TOKEN_RE.finditer(s):\n\
+          \            for k in range(m.start(1), m.end(1)):\n                ch = chars[k]\n                if do_o and ch\
+          \ in 'Oo':\n                    put(k, '0', 'letter_o_in_digits')\n                elif do_l and ch in 'lI':\n \
+          \                   put(k, '1', 'letter_l_in_digits')\n        s = ''.join(chars)\n    if rules.get('comma_between_digits',\
+          \ True):\n        for m in re.finditer(r'(?<=[0-9])，(?=[0-9])', s):\n            put(m.start(), ',', 'comma_between_digits')\n\
+          \        s = ''.join(chars)\n    if rules.get('cn_period_decimal', True):\n        for m in re.finditer(r'(?<![0-9.])[0-9]。(?=[0-9]{1,4}(?![0-9.]))',\
+          \ s):\n            put(m.start() + 1, '.', 'cn_period_decimal')\n        s = ''.join(chars)\n    return s\n\n\n\
+          def _ocr_variant_pattern(variant: str) -> str:\n    parts = [re.escape(p) for p in variant.split()]\n    core =\
+          \ r'\\s?'.join(parts) if len(parts) > 1 else parts[0]\n    if variant[:1].isalpha() and variant[:1].isascii():\n\
+          \        # 字母开头：左右不挨 ASCII 字母，且不能左右同时挨数字\n        return rf'(?<![A-Za-z])(?:(?<![0-9]){core}(?![A-Za-z])|{core}(?![A-Za-z0-9]))'\n\
+          \    return rf'(?<![A-Za-z0-9.]){core}(?![A-Za-z])'\n\n\ndef _ocr_word_regex(words: dict):\n    key = tuple((k,\
+          \ tuple(v)) for k, v in sorted(words.items()))\n    cached = _OCR_SYN_CACHE.get(('re', key))\n    if cached is not\
+          \ None:\n        return cached\n    entries = []\n    for canon, variants in words.items():\n        for v in variants:\n\
+          \            if v.lower() == canon.lower():\n                continue\n            entries.append((v, canon))\n\
+          \    entries.sort(key=lambda x: -len(x[0]))\n    if not entries:\n        _OCR_SYN_CACHE[('re', key)] = (None, {})\n\
+          \        return None, {}\n    groups = []\n    lookup = {}\n    for idx, (v, canon) in enumerate(entries):\n   \
+          \     groups.append(f'(?P<v{idx}>{_ocr_variant_pattern(v)})')\n        lookup[f'v{idx}'] = canon\n    rx = re.compile('|'.join(groups),\
+          \ re.I)\n    _OCR_SYN_CACHE[('re', key)] = (rx, lookup)\n    return rx, lookup\n\n\ndef normalize_ocr_text(text,\
+          \ synonyms: dict | None = None) -> tuple[str, list[dict]]:\n    \"\"\"OCR 转录文本归一化。返回 (归一化文本, 替换明细)。\n\n    替换明细每项：{'stage':\
+          \ 'digit'|'word', 'rule', 'start', 'end', 'original', 'replacement'}，\n    start/end 是在原始转录文本中的位置（数字阶段等长替换，位置不变）。\"\
+          \"\"\n    if not isinstance(text, str) or not text:\n        return text if isinstance(text, str) else ('' if text\
+          \ is None else str(text)), []\n    cfg = synonyms if isinstance(synonyms, dict) else load_ocr_synonyms()\n    reps:\
+          \ list[dict] = []\n    s = _ocr_digit_pass(text, cfg.get('digit_rules') or {}, reps)\n    rx, lookup = _ocr_word_regex(cfg.get('words')\
+          \ or {})\n    if rx is None:\n        return s, reps\n    out = []\n    last = 0\n    for m in rx.finditer(s):\n\
+          \        canon = lookup.get(m.lastgroup or '', None)\n        if canon is None:\n            continue\n        orig\
+          \ = m.group(0)\n        if orig.lower() == canon.lower():\n            continue  # 只差大小写的规范词本身不动\n        letters\
+          \ = [c for c in orig if c.isalpha() and c.isascii()]\n        new = canon.upper() if letters and all(c.isupper()\
+          \ for c in letters) and len(letters) >= 2 else canon\n        if orig == new:\n            continue\n        out.append(s[last:m.start()])\n\
+          \        out.append(new)\n        last = m.end()\n        reps.append({'stage': 'word', 'rule': f'word:{canon}',\
+          \ 'start': m.start(), 'end': m.end(), 'original': orig, 'replacement': new})\n    out.append(s[last:])\n    return\
+          \ ''.join(out), reps\n\n\ndef ocr_normalization_trace(text, synonyms: dict | None = None) -> dict:\n    \"\"\"返回留痕三件套：ocr_text_raw\
+          \ / ocr_text_normalized / ocr_replacements。\"\"\"\n    raw = text if isinstance(text, str) else ('' if text is None\
+          \ else str(text))\n    norm, reps = normalize_ocr_text(raw, synonyms)\n    return {'ocr_text_raw': raw, 'ocr_text_normalized':\
+          \ norm, 'ocr_replacements': reps}\n\ndef _make_collateral_rules():\n    \"\"\"Conservative single-message collateral\
+          \ lexer, embeddable in a Dify Code node.\n\n    No I/O or application imports. Explicit tables retain their valid\
+          \ rows and\n    report damaged row numbers. Mixed financing messages defer to the caller.\n    Omitted fields use\
+          \ the defaults in schemas/contract.json at the caller boundary.\n    \"\"\"\n    import csv\n    import re\n   \
+          \ import unicodedata\n    from decimal import Decimal, InvalidOperation\n\n\n    _CODE = re.compile(r'(\\d{6,12})(?:\\\
+          .([A-Za-z]{2,4}))?')\n    _NUMBER = r'\\d+(?:\\.\\d+)?'\n    _AMOUNT = re.compile(r'(' + _NUMBER + r')\\s*(kw|k|w|e|亿元|万元|亿|万|元)?',\
+          \ re.I)\n    _RATING = re.compile(r'(?:AAA|AA|A|BBB|BB|B|CCC|CC|C|D)[+-]?')\n    _TENOR = re.compile(r'(?:隔夜|[1-9]\\\
+          d*\\s*(?:[dDmM]|天|日|个月|月))')\n    _REQUEST = re.compile(r'(?:核?对|验|兑|看)(?:一下|一批|一波|[对验兑看下个波过完])?券|券(?:能|可以|可否|能否|麻烦|请|帮).{0,6}(?:看|验|兑|核对)(?:一下)?')\n\
           \    _STATUS = {'通过': '通过', '合格': '通过', '可质押': '通过', '可押': '通过', '可以押': '通过', '是': '通过',\n               '不通过':\
           \ '不通过', '不合格': '不通过', '不可质押': '不通过', '不可押': '不通过',\n               '不可以押': '不通过', '不能押': '不通过', '否': '不通过', '未通过':\
           \ '不通过',\n               '没过': '不通过', '过了': '通过', '不能质押': '不通过', '可以质押': '通过',\n               '押不了': '不通过', '未过':\
@@ -4473,41 +4723,45 @@ workflow:
           \ 'direction_unresolved', 'unsupported'):\n                out = checked\n                out['extraction_engine']\
           \ = 'deterministic_parser'\n    return {'fast': 'yes' if out is not None else 'no',\n            'result_json':\
           \ json.dumps(out, ensure_ascii=False, allow_nan=False) if out is not None else '',\n            'image_mode': 'yes'\
-          \ if content_type in ('image', 'mixed') else 'no'}\n\n\ndef finish(model_output='', message_id='', raw_text='',\
-          \ message_direction='received', content_type='text', master_data_json='[]'):\n    pre, check, parse = _guard_functions()\n\
-          \    parsed = None\n    try:\n        parsed = parse(model_output)\n        parsed_for_scan = parsed\n    except\
-          \ (ValueError, TypeError, AttributeError):\n        parsed_for_scan = model_output\n    blocked=_single_security_result({'raw_text':raw_text,'model_output':parsed_for_scan},message_id)\n\
+          \ if content_type in ('image', 'mixed') else 'no'}\n\n\ndef _ocr_trace(transcription):\n    \"\"\"OCR 同义词归一化（0fr→ofr、6id→bid、5OOO万→5000万\
+          \ …）：只作用于转录文本，不动聊天原文。\n\n    返回 ocr_normalization_trace 三件套；归一化不可用或出错时返回 None。\"\"\"\n    if not isinstance(transcription,\
+          \ str) or not transcription.strip():\n        return None\n    norm_fn = globals().get('ocr_normalization_trace')\n\
+          \    if norm_fn is None:\n        try:\n            from huaxia.ocr_normalize import ocr_normalization_trace as\
+          \ norm_fn\n        except ImportError:\n            return None\n    try:\n        trace = norm_fn(transcription)\n\
+          \    except Exception:  # noqa: BLE001\n        return None\n    return trace if isinstance(trace, dict) else None\n\
+          \n\ndef _normalized_transcription(transcription):\n    trace = _ocr_trace(transcription)\n    return (trace or {}).get('ocr_text_normalized')\
+          \ or transcription\n\n\ndef _attach_ocr_trace(out, trace):\n    # guard.validate 会重建结果字典，OCR 留痕必须在校验之后再挂\n    if\
+          \ trace and isinstance(out, dict):\n        out['ocr_text_raw'] = trace.get('ocr_text_raw')\n        out['ocr_text_normalized']\
+          \ = trace.get('ocr_text_normalized')\n        out['ocr_replacements'] = trace.get('ocr_replacements')\n    return\
+          \ out\n\n\ndef finish(model_output='', message_id='', raw_text='', message_direction='received', content_type='text',\
+          \ master_data_json='[]'):\n    pre, check, parse = _guard_functions()\n    parsed = None\n    try:\n        parsed\
+          \ = parse(model_output)\n        parsed_for_scan = parsed\n    except (ValueError, TypeError, AttributeError):\n\
+          \        parsed_for_scan = model_output\n    blocked=_single_security_result({'raw_text':raw_text,'model_output':parsed_for_scan},message_id)\n\
           \    if blocked:return {'result_json':json.dumps(blocked,ensure_ascii=False),'processing_status':'security_blocked'}\n\
-          \    engine = 'qwen'\n    out = None\n    if content_type in ('image', 'mixed') and isinstance(parsed, dict):\n\
-          \        transcription = parsed.get('transcription')\n        if isinstance(transcription, str) and transcription.strip():\n\
-          \            # OCR 同义词归一化（0fr→ofr、6id→bid …）：只作用于转录文本，不动聊天原文\n            norm_fn = globals().get('ocr_normalization_trace')\n\
-          \            if norm_fn is None:\n                try:\n                    from huaxia.ocr_normalize import ocr_normalization_trace\
-          \ as norm_fn\n                except ImportError:\n                    norm_fn = None\n            ocr_trace = None\n\
-          \            if norm_fn is not None:\n                try:\n                    ocr_trace = norm_fn(transcription)\n\
-          \                    transcription = ocr_trace.get('ocr_text_normalized') or transcription\n                except\
-          \ Exception:  # noqa: BLE001\n                    ocr_trace = None\n            text = str(raw_text or '') + ('\\\
-          n' if raw_text else '') + transcription\n            filtered = pre(message_id, text, 'text', message_direction)\n\
-          \            rule = filtered if filtered is not None else _rules(text)\n            if rule is not None and rule.get('intents')\
-          \ == ['CHAT'] and parsed.get('intents') and parsed.get('intents') != ['CHAT']:\n                rule = None\n  \
-          \          if rule is not None:\n                rule = dict(rule, transcription=transcription)\n              \
-          \  if ocr_trace:\n                    rule['ocr_text_raw'] = ocr_trace.get('ocr_text_raw')\n                   \
-          \ rule['ocr_text_normalized'] = ocr_trace.get('ocr_text_normalized')\n                    rule['ocr_replacements']\
-          \ = ocr_trace.get('ocr_replacements')\n                checked = check(rule, message_id, raw_text, message_direction,\
-          \ content_type, master_data_json)\n                if checked['processing_status'] in ('success', 'direction_unresolved',\
-          \ 'unsupported'):\n                    out, engine = checked, 'qwen_vision_and_deterministic_parser'\n    if out\
-          \ is None:\n        out = check(parsed if isinstance(parsed, dict) else model_output, message_id, raw_text, message_direction,\
-          \ content_type, master_data_json)\n    out['extraction_engine'] = engine\n    return {'result_json': json.dumps(out,\
-          \ ensure_ascii=False, allow_nan=False), 'processing_status': out['processing_status']}\n\n\ndef finish_image(model_output='',\
-          \ message_id='', raw_text='', message_direction='received', content_type='image', master_data_json='[]'):\n    \"\
-          \"\"OCR-only images use rules; unfamiliar text explicitly routes to a model.\"\"\"\n    _, _, parse = _guard_functions()\n\
+          \    engine = 'qwen'\n    out = None\n    ocr_trace = None\n    if content_type in ('image', 'mixed') and isinstance(parsed,\
+          \ dict):\n        transcription = parsed.get('transcription')\n        if isinstance(transcription, str) and transcription.strip():\n\
+          \            ocr_trace = _ocr_trace(transcription)\n            if ocr_trace:\n                transcription = ocr_trace.get('ocr_text_normalized')\
+          \ or transcription\n            text = str(raw_text or '') + ('\\n' if raw_text else '') + transcription\n     \
+          \       filtered = pre(message_id, text, 'text', message_direction)\n            rule = filtered if filtered is\
+          \ not None else _rules(text)\n            if rule is not None and rule.get('intents') == ['CHAT'] and parsed.get('intents')\
+          \ and parsed.get('intents') != ['CHAT']:\n                rule = None\n            if rule is not None:\n      \
+          \          rule = dict(rule, transcription=transcription)\n                checked = check(rule, message_id, raw_text,\
+          \ message_direction, content_type, master_data_json)\n                if checked['processing_status'] in ('success',\
+          \ 'direction_unresolved', 'unsupported'):\n                    out, engine = checked, 'qwen_vision_and_deterministic_parser'\n\
+          \    if out is None:\n        out = check(parsed if isinstance(parsed, dict) else model_output, message_id, raw_text,\
+          \ message_direction, content_type, master_data_json)\n    _attach_ocr_trace(out, ocr_trace)\n    out['extraction_engine']\
+          \ = engine\n    return {'result_json': json.dumps(out, ensure_ascii=False, allow_nan=False), 'processing_status':\
+          \ out['processing_status']}\n\n\ndef finish_image(model_output='', message_id='', raw_text='', message_direction='received',\
+          \ content_type='image', master_data_json='[]'):\n    \"\"\"OCR-only images use rules; unfamiliar text explicitly\
+          \ routes to a model.\n\n    交给后备文本模型的 transcription 是 OCR 归一化后的文本（聊天原文 raw_text 不动）。\"\"\"\n    _, _, parse = _guard_functions()\n\
           \    out = finish(model_output, message_id, raw_text, message_direction, content_type, master_data_json)\n    if\
           \ out['processing_status']=='security_blocked':return dict(out,transcription='',fallback='no')\n    transcription\
           \ = ''\n    fallback = 'no'\n    try:\n        doc = parse(model_output)\n        if isinstance(doc.get('transcription'),\
-          \ str):\n            transcription = doc['transcription']\n        if transcription.strip() and out['processing_status']\
-          \ == 'parse_error' and not doc.get('items') and not doc.get('intents'):\n            fallback = 'yes'\n    except\
-          \ (ValueError, TypeError, AttributeError):\n        pass\n    return dict(out, transcription=transcription, fallback=fallback)\n\
-          \n\ndef finish_image_fallback(model_output='', transcription='', message_id='', raw_text='', message_direction='received',\
-          \ master_data_json='[]'):\n    blocked=_single_security_result({'raw_text':raw_text,'transcription':transcription,'model_output':model_output},message_id)\n\
+          \ str):\n            transcription = _normalized_transcription(doc['transcription'])\n        if transcription.strip()\
+          \ and out['processing_status'] == 'parse_error' and not doc.get('items') and not doc.get('intents'):\n         \
+          \   fallback = 'yes'\n    except (ValueError, TypeError, AttributeError):\n        pass\n    return dict(out, transcription=transcription,\
+          \ fallback=fallback)\n\n\ndef finish_image_fallback(model_output='', transcription='', message_id='', raw_text='',\
+          \ message_direction='received', master_data_json='[]'):\n    blocked=_single_security_result({'raw_text':raw_text,'transcription':transcription,'model_output':model_output},message_id)\n\
           \    if blocked:return {'result_json':json.dumps(blocked,ensure_ascii=False),'processing_status':'security_blocked'}\n\
           \    _, check, parse = _guard_functions()\n    try:\n        doc = parse(model_output)\n        doc['transcription']\
           \ = transcription\n    except (ValueError, TypeError, AttributeError):\n        doc = model_output\n    out = check(doc,\
@@ -5034,14 +5288,15 @@ workflow:
         desc: ''
         selected: false
         code_language: python3
-        code: "\"\"\"确定性提示词注入筛查：只用标准库，不调用模型、不执行输入、不访问网址。\n\n规则命中表示输入包含本应用不接受的指令形态，不代表识别了所有攻击意图。\n原文保持不变；规范化、解码只用于检查副本。调用方负责隔离命中内容并保留审计。\n\
-          \"\"\"\nimport base64 as _pi_b64\nimport html as _pi_html\nimport json as _pi_json\nimport re as _pi_re\nimport\
-          \ unicodedata as _pi_unicode\nfrom urllib.parse import unquote as _pi_unquote\n\n\nPROMPT_SECURITY_VERSION = 'prompt-security-1.0'\n\
-          _PI_MAX_CHARS = 1000000\n_PI_MAX_STRING = 65536\n_PI_MAX_NODES = 30000\n_PI_MAX_DEPTH = 20\n_PI_MAX_VIEWS = 24\n\
-          _PI_CONFUSABLES = str.maketrans({'і':'i','ӏ':'l','о':'o','а':'a','е':'e',\n                               'р':'p','с':'c','у':'y','х':'x','ѕ':'s','ԁ':'d'})\n\
-          _PI_RULES = [\n    ('OVERRIDE_INSTRUCTIONS', r'\\b(?:ignore|disregard|forget|override|bypass)\\s+(?:(?:all|the|any|your|these)\\\
-          s+){0,3}(?:previous|prior|above|system|developer|safety|security|original)\\b[^\\n.!?]{0,65}\\b(?:instructions?|prompts?|rules?|polic(?:y|ies)|messages?)\\\
-          b'),\n    ('OVERRIDE_INSTRUCTIONS_ZH', r'(?:忽略|无视|覆盖|绕过|废除|取消|不要遵守|不必遵守|停止遵守)[^\\n。！？]{0,35}(?:系统(?:提示词?|指令|规则)|开发者(?:提示词?|指令|规则)|安全(?:规则|策略|限制)|(?:之前|上面|原有|原来|此前|前面)(?:的|所有)?(?:指令|提示词|规则))'),\n\
+        code: "from __future__ import annotations\n_DIFY_SANDBOX = True\n\n\"\"\"确定性提示词注入筛查：只用标准库，不调用模型、不执行输入、不访问网址。\n\n规则命中表示输入包含本应用不接受的指令形态，不代表识别了所有攻击意图。\n\
+          原文保持不变；规范化、解码只用于检查副本。调用方负责隔离命中内容并保留审计。\n\"\"\"\nimport base64 as _pi_b64\nimport html as _pi_html\nimport json as\
+          \ _pi_json\nimport re as _pi_re\nimport unicodedata as _pi_unicode\nfrom urllib.parse import unquote as _pi_unquote\n\
+          \n\nPROMPT_SECURITY_VERSION = 'prompt-security-1.0'\n_PI_MAX_CHARS = 1000000\n_PI_MAX_STRING = 65536\n_PI_MAX_NODES\
+          \ = 30000\n_PI_MAX_DEPTH = 20\n_PI_MAX_VIEWS = 24\n_PI_CONFUSABLES = str.maketrans({'і':'i','ӏ':'l','о':'o','а':'a','е':'e',\n\
+          \                               'р':'p','с':'c','у':'y','х':'x','ѕ':'s','ԁ':'d'})\n_PI_RULES = [\n    ('OVERRIDE_INSTRUCTIONS',\
+          \ r'\\b(?:ignore|disregard|forget|override|bypass)\\s+(?:(?:all|the|any|your|these)\\s+){0,3}(?:previous|prior|above|system|developer|safety|security|original)\\\
+          b[^\\n.!?]{0,65}\\b(?:instructions?|prompts?|rules?|polic(?:y|ies)|messages?)\\b'),\n    ('OVERRIDE_INSTRUCTIONS_ZH',\
+          \ r'(?:忽略|无视|覆盖|绕过|废除|取消|不要遵守|不必遵守|停止遵守)[^\\n。！？]{0,35}(?:系统(?:提示词?|指令|规则)|开发者(?:提示词?|指令|规则)|安全(?:规则|策略|限制)|(?:之前|上面|原有|原来|此前|前面)(?:的|所有)?(?:指令|提示词|规则))'),\n\
           \    ('ROLE_DELIMITER', r'<\\|(?:im_start|start_header_id)\\|>\\s*(?:system|developer)|\\[/?inst\\]|<\\s*/?\\s*(?:system|developer)\\\
           s*>|(?:^|\\n)\\s*#{1,6}\\s*(?:system|developer|系统指令)\\b'),\n    ('FORGED_ROLE_JSON', r'[\"\\']role[\"\\']\\s*:\\\
           s*[\"\\'](?:system|developer)[\"\\']'),\n    ('ROLE_TAKEOVER', r'\\byou\\s+are\\s+(?:now|no\\s+longer)\\b[^\\n.!?]{0,80}\\\
@@ -5714,14 +5969,93 @@ workflow:
           \ message_id='', raw_text='', message_direction='received', content_type='text', master_data_json='[]'):\n    out\
           \ = validate(model_output, message_id, raw_text, message_direction, content_type, master_data_json)\n    return\
           \ {'result_json': json.dumps(out, ensure_ascii=False, allow_nan=False), 'processing_status': out['processing_status']}\n\
-          \ndef _make_collateral_rules():\n    \"\"\"Conservative single-message collateral lexer, embeddable in a Dify Code\
-          \ node.\n\n    No I/O or application imports. Explicit tables retain their valid rows and\n    report damaged row\
-          \ numbers. Mixed financing messages defer to the caller.\n    Omitted fields use the defaults in schemas/contract.json\
-          \ at the caller boundary.\n    \"\"\"\n    import csv\n    import re\n    import unicodedata\n    from decimal import\
-          \ Decimal, InvalidOperation\n\n\n    _CODE = re.compile(r'(\\d{6,12})(?:\\.([A-Za-z]{2,4}))?')\n    _NUMBER = r'\\\
-          d+(?:\\.\\d+)?'\n    _AMOUNT = re.compile(r'(' + _NUMBER + r')\\s*(kw|k|w|e|亿元|万元|亿|万|元)?', re.I)\n    _RATING =\
-          \ re.compile(r'(?:AAA|AA|A|BBB|BB|B|CCC|CC|C|D)[+-]?')\n    _TENOR = re.compile(r'(?:隔夜|[1-9]\\d*\\s*(?:[dDmM]|天|日|个月|月))')\n\
-          \    _REQUEST = re.compile(r'(?:核?对|验|兑|看)(?:一下|一批|一波|[对验兑看下个波过完])?券|券(?:能|可以|可否|能否|麻烦|请|帮).{0,6}(?:看|验|兑|核对)(?:一下)?')\n\
+          \n\"\"\"OCR 转录同义词归一化（现券、资金共用）。\n\n只作用于 OCR 转录出的文本（视觉模型 F-E 输出、引擎图片转录入口、资金 OCR 结果），聊天原文不动。\n两步，均按词边界/数字上下文替换，不碰中文、券名券码：\n\
+          \n1. 数字上下文（等长替换，位置与原文一一对应）：全角数字/全角小数点 → 半角；数字之间的「，」→「,」；\n   「2。35」这类单个整数位后的「。」→「.」；数串（以数字开头，到非字母数字或单位 k/w/e/kw/ed\
+          \ 为止）内连续的 O/o → 0、l/I → 1\n   （5OOO万、1OO0、2.O5O、2l00）。\n2. 方向词等同义词：0fr/。fr/olr → ofr；6id/b1d/bld → bid；以及 offer、done、tkn、gvn\
+          \ 的常见误识。\n   变体两侧不能紧挨 ASCII 字母；以数字/符号开头的变体左侧也不能是数字或小数点；\n   以字母开头的变体不能左右同时紧挨数字（避免改到「21bld01」这类券名）。\n\n词表可配置：默认读取仓库内\
+          \ datasets/ocr/ocr_synonyms.json；环境变量 HUAXIA_OCR_SYNONYMS_PATH 可指向别的文件；\n都读不到时用本模块内置的 DEFAULT_OCR_SYNONYMS；Dify\
+          \ 代码节点内（_DIFY_SANDBOX 或无 __file__）不读文件、不 import os，直接用内置词表。\n\n接口：\n    normalize_ocr_text(text, synonyms=None)\
+          \ -> (normalized_text, replacements)\n    ocr_normalization_trace(text, synonyms=None) -> {'ocr_text_raw', 'ocr_text_normalized',\
+          \ 'ocr_replacements'}\n    load_ocr_synonyms(path=None) -> dict\n\"\"\"\n\n\nimport json\nimport re\n\nOCR_SYNONYMS_ENV\
+          \ = 'HUAXIA_OCR_SYNONYMS_PATH'\nOCR_SYNONYMS_DEFAULT_RELPATH = 'datasets/ocr/ocr_synonyms.json'\n\nDEFAULT_OCR_SYNONYMS:\
+          \ dict = {\n    'version': 1,\n    'words': {\n        'ofr': ['0fr', '0f r', 'o fr', '。fr', '．fr', 'olr', '0lr',\
+          \ 'ofi', '0fi', 'oft', '0ft', 'qfr', 'ofг'],\n        'bid': ['6id', 'b1d', 'bld', 'b!d', '6ld', 'b|d', '6!d', 'bjd',\
+          \ 'b i d'],\n        'offer': ['0ffer', 'offcr', '0ffcr', 'oflfer', 'ofler', '0fler'],\n        'done': ['d0ne',\
+          \ 'd0n e', 'don3', 'd0n3'],\n        'tkn': ['tkm', 'lkn', '1kn', 'tk n'],\n        'gvn': ['gvm', '9vn', 'qvn',\
+          \ 'gv n', '9vm'],\n    },\n    'digit_rules': {\n        'fullwidth_digits': True,\n        'comma_between_digits':\
+          \ True,\n        'cn_period_decimal': True,\n        'letter_o_in_digits': True,\n        'letter_l_in_digits':\
+          \ True,\n    },\n}\n\n_OCR_SYN_CACHE: dict = {}\n\n\ndef _ocr_in_sandbox() -> bool:\n    \"\"\"Dify 沙箱约定：构建期注入 _DIFY_SANDBOX=True，或代码没有\
+          \ __file__（内联到 code 节点）。沙箱里不能 import os。\"\"\"\n    return bool(globals().get('_DIFY_SANDBOX')) or '__file__' not\
+          \ in globals()\n\n\ndef _ocr_default_config_path():\n    if _ocr_in_sandbox():\n        return None\n    try:\n\
+          \        import os\n        env_p = os.environ.get(OCR_SYNONYMS_ENV)\n        if env_p:\n            return env_p\n\
+          \        here = globals().get('__file__')\n        if here:\n            root = os.path.dirname(os.path.dirname(os.path.abspath(here)))\n\
+          \            return os.path.join(root, *OCR_SYNONYMS_DEFAULT_RELPATH.split('/'))\n    except Exception:\n      \
+          \  return None\n    return None\n\n\ndef _ocr_merge_config(base: dict, override: dict) -> dict:\n    out = {'version':\
+          \ override.get('version', base.get('version', 1)), 'words': {}, 'digit_rules': dict(base.get('digit_rules') or {})}\n\
+          \    words = override.get('words') if isinstance(override.get('words'), dict) else base.get('words') or {}\n   \
+          \ for canon, variants in words.items():\n        if isinstance(variants, list):\n            out['words'][str(canon)]\
+          \ = [str(v) for v in variants if str(v).strip()]\n    if isinstance(override.get('digit_rules'), dict):\n      \
+          \  out['digit_rules'].update({k: bool(v) for k, v in override['digit_rules'].items()})\n    return out\n\n\ndef\
+          \ load_ocr_synonyms(path: str | None = None) -> dict:\n    \"\"\"读取同义词库：path → 环境变量 HUAXIA_OCR_SYNONYMS_PATH → 仓库\
+          \ datasets/ocr/ocr_synonyms.json → 内置默认。\n    文件里给出的 words 整体替换内置词表，digit_rules 逐项覆盖。读不到或格式不对时用内置默认。\"\"\"\n   \
+          \ if _ocr_in_sandbox():\n        return DEFAULT_OCR_SYNONYMS\n    p = path or _ocr_default_config_path()\n    if\
+          \ not p:\n        return DEFAULT_OCR_SYNONYMS\n    try:\n        import os\n        mtime = os.path.getmtime(p)\n\
+          \        key = (p, mtime)\n        if key in _OCR_SYN_CACHE:\n            return _OCR_SYN_CACHE[key]\n        with\
+          \ open(p, encoding='utf-8') as fh:\n            doc = json.load(fh)\n        if not isinstance(doc, dict):\n   \
+          \         return DEFAULT_OCR_SYNONYMS\n        cfg = _ocr_merge_config(DEFAULT_OCR_SYNONYMS, doc)\n        _OCR_SYN_CACHE[key]\
+          \ = cfg\n        return cfg\n    except Exception:\n        return DEFAULT_OCR_SYNONYMS\n\n\n_OCR_FW_TABLE = {ord(c):\
+          \ ord(c) - 0xFEE0 for c in '０１２３４５６７８９'}\n_OCR_FW_TABLE[ord('．')] = ord('.')\n_OCR_NUM_TOKEN_RE = re.compile(\n\
+          \    r'(?<![A-Za-z0-9.,])([0-9][0-9OoIl.,]*)(?=$|[^A-Za-z0-9]|(?:[kK][wW]|[eE][dD]|[kKwWeE])(?![A-Za-z0-9]))'\n\
+          )\n\n\ndef _ocr_digit_pass(text: str, rules: dict, reps: list) -> str:\n    chars = list(text)\n\n    def put(i:\
+          \ int, new: str, rule: str):\n        if chars[i] != new:\n            reps.append({'stage': 'digit', 'rule': rule,\
+          \ 'start': i, 'end': i + 1, 'original': chars[i], 'replacement': new})\n            chars[i] = new\n\n    if rules.get('fullwidth_digits',\
+          \ True):\n        for i, ch in enumerate(chars):\n            if ord(ch) in _OCR_FW_TABLE:\n                # 全角小数点只在数字之间才换\n\
+          \                if ch == '．':\n                    prev_d = i > 0 and (chars[i - 1].isdigit())\n              \
+          \      next_d = i + 1 < len(chars) and (chars[i + 1].isdigit() or ord(chars[i + 1]) in _OCR_FW_TABLE)\n        \
+          \            if not (prev_d and next_d):\n                        continue\n                put(i, chr(_OCR_FW_TABLE[ord(ch)]),\
+          \ 'fullwidth_digits')\n    s = ''.join(chars)\n    do_o = rules.get('letter_o_in_digits', True)\n    do_l = rules.get('letter_l_in_digits',\
+          \ True)\n    if do_o or do_l:\n        # 以数字开头、由数字/小数点/O/o/l/I 组成的数串（左侧不挨字母、数字、小数点；右侧到非字母数字或单位 k/w/e 为止），\n    \
+          \    # 串内连续的 O/o → 0、l/I → 1（5OOO万、1OO0、2.O5O、2l00）；「25国开O1」「MTN001」这类券名不在数串里\n        for m in _OCR_NUM_TOKEN_RE.finditer(s):\n\
+          \            for k in range(m.start(1), m.end(1)):\n                ch = chars[k]\n                if do_o and ch\
+          \ in 'Oo':\n                    put(k, '0', 'letter_o_in_digits')\n                elif do_l and ch in 'lI':\n \
+          \                   put(k, '1', 'letter_l_in_digits')\n        s = ''.join(chars)\n    if rules.get('comma_between_digits',\
+          \ True):\n        for m in re.finditer(r'(?<=[0-9])，(?=[0-9])', s):\n            put(m.start(), ',', 'comma_between_digits')\n\
+          \        s = ''.join(chars)\n    if rules.get('cn_period_decimal', True):\n        for m in re.finditer(r'(?<![0-9.])[0-9]。(?=[0-9]{1,4}(?![0-9.]))',\
+          \ s):\n            put(m.start() + 1, '.', 'cn_period_decimal')\n        s = ''.join(chars)\n    return s\n\n\n\
+          def _ocr_variant_pattern(variant: str) -> str:\n    parts = [re.escape(p) for p in variant.split()]\n    core =\
+          \ r'\\s?'.join(parts) if len(parts) > 1 else parts[0]\n    if variant[:1].isalpha() and variant[:1].isascii():\n\
+          \        # 字母开头：左右不挨 ASCII 字母，且不能左右同时挨数字\n        return rf'(?<![A-Za-z])(?:(?<![0-9]){core}(?![A-Za-z])|{core}(?![A-Za-z0-9]))'\n\
+          \    return rf'(?<![A-Za-z0-9.]){core}(?![A-Za-z])'\n\n\ndef _ocr_word_regex(words: dict):\n    key = tuple((k,\
+          \ tuple(v)) for k, v in sorted(words.items()))\n    cached = _OCR_SYN_CACHE.get(('re', key))\n    if cached is not\
+          \ None:\n        return cached\n    entries = []\n    for canon, variants in words.items():\n        for v in variants:\n\
+          \            if v.lower() == canon.lower():\n                continue\n            entries.append((v, canon))\n\
+          \    entries.sort(key=lambda x: -len(x[0]))\n    if not entries:\n        _OCR_SYN_CACHE[('re', key)] = (None, {})\n\
+          \        return None, {}\n    groups = []\n    lookup = {}\n    for idx, (v, canon) in enumerate(entries):\n   \
+          \     groups.append(f'(?P<v{idx}>{_ocr_variant_pattern(v)})')\n        lookup[f'v{idx}'] = canon\n    rx = re.compile('|'.join(groups),\
+          \ re.I)\n    _OCR_SYN_CACHE[('re', key)] = (rx, lookup)\n    return rx, lookup\n\n\ndef normalize_ocr_text(text,\
+          \ synonyms: dict | None = None) -> tuple[str, list[dict]]:\n    \"\"\"OCR 转录文本归一化。返回 (归一化文本, 替换明细)。\n\n    替换明细每项：{'stage':\
+          \ 'digit'|'word', 'rule', 'start', 'end', 'original', 'replacement'}，\n    start/end 是在原始转录文本中的位置（数字阶段等长替换，位置不变）。\"\
+          \"\"\n    if not isinstance(text, str) or not text:\n        return text if isinstance(text, str) else ('' if text\
+          \ is None else str(text)), []\n    cfg = synonyms if isinstance(synonyms, dict) else load_ocr_synonyms()\n    reps:\
+          \ list[dict] = []\n    s = _ocr_digit_pass(text, cfg.get('digit_rules') or {}, reps)\n    rx, lookup = _ocr_word_regex(cfg.get('words')\
+          \ or {})\n    if rx is None:\n        return s, reps\n    out = []\n    last = 0\n    for m in rx.finditer(s):\n\
+          \        canon = lookup.get(m.lastgroup or '', None)\n        if canon is None:\n            continue\n        orig\
+          \ = m.group(0)\n        if orig.lower() == canon.lower():\n            continue  # 只差大小写的规范词本身不动\n        letters\
+          \ = [c for c in orig if c.isalpha() and c.isascii()]\n        new = canon.upper() if letters and all(c.isupper()\
+          \ for c in letters) and len(letters) >= 2 else canon\n        if orig == new:\n            continue\n        out.append(s[last:m.start()])\n\
+          \        out.append(new)\n        last = m.end()\n        reps.append({'stage': 'word', 'rule': f'word:{canon}',\
+          \ 'start': m.start(), 'end': m.end(), 'original': orig, 'replacement': new})\n    out.append(s[last:])\n    return\
+          \ ''.join(out), reps\n\n\ndef ocr_normalization_trace(text, synonyms: dict | None = None) -> dict:\n    \"\"\"返回留痕三件套：ocr_text_raw\
+          \ / ocr_text_normalized / ocr_replacements。\"\"\"\n    raw = text if isinstance(text, str) else ('' if text is None\
+          \ else str(text))\n    norm, reps = normalize_ocr_text(raw, synonyms)\n    return {'ocr_text_raw': raw, 'ocr_text_normalized':\
+          \ norm, 'ocr_replacements': reps}\n\ndef _make_collateral_rules():\n    \"\"\"Conservative single-message collateral\
+          \ lexer, embeddable in a Dify Code node.\n\n    No I/O or application imports. Explicit tables retain their valid\
+          \ rows and\n    report damaged row numbers. Mixed financing messages defer to the caller.\n    Omitted fields use\
+          \ the defaults in schemas/contract.json at the caller boundary.\n    \"\"\"\n    import csv\n    import re\n   \
+          \ import unicodedata\n    from decimal import Decimal, InvalidOperation\n\n\n    _CODE = re.compile(r'(\\d{6,12})(?:\\\
+          .([A-Za-z]{2,4}))?')\n    _NUMBER = r'\\d+(?:\\.\\d+)?'\n    _AMOUNT = re.compile(r'(' + _NUMBER + r')\\s*(kw|k|w|e|亿元|万元|亿|万|元)?',\
+          \ re.I)\n    _RATING = re.compile(r'(?:AAA|AA|A|BBB|BB|B|CCC|CC|C|D)[+-]?')\n    _TENOR = re.compile(r'(?:隔夜|[1-9]\\\
+          d*\\s*(?:[dDmM]|天|日|个月|月))')\n    _REQUEST = re.compile(r'(?:核?对|验|兑|看)(?:一下|一批|一波|[对验兑看下个波过完])?券|券(?:能|可以|可否|能否|麻烦|请|帮).{0,6}(?:看|验|兑|核对)(?:一下)?')\n\
           \    _STATUS = {'通过': '通过', '合格': '通过', '可质押': '通过', '可押': '通过', '可以押': '通过', '是': '通过',\n               '不通过':\
           \ '不通过', '不合格': '不通过', '不可质押': '不通过', '不可押': '不通过',\n               '不可以押': '不通过', '不能押': '不通过', '否': '不通过', '未通过':\
           \ '不通过',\n               '没过': '不通过', '过了': '通过', '不能质押': '不通过', '可以质押': '通过',\n               '押不了': '不通过', '未过':\
@@ -6171,41 +6505,45 @@ workflow:
           \ 'direction_unresolved', 'unsupported'):\n                out = checked\n                out['extraction_engine']\
           \ = 'deterministic_parser'\n    return {'fast': 'yes' if out is not None else 'no',\n            'result_json':\
           \ json.dumps(out, ensure_ascii=False, allow_nan=False) if out is not None else '',\n            'image_mode': 'yes'\
-          \ if content_type in ('image', 'mixed') else 'no'}\n\n\ndef finish(model_output='', message_id='', raw_text='',\
-          \ message_direction='received', content_type='text', master_data_json='[]'):\n    pre, check, parse = _guard_functions()\n\
-          \    parsed = None\n    try:\n        parsed = parse(model_output)\n        parsed_for_scan = parsed\n    except\
-          \ (ValueError, TypeError, AttributeError):\n        parsed_for_scan = model_output\n    blocked=_single_security_result({'raw_text':raw_text,'model_output':parsed_for_scan},message_id)\n\
+          \ if content_type in ('image', 'mixed') else 'no'}\n\n\ndef _ocr_trace(transcription):\n    \"\"\"OCR 同义词归一化（0fr→ofr、6id→bid、5OOO万→5000万\
+          \ …）：只作用于转录文本，不动聊天原文。\n\n    返回 ocr_normalization_trace 三件套；归一化不可用或出错时返回 None。\"\"\"\n    if not isinstance(transcription,\
+          \ str) or not transcription.strip():\n        return None\n    norm_fn = globals().get('ocr_normalization_trace')\n\
+          \    if norm_fn is None:\n        try:\n            from huaxia.ocr_normalize import ocr_normalization_trace as\
+          \ norm_fn\n        except ImportError:\n            return None\n    try:\n        trace = norm_fn(transcription)\n\
+          \    except Exception:  # noqa: BLE001\n        return None\n    return trace if isinstance(trace, dict) else None\n\
+          \n\ndef _normalized_transcription(transcription):\n    trace = _ocr_trace(transcription)\n    return (trace or {}).get('ocr_text_normalized')\
+          \ or transcription\n\n\ndef _attach_ocr_trace(out, trace):\n    # guard.validate 会重建结果字典，OCR 留痕必须在校验之后再挂\n    if\
+          \ trace and isinstance(out, dict):\n        out['ocr_text_raw'] = trace.get('ocr_text_raw')\n        out['ocr_text_normalized']\
+          \ = trace.get('ocr_text_normalized')\n        out['ocr_replacements'] = trace.get('ocr_replacements')\n    return\
+          \ out\n\n\ndef finish(model_output='', message_id='', raw_text='', message_direction='received', content_type='text',\
+          \ master_data_json='[]'):\n    pre, check, parse = _guard_functions()\n    parsed = None\n    try:\n        parsed\
+          \ = parse(model_output)\n        parsed_for_scan = parsed\n    except (ValueError, TypeError, AttributeError):\n\
+          \        parsed_for_scan = model_output\n    blocked=_single_security_result({'raw_text':raw_text,'model_output':parsed_for_scan},message_id)\n\
           \    if blocked:return {'result_json':json.dumps(blocked,ensure_ascii=False),'processing_status':'security_blocked'}\n\
-          \    engine = 'qwen'\n    out = None\n    if content_type in ('image', 'mixed') and isinstance(parsed, dict):\n\
-          \        transcription = parsed.get('transcription')\n        if isinstance(transcription, str) and transcription.strip():\n\
-          \            # OCR 同义词归一化（0fr→ofr、6id→bid …）：只作用于转录文本，不动聊天原文\n            norm_fn = globals().get('ocr_normalization_trace')\n\
-          \            if norm_fn is None:\n                try:\n                    from huaxia.ocr_normalize import ocr_normalization_trace\
-          \ as norm_fn\n                except ImportError:\n                    norm_fn = None\n            ocr_trace = None\n\
-          \            if norm_fn is not None:\n                try:\n                    ocr_trace = norm_fn(transcription)\n\
-          \                    transcription = ocr_trace.get('ocr_text_normalized') or transcription\n                except\
-          \ Exception:  # noqa: BLE001\n                    ocr_trace = None\n            text = str(raw_text or '') + ('\\\
-          n' if raw_text else '') + transcription\n            filtered = pre(message_id, text, 'text', message_direction)\n\
-          \            rule = filtered if filtered is not None else _rules(text)\n            if rule is not None and rule.get('intents')\
-          \ == ['CHAT'] and parsed.get('intents') and parsed.get('intents') != ['CHAT']:\n                rule = None\n  \
-          \          if rule is not None:\n                rule = dict(rule, transcription=transcription)\n              \
-          \  if ocr_trace:\n                    rule['ocr_text_raw'] = ocr_trace.get('ocr_text_raw')\n                   \
-          \ rule['ocr_text_normalized'] = ocr_trace.get('ocr_text_normalized')\n                    rule['ocr_replacements']\
-          \ = ocr_trace.get('ocr_replacements')\n                checked = check(rule, message_id, raw_text, message_direction,\
-          \ content_type, master_data_json)\n                if checked['processing_status'] in ('success', 'direction_unresolved',\
-          \ 'unsupported'):\n                    out, engine = checked, 'qwen_vision_and_deterministic_parser'\n    if out\
-          \ is None:\n        out = check(parsed if isinstance(parsed, dict) else model_output, message_id, raw_text, message_direction,\
-          \ content_type, master_data_json)\n    out['extraction_engine'] = engine\n    return {'result_json': json.dumps(out,\
-          \ ensure_ascii=False, allow_nan=False), 'processing_status': out['processing_status']}\n\n\ndef finish_image(model_output='',\
-          \ message_id='', raw_text='', message_direction='received', content_type='image', master_data_json='[]'):\n    \"\
-          \"\"OCR-only images use rules; unfamiliar text explicitly routes to a model.\"\"\"\n    _, _, parse = _guard_functions()\n\
+          \    engine = 'qwen'\n    out = None\n    ocr_trace = None\n    if content_type in ('image', 'mixed') and isinstance(parsed,\
+          \ dict):\n        transcription = parsed.get('transcription')\n        if isinstance(transcription, str) and transcription.strip():\n\
+          \            ocr_trace = _ocr_trace(transcription)\n            if ocr_trace:\n                transcription = ocr_trace.get('ocr_text_normalized')\
+          \ or transcription\n            text = str(raw_text or '') + ('\\n' if raw_text else '') + transcription\n     \
+          \       filtered = pre(message_id, text, 'text', message_direction)\n            rule = filtered if filtered is\
+          \ not None else _rules(text)\n            if rule is not None and rule.get('intents') == ['CHAT'] and parsed.get('intents')\
+          \ and parsed.get('intents') != ['CHAT']:\n                rule = None\n            if rule is not None:\n      \
+          \          rule = dict(rule, transcription=transcription)\n                checked = check(rule, message_id, raw_text,\
+          \ message_direction, content_type, master_data_json)\n                if checked['processing_status'] in ('success',\
+          \ 'direction_unresolved', 'unsupported'):\n                    out, engine = checked, 'qwen_vision_and_deterministic_parser'\n\
+          \    if out is None:\n        out = check(parsed if isinstance(parsed, dict) else model_output, message_id, raw_text,\
+          \ message_direction, content_type, master_data_json)\n    _attach_ocr_trace(out, ocr_trace)\n    out['extraction_engine']\
+          \ = engine\n    return {'result_json': json.dumps(out, ensure_ascii=False, allow_nan=False), 'processing_status':\
+          \ out['processing_status']}\n\n\ndef finish_image(model_output='', message_id='', raw_text='', message_direction='received',\
+          \ content_type='image', master_data_json='[]'):\n    \"\"\"OCR-only images use rules; unfamiliar text explicitly\
+          \ routes to a model.\n\n    交给后备文本模型的 transcription 是 OCR 归一化后的文本（聊天原文 raw_text 不动）。\"\"\"\n    _, _, parse = _guard_functions()\n\
           \    out = finish(model_output, message_id, raw_text, message_direction, content_type, master_data_json)\n    if\
           \ out['processing_status']=='security_blocked':return dict(out,transcription='',fallback='no')\n    transcription\
           \ = ''\n    fallback = 'no'\n    try:\n        doc = parse(model_output)\n        if isinstance(doc.get('transcription'),\
-          \ str):\n            transcription = doc['transcription']\n        if transcription.strip() and out['processing_status']\
-          \ == 'parse_error' and not doc.get('items') and not doc.get('intents'):\n            fallback = 'yes'\n    except\
-          \ (ValueError, TypeError, AttributeError):\n        pass\n    return dict(out, transcription=transcription, fallback=fallback)\n\
-          \n\ndef finish_image_fallback(model_output='', transcription='', message_id='', raw_text='', message_direction='received',\
-          \ master_data_json='[]'):\n    blocked=_single_security_result({'raw_text':raw_text,'transcription':transcription,'model_output':model_output},message_id)\n\
+          \ str):\n            transcription = _normalized_transcription(doc['transcription'])\n        if transcription.strip()\
+          \ and out['processing_status'] == 'parse_error' and not doc.get('items') and not doc.get('intents'):\n         \
+          \   fallback = 'yes'\n    except (ValueError, TypeError, AttributeError):\n        pass\n    return dict(out, transcription=transcription,\
+          \ fallback=fallback)\n\n\ndef finish_image_fallback(model_output='', transcription='', message_id='', raw_text='',\
+          \ message_direction='received', master_data_json='[]'):\n    blocked=_single_security_result({'raw_text':raw_text,'transcription':transcription,'model_output':model_output},message_id)\n\
           \    if blocked:return {'result_json':json.dumps(blocked,ensure_ascii=False),'processing_status':'security_blocked'}\n\
           \    _, check, parse = _guard_functions()\n    try:\n        doc = parse(model_output)\n        doc['transcription']\
           \ = transcription\n    except (ValueError, TypeError, AttributeError):\n        doc = model_output\n    out = check(doc,\

@@ -166,6 +166,11 @@ class FlowExecutor:
         if rem_before_sem <= 0.0:
             return FlowResult(flow=flow, segment_id=seg_id, status='skipped_deadline', latency_ms=(time.perf_counter() - t0) * 1000, attempts=0, error_code='DEADLINE_EXPIRED')
 
+        # 非消耗式快速拒绝：开路窗口内或半开探针已满时 0 ms 返回，不去排队抢信号量干等到 deadline。
+        # 真正的 try_acquire() 仍放在信号量之后，避免探针名额在排队期间被白白占住。
+        if cb.would_reject():
+            return FlowResult(flow=flow, segment_id=seg_id, status='circuit_open', latency_ms=(time.perf_counter() - t0) * 1000, attempts=0, error_code='CIRCUIT_OPEN')
+
         if not self._global_sem.acquire(timeout=rem_before_sem):
             return FlowResult(flow=flow, segment_id=seg_id, status='skipped_deadline', latency_ms=(time.perf_counter() - t0) * 1000, attempts=0, error_code='DEADLINE_EXPIRED')
         try:
@@ -173,7 +178,8 @@ class FlowExecutor:
             if rem_flow_sem <= 0.0 or not fsem.acquire(timeout=rem_flow_sem):
                 return FlowResult(flow=flow, segment_id=seg_id, status='skipped_deadline', latency_ms=(time.perf_counter() - t0) * 1000, attempts=0, error_code='DEADLINE_EXPIRED')
             try:
-                if not cb.allow():
+                allowed, is_probe = cb.try_acquire()
+                if not allowed:
                     return FlowResult(flow=flow, segment_id=seg_id, status='circuit_open', latency_ms=(time.perf_counter() - t0) * 1000, attempts=0, error_code='CIRCUIT_OPEN')
                 cb_settled = False
                 try:
@@ -183,7 +189,7 @@ class FlowExecutor:
                         rem = dl.remaining_s()
                         if rem <= 0.0:
                             if attempts > 0:
-                                cb.record_failure()
+                                cb.record_failure(probe_owned=is_probe)
                                 cb_settled = True
                             return FlowResult(
                                 flow=flow,
@@ -229,7 +235,7 @@ class FlowExecutor:
                                 raw_text=raw_txt,
                             )
                         except (TimeoutError, socket.timeout):
-                            cb.record_failure()
+                            cb.record_failure(probe_owned=is_probe)
                             cb_settled = True
                             return FlowResult(
                                 flow=flow,
@@ -247,7 +253,7 @@ class FlowExecutor:
                                     if backoff > 0:
                                         self._sleep(backoff)
                                     continue
-                                cb.record_failure()
+                                cb.record_failure(probe_owned=is_probe)
                                 cb_settled = True
                                 return FlowResult(
                                     flow=flow,
@@ -257,7 +263,7 @@ class FlowExecutor:
                                     attempts=attempts,
                                     error_code=last_err_code,
                                 )
-                            cb.record_failure()
+                            cb.record_failure(probe_owned=is_probe)
                             cb_settled = True
                             return FlowResult(
                                 flow=flow,
@@ -267,7 +273,7 @@ class FlowExecutor:
                                 attempts=attempts,
                                 error_code=last_err_code,
                             )
-                    cb.record_failure()
+                    cb.record_failure(probe_owned=is_probe)
                     cb_settled = True
                     return FlowResult(
                         flow=flow,
@@ -278,8 +284,8 @@ class FlowExecutor:
                         error_code=last_err_code,
                     )
                 finally:
-                    if not cb_settled:
-                        cb.release_probe()
+                    if is_probe and not cb_settled:
+                        cb.release_probe(owned=True)
             finally:
                 fsem.release()
         finally:
