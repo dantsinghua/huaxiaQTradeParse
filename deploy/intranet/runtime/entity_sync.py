@@ -47,6 +47,7 @@ PRIMARY_CODE = {
 METADATA_KEYS = {
     'active', 'institution_id', 'product_id', 'account_id', 'plan_id', 'institution_code', 'bond_code',
     'plan_code', 'account_code', 'account_number', 'product_code', 'trader_code', 'code', 'short_name',
+    'primary_key', 'business_id',
 }
 DIALECTS = ('mysql', 'oceanbase', 'dameng', 'gaussdb')
 PORTS = {'mysql': 3306, 'oceanbase': 2881, 'dameng': 5236, 'gaussdb': 5432}

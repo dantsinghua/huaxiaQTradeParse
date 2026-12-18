@@ -132,6 +132,9 @@ def _model_projection(value):
 
 def _record_source(state, message):
     source = {k: message.get(k) for k in ("message_id", "sender_id", "message_direction", "message_time", "raw_text", "conversation_id", "source_account_id", "source_text_complete", "source_raw_text", "reply_to_message_id", "reply_reference", "target_quote_id")}
+    for opt_k in ("ocr_text_raw", "ocr_text_normalized", "transcription"):
+        if message.get(opt_k):
+            source[opt_k] = message.get(opt_k)
     if _privacy_filtered(message):
         source["privacy_filtered"] = True
     state.setdefault("sources", {})[message["message_id"]] = source
@@ -787,7 +790,8 @@ def apply_events(message,state,events):
     if existing and tracked:
         old_raw=existing.get('source_raw_text') if existing.get('source_raw_text') is not None else existing.get('raw_text')
         new_raw=message.get('source_raw_text') if message.get('source_raw_text') is not None else message.get('raw_text')
-        if old_raw!=new_raw or any(existing.get(k)!=message.get(k) for k in ('sender_id','message_direction','message_time','reply_to_message_id','reply_reference','target_quote_id')):
+        raw_same=(old_raw==new_raw) or (bool(existing.get('_raw_text_sha256')) and hashlib.sha256(str(new_raw or '').encode('utf-8')).hexdigest()==existing.get('_raw_text_sha256'))
+        if (not raw_same) or any(existing.get(k)!=message.get(k) for k in ('sender_id','message_direction','message_time','reply_to_message_id','reply_reference','target_quote_id')):
             out=_state_output(state,[],message,'needs_clarification')
             out['issues'].append({'message_id':message['message_id'],'code':'MESSAGE_ID_CONTENT_CONFLICT'})
             return out
@@ -974,7 +978,14 @@ def apply_events(message,state,events):
                 if (not condition_parent and len(text_tenors)>=2 and base_quote['fields'].get('tenor') in text_tenors and
                         base_quote['fields'].get('rate_pct') is not None and base_quote['fields'].get('funding_direction') and
                         len(set(_rates(raw_text)))==1 and len(_amounts(raw_text))<=1):
+                    upcoming_quote_tenors={
+                        ev.get('fields',{}).get('tenor')
+                        for ev in events[idx+1:]
+                        if isinstance(ev,dict) and ev.get('event_type')=='quote' and isinstance(ev.get('fields'),dict) and ev.get('fields',{}).get('tenor')
+                    }
                     for extra_tenor in sorted(text_tenors-{base_quote['fields']['tenor']}):
+                        if extra_tenor in upcoming_quote_tenors:
+                            continue
                         sibling=next((q for q in state['quotes'] if q['source_message_id']==message['message_id'] and q['fields'].get('tenor')==extra_tenor),None)
                         if sibling is not None:
                             # Fast rules already opened a bare-tenor quote (\"7天14天 1.6 出5亿\"): the shared price/amount apply to it too.

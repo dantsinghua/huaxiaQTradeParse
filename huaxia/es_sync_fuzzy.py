@@ -27,6 +27,7 @@ import functools
 import hashlib
 import http.client
 import io
+import itertools
 import json
 import logging
 import math
@@ -1143,8 +1144,9 @@ def derive_institution_affiliation_prefixes(inst_hit: dict) -> tuple[str, ...]:
 
 
 _EXPLICIT_BOND_KEYWORD_RE = re.compile(
-    r'(?:可转债|转债|公司债|企业债|金融债|城建债|国债|永续债|永续|二级资本|二级|'
-    r'MTN|PPN|SCP|CP|CD|ABN|ABS|PRN)',
+    r'(?:可转债|转债|公司债券?|企业债券?|金融债券?|城建债|国债|永续债|永续|二级资本债券?|二级|'
+    r'中期票据|超短期融资券|短期融资券|定向债务融资工具|同业存单|无固定期限资本债券|资产支持证券|一般债券|专项债券|'
+    r'(?<![A-Za-z])(?:MTN|PPN|SCP|CP|CD|ABN|ABS|PRN)(?![A-Za-z]))',
     re.IGNORECASE,
 )
 _BOND_YEAR_ISSUER_RE = re.compile(
@@ -1153,15 +1155,22 @@ _BOND_YEAR_ISSUER_RE = re.compile(
     r'|[\u4e00-\u9fff]{2,6}\s*[GKZgkz]?\d{1,3}[A-Za-z]?)(?!\s*(?:号|天|日|周|个月|月|年))',
 )
 _EXPLICIT_BOND_CUE_RE = re.compile(
-    r'(?:可转债|转债|公司债|企业债|金融债|城建债|国债|永续债|永续|二级资本|二级|'
-    r'MTN|PPN|SCP|CP|CD|ABN|ABS|PRN|'
+    r'(?:可转债|转债|公司债券?|企业债券?|金融债券?|城建债|国债|永续债|永续|二级资本债券?|二级|'
+    r'中期票据|超短期融资券|短期融资券|定向债务融资工具|同业存单|无固定期限资本债券|资产支持证券|一般债券|专项债券|'
+    r'(?<![A-Za-z])(?:MTN|PPN|SCP|CP|CD|ABN|ABS|PRN)(?![A-Za-z])|'
     r'(?:^|(?<![0-9]))(?:19\d{2}|20\d{2}|[0123]\d)\s*(?!天|日|周|个月|月|年|号|期)[\u4e00-\u9fff]{2,6}\s*[GKZgkz]?\d{1,3}(?!\s*(?:号|天|日|周|个月|月|年)))',
+    re.IGNORECASE,
+)
+_EXPLICIT_PROD_CONTAINER_RE = re.compile(
+    r'(?:集合资产管理计划|单一资产管理计划|专项资产管理计划|定向资产管理计划|资产管理计划|资管计划|'
+    r'集合计划|信托计划|理财产品|理财计划|证券投资基金|基金中基金|私募基金|增强债券[A-Za-z]?|纯债债券[A-Za-z]?|'
+    r'债券型(?:集合|发起|定期|滚动|持有|证券)|指数(?:集合|证券投资)?基金)',
     re.IGNORECASE,
 )
 _EXPLICIT_PROD_CUE_RE = re.compile(
     r'(?:资管计划|资产管理计划|集合计划|集合资产|信托计划|理财产品|理财计划|'
     r'中短债|短债|纯债|定开|定期开放|持有期|滚动持有|最短持有|最低持有|封闭式|'
-    r'货币|混合|股票|指数|FOF|QDII|LOF|[A-Za-z]\s*(?:款|类|份额))',
+    r'货币基金|货币市场|现金管理|混合|股票|指数|(?<![A-Za-z])(?:FOF|QDII|LOF)(?![A-Za-z])|[A-Za-z]\s*(?:款|类|份额))',
     re.IGNORECASE,
 )
 _STRONG_NUMBERED_PLAN_RE = re.compile(
@@ -1169,6 +1178,9 @@ _STRONG_NUMBERED_PLAN_RE = re.compile(
 )
 _STRONG_PERIOD_PLAN_RE = re.compile(
     r'^[\u4e00-\u9fff]{2,}.*第?\s*(?:\d+|[零〇一二两三四五六七八九十百千万]+)\s*期'
+)
+_FULL_CORP_ENTITY_SUFFIX_RE = re.compile(
+    r'(?:股份有限公司|有限责任公司|有限公司|货币经纪(?:有限公司)?)$'
 )
 _STRONG_INST_CORP_SUFFIX_RE = re.compile(
     r'(?:股份有限公司|有限责任公司|有限公司|证券|银行|理财|信托|资产管理|基金管理|期货|保险|产险|寿险|财务|货币经纪)$'
@@ -1181,16 +1193,29 @@ _EXPLICIT_INST_CORP_SUFFIX_RE = re.compile(
 def classify_span_entity_routing(span_text: str) -> tuple[str, bool]:
     """基于金融构词形态学判定 `(语义类别, 是否强约束)`：
     - `intent`: `'institution'` / `'bond'` / `'product_or_plan'` / `'ambiguous'`
-    - `strong`: 为 True 时，Pass 1 / Pass 2 / Pass 3 均可严格裁剪不相关索引类型（例如带编号资管产品不再查海量债券和机构）。
+    - `strong`: 为 True 时优先裁剪不相关索引类型，同时保证债种全称/产品容器/机构全称不被误杀。
     """
     s = strip_financial_noise_tags(span_text)
     if not s:
         return 'ambiguous', False
+    comp = DASH_CONNECTOR_RE.sub('', re.sub(r'\s+', '', s)).casefold()
+    # 1. 显式公司/法人主体全称（如「中央国债登记结算有限责任公司」「百年人寿保险股份有限公司」「上海国利货币经纪有限公司」）
+    #    排除带明确债种/发行期次特征的债券全称（如「某某股份有限公司2025年度第一期中期票据」以票据结尾，不会匹配此后缀）
+    if _FULL_CORP_ENTITY_SUFFIX_RE.search(comp):
+        return 'institution', True
+    # 2. 显式资产管理计划 / 理财产品 / 公私募基金容器（优先于债种词，防止「可转债增强债券A」「政策性金融债指数集合资产管理计划A」误判为 bond）
+    #    排除以「资产支持证券」结尾的 ABS 债券全称
+    if _EXPLICIT_PROD_CONTAINER_RE.search(s) and not s.endswith('资产支持证券'):
+        return 'product_or_plan', True
+    # 3. 明确债券特征（含中期票据/短融/超短融/PPN/同业存单/永续债/ABS/二级资本债等全称与简称）
     has_bond_kw = bool(ABS_TRANCHE_RE.search(s) or _EXPLICIT_BOND_KEYWORD_RE.search(s))
     if has_bond_kw:
         return 'bond', True
     if _BOND_YEAR_ISSUER_RE.search(s) and not _EXPLICIT_PROD_CUE_RE.search(s) and not _STRONG_NUMBERED_PLAN_RE.search(s):
         return 'bond', True
+    # 4. 明确机构简称（如「国利货币」「百年人寿」等含公司/行业尾词且不带产品编号/期号），防止「百年」被期限正则误判为 product
+    if _STRONG_INST_CORP_SUFFIX_RE.search(comp) and not _STRONG_NUMBERED_PLAN_RE.search(s) and not _STRONG_PERIOD_PLAN_RE.search(s) and not _EXPLICIT_PROD_CUE_RE.search(s):
+        return 'institution', True
     qf = extract_financial_features(s)
     has_cjk2 = bool(re.search(r'[\u4e00-\u9fff]{2,}', s))
     if (
@@ -1202,9 +1227,6 @@ def classify_span_entity_routing(span_text: str) -> tuple[str, bool]:
         return 'product_or_plan', True
     if qf['tenors'] or qf['classes'] or re.search(r'(?:号|期)', s) or qf['serials']:
         return 'product_or_plan', False
-    comp = DASH_CONNECTOR_RE.sub('', re.sub(r'\s+', '', s)).casefold()
-    if _STRONG_INST_CORP_SUFFIX_RE.search(comp):
-        return 'institution', True
     if comp in INSTITUTION_GENEALOGY_ALIASES or _EXPLICIT_INST_CORP_SUFFIX_RE.search(comp):
         return 'institution', False
     if comp in KNOWN_COMPOUND_MANAGER_PREFIXES:
@@ -1226,7 +1248,7 @@ def _has_distinctive_brand_cjk(candidate: str) -> bool:
     cjk_str = ''.join(ch for ch in re.findall(r'[\u4e00-\u9fff]', rem) if ch not in {'号', '期', '款', '类', '天', '日', '周', '月', '年'})
     if len(cjk_str) < 2:
         return False
-    if cjk_str in GENERIC_BOILERPLATE_SPANS or PURE_BOILERPLATE_COMPOSITION_RE.match(cjk_str):
+    if cjk_str in GENERIC_BOILERPLATE_SPANS or _is_pure_boilerplate_composition(cjk_str):
         return False
     return True
 
@@ -1361,15 +1383,41 @@ def _is_ordered_subsequence(needle: str, haystack: str) -> bool:
     return all(ch in it for ch in needle)
 
 
+_PURE_BOILERPLATE_TOKENS: frozenset[str] = frozenset((
+    '股份', '有限', '责任', '公司', '集团', '控股', '实业', '国际', '中国', '上海', '北京', '深圳', '广东', '浙江', '江苏',
+    '银行', '证券', '信托', '基金', '理财', '保险', '资管', '资产', '管理', '投资', '财务', '财富', '期货',
+    '集合', '单一', '定向', '专项', '资金', '计划', '产品', '债券', '机构', '代码', '简称', '全称', '市场', '公募', '人民币',
+    '固定收益', '固收', '纯债', '短债', '中短债', '长债', '政金债', '债权', '债', '封闭式', '封闭', '定期开放', '定开式', '定开',
+    '滚动持有', '最短持有', '最低持有', '持有期', '持有', '发起式', '发起', '日开', '周开', '月开', '季开',
+    '现金', '货币', '混合', '指数', '股票', '增强', '优选', '精选', '稳利', '稳健', '添利', '份额', '个', '类', '型', '款', '级', '优先', '次级',
+    '可转换', '可转债', '转债', '公开', '非公开', '发行', '面向专业投资者', '无固定期限', '二级资本', '二级', '资产支持',
+    '永续债', '永续', '中期票据', '超短期融资券', '短期融资券', '定向债务融资工具', '同业存单', '金融', '企业', '国债', '仅直销',
+))
+_PURE_BOILERPLATE_MAX_LEN = max(len(t) for t in _PURE_BOILERPLATE_TOKENS)
+
+
+def _is_pure_boilerplate_composition(text: str) -> bool:
+    """线性时间 DP 判定字符串是否完全由金融通用词拼接而成（O(L * max_tok)，彻底消灭 O(2^N) 正则 ReDoS）。"""
+    n = len(text)
+    if n == 0:
+        return False
+    dp = [False] * (n + 1)
+    dp[0] = True
+    max_len = _PURE_BOILERPLATE_MAX_LEN
+    tokens = _PURE_BOILERPLATE_TOKENS
+    for i in range(n):
+        if not dp[i]:
+            continue
+        limit = min(n, i + max_len)
+        for j in range(i + 1, limit + 1):
+            if not dp[j] and text[i:j] in tokens:
+                dp[j] = True
+    return dp[n]
+
+
+# 兼容外部符号引用；核心路径统一走线性 _is_pure_boilerplate_composition
 PURE_BOILERPLATE_COMPOSITION_RE = re.compile(
-    r'^(?:股份|有限|责任|公司|集团|控股|实业|国际|中国|上海|北京|深圳|广东|浙江|江苏|'
-    r'银行|证券|信托|基金|理财|保险|资管|资产|管理|投资|财务|财富|期货|'
-    r'集合|单一|定向|专项|资金|计划|产品|债券|机构|代码|简称|全称|市场|公募|人民币|'
-    r'固定收益|固收|纯债|短债|中短债|长债|政金债|债权|债|封闭式|封闭|定期开放|定开式|定开|'
-    r'滚动持有|最短持有|最低持有|持有期|持有|发起式|发起|日开|周开|月开|季开|'
-    r'现金|货币|混合|指数|股票|增强|优选|精选|稳利|稳健|添利|份额|个|类|型|款|级|优先|次级|'
-    r'可转换|可转债|转债|公开|非公开|发行|面向专业投资者|无固定期限|二级资本|二级|资产支持|'
-    r'永续债|永续|中期票据|超短期融资券|短期融资券|定向债务融资工具|同业存单|金融|企业|国债|仅直销)+$'
+    r'^(?:' + '|'.join(sorted(_PURE_BOILERPLATE_TOKENS, key=len, reverse=True)) + r')+$'
 )
 
 
@@ -1430,7 +1478,7 @@ STANDARD_BOILERPLATE_TEMPLATES: tuple[str, ...] = (
 BARE_SERIAL_OR_VARIETY_ONLY_RE = re.compile(
     r'^(?:第?\s*(?:\d+|[零〇一二两三四五六七八九十百千万半双单]+)\s*(?:号|期|天|日|周|个月|月|年|[dwmy])|'
     r'0*\d{1,3}\s*(?:优先级|优先|次级|优|次)[a-z0-9]{0,2}|'
-    r'品种\s*[一二三四五六七八九十1-9a-z]+|[a-z]\s*(?:款|类|份额|级)?|[\s\-—–―−~～·•・_#＃（）()【】\[\]]+)+$'
+    r'品种\s*[一二三四五六七八九十1-9a-z]+|[a-z]\s*(?:款|类|份额|级)?|[\s\-—–―−~～·•・_#＃（）()【】\[\]])+$'
 )
 
 
@@ -1465,7 +1513,7 @@ def is_generic_boilerplate_span(text: str) -> bool:
         return True
     if BARE_SERIAL_OR_VARIETY_ONLY_RE.match(norm):
         return True
-    if PURE_BOILERPLATE_COMPOSITION_RE.match(norm) or any(norm in tpl for tpl in STANDARD_BOILERPLATE_TEMPLATES):
+    if _is_pure_boilerplate_composition(norm) or any(norm in tpl for tpl in STANDARD_BOILERPLATE_TEMPLATES):
         return True
     stripped = strip_financial_noise_tags(text)
     if not stripped:
@@ -1482,7 +1530,7 @@ def is_generic_boilerplate_span(text: str) -> bool:
         or s_norm in CHAT_ACK_AND_QUOTE_NOISE_SPANS
         or s_norm in GENERIC_BOILERPLATE_SPANS
         or bool(BARE_SERIAL_OR_VARIETY_ONLY_RE.match(s_norm))
-        or bool(PURE_BOILERPLATE_COMPOSITION_RE.match(s_norm))
+        or _is_pure_boilerplate_composition(s_norm)
         or any(s_norm in tpl for tpl in STANDARD_BOILERPLATE_TEMPLATES)
     ):
         return True
@@ -1516,7 +1564,7 @@ def is_generic_boilerplate_span(text: str) -> bool:
     if not qf['serials']:
         if (
             rem_cjk in GENERIC_BOILERPLATE_SPANS
-            or PURE_BOILERPLATE_COMPOSITION_RE.match(rem_cjk)
+            or _is_pure_boilerplate_composition(rem_cjk)
             or any(rem_cjk in tpl for tpl in STANDARD_BOILERPLATE_TEMPLATES)
         ):
             return True
@@ -2221,7 +2269,7 @@ def align_span_to_field(span_text: str, field_value: str, field_kind: str, entit
         d_cjk = _extract_non_unit_brand_cjk(field_value, lf)
         b_cjk = [ch for ch in re.findall(r'[\u4e00-\u9fff]', d_brand) if ch not in {'号', '期', '款', '类', '天', '日', '周', '月', '年', '第'}]
         q_cjk_str = ''.join(q_cjk)
-        if len(q_cjk) >= 2 and d_cjk and q_cjk_str not in GENERIC_BOILERPLATE_SPANS and not PURE_BOILERPLATE_COMPOSITION_RE.match(q_cjk_str):
+        if len(q_cjk) >= 2 and d_cjk and q_cjk_str not in GENERIC_BOILERPLATE_SPANS and not _is_pure_boilerplate_composition(q_cjk_str):
             d_cjk_set = set(d_cjk)
             hit_cnt = sum(1 for ch in q_cjk if ch in d_cjk_set)
             cov = hit_cnt / len(q_cjk)
@@ -2816,10 +2864,17 @@ class EsCircuitBreaker:
             self._half_open_probe = False
             self._last_reason = ''
 
+    def release_probe(self) -> None:
+        """异常早退（如输入非法或刷新失败）时释放半开探针，避免 ES 熔断器永久锁死。"""
+        with self._lock:
+            self._half_open_probe = False
+
     def record_failure(self, reason: str = '') -> None:
         if self.failure_threshold <= 0:
             return
         if reason and reason not in _CB_TRIP_REASONS:
+            with self._lock:
+                self._half_open_probe = False
             return
         now = time.monotonic()
         with self._lock:
@@ -2875,14 +2930,16 @@ class _MatchQueryCache:
                 self._store.pop(key, None)
                 return None
             self._store.move_to_end(key)
-            return copy.deepcopy(value)
+        return copy.deepcopy(value)
 
-    def put(self, key: tuple, value: dict) -> None:
-        if self.ttl_seconds <= 0.0:
+    def put(self, key: tuple, value: dict, *, ttl_seconds: float | None = None) -> None:
+        eff_ttl = self.ttl_seconds if ttl_seconds is None else max(0.0, float(ttl_seconds))
+        if eff_ttl <= 0.0:
             return
-        exp = time.monotonic() + self.ttl_seconds
+        cloned = copy.deepcopy(value)
+        exp = time.monotonic() + eff_ttl
         with self._lock:
-            self._store[key] = (exp, copy.deepcopy(value))
+            self._store[key] = (exp, cloned)
             self._store.move_to_end(key)
             while len(self._store) > self.max_entries:
                 self._store.popitem(last=False)
@@ -3026,6 +3083,7 @@ class EsFuzzyService:
             'exact_code': defaultdict(list),
             'code_4gram': defaultdict(list),
             'char_gram': defaultdict(list),
+            'by_pk': {},
         }
 
     @staticmethod
@@ -3051,9 +3109,13 @@ class EsFuzzyService:
         exact_code = inv['exact_code']
         code_4gram = inv['code_4gram']
         char_gram = inv['char_gram']
+        by_pk = inv['by_pk']
 
         for idx, doc in enumerate(doc_list):
             _, _, code = extract_entity_triplet(doc, etype)
+            dpk = str(doc.get('primary_key') or (doc.get('metadata') or {}).get('primary_key') or doc.get('code') or code or '').strip()
+            if dpk and dpk not in by_pk:
+                by_pk[dpk] = idx
             grams_seen: set[str] = set()
             pairs = self._iter_doc_name_alias_pairs(doc, etype)
             if len(doc_list) <= _LOCAL_FULL_SCAN_LIMIT and not has_remote_es:
@@ -3249,6 +3311,8 @@ class EsFuzzyService:
                 'dynamic': 'strict',
                 'properties': {
                     'entity_id': {'type': 'keyword'},
+                    'primary_key': {'type': 'keyword'},
+                    'business_id': {'type': 'keyword'},
                     'entity_type': {'type': 'keyword'},
                     'name': {
                         'type': 'text',
@@ -3280,6 +3344,8 @@ class EsFuzzyService:
                         'dynamic': 'strict',
                         'properties': {
                             'active': {'type': 'boolean'},
+                            'primary_key': {'type': 'keyword'},
+                            'business_id': {'type': 'keyword'},
                             'institution_id': {'type': 'keyword'},
                             'product_id': {'type': 'keyword'},
                             'account_id': {'type': 'keyword'},
@@ -4077,6 +4143,13 @@ class EsFuzzyService:
             dmap = self._docs.get(et) or {}
             cand = dmap.get(f'{et}:{pk}') or dmap.get(pk)
             if cand is None:
+                inv = self._inv.get(et) or {}
+                by_pk = inv.get('by_pk') or {}
+                doc_list = inv.get('doc_list') or []
+                p_idx = by_pk.get(pk)
+                if p_idx is not None and 0 <= p_idx < len(doc_list):
+                    cand = doc_list[p_idx]
+            if cand is None:
                 for d in dmap.values():
                     dpk = str(d.get('primary_key') or (d.get('metadata') or {}).get('primary_key') or d.get('code') or '')
                     if dpk == pk:
@@ -4110,8 +4183,10 @@ class EsFuzzyService:
             counts = self.counts_by_type()
             previews: dict[str, list[dict]] = {}
             for t in ENABLED_ENTITY_TYPES:
-                source_items = list(self._docs[t].values()) if self._docs[t] else (self._remote_previews.get(t, []) if self.es_base_url else [])
-                items = source_items[:preview_per_type]
+                if self._docs[t]:
+                    items = list(itertools.islice(self._docs[t].values(), preview_per_type))
+                else:
+                    items = (self._remote_previews.get(t, []) if self.es_base_url else [])[:preview_per_type]
                 previews[t] = [
                     {
                         'entity_id': d['entity_id'],
@@ -4191,6 +4266,9 @@ class EsFuzzyService:
                     raise MasterRefreshError('MASTER_REFRESH_FAILED') from exc
                 raise
 
+    def _include_inactive_docs(self) -> bool:
+        return bool(self.source_mode in ('db_schedule', 'db_direct') and self.db_source.include_inactive)
+
     def fuzzy_match_cached(self, payload: dict, *, respect_circuit_breaker: bool = True) -> dict:
         """带修订号/TTL LRU 缓存与熔断保护的模糊匹配入口（供语料联动、批量查询与生产链路复用）。"""
         if not isinstance(payload, dict):
@@ -4198,6 +4276,8 @@ class EsFuzzyService:
         text = payload.get('text')
         if not isinstance(text, str) or not text.strip() or len(text) > MAX_QUERY_TEXT_LEN:
             raise MatchInputError('MATCH_TEXT_INVALID')
+        if re.search(r'[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]', text):
+            raise MatchInputError('MATCH_TEXT_CONTROL_CHARS_INVALID')
         requested_types = normalize_requested_types(payload.get('entity_types'), ENABLED_ENTITY_TYPES)
         raw_size = payload.get('size')
         if raw_size is None:
@@ -4216,28 +4296,45 @@ class EsFuzzyService:
         else:
             raise MatchInputError('MATCH_SIZE_INVALID')
 
+        # db_direct 模式必须先按 MASTER_DB_CACHE_TTL_SECONDS 刷新，再判断是否命中查询缓存
+        if self.source_mode == 'db_direct':
+            self._ensure_db_direct_fresh()
+
         es_url, es_idx, _, start_rev = self._snapshot_remote_config()
-        cache_key = (text, tuple(sorted(requested_types)), top_k, start_rev, es_url, es_idx, self.source_mode)
-        if self.source_mode != 'db_direct' or self.db_source.cache_ttl_seconds > 0:
+        cache_key = (text, tuple(requested_types), top_k, start_rev, es_url, es_idx, self.source_mode)
+        cache_allowed = self.source_mode != 'db_direct' or self.db_source.cache_ttl_seconds > 0
+        if cache_allowed:
             cached = self._query_cache.get(cache_key)
             if cached is not None:
                 cached['cache_hit'] = True
                 return cached
 
-        if respect_circuit_breaker and es_url and not self.circuit_breaker.allow_request():
+        cb_checked = bool(respect_circuit_breaker and es_url)
+        if cb_checked and not self.circuit_breaker.allow_request():
             raise EsResponseError('ES_CIRCUIT_OPEN')
 
+        cb_settled = False
         try:
             res = self.fuzzy_match(payload)
         except (MatchDeadline, EsResponseError) as exc:
             if es_url:
                 self.circuit_breaker.record_failure(getattr(exc, 'reason', ''))
+                cb_settled = True
             raise
+        finally:
+            if cb_checked and not cb_settled:
+                self.circuit_breaker.release_probe()
         if es_url:
             self.circuit_breaker.record_success()
+            cb_settled = True
         _, _, _, end_rev = self._snapshot_remote_config()
-        if end_rev == start_rev and (self.source_mode != 'db_direct' or self.db_source.cache_ttl_seconds > 0):
-            self._query_cache.put(cache_key, res)
+        if end_rev == start_rev and cache_allowed:
+            ttl_ov = (
+                min(self._query_cache.ttl_seconds, float(self.db_source.cache_ttl_seconds))
+                if self.source_mode == 'db_direct'
+                else None
+            )
+            self._query_cache.put(cache_key, res, ttl_seconds=ttl_ov)
         return res
 
     def fuzzy_match(self, payload: dict) -> dict:
@@ -4444,15 +4541,25 @@ class EsFuzzyService:
                             if ch not in q_grams:
                                 q_grams.append(ch)
                     hit_counts: Counter[int] = Counter()
+                    max_posting = min(2000, max(400, int(len(docs) * 0.35)))
+                    skipped_high_freq: list[tuple[str, list[int]]] = []
                     for g in q_grams:
                         postings = gram_map.get(g)
                         if not postings:
                             continue
-                        # 跳过在全库超过 35% 文档出现的极高频通用后缀 bigram（如 "有限"、"公司"），聚焦特征词根
-                        if len(postings) > max(400, int(len(docs) * 0.35)):
+                        # 跳过极高频通用后缀/单字倒排（单条上限 2000，防 5w+ 全库倒排扫爆 CPU）
+                        if len(postings) > max_posting:
+                            if len(postings) <= max(400, int(len(docs) * 0.35)):
+                                skipped_high_freq.append((g, postings))
                             continue
                         for didx in postings:
                             hit_counts[didx] += 2 if len(g) == 2 else 1
+                    if not hit_counts and skipped_high_freq:
+                        # 仅当全查询所有 gram 均为高频词时，对最短倒排表做有界前 2000 兜底
+                        skipped_high_freq.sort(key=lambda item: len(item[1]))
+                        for g, postings in skipped_high_freq[:2]:
+                            for didx in postings[:2000]:
+                                hit_counts[didx] += 2 if len(g) == 2 else 1
                     min_score = 2
                     cand_doc_indices = [didx for didx, sc_cnt in hit_counts.most_common(96) if sc_cnt >= min_score]
 
@@ -4566,10 +4673,17 @@ class EsFuzzyService:
 
         best = max(matches, key=_rank)
         best_key = _rank(best)[:3]
-        tied: dict[str, dict] = {}
+        tied: dict[tuple, dict] = {}
         for m in matches:
             if _rank(m)[:3] == best_key:
-                tied.setdefault(m['entity_id'], m)
+                # 文件同步(type-code)与DB同步(type:pk)在 preserve_existing 下指向同一标准实体时按业务三元组去重，避免误判 ambiguous
+                sig = (
+                    m.get('entity_type', ''),
+                    normalize_entity_code(str(m.get('code') or '')),
+                    normalize_entity_name(str(m.get('full_name') or '')),
+                )
+                dedup_key = sig if (sig[1] or sig[2]) else ('id', m['entity_id'])
+                tied.setdefault(dedup_key, m)
         if len(tied) > 1:
             match_status = 'ambiguous'
             review_required = True
@@ -4656,7 +4770,14 @@ class EsFuzzyService:
             if etypes == ('bond',) or item.get('role') in ('quote_bond', 'inquiry_bond', 'deal_bond', 'collateral_bond', 'mentioned_bond'):
                 code = str(item.get('code') or '').strip()
                 market = str(item.get('market') or '').strip()
-                name = str(item.get('name') or ('' if code else raw_text)).strip()
+                name = str(item.get('name') or '').strip()
+                if not code and raw_text:
+                    cm = re.fullmatch(r'([0-9]{6,12})(?:\.([A-Za-z]{2,4}))?', raw_text.strip())
+                    if cm:
+                        code = cm.group(1)
+                        market = market or (cm.group(2) or '').upper()
+                    elif not name:
+                        name = raw_text
                 bkey = (code, market, name)
                 if bkey in bond_cache:
                     cache_hits += 1
@@ -4925,7 +5046,15 @@ class EsFuzzyService:
                 if req_types == ('bond',) or role_c.endswith('_bond'):
                     r_code = str(req_item.get('code') or '').strip()
                     r_mkt = str(req_item.get('market') or '').strip()
-                    r_name = str(req_item.get('name') or ('' if r_code else req_item.get('raw_text') or '')).strip()
+                    r_name = str(req_item.get('name') or '').strip()
+                    r_raw = str(req_item.get('raw_text') or '').strip()
+                    if not r_code and r_raw:
+                        cm = re.fullmatch(r'([0-9]{6,12})(?:\.([A-Za-z]{2,4}))?', r_raw)
+                        if cm:
+                            r_code = cm.group(1)
+                            r_mkt = r_mkt or (cm.group(2) or '').upper()
+                        elif not r_name:
+                            r_name = r_raw
                     if (r_code, r_mkt, r_name) in registered_bond_keys:
                         continue
                     _register_bond(
@@ -5408,14 +5537,19 @@ class EsFuzzyService:
                 for value in values for field in name_fields
             ]
 
+        allow_inactive = self._include_inactive_docs()
+
         def _body(et: str, should: list[dict], limit: int) -> dict:
-            # ES 截断前排除明确停用或未审核的行。历史缺字段文档仍由原评分器裁决。
+            # ES 截断前排除明确停用或未审核的行（MASTER_DB_INCLUDE_INACTIVE=true 时保留停用行）。
+            must_not = [{'term': {'reviewed': False}}]
+            if not allow_inactive:
+                must_not.insert(0, {'term': {'active': False}})
             return {
                 'size': limit,
                 'track_total_hits': False,
                 'query': {'bool': {
                     'filter': [{'term': {'entity_type': et}}],
-                    'must_not': [{'term': {'active': False}}, {'term': {'reviewed': False}}],
+                    'must_not': must_not,
                     'should': should,
                     'minimum_should_match': 1,
                 }},
@@ -5600,7 +5734,7 @@ class EsFuzzyService:
                 for f in (body.get('query', {}).get('bool', {}).get('filter') or [])
                 if isinstance(f, dict) and isinstance(f.get('term'), dict) and f['term'].get('entity_type')
             )) or list(requested_types)
-            probe = _body('', [{'regexp': {field: expression}} for field in name_fields], name_window)
+            probe = _body('', [{'regexp': {field: {'value': expression, 'case_insensitive': True}}} for field in name_fields], name_window)
             probe['query']['bool']['filter'] = [{'terms': {'entity_type': probe_types}}]
             probe['track_total_hits'] = name_window
             probe['_source'] = ['name', 'short_name', 'aliases']
@@ -5644,7 +5778,7 @@ class EsFuzzyService:
                         clauses.append(clause)
                         continue
                     field, spec = next(iter(clause['wildcard'].items()))
-                    terms = sorted(v for v in values[field] if fnmatchcase(v, spec['value']))
+                    terms = sorted(v for v in values[field] if fnmatchcase(v.casefold(), spec['value'].casefold()))
                     if terms:
                         clauses.append({'constant_score': {'filter': {'terms': {field: terms}}}})
                 body['query']['bool']['should'] = clauses
@@ -5863,7 +5997,7 @@ class EsFuzzyService:
                 raise EsResponseError('ES_INVALID_RESPONSE')
             if src.get('entity_type') != entity_type:
                 continue
-            if src.get('active', True) is False or src.get('reviewed', True) is False:
+            if (not self._include_inactive_docs() and src.get('active', True) is False) or src.get('reviewed', True) is False:
                 continue
             _, _, code = extract_entity_triplet(src, entity_type)
             candidates: list[tuple[str, str]] = []

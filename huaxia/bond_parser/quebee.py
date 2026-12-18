@@ -207,14 +207,26 @@ def enrich_spot_result_with_quebee_fields(
                 ans = (bond_code_display(h_code, parts[1] or m_str) or None, n_str or h_short or None)
                 bond_id_cache[ckey] = ans
                 return ans
+        shared_ckey = f'{c_str}\x1f{m_str}\x1f{n_str}'
+        if es_resolved is not None:
+            shared_cache = es_resolved.setdefault('_bond_id_cache', {})
+            if shared_ckey in shared_cache:
+                cached_val = shared_cache[shared_ckey]
+                ans = (cached_val[0], cached_val[1])
+                bond_id_cache[ckey] = ans
+                return ans
+        es_degraded = bool(isinstance(es_resolved, dict) and (es_resolved.get('es_warnings') or []))
+        eff_fuzzy = None if es_degraded else fuzzy_service
         ans = complete_bond_identity(
             b_code,
             b_name,
             market=b_market,
             state=state,
-            fuzzy_service=fuzzy_service,
+            fuzzy_service=eff_fuzzy,
         )
         bond_id_cache[ckey] = ans
+        if isinstance(es_resolved, dict):
+            es_resolved.setdefault('_bond_id_cache', {})[shared_ckey] = [ans[0], ans[1]]
         return ans
 
     def _lookup_inst_cached(name: str | None) -> str:
@@ -361,7 +373,7 @@ def enrich_spot_result_with_quebee_fields(
     mid = str(message.get('message_id') or '')
     t_inqs = set((res.get('message_analysis') or {}).get('target_inquiry_ids') or [])
 
-    def _enrich_inquiry_dict(inq_obj: dict[str, Any]) -> None:
+    def _enrich_inquiry_dict(inq_obj: dict[str, Any], *, recompute_derived: bool = False) -> None:
         iid = str(inq_obj.get('inquiry_id') or '')
         inf = inq_obj.setdefault('fields', {})
         is_touched = (
@@ -374,7 +386,7 @@ def enrich_spot_result_with_quebee_fields(
             inf.get('bond_name'),
             inf.get('market'),
         )
-        if is_canonical and 'price_type' in inf and 'side_code' in inf:
+        if is_canonical and not recompute_derived and 'price_type' in inf and 'side_code' in inf:
             inf['security_id'] = sec_id or ''
             inf['symbol'] = sym or str(inf.get('bond_name') or '')
             inf['security_type'] = inf.get('security_type') or extract_security_type(
@@ -470,7 +482,7 @@ def enrich_spot_result_with_quebee_fields(
     if isinstance(state.get('inquiries'), list):
         for inq in state['inquiries']:
             if isinstance(inq, dict) and inq.get('inquiry_id'):
-                _enrich_inquiry_dict(inq)
+                _enrich_inquiry_dict(inq, recompute_derived=True)
 
     # 3. 丰富成交单 deal_results
     for d in res.get('deal_results') or []:

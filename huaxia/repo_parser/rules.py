@@ -2,11 +2,8 @@
 from __future__ import annotations
 
 import copy
-import dataclasses
 import hashlib
 import json
-import os
-from pathlib import Path
 import re
 from typing import Any
 
@@ -24,7 +21,16 @@ if 'inquiry_targets' not in globals():
 if 'collateral_inquiry_id' not in globals():
     from huaxia.repo_parser.collateral_binding import collateral_inquiry_id, collateral_warnings
 
-ROOT = Path(__file__).resolve().parents[2] if '__file__' in globals() else Path('.')
+
+def _read_deal_condition_env() -> str:
+    """沙箱安全读取成交条件开关，避免顶层 import os/pathlib 触发 Dify 1.18 seccomp 拒绝。"""
+    if '__dify_sandbox__' in str(globals().get('__name__', '')):
+        return ''
+    try:
+        import os as _os  # noqa: PLC0415
+        return str(_os.environ.get('REPO_DEAL_CONDITION_RULE') or '')
+    except Exception:  # noqa: BLE001
+        return ''
 
 
 def _eval_repo_deal_condition(
@@ -34,7 +40,7 @@ def _eval_repo_deal_condition(
     rule_mode: str | None = None,
 ) -> bool:
     """沙箱内与宿主共用的成交判定条件，支持经消息/选项或环境变量切换。"""
-    mode = (rule_mode or os.environ.get('REPO_DEAL_CONDITION_RULE') or 'confirmed_or_oral').strip().lower()
+    mode = (rule_mode or _read_deal_condition_env() or 'confirmed_or_oral').strip().lower()
     inf = inq.get('fields') or {}
     has_four = all(inf.get(k) not in (None, '') for k in ('funding_direction', 'tenor', 'amount_wan', 'rate_pct'))
     if not has_four:
@@ -598,9 +604,10 @@ def sync_repo_deals(
                 existing_deal['updated_message_id'] = mid
                 deal_results.append(copy.deepcopy(existing_deal))
         elif existing_deal is None and iid not in withdrawn_map:
-            # 应答语仅确认待定提议/要素修改（proposal_applied）时，绝不顺带新开成交单（遵循应答语语义口径）。
+            # 应答语仅确认待定提议/要素修改（proposal_applied）时，绝不顺带新开成交单（遵循应答语语义口径）；
+            # 但当提议本身是整笔成交确认（effect == 'deal_confirmed'）时，应正常落账生成成交单。
             ack_res = (result.get('message_analysis') or {}).get('ack_resolution')
-            if isinstance(ack_res, dict) and (
+            if isinstance(ack_res, dict) and ack_res.get('effect') != 'deal_confirmed' and (
                 ack_res.get('kind') in ('proposal', 'amendment')
                 or ack_res.get('effect') == 'proposal_applied'
             ):
@@ -664,6 +671,13 @@ def sync_repo_deals(
     return deal_results
 
 
+# --- HOST_ONLY_REPO_RULE_ENGINE ---
+import dataclasses
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parents[2] if '__file__' in globals() else Path('.')
+
+
 @dataclasses.dataclass
 class RepoRuleOutcome:
     result: dict[str, Any]
@@ -710,14 +724,18 @@ class RepoRuleEngine:
         can_run_vision = bool(raw_img and eff_ocr)
 
         # 1. 先检查 prepare_context 是否命中纯确定性规则快路径（fast == 'yes'）；命中时直接复用其产出，消除二次重复执行
-        prep = prepare_context(
-            message_json=msg_json,
-            state_json=st_json,
-            history_json=hist_json,
-            images_present=can_run_vision,
-            master_data_json=master_data_json,
-        )
-        is_fast_pre = (prep.get('fast') == 'yes')
+        if self._dsl_executor is not None and hasattr(self._dsl_executor, 'execute_money_market'):
+            prep = {}
+            is_fast_pre = False
+        else:
+            prep = prepare_context(
+                message_json=msg_json,
+                state_json=st_json,
+                history_json=hist_json,
+                images_present=can_run_vision,
+                master_data_json=master_data_json,
+            )
+            is_fast_pre = (prep.get('fast') == 'yes')
 
         if is_fast_pre and prep.get('result_json'):
             res = json.loads(prep['result_json'])

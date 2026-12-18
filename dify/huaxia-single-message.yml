@@ -1444,25 +1444,34 @@ workflow:
           \    if blocked:return {'result_json':json.dumps(blocked,ensure_ascii=False),'processing_status':'security_blocked'}\n\
           \    engine = 'qwen'\n    out = None\n    if content_type in ('image', 'mixed') and isinstance(parsed, dict):\n\
           \        transcription = parsed.get('transcription')\n        if isinstance(transcription, str) and transcription.strip():\n\
-          \            text = str(raw_text or '') + ('\\n' if raw_text else '') + transcription\n            filtered = pre(message_id,\
-          \ text, 'text', message_direction)\n            rule = filtered if filtered is not None else _rules(text)\n    \
-          \        if rule is not None and rule.get('intents') == ['CHAT'] and parsed.get('intents') and parsed.get('intents')\
-          \ != ['CHAT']:\n                rule = None\n            if rule is not None:\n                rule = dict(rule,\
-          \ transcription=transcription)\n                checked = check(rule, message_id, raw_text, message_direction, content_type,\
-          \ master_data_json)\n                if checked['processing_status'] in ('success', 'direction_unresolved', 'unsupported'):\n\
-          \                    out, engine = checked, 'qwen_vision_and_deterministic_parser'\n    if out is None:\n      \
-          \  out = check(parsed if isinstance(parsed, dict) else model_output, message_id, raw_text, message_direction, content_type,\
-          \ master_data_json)\n    out['extraction_engine'] = engine\n    return {'result_json': json.dumps(out, ensure_ascii=False,\
-          \ allow_nan=False), 'processing_status': out['processing_status']}\n\n\ndef finish_image(model_output='', message_id='',\
-          \ raw_text='', message_direction='received', content_type='image', master_data_json='[]'):\n    \"\"\"OCR-only images\
-          \ use rules; unfamiliar text explicitly routes to a model.\"\"\"\n    _, _, parse = _guard_functions()\n    out\
-          \ = finish(model_output, message_id, raw_text, message_direction, content_type, master_data_json)\n    if out['processing_status']=='security_blocked':return\
-          \ dict(out,transcription='',fallback='no')\n    transcription = ''\n    fallback = 'no'\n    try:\n        doc =\
-          \ parse(model_output)\n        if isinstance(doc.get('transcription'), str):\n            transcription = doc['transcription']\n\
-          \        if transcription.strip() and out['processing_status'] == 'parse_error' and not doc.get('items') and not\
-          \ doc.get('intents'):\n            fallback = 'yes'\n    except (ValueError, TypeError, AttributeError):\n     \
-          \   pass\n    return dict(out, transcription=transcription, fallback=fallback)\n\n\ndef finish_image_fallback(model_output='',\
-          \ transcription='', message_id='', raw_text='', message_direction='received', master_data_json='[]'):\n    blocked=_single_security_result({'raw_text':raw_text,'transcription':transcription,'model_output':model_output},message_id)\n\
+          \            # OCR 同义词归一化（0fr→ofr、6id→bid …）：只作用于转录文本，不动聊天原文\n            norm_fn = globals().get('ocr_normalization_trace')\n\
+          \            if norm_fn is None:\n                try:\n                    from huaxia.ocr_normalize import ocr_normalization_trace\
+          \ as norm_fn\n                except ImportError:\n                    norm_fn = None\n            ocr_trace = None\n\
+          \            if norm_fn is not None:\n                try:\n                    ocr_trace = norm_fn(transcription)\n\
+          \                    transcription = ocr_trace.get('ocr_text_normalized') or transcription\n                except\
+          \ Exception:  # noqa: BLE001\n                    ocr_trace = None\n            text = str(raw_text or '') + ('\\\
+          n' if raw_text else '') + transcription\n            filtered = pre(message_id, text, 'text', message_direction)\n\
+          \            rule = filtered if filtered is not None else _rules(text)\n            if rule is not None and rule.get('intents')\
+          \ == ['CHAT'] and parsed.get('intents') and parsed.get('intents') != ['CHAT']:\n                rule = None\n  \
+          \          if rule is not None:\n                rule = dict(rule, transcription=transcription)\n              \
+          \  if ocr_trace:\n                    rule['ocr_text_raw'] = ocr_trace.get('ocr_text_raw')\n                   \
+          \ rule['ocr_text_normalized'] = ocr_trace.get('ocr_text_normalized')\n                    rule['ocr_replacements']\
+          \ = ocr_trace.get('ocr_replacements')\n                checked = check(rule, message_id, raw_text, message_direction,\
+          \ content_type, master_data_json)\n                if checked['processing_status'] in ('success', 'direction_unresolved',\
+          \ 'unsupported'):\n                    out, engine = checked, 'qwen_vision_and_deterministic_parser'\n    if out\
+          \ is None:\n        out = check(parsed if isinstance(parsed, dict) else model_output, message_id, raw_text, message_direction,\
+          \ content_type, master_data_json)\n    out['extraction_engine'] = engine\n    return {'result_json': json.dumps(out,\
+          \ ensure_ascii=False, allow_nan=False), 'processing_status': out['processing_status']}\n\n\ndef finish_image(model_output='',\
+          \ message_id='', raw_text='', message_direction='received', content_type='image', master_data_json='[]'):\n    \"\
+          \"\"OCR-only images use rules; unfamiliar text explicitly routes to a model.\"\"\"\n    _, _, parse = _guard_functions()\n\
+          \    out = finish(model_output, message_id, raw_text, message_direction, content_type, master_data_json)\n    if\
+          \ out['processing_status']=='security_blocked':return dict(out,transcription='',fallback='no')\n    transcription\
+          \ = ''\n    fallback = 'no'\n    try:\n        doc = parse(model_output)\n        if isinstance(doc.get('transcription'),\
+          \ str):\n            transcription = doc['transcription']\n        if transcription.strip() and out['processing_status']\
+          \ == 'parse_error' and not doc.get('items') and not doc.get('intents'):\n            fallback = 'yes'\n    except\
+          \ (ValueError, TypeError, AttributeError):\n        pass\n    return dict(out, transcription=transcription, fallback=fallback)\n\
+          \n\ndef finish_image_fallback(model_output='', transcription='', message_id='', raw_text='', message_direction='received',\
+          \ master_data_json='[]'):\n    blocked=_single_security_result({'raw_text':raw_text,'transcription':transcription,'model_output':model_output},message_id)\n\
           \    if blocked:return {'result_json':json.dumps(blocked,ensure_ascii=False),'processing_status':'security_blocked'}\n\
           \    _, check, parse = _guard_functions()\n    try:\n        doc = parse(model_output)\n        doc['transcription']\
           \ = transcription\n    except (ValueError, TypeError, AttributeError):\n        doc = model_output\n    out = check(doc,\
@@ -3180,25 +3189,34 @@ workflow:
           \    if blocked:return {'result_json':json.dumps(blocked,ensure_ascii=False),'processing_status':'security_blocked'}\n\
           \    engine = 'qwen'\n    out = None\n    if content_type in ('image', 'mixed') and isinstance(parsed, dict):\n\
           \        transcription = parsed.get('transcription')\n        if isinstance(transcription, str) and transcription.strip():\n\
-          \            text = str(raw_text or '') + ('\\n' if raw_text else '') + transcription\n            filtered = pre(message_id,\
-          \ text, 'text', message_direction)\n            rule = filtered if filtered is not None else _rules(text)\n    \
-          \        if rule is not None and rule.get('intents') == ['CHAT'] and parsed.get('intents') and parsed.get('intents')\
-          \ != ['CHAT']:\n                rule = None\n            if rule is not None:\n                rule = dict(rule,\
-          \ transcription=transcription)\n                checked = check(rule, message_id, raw_text, message_direction, content_type,\
-          \ master_data_json)\n                if checked['processing_status'] in ('success', 'direction_unresolved', 'unsupported'):\n\
-          \                    out, engine = checked, 'qwen_vision_and_deterministic_parser'\n    if out is None:\n      \
-          \  out = check(parsed if isinstance(parsed, dict) else model_output, message_id, raw_text, message_direction, content_type,\
-          \ master_data_json)\n    out['extraction_engine'] = engine\n    return {'result_json': json.dumps(out, ensure_ascii=False,\
-          \ allow_nan=False), 'processing_status': out['processing_status']}\n\n\ndef finish_image(model_output='', message_id='',\
-          \ raw_text='', message_direction='received', content_type='image', master_data_json='[]'):\n    \"\"\"OCR-only images\
-          \ use rules; unfamiliar text explicitly routes to a model.\"\"\"\n    _, _, parse = _guard_functions()\n    out\
-          \ = finish(model_output, message_id, raw_text, message_direction, content_type, master_data_json)\n    if out['processing_status']=='security_blocked':return\
-          \ dict(out,transcription='',fallback='no')\n    transcription = ''\n    fallback = 'no'\n    try:\n        doc =\
-          \ parse(model_output)\n        if isinstance(doc.get('transcription'), str):\n            transcription = doc['transcription']\n\
-          \        if transcription.strip() and out['processing_status'] == 'parse_error' and not doc.get('items') and not\
-          \ doc.get('intents'):\n            fallback = 'yes'\n    except (ValueError, TypeError, AttributeError):\n     \
-          \   pass\n    return dict(out, transcription=transcription, fallback=fallback)\n\n\ndef finish_image_fallback(model_output='',\
-          \ transcription='', message_id='', raw_text='', message_direction='received', master_data_json='[]'):\n    blocked=_single_security_result({'raw_text':raw_text,'transcription':transcription,'model_output':model_output},message_id)\n\
+          \            # OCR 同义词归一化（0fr→ofr、6id→bid …）：只作用于转录文本，不动聊天原文\n            norm_fn = globals().get('ocr_normalization_trace')\n\
+          \            if norm_fn is None:\n                try:\n                    from huaxia.ocr_normalize import ocr_normalization_trace\
+          \ as norm_fn\n                except ImportError:\n                    norm_fn = None\n            ocr_trace = None\n\
+          \            if norm_fn is not None:\n                try:\n                    ocr_trace = norm_fn(transcription)\n\
+          \                    transcription = ocr_trace.get('ocr_text_normalized') or transcription\n                except\
+          \ Exception:  # noqa: BLE001\n                    ocr_trace = None\n            text = str(raw_text or '') + ('\\\
+          n' if raw_text else '') + transcription\n            filtered = pre(message_id, text, 'text', message_direction)\n\
+          \            rule = filtered if filtered is not None else _rules(text)\n            if rule is not None and rule.get('intents')\
+          \ == ['CHAT'] and parsed.get('intents') and parsed.get('intents') != ['CHAT']:\n                rule = None\n  \
+          \          if rule is not None:\n                rule = dict(rule, transcription=transcription)\n              \
+          \  if ocr_trace:\n                    rule['ocr_text_raw'] = ocr_trace.get('ocr_text_raw')\n                   \
+          \ rule['ocr_text_normalized'] = ocr_trace.get('ocr_text_normalized')\n                    rule['ocr_replacements']\
+          \ = ocr_trace.get('ocr_replacements')\n                checked = check(rule, message_id, raw_text, message_direction,\
+          \ content_type, master_data_json)\n                if checked['processing_status'] in ('success', 'direction_unresolved',\
+          \ 'unsupported'):\n                    out, engine = checked, 'qwen_vision_and_deterministic_parser'\n    if out\
+          \ is None:\n        out = check(parsed if isinstance(parsed, dict) else model_output, message_id, raw_text, message_direction,\
+          \ content_type, master_data_json)\n    out['extraction_engine'] = engine\n    return {'result_json': json.dumps(out,\
+          \ ensure_ascii=False, allow_nan=False), 'processing_status': out['processing_status']}\n\n\ndef finish_image(model_output='',\
+          \ message_id='', raw_text='', message_direction='received', content_type='image', master_data_json='[]'):\n    \"\
+          \"\"OCR-only images use rules; unfamiliar text explicitly routes to a model.\"\"\"\n    _, _, parse = _guard_functions()\n\
+          \    out = finish(model_output, message_id, raw_text, message_direction, content_type, master_data_json)\n    if\
+          \ out['processing_status']=='security_blocked':return dict(out,transcription='',fallback='no')\n    transcription\
+          \ = ''\n    fallback = 'no'\n    try:\n        doc = parse(model_output)\n        if isinstance(doc.get('transcription'),\
+          \ str):\n            transcription = doc['transcription']\n        if transcription.strip() and out['processing_status']\
+          \ == 'parse_error' and not doc.get('items') and not doc.get('intents'):\n            fallback = 'yes'\n    except\
+          \ (ValueError, TypeError, AttributeError):\n        pass\n    return dict(out, transcription=transcription, fallback=fallback)\n\
+          \n\ndef finish_image_fallback(model_output='', transcription='', message_id='', raw_text='', message_direction='received',\
+          \ master_data_json='[]'):\n    blocked=_single_security_result({'raw_text':raw_text,'transcription':transcription,'model_output':model_output},message_id)\n\
           \    if blocked:return {'result_json':json.dumps(blocked,ensure_ascii=False),'processing_status':'security_blocked'}\n\
           \    _, check, parse = _guard_functions()\n    try:\n        doc = parse(model_output)\n        doc['transcription']\
           \ = transcription\n    except (ValueError, TypeError, AttributeError):\n        doc = model_output\n    out = check(doc,\
@@ -4462,25 +4480,34 @@ workflow:
           \    if blocked:return {'result_json':json.dumps(blocked,ensure_ascii=False),'processing_status':'security_blocked'}\n\
           \    engine = 'qwen'\n    out = None\n    if content_type in ('image', 'mixed') and isinstance(parsed, dict):\n\
           \        transcription = parsed.get('transcription')\n        if isinstance(transcription, str) and transcription.strip():\n\
-          \            text = str(raw_text or '') + ('\\n' if raw_text else '') + transcription\n            filtered = pre(message_id,\
-          \ text, 'text', message_direction)\n            rule = filtered if filtered is not None else _rules(text)\n    \
-          \        if rule is not None and rule.get('intents') == ['CHAT'] and parsed.get('intents') and parsed.get('intents')\
-          \ != ['CHAT']:\n                rule = None\n            if rule is not None:\n                rule = dict(rule,\
-          \ transcription=transcription)\n                checked = check(rule, message_id, raw_text, message_direction, content_type,\
-          \ master_data_json)\n                if checked['processing_status'] in ('success', 'direction_unresolved', 'unsupported'):\n\
-          \                    out, engine = checked, 'qwen_vision_and_deterministic_parser'\n    if out is None:\n      \
-          \  out = check(parsed if isinstance(parsed, dict) else model_output, message_id, raw_text, message_direction, content_type,\
-          \ master_data_json)\n    out['extraction_engine'] = engine\n    return {'result_json': json.dumps(out, ensure_ascii=False,\
-          \ allow_nan=False), 'processing_status': out['processing_status']}\n\n\ndef finish_image(model_output='', message_id='',\
-          \ raw_text='', message_direction='received', content_type='image', master_data_json='[]'):\n    \"\"\"OCR-only images\
-          \ use rules; unfamiliar text explicitly routes to a model.\"\"\"\n    _, _, parse = _guard_functions()\n    out\
-          \ = finish(model_output, message_id, raw_text, message_direction, content_type, master_data_json)\n    if out['processing_status']=='security_blocked':return\
-          \ dict(out,transcription='',fallback='no')\n    transcription = ''\n    fallback = 'no'\n    try:\n        doc =\
-          \ parse(model_output)\n        if isinstance(doc.get('transcription'), str):\n            transcription = doc['transcription']\n\
-          \        if transcription.strip() and out['processing_status'] == 'parse_error' and not doc.get('items') and not\
-          \ doc.get('intents'):\n            fallback = 'yes'\n    except (ValueError, TypeError, AttributeError):\n     \
-          \   pass\n    return dict(out, transcription=transcription, fallback=fallback)\n\n\ndef finish_image_fallback(model_output='',\
-          \ transcription='', message_id='', raw_text='', message_direction='received', master_data_json='[]'):\n    blocked=_single_security_result({'raw_text':raw_text,'transcription':transcription,'model_output':model_output},message_id)\n\
+          \            # OCR 同义词归一化（0fr→ofr、6id→bid …）：只作用于转录文本，不动聊天原文\n            norm_fn = globals().get('ocr_normalization_trace')\n\
+          \            if norm_fn is None:\n                try:\n                    from huaxia.ocr_normalize import ocr_normalization_trace\
+          \ as norm_fn\n                except ImportError:\n                    norm_fn = None\n            ocr_trace = None\n\
+          \            if norm_fn is not None:\n                try:\n                    ocr_trace = norm_fn(transcription)\n\
+          \                    transcription = ocr_trace.get('ocr_text_normalized') or transcription\n                except\
+          \ Exception:  # noqa: BLE001\n                    ocr_trace = None\n            text = str(raw_text or '') + ('\\\
+          n' if raw_text else '') + transcription\n            filtered = pre(message_id, text, 'text', message_direction)\n\
+          \            rule = filtered if filtered is not None else _rules(text)\n            if rule is not None and rule.get('intents')\
+          \ == ['CHAT'] and parsed.get('intents') and parsed.get('intents') != ['CHAT']:\n                rule = None\n  \
+          \          if rule is not None:\n                rule = dict(rule, transcription=transcription)\n              \
+          \  if ocr_trace:\n                    rule['ocr_text_raw'] = ocr_trace.get('ocr_text_raw')\n                   \
+          \ rule['ocr_text_normalized'] = ocr_trace.get('ocr_text_normalized')\n                    rule['ocr_replacements']\
+          \ = ocr_trace.get('ocr_replacements')\n                checked = check(rule, message_id, raw_text, message_direction,\
+          \ content_type, master_data_json)\n                if checked['processing_status'] in ('success', 'direction_unresolved',\
+          \ 'unsupported'):\n                    out, engine = checked, 'qwen_vision_and_deterministic_parser'\n    if out\
+          \ is None:\n        out = check(parsed if isinstance(parsed, dict) else model_output, message_id, raw_text, message_direction,\
+          \ content_type, master_data_json)\n    out['extraction_engine'] = engine\n    return {'result_json': json.dumps(out,\
+          \ ensure_ascii=False, allow_nan=False), 'processing_status': out['processing_status']}\n\n\ndef finish_image(model_output='',\
+          \ message_id='', raw_text='', message_direction='received', content_type='image', master_data_json='[]'):\n    \"\
+          \"\"OCR-only images use rules; unfamiliar text explicitly routes to a model.\"\"\"\n    _, _, parse = _guard_functions()\n\
+          \    out = finish(model_output, message_id, raw_text, message_direction, content_type, master_data_json)\n    if\
+          \ out['processing_status']=='security_blocked':return dict(out,transcription='',fallback='no')\n    transcription\
+          \ = ''\n    fallback = 'no'\n    try:\n        doc = parse(model_output)\n        if isinstance(doc.get('transcription'),\
+          \ str):\n            transcription = doc['transcription']\n        if transcription.strip() and out['processing_status']\
+          \ == 'parse_error' and not doc.get('items') and not doc.get('intents'):\n            fallback = 'yes'\n    except\
+          \ (ValueError, TypeError, AttributeError):\n        pass\n    return dict(out, transcription=transcription, fallback=fallback)\n\
+          \n\ndef finish_image_fallback(model_output='', transcription='', message_id='', raw_text='', message_direction='received',\
+          \ master_data_json='[]'):\n    blocked=_single_security_result({'raw_text':raw_text,'transcription':transcription,'model_output':model_output},message_id)\n\
           \    if blocked:return {'result_json':json.dumps(blocked,ensure_ascii=False),'processing_status':'security_blocked'}\n\
           \    _, check, parse = _guard_functions()\n    try:\n        doc = parse(model_output)\n        doc['transcription']\
           \ = transcription\n    except (ValueError, TypeError, AttributeError):\n        doc = model_output\n    out = check(doc,\
@@ -6151,25 +6178,34 @@ workflow:
           \    if blocked:return {'result_json':json.dumps(blocked,ensure_ascii=False),'processing_status':'security_blocked'}\n\
           \    engine = 'qwen'\n    out = None\n    if content_type in ('image', 'mixed') and isinstance(parsed, dict):\n\
           \        transcription = parsed.get('transcription')\n        if isinstance(transcription, str) and transcription.strip():\n\
-          \            text = str(raw_text or '') + ('\\n' if raw_text else '') + transcription\n            filtered = pre(message_id,\
-          \ text, 'text', message_direction)\n            rule = filtered if filtered is not None else _rules(text)\n    \
-          \        if rule is not None and rule.get('intents') == ['CHAT'] and parsed.get('intents') and parsed.get('intents')\
-          \ != ['CHAT']:\n                rule = None\n            if rule is not None:\n                rule = dict(rule,\
-          \ transcription=transcription)\n                checked = check(rule, message_id, raw_text, message_direction, content_type,\
-          \ master_data_json)\n                if checked['processing_status'] in ('success', 'direction_unresolved', 'unsupported'):\n\
-          \                    out, engine = checked, 'qwen_vision_and_deterministic_parser'\n    if out is None:\n      \
-          \  out = check(parsed if isinstance(parsed, dict) else model_output, message_id, raw_text, message_direction, content_type,\
-          \ master_data_json)\n    out['extraction_engine'] = engine\n    return {'result_json': json.dumps(out, ensure_ascii=False,\
-          \ allow_nan=False), 'processing_status': out['processing_status']}\n\n\ndef finish_image(model_output='', message_id='',\
-          \ raw_text='', message_direction='received', content_type='image', master_data_json='[]'):\n    \"\"\"OCR-only images\
-          \ use rules; unfamiliar text explicitly routes to a model.\"\"\"\n    _, _, parse = _guard_functions()\n    out\
-          \ = finish(model_output, message_id, raw_text, message_direction, content_type, master_data_json)\n    if out['processing_status']=='security_blocked':return\
-          \ dict(out,transcription='',fallback='no')\n    transcription = ''\n    fallback = 'no'\n    try:\n        doc =\
-          \ parse(model_output)\n        if isinstance(doc.get('transcription'), str):\n            transcription = doc['transcription']\n\
-          \        if transcription.strip() and out['processing_status'] == 'parse_error' and not doc.get('items') and not\
-          \ doc.get('intents'):\n            fallback = 'yes'\n    except (ValueError, TypeError, AttributeError):\n     \
-          \   pass\n    return dict(out, transcription=transcription, fallback=fallback)\n\n\ndef finish_image_fallback(model_output='',\
-          \ transcription='', message_id='', raw_text='', message_direction='received', master_data_json='[]'):\n    blocked=_single_security_result({'raw_text':raw_text,'transcription':transcription,'model_output':model_output},message_id)\n\
+          \            # OCR 同义词归一化（0fr→ofr、6id→bid …）：只作用于转录文本，不动聊天原文\n            norm_fn = globals().get('ocr_normalization_trace')\n\
+          \            if norm_fn is None:\n                try:\n                    from huaxia.ocr_normalize import ocr_normalization_trace\
+          \ as norm_fn\n                except ImportError:\n                    norm_fn = None\n            ocr_trace = None\n\
+          \            if norm_fn is not None:\n                try:\n                    ocr_trace = norm_fn(transcription)\n\
+          \                    transcription = ocr_trace.get('ocr_text_normalized') or transcription\n                except\
+          \ Exception:  # noqa: BLE001\n                    ocr_trace = None\n            text = str(raw_text or '') + ('\\\
+          n' if raw_text else '') + transcription\n            filtered = pre(message_id, text, 'text', message_direction)\n\
+          \            rule = filtered if filtered is not None else _rules(text)\n            if rule is not None and rule.get('intents')\
+          \ == ['CHAT'] and parsed.get('intents') and parsed.get('intents') != ['CHAT']:\n                rule = None\n  \
+          \          if rule is not None:\n                rule = dict(rule, transcription=transcription)\n              \
+          \  if ocr_trace:\n                    rule['ocr_text_raw'] = ocr_trace.get('ocr_text_raw')\n                   \
+          \ rule['ocr_text_normalized'] = ocr_trace.get('ocr_text_normalized')\n                    rule['ocr_replacements']\
+          \ = ocr_trace.get('ocr_replacements')\n                checked = check(rule, message_id, raw_text, message_direction,\
+          \ content_type, master_data_json)\n                if checked['processing_status'] in ('success', 'direction_unresolved',\
+          \ 'unsupported'):\n                    out, engine = checked, 'qwen_vision_and_deterministic_parser'\n    if out\
+          \ is None:\n        out = check(parsed if isinstance(parsed, dict) else model_output, message_id, raw_text, message_direction,\
+          \ content_type, master_data_json)\n    out['extraction_engine'] = engine\n    return {'result_json': json.dumps(out,\
+          \ ensure_ascii=False, allow_nan=False), 'processing_status': out['processing_status']}\n\n\ndef finish_image(model_output='',\
+          \ message_id='', raw_text='', message_direction='received', content_type='image', master_data_json='[]'):\n    \"\
+          \"\"OCR-only images use rules; unfamiliar text explicitly routes to a model.\"\"\"\n    _, _, parse = _guard_functions()\n\
+          \    out = finish(model_output, message_id, raw_text, message_direction, content_type, master_data_json)\n    if\
+          \ out['processing_status']=='security_blocked':return dict(out,transcription='',fallback='no')\n    transcription\
+          \ = ''\n    fallback = 'no'\n    try:\n        doc = parse(model_output)\n        if isinstance(doc.get('transcription'),\
+          \ str):\n            transcription = doc['transcription']\n        if transcription.strip() and out['processing_status']\
+          \ == 'parse_error' and not doc.get('items') and not doc.get('intents'):\n            fallback = 'yes'\n    except\
+          \ (ValueError, TypeError, AttributeError):\n        pass\n    return dict(out, transcription=transcription, fallback=fallback)\n\
+          \n\ndef finish_image_fallback(model_output='', transcription='', message_id='', raw_text='', message_direction='received',\
+          \ master_data_json='[]'):\n    blocked=_single_security_result({'raw_text':raw_text,'transcription':transcription,'model_output':model_output},message_id)\n\
           \    if blocked:return {'result_json':json.dumps(blocked,ensure_ascii=False),'processing_status':'security_blocked'}\n\
           \    _, check, parse = _guard_functions()\n    try:\n        doc = parse(model_output)\n        doc['transcription']\
           \ = transcription\n    except (ValueError, TypeError, AttributeError):\n        doc = model_output\n    out = check(doc,\

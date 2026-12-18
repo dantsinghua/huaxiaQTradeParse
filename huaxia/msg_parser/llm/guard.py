@@ -90,6 +90,12 @@ class CircuitBreaker:
                 return True
             return False
 
+    def release_probe(self) -> None:
+        """半开探针因超时/信号量失败提前退出时归还名额，防止永久锁死。"""
+        with self._lock:
+            if self._state == 'half_open' and self._half_open_inflight > 0:
+                self._half_open_inflight -= 1
+
     def record_success(self) -> None:
         with self._lock:
             self._state = 'closed'

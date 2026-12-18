@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import logging
 import math
 import re
 import unicodedata
@@ -20,7 +19,16 @@ except ImportError:  # Dify Python3 隔离沙箱内不访问远端 ES
     class MasterRefreshError(RuntimeError):  # type: ignore[no-redef]
         pass
 
-_LOG = logging.getLogger(__name__)
+
+def _log_warning(msg: str, *args: Any) -> None:
+    """惰性日志：避免顶层 import logging 触发 Dify 1.18 沙箱 seccomp 拦截。"""
+    try:
+        import logging as _logging  # noqa: PLC0415
+        _logging.getLogger(__name__).warning(msg, *args)
+    except Exception:  # noqa: BLE001
+        pass
+
+
 _CODE = re.compile(r'([0-9]{6,12})(?:\.([A-Z]{2,4}))?')
 
 
@@ -159,7 +167,7 @@ def _search(service: Any, query: str, *, abort_on_transport_error: bool = False)
     except (MatchDeadline, EsResponseError, MasterRefreshError) as exc:
         if abort_on_transport_error:
             raise _BondSearchAborted(exc) from exc
-        _LOG.warning('[BOND_IDENTITY] search failed for %s: %s', query, getattr(exc, 'reason', type(exc).__name__))
+        _log_warning('[BOND_IDENTITY] search failed for %s: %s', query, getattr(exc, 'reason', type(exc).__name__))
         return []
     except Exception:  # noqa: BLE001 - 检索后端可插拔，查询失败时保留原值。
         return []
@@ -253,7 +261,7 @@ def resolve_bond_identity(
                 'reason': f'债券主数据查询失败（{reason}），保留原值未核实',
             })
         else:
-            _LOG.warning('[BOND_IDENTITY] aborted fallback queries for %s: %s', combined or name, reason)
+            _log_warning('[BOND_IDENTITY] aborted fallback queries for %s: %s', combined or name, reason)
         return None, None
     compatible = [h for h in name_hits if bond_hit_matches(h, digits, suffix, name)]
     if compatible:

@@ -88,7 +88,7 @@ def am_withdraw_quote(message, state, engine):
 
 
 def am_intent(message):
-    original=message['raw_text'].strip()
+    original=_am_guard('cg_strip_broker')(message['raw_text']).strip()
     if re.match(r'^(?:麻烦|辛苦|帮我)?\s*(?:提醒|通知|转告|催)',original):return 'REMINDER'
     if re.search(r'不是单独发|原先.*笔.*的|并到.*笔|加在.*笔',original):return 'MODIFY'
     raw=am_action_text(original)
@@ -620,7 +620,13 @@ def am_special(message, state, e, model_events=None, *, ordinal_target=None):
             preferred = candidates[0]
     if message['message_id'] in state.get('amendment_messages', {}):
         old = state.get('sources', {}).get(message['message_id'], {})
-        if any((old.get(k) != message.get(k) for k in ('raw_text', 'sender_id', 'message_direction', 'message_time', 'reply_to_message_id', 'reply_reference', 'target_quote_id'))):
+        old_raw = old.get('source_raw_text') if old.get('source_raw_text') is not None else old.get('raw_text')
+        new_raw = message.get('source_raw_text') if message.get('source_raw_text') is not None else message.get('raw_text')
+        raw_same = (old_raw == new_raw) or (
+            bool(old.get('_raw_text_sha256'))
+            and hashlib.sha256(str(new_raw or '').encode('utf-8')).hexdigest() == old.get('_raw_text_sha256')
+        )
+        if (not raw_same) or any((old.get(k) != message.get(k) for k in ('sender_id', 'message_direction', 'message_time', 'reply_to_message_id', 'reply_reference', 'target_quote_id'))):
             out = e['_state_output'](state, [], message, 'needs_clarification')
             out['message_analysis'] = {'intent': intent or 'OTHER', 'target_quote_id': None, 'candidate_quote_ids': [], 'target_resolution': 'MESSAGE_ID_CONTENT_CONFLICT', 'reply_to_message_id': ref}
             out['amendment_results'] = []

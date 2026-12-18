@@ -96,6 +96,20 @@ def finish(model_output='', message_id='', raw_text='', message_direction='recei
     if content_type in ('image', 'mixed') and isinstance(parsed, dict):
         transcription = parsed.get('transcription')
         if isinstance(transcription, str) and transcription.strip():
+            # OCR 同义词归一化（0fr→ofr、6id→bid …）：只作用于转录文本，不动聊天原文
+            norm_fn = globals().get('ocr_normalization_trace')
+            if norm_fn is None:
+                try:
+                    from huaxia.ocr_normalize import ocr_normalization_trace as norm_fn
+                except ImportError:
+                    norm_fn = None
+            ocr_trace = None
+            if norm_fn is not None:
+                try:
+                    ocr_trace = norm_fn(transcription)
+                    transcription = ocr_trace.get('ocr_text_normalized') or transcription
+                except Exception:  # noqa: BLE001
+                    ocr_trace = None
             text = str(raw_text or '') + ('\n' if raw_text else '') + transcription
             filtered = pre(message_id, text, 'text', message_direction)
             rule = filtered if filtered is not None else _rules(text)
@@ -103,6 +117,10 @@ def finish(model_output='', message_id='', raw_text='', message_direction='recei
                 rule = None
             if rule is not None:
                 rule = dict(rule, transcription=transcription)
+                if ocr_trace:
+                    rule['ocr_text_raw'] = ocr_trace.get('ocr_text_raw')
+                    rule['ocr_text_normalized'] = ocr_trace.get('ocr_text_normalized')
+                    rule['ocr_replacements'] = ocr_trace.get('ocr_replacements')
                 checked = check(rule, message_id, raw_text, message_direction, content_type, master_data_json)
                 if checked['processing_status'] in ('success', 'direction_unresolved', 'unsupported'):
                     out, engine = checked, 'qwen_vision_and_deterministic_parser'

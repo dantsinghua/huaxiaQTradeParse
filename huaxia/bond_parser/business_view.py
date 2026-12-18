@@ -361,9 +361,20 @@ def build_bond_business_rows(
                 out_flags = list(dict.fromkeys([*flags, *seen_fcodes]))
                 row_id_cache[ckey] = (full, short, out_flags)
                 return full, short, out_flags
+        es_degraded = bool(isinstance(es_resolved, dict) and (es_resolved.get('es_warnings') or []))
+        shared_bond_cache = es_resolved.get('_bond_id_cache') if isinstance(es_resolved, dict) else None
+        shared_key = f'{str(code or "").strip()}\x1f{str(market or "").strip()}\x1f{str(name or "").strip()}'
+        if isinstance(shared_bond_cache, dict) and shared_key in shared_bond_cache and not flags:
+            cached_val = shared_bond_cache[shared_key]
+            full, short = cached_val[0], cached_val[1]
+            out_flags = list(dict.fromkeys([*flags, *seen_fcodes]))
+            row_id_cache[ckey] = (full, short, out_flags)
+            return full, short, out_flags
         full, short = complete_bond_identity(
-            code, name, market=market, state=state, fuzzy_service=fuzzy_service, risks=flags,
+            code, name, market=market, state=state, fuzzy_service=(None if es_degraded else fuzzy_service), risks=flags,
         )
+        if isinstance(shared_bond_cache, dict) and not flags:
+            shared_bond_cache[shared_key] = [full, short]
         out_flags = list(dict.fromkeys([*flags, *seen_fcodes]))
         row_id_cache[ckey] = (full, short, out_flags)
         return full, short, out_flags

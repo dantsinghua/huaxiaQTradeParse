@@ -18,6 +18,7 @@ from huaxia.bond_parser.quebee import (
 )
 from huaxia.context_client import workflow_used_model
 from huaxia.es_sync_fuzzy import EsFuzzyService
+from huaxia.master_db_source import MasterDataDbSource
 from huaxia.msg_parser.config import ParserConfig
 from huaxia.msg_parser.contracts import ParseRequest, ParserTrace
 from huaxia.msg_parser.errors import ContractError, MsgParserError
@@ -108,12 +109,25 @@ def _default_fuzzy_service() -> EsFuzzyService:
     es_url = (os.environ.get('ES_BASE_URL') or '').strip()
     es_index = (os.environ.get('ES_INDEX') or 'huaxia_entity_master').strip()
     es_api_key = (os.environ.get('ES_API_KEY') or '').strip() or None
+    raw_sync_dir = (os.environ.get('ES_SYNC_DIR') or os.environ.get('SYNC_DATA_DIR') or '').strip()
+    if raw_sync_dir:
+        sync_dir = Path(raw_sync_dir) if Path(raw_sync_dir).is_absolute() else (ROOT / raw_sync_dir)
+    else:
+        sync_dir = None if es_url else (samples if samples.is_dir() else None)
+    try:
+        es_timeout = int(os.environ.get('ES_TIMEOUT_SECONDS', '10'))
+    except ValueError:
+        es_timeout = 10
     return EsFuzzyService(
         es_base_url=es_url or None,
         es_index=es_index,
         es_api_key=es_api_key,
-        sync_dir=None if es_url else (samples if samples.is_dir() else None),
+        es_timeout=es_timeout,
+        ca_file=(os.environ.get('HTTP_CA_FILE') or '').strip() or None,
+        sync_dir=sync_dir,
         index_schema_path=schema_p if schema_p.is_file() else None,
+        source_mode=os.environ.get('MASTER_DATA_SOURCE_MODE', 'file_schedule'),
+        db_source=MasterDataDbSource.from_env(),
         use_env_credentials=bool(es_url),
     )
 
@@ -375,7 +389,10 @@ class BondPipeline(SpotPipeline):
             effective_policy = self.policy_store.snapshot().apply_request_override(policy)
         except ContractError as exc:
             raise BondParserError(exc.code, exc.message, status=exc.status, details=exc.details) from exc
-        if opts.get('llm_enabled') is False or self.config.kill_switch or effective_policy == LlmPolicy.all_off():
+        llm_disabled = bool(
+            opts.get('llm_enabled') is False or self.config.kill_switch or effective_policy == LlmPolicy.all_off()
+        )
+        if llm_disabled:
             client = None
             image_paths = None
         # 单工作流直接采用转录，不能把 shadow 的观察结果送进业务判断。
@@ -391,6 +408,9 @@ class BondPipeline(SpotPipeline):
         exec_tag = ''
         spot_resp = None
         dify_fallbacks: list[str] = []
+
+        if eff_mode == 'dify' and not llm_disabled and client is None:
+            raise RuntimeError('DIFY_CLIENT_NOT_CONFIGURED')
 
         if eff_mode not in ('dsl', 'msg_parser') and client is not None:
             try:
@@ -421,29 +441,53 @@ class BondPipeline(SpotPipeline):
         eng_ms = (time.perf_counter() - t_eng0) * 1000.0
         add_reference_risk(raw_out, reference_risk)
 
+        # 若 Dify 视觉 OCR 已在工作流内完成转录，将归一化 OCR 文本回传给宿主消息副本，供后续 ES/Quebee/业务行识别
+        eff_msg = msg
+        ma_out = raw_out.get('message_analysis') if isinstance(raw_out.get('message_analysis'), dict) else {}
+        src_entry = (
+            ((raw_out.get('state') or {}).get('sources') or {}).get(str(msg.get('message_id') or ''))
+            if isinstance(raw_out.get('state'), dict)
+            else None
+        )
+        ocr_norm = str(
+            ma_out.get('ocr_text_normalized')
+            or ma_out.get('transcription')
+            or (src_entry.get('ocr_text_normalized') if isinstance(src_entry, dict) else '')
+            or (src_entry.get('transcription') if isinstance(src_entry, dict) else '')
+            or ''
+        ).strip()
+        if ocr_norm and ocr_norm not in str(msg.get('raw_text') or ''):
+            eff_msg = {
+                **msg,
+                'source_raw_text': msg.get('raw_text', ''),
+                'raw_text': (str(msg.get('raw_text') or '') + '\n' + ocr_norm).strip(),
+                'ocr_text_normalized': ocr_norm,
+                'transcription': ocr_norm,
+            }
+
         # 1. 先在 bond_parser 解析动作内完成一次去重 ES 主数据核验，再供 Quebee 与业务视图共享缓存结果（杜绝重复查询）
         t_qb0 = time.perf_counter()
         es_resolved: dict[str, Any] = {}
         if eff_fuzzy is not None and raw_out.get('processing_status') != 'security_blocked':
-            es_resolved = eff_fuzzy.resolve_corpus_entities('spot_bond', msg, raw_out)
+            es_resolved = eff_fuzzy.resolve_corpus_entities('spot_bond', eff_msg, raw_out)
 
         # 2. 在 bond_parser 解析动作内完成森浦 Quebee 全部字段补齐（直接复用 es_resolved，零重复 ES 查询）
         enriched = enrich_spot_result_with_quebee_fields(
             raw_out,
-            message=msg,
+            message=eff_msg,
             fuzzy_service=eff_fuzzy,
             es_resolved=es_resolved,
         )
         if es_resolved:
-            enriched['es_entity_recognitions'] = {k: v for k, v in es_resolved.items() if k != 'bond_lookup'}
+            enriched['es_entity_recognitions'] = {k: v for k, v in es_resolved.items() if k not in ('bond_lookup', '_bond_id_cache')}
 
         # 3. 在 bond_parser 解析动作内一次性构造并锁定森浦 Quebee 三套标准 MQ 报文
-        session_id = str(opts.get('session_id') or msg.get('conversation_id') or '')
+        session_id = str(opts.get('session_id') or eff_msg.get('conversation_id') or '')
         session_epoch = str(opts.get('session_epoch') or '')
         quote_source = str(opts.get('quote_source') or 'nlp')
         mq_messages = build_quebee_mq_messages(
             enriched,
-            message=msg,
+            message=eff_msg,
             session_id=session_id,
             session_epoch=session_epoch,
             quote_source=quote_source,
@@ -507,9 +551,20 @@ class BondPipeline(SpotPipeline):
                     review_flags.append(dict(risk))
                 if risk not in trace['risk_flags']:
                     trace['risk_flags'].append(dict(risk))
+        for es_w in (es_resolved.get('es_warnings') or []):
+            if isinstance(es_w, dict):
+                w_code = str(es_w.get('code') or 'ES_DEGRADED')
+                fb_tag = f'es_fuzzy:{w_code}'
+                if fb_tag not in trace.setdefault('fallbacks', []):
+                    trace['fallbacks'].append(fb_tag)
+                rf_item = {'source': 'es_fuzzy', 'code': w_code, 'reason': str(es_w.get('message') or w_code)}
+                if rf_item not in review_flags:
+                    review_flags.append(rf_item)
+                if rf_item not in trace.setdefault('risk_flags', []):
+                    trace['risk_flags'].append(rf_item)
         b_rows = build_bond_business_rows(
             enriched,
-            message=msg,
+            message=eff_msg,
             parser_trace=trace,
             review_flags=review_flags,
             fuzzy_service=eff_fuzzy,

@@ -371,9 +371,10 @@ def cg_full_restatement(inquiry, message, engine):
 CG_BROKER_NAMES = r'(?:国利|国际|中诚|平安利顺|平安|利顺|信唐|上田八木|上田)'
 CG_BROKER_PREFIX = _cg_re.compile(
     r'^\s*(?:[【\[]\s*' + CG_BROKER_NAMES + r'\s*[】\]]|' + CG_BROKER_NAMES + r'\s*\d{0,3}\s*[)）:：]|' + CG_BROKER_NAMES + r'\s+(?=\S))\s*')
+CG_AFTER_BROKER_NUM = _cg_re.compile(r'^\s*\d{1,3}\s*[)）:：]\s*')
 CG_FACE = r'\[/face/[^\]]*\]'
 CG_DECOR = r'(?:' + CG_FACE + r'|[\s,，.。!！~～、…·:：;；\-—^_]|[哈呀啊哦噢呢啦嘞滴哒吧嗷呐呗嘛])'
-CG_ACK_WORD = r'(?:好[的滴嘞哒吧呀滴]?|ok[的a]?|okk+|o+k+|1+|嗯+|行|可以|收到|没问题|是[的滴]|对[的滴]?|欧克)'
+CG_ACK_WORD = r'(?:好[的滴嘞哒吧呀]?|ok[的a]?|1|嗯|行|可以|收到|没问题|是[的滴]|对[的滴]?|欧克)'
 CG_ACK = _cg_re.compile(r'(?:' + CG_DECOR + r')*' + CG_ACK_WORD + r'(?:(?:' + CG_DECOR + r')*' + CG_ACK_WORD + r')*(?:' + CG_DECOR + r')*', _cg_re.I)
 CG_DECORATION_ONLY = _cg_re.compile(r'(?:' + CG_DECOR + r')*')
 CG_DEAL_INTENT = _cg_re.compile(
@@ -385,17 +386,31 @@ CG_NUMERIC_TOKEN = _cg_re.compile(r'[0-9０-９]+(?:\.[0-9]+)?\s*(?:%|bp|BP|kw|K
 def cg_strip_broker(raw):
     """A broker name / numbered broker prefix is decoration (AGENTS.md)."""
     text = str(raw or '').replace('\xa0', ' ')
+    stripped_broker = False
     previous = None
     while previous != text:
         previous = text
-        text = CG_BROKER_PREFIX.sub('', text, count=1)
+        nxt = CG_BROKER_PREFIX.sub('', text, count=1)
+        if nxt != text:
+            stripped_broker = True
+            text = nxt
+            text = CG_AFTER_BROKER_NUM.sub('', text, count=1)
     return text.strip()
 
 
 def cg_is_ack(raw):
     """Only confirmation words plus decoration, no price / amount / bond."""
     text = cg_strip_broker(raw)
-    return bool(text) and bool(CG_ACK.fullmatch(text))
+    if not text:
+        return False
+    # 长度熔断 + 连续重复应答词字符归一化，彻底消除 O(2^N) ReDoS
+    no_face = _cg_re.sub(CG_FACE, ' ', text)
+    if len(no_face) > 64:
+        return False
+    folded = _cg_re.sub(r'嗯+', '嗯', text)
+    folded = _cg_re.sub(r'1+', '1', folded)
+    folded = _cg_re.sub(r'(?i)o+k+', 'ok', folded)
+    return bool(CG_ACK.fullmatch(folded))
 
 
 def cg_is_decoration(raw):

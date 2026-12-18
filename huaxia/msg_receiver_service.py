@@ -1352,8 +1352,22 @@ class DifyDslNodeExecutor:
             images_present=can_run_vision,
             master_data_json=master_data_json,
         )
+        def _restore_side_outputs(res_obj: dict, packed_out: dict) -> dict:
+            for field_k, json_k in (
+                ('entity_lookup_requests', 'entity_lookup_requests_json'),
+                ('deal_results', 'deal_results_json'),
+            ):
+                if field_k not in res_obj and packed_out.get(json_k):
+                    try:
+                        parsed_v = json.loads(packed_out[json_k])
+                        if isinstance(parsed_v, list):
+                            res_obj[field_k] = parsed_v
+                    except (TypeError, ValueError):
+                        pass
+            return res_obj
+
         if prep.get('fast') == 'yes' or 'textprompt' not in self._mains:
-            res = json.loads(prep['result_json'])
+            res = _restore_side_outputs(json.loads(prep['result_json']), prep)
             res['state'] = json.loads(prep['state_json'])
             return res, f'dify-dsl:{self.dsl_name}#pre@{self.sha256[:8]}'
 
@@ -1367,7 +1381,7 @@ class DifyDslNodeExecutor:
             security_base_state_json=prep.get('security_base_state_json', ''),
         )
         if p_out.get('security_blocked') == 'yes':
-            res = json.loads(p_out['result_json'])
+            res = _restore_side_outputs(json.loads(p_out['result_json']), p_out)
             res['state'] = json.loads(p_out['state_json'])
             return res, f'dify-dsl:{self.dsl_name}#{prompt_node}@{self.sha256[:8]}'
 
@@ -1380,7 +1394,7 @@ class DifyDslNodeExecutor:
             master_data_json=prep.get('master_data_json', master_data_json),
             security_base_state_json=prep.get('security_base_state_json', ''),
         )
-        res = json.loads(fin['result_json'])
+        res = _restore_side_outputs(json.loads(fin['result_json']), fin)
         res['state'] = json.loads(fin['state_json'])
         return res, f'dify-dsl:{self.dsl_name}#{merge_node}@{self.sha256[:8]}'
 
@@ -1416,8 +1430,22 @@ class DifyDslNodeExecutor:
             images_present=can_run_vision,
             master_data_json=master_data_json,
         )
+        def _restore_side_outputs(res_obj: dict, packed_out: dict) -> dict:
+            for field_k, json_k in (
+                ('entity_lookup_requests', 'entity_lookup_requests_json'),
+                ('deal_results', 'deal_results_json'),
+            ):
+                if field_k not in res_obj and packed_out.get(json_k):
+                    try:
+                        parsed_v = json.loads(packed_out[json_k])
+                        if isinstance(parsed_v, list):
+                            res_obj[field_k] = parsed_v
+                    except (TypeError, ValueError):
+                        pass
+            return res_obj
+
         if prep.get('fast') == 'yes':
-            res = json.loads(prep['result_json'])
+            res = _restore_side_outputs(json.loads(prep['result_json']), prep)
             res['state'] = json.loads(prep['state_json'])
             # 引用、档位和报户由本地与远端共用的 reconcile_money_target 核实，保留原消息引用。
             return res, f'dify-dsl:{self.dsl_name}#pre@{self.sha256[:8]}'
@@ -1433,7 +1461,7 @@ class DifyDslNodeExecutor:
             security_base_state_json=prep.get('security_base_state_json', ''),
         )
         if p_out.get('security_blocked') == 'yes':
-            res = json.loads(p_out['result_json'])
+            res = _restore_side_outputs(json.loads(p_out['result_json']), p_out)
             res['state'] = json.loads(p_out['state_json'])
             return res, f'dify-dsl:{self.dsl_name}#{prompt_node}@{self.sha256[:8]}'
 
@@ -1467,7 +1495,7 @@ class DifyDslNodeExecutor:
                 master_data_json=prep.get('master_data_json', master_data_json),
                 security_base_state_json=prep.get('security_base_state_json', ''),
             )
-        res = json.loads(fin['result_json'])
+        res = _restore_side_outputs(json.loads(fin['result_json']), fin)
         res['state'] = json.loads(fin['state_json'])
         return res, f'dify-dsl:{self.dsl_name}#{merge_node}@{self.sha256[:8]}'
 

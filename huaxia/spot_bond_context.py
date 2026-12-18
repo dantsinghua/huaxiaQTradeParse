@@ -2427,8 +2427,9 @@ def _ticket_amend_target(state: dict, message: dict, deal_dict: dict) -> tuple[d
     # 只看本行和紧邻的单独改口前缀。拼在下一行的问句、否定或另一张单据不影响当前成交。
     prior = raw.partition(ev)[0].rstrip().splitlines() if ev and ev in raw else []
     rest = prior[-1] if prior and re.fullmatch(r'[\s，,:：]*(?:刚才那笔|这笔|上一笔)?(?:更正|改一下|改成交|修改成交)[\s，,:：]*', prior[-1]) else ''
-    # 成交单证据可能连带了行首的改口词（「更正：【平安】1) …」），取中介标签/腿号/券码之前的部分一并检查
-    ev_head = re.split(r'【|(?<!\d)\d\s*[)）]|\d{6,9}', ev, maxsplit=1)[0] if ev else ''
+    # 成交单证据可能连带了行首的改口词或中介标签（「【国利】更正：…」「信唐 1) 更正：…」「更正：【平安】1) …」），先剥离中介装饰再截到腿号/券码之前
+    ev_clean = strip_broker_decor(ev) if ev else ''
+    ev_head = re.split(r'【|(?<!\d)\d\s*[)）]|\d{6,9}', ev_clean, maxsplit=1)[0] if ev_clean else ''
     prefix = rest + ' ' + ev_head
     correction = bool(_TICKET_CORRECTION_RE.search(prefix))
     if (_AMEND_REFUSAL.search(prefix) or CONDITIONAL_RE.search(prefix)
@@ -3784,7 +3785,7 @@ def _strip_confirm_decor(ln: str) -> str:
 # ===== 应答语语义（docs/应答语语义口径.md）：纯应答语本身无含义，只由最近上文决定 =====
 # 应答语集合：只由确认词与装饰组成、不带价量券。
 PURE_ACK_RE = re.compile(
-    r'^(?:(?:好(?:的|滴|嘞|哒|呀|吧|啊|哦)?|ok(?:k+|的|啦|咯)?|嗯+|行(?:的|吧)?|可以(?:的)?|收到|没问题|也行|1{1,6})[\s,，、.。!！~～]*)+$',
+    r'^(?:(?:好(?:的|滴|嘞|哒|呀|吧|啊|哦)?|ok(?:的|啦|咯)?|嗯|行(?:的|吧)?|可以(?:的)?|收到|没问题|也行|1)[\s,，、.。!！~～]*)+$',
     re.I,
 )
 # 成交意向（tkn/gvn/要成交的话）。疑问式意向提议（「还要吗」「点不点」「这还出吗」）也算。
@@ -3830,7 +3831,15 @@ def _is_pure_ack(text: str) -> bool:
         return False
     s = _strip_emoji_tokens(s).strip()
     s = re.sub(r'[呀啊哈哦喔嘛呢啦哇咯]+(?=[\s,，、.。!！~～]*$)', '', s).strip()
-    return bool(s) and bool(PURE_ACK_RE.fullmatch(s))
+    if not s or len(s) > 48:
+        return False
+    # 超过 6 个连续 1 视为数字串/编号而非应答语，先折叠重复字符彻底消除嵌套量词 ReDoS
+    if re.search(r'1{7,}', s):
+        return False
+    folded = re.sub(r'嗯+', '嗯', s)
+    folded = re.sub(r'1{2,6}', '1', folded)
+    folded = re.sub(r'(?i)ok+', 'ok', folded)
+    return bool(PURE_ACK_RE.fullmatch(folded))
 
 
 # 单要素应答（docs/应答语语义口径.md 第 2 节第 1 条）：「要素名 + 应答词」（价格OK、价可以、量没问题、这个价可以…）
@@ -3921,7 +3930,12 @@ def _recent_context_source(state: dict, current_mid: str) -> dict | None:
     return None
 
 
-def _classify_ack_context(state: dict, src: dict | None) -> tuple[str, str, str | None]:
+def _classify_ack_context(
+    state: dict,
+    src: dict | None,
+    *,
+    designated: set[str] | None = None,
+) -> tuple[str, str, str | None]:
     """最近上文分类器。返回 (类别, 理由, 修改目标 id)。
 
     判定顺序：
@@ -3945,6 +3959,16 @@ def _classify_ack_context(state: dict, src: dict | None) -> tuple[str, str, str 
     core = _ack_core(raw)
     linked = list((state.get('message_quote_links') or {}).get(str(src.get('message_id')), []) or [])
     linked_inqs = list(dict.fromkeys(x for x in linked if str(x).startswith('si-')))
+    if designated and len(linked_inqs) > 1:
+        narrowed_inqs = []
+        for x in linked_inqs:
+            inq_obj = _inquiry_by_id(state, x)
+            if inq_obj is not None:
+                inf = inq_obj.get('fields') or {}
+                if _bond_identity_keys(inf.get('bond_code'), inf.get('bond_name')) & designated:
+                    narrowed_inqs.append(x)
+        if narrowed_inqs:
+            linked_inqs = narrowed_inqs
     ctx_inq_id = linked_inqs[0] if len(linked_inqs) == 1 else None
     if src.get('reported_yield_pct') is not None or parse_deal_tickets(core)[0]:
         return 'DEAL_DONE', '上文是正式成交单', None
@@ -3952,6 +3976,16 @@ def _classify_ack_context(state: dict, src: dict | None) -> tuple[str, str, str 
     negated = bool(ACK_CTX_NEGATION_RE.search(q_free)) or bool(CONDITIONAL_RE.search(core))
     if ACK_CTX_MODIFY_RE.search(core) and not negated:
         targets = [x for x in linked if str(x).startswith(('si-', 'bd-', 'sd-'))]
+        if designated and len(set(targets)) > 1:
+            narrowed_targets = []
+            for x in targets:
+                ent = _inquiry_by_id(state, x) if str(x).startswith('si-') else _deal_by_id(state, x)
+                if ent is not None:
+                    ef = ent.get('fields') or {}
+                    if _bond_identity_keys(ef.get('bond_code'), ef.get('bond_name')) & designated:
+                        narrowed_targets.append(x)
+            if narrowed_targets:
+                targets = narrowed_targets
         if len(set(targets)) == 1:
             return 'MODIFY', f"上文是确定性修改：{core[:30]}", targets[0]
         return 'OTHER', f"上文修改目标不唯一：{core[:30]}", None
@@ -4088,7 +4122,7 @@ def _resolve_ack_context(state: dict, current_mid: str) -> tuple[str, str, str |
                 break
             if not (_source_bond_keys(state, s_mid, src) & designated):
                 continue
-            kind, why, tgt = _classify_ack_context(state, src)
+            kind, why, tgt = _classify_ack_context(state, src, designated=designated)
             if kind in ('DEAL_INTENT', 'MODIFY'):
                 return kind, f"指定标的回溯到该券最近提议，{why}", tgt
             return 'OTHER', f"指定标的最近一次上文不是有效提议：{why}", None
@@ -5781,7 +5815,8 @@ def _process_utterance_text(
                 continue
 
             # 批量跟进拍板 2：当前存在同一批拍板的多笔活跃询价（如 case39 5笔 / case24 3笔），紧接无特指单券的 "好" (B4) 或 "done" (B5)
-            if not cf_ancs and act_sub in ('B4', 'B5') and not message.get('target_quote_id'):
+            # 若纯应答语已通过指定标的回溯到唯一询价（ack_ruling[2]），不再误按整批拍板。
+            if not cf_ancs and act_sub in ('B4', 'B5') and not message.get('target_quote_id') and not (ack_ruling is not None and ack_ruling[2]):
                 batch_inqs = _pending_batch(state, refs, referenced)
                 if len(batch_inqs) >= 2:
                     if act_vol is not None:
@@ -8682,48 +8717,91 @@ def _compact_spot_state(state: dict, current_mid: str | None = None, max_chars: 
         for s_mid, src in list(state['sources'].items()):
             if s_mid != current_mid and len(str(src.get('raw_text') or '')) > 100:
                 src['raw_text'] = str(src['raw_text'])[:100]
-    while over_budget and _dump_len() > max_chars:
+        over_budget = _dump_len() > max_chars
+    # 批量淘汰循环：每次按批次削减陈旧项后再测一次序列化长度，避免逐条删除引发 O(N^2) JSON 序列化开销
+    while over_budget:
         progressed = False
         if len(state.get('sources', {})) > 5:
-            oldest_smid = next((k for k in state['sources'] if k != current_mid), None)
-            if oldest_smid is not None:
-                del state['sources'][oldest_smid]
+            non_cur = [k for k in state['sources'] if k != current_mid]
+            drop_n = max(1, (len(non_cur) - 4) // 2)
+            for k in non_cur[:drop_n]:
+                del state['sources'][k]
                 progressed = True
-        if _dump_len() <= max_chars:
+        if progressed and _dump_len() <= max_chars:
             break
         if len(state.get('deals', [])) > 2:
-            state['deals'].pop(0)
+            drop_n = max(1, (len(state['deals']) - 2) // 2)
+            del state['deals'][:drop_n]
             progressed = True
-        if _dump_len() <= max_chars:
+        if progressed and _dump_len() <= max_chars:
             break
-        term_idx = next((idx for idx, i in enumerate(state['inquiries']) if i.get('status') not in active_statuses), None)
-        if term_idx is not None:
-            state['inquiries'].pop(term_idx)
+        term_indices = [idx for idx, i in enumerate(state['inquiries']) if i.get('status') not in active_statuses]
+        if term_indices:
+            drop_set = set(term_indices[:max(1, len(term_indices) // 2)])
+            state['inquiries'] = [i for idx, i in enumerate(state['inquiries']) if idx not in drop_set]
             progressed = True
-        if _dump_len() <= max_chars:
+        if progressed and _dump_len() <= max_chars:
             break
-        inact_q_idx = next((idx for idx, q in enumerate(state['quotes']) if q.get('status') != 'active'), None)
-        if inact_q_idx is not None:
-            state['quotes'].pop(inact_q_idx)
+        inact_q_indices = [idx for idx, q in enumerate(state['quotes']) if q.get('status') != 'active']
+        if inact_q_indices:
+            drop_set = set(inact_q_indices[:max(1, len(inact_q_indices) // 2)])
+            state['quotes'] = [q for idx, q in enumerate(state['quotes']) if idx not in drop_set]
             progressed = True
         elif len(state['quotes']) > max(10, len(act_inqs)):
-            drop_q_idx = next(
-                (idx for idx, q in enumerate(state['quotes']) if q['quote_id'] not in {e for i in act_inqs for e in (i.get('related_quote_ids') or [])}),
-                None,
-            )
-            if drop_q_idx is not None:
-                state['quotes'].pop(drop_q_idx)
+            ref_qids = {e for i in act_inqs for e in (i.get('related_quote_ids') or [])}
+            drop_q_indices = [idx for idx, q in enumerate(state['quotes']) if q['quote_id'] not in ref_qids]
+            if drop_q_indices:
+                drop_set = set(drop_q_indices[:max(1, len(drop_q_indices) // 2)])
+                state['quotes'] = [q for idx, q in enumerate(state['quotes']) if idx not in drop_set]
                 progressed = True
-        if _dump_len() <= max_chars:
+        if progressed and _dump_len() <= max_chars:
             break
-        anc_keys = [k for k in state.get('bond_anchors', {}) if k not in {
-            _bond_key(i['fields'].get('bond_code'), i['fields'].get('bond_name')) for i in act_inqs
-        }]
+        act_bkeys = {_bond_key(i['fields'].get('bond_code'), i['fields'].get('bond_name')) for i in act_inqs}
+        anc_keys = [k for k in state.get('bond_anchors', {}) if k not in act_bkeys]
         if anc_keys and len(state['bond_anchors']) > max(10, len(act_inqs)):
-            del state['bond_anchors'][anc_keys[0]]
-            progressed = True
-        if not progressed:
+            drop_n = max(1, len(anc_keys) // 2)
+            for k in anc_keys[:drop_n]:
+                del state['bond_anchors'][k]
+                progressed = True
+        if progressed and _dump_len() <= max_chars:
             break
+        # 极端多券长会话保底：先裁剪非焦点活跃询价的冗余证据与历史，再按最老非焦点顺序归档淘汰，避免 SPOT_ACTIVE_STATE_TOO_LARGE
+        if not progressed:
+            focus_id = state.get('focus_inquiry_id')
+            trimmed_verbose = False
+            for inq in state['inquiries']:
+                if inq.get('inquiry_id') == focus_id:
+                    continue
+                if isinstance(inq.get('history'), list) and len(inq['history']) > 1:
+                    inq['history'] = inq['history'][-1:]
+                    trimmed_verbose = True
+                if isinstance(inq.get('evidence_text'), str) and len(inq['evidence_text']) > 40:
+                    inq['evidence_text'] = inq['evidence_text'][:40]
+                    trimmed_verbose = True
+                inf = inq.get('fields')
+                if isinstance(inf, dict) and isinstance(inf.get('evidence_text'), str) and len(inf['evidence_text']) > 40:
+                    inf['evidence_text'] = inf['evidence_text'][:40]
+                    trimmed_verbose = True
+            if trimmed_verbose:
+                progressed = True
+                if _dump_len() <= max_chars:
+                    break
+                continue
+            evictable = [
+                idx for idx, i in enumerate(state['inquiries'])
+                if i.get('inquiry_id') != focus_id and str(i.get('updated_message_id') or '') != str(current_mid or '')
+            ]
+            if len(evictable) > 5:
+                drop_n = max(1, (len(evictable) - 5) // 2)
+                drop_set = set(evictable[:drop_n])
+                state['inquiries'] = [i for idx, i in enumerate(state['inquiries']) if idx not in drop_set]
+                act_inqs = [i for i in state['inquiries'] if i.get('status') in active_statuses]
+                progressed = True
+                if _dump_len() <= max_chars:
+                    break
+                continue
+            break
+        over_budget = _dump_len() > max_chars
 
     # 终态窗口和长度兜底都可能淘汰询价。失去结案记录的旧行情不能再被当成未承接的新档。
     retired_qids = terminal_qids - {

@@ -276,8 +276,8 @@ def enrich_repo_result_with_fuzzy_entities(
     # 1. 对含有效非停用词内容的文本执行一次去重模糊匹配（纯应答/停用词直接 0 次 ES 请求跳过；超长文本限 600 字）
     fuzzy_resp: dict[str, Any] = {'protocol': 'huaxia.entity-fuzzy.v1', 'matches': [], 'grouped_matches': {}}
     es_warnings: list[dict[str, Any]] = []
-    scan_text = mask_broker_mentions(raw_text).strip()
-    if scan_text and not is_generic_boilerplate_span(scan_text):
+    scan_text = mask_broker_mentions(raw_text)
+    if scan_text.strip() and not is_generic_boilerplate_span(scan_text):
         eff_scan = scan_text[:600]
         try:
             payload_fm = {
@@ -411,7 +411,8 @@ def enrich_repo_result_with_fuzzy_entities(
                 inf['counterparty_institution_raw'] = val
                 changed = True
         if changed:
-            missing = [k for k in CORE_FIELDS if not inf.get(k)]
+            from huaxia.context_engine import _missing as _repo_missing_fields
+            missing = _repo_missing_fields(inf)
             inq['missing_fields'] = missing
             if not missing and not inq.get('issues') and inq.get('status') == 'draft':
                 inq['status'] = 'confirmed'

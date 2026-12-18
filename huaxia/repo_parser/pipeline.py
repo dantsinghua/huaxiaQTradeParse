@@ -11,9 +11,10 @@ import urllib.error
 from typing import Any, Mapping
 
 from huaxia.context_client import workflow_used_model
-from huaxia.context_engine import CORE_FIELDS, _amounts, _exact_money_terms, _rates, _source_tenors
+from huaxia.context_engine import CORE_FIELDS, _amounts, _exact_money_terms, _missing, _rates, _source_tenors
 from huaxia.context_guards import cg_is_single_term_ack, cg_nonassertive_instruction
 from huaxia.es_sync_fuzzy import EsFuzzyService
+from huaxia.master_db_source import MasterDataDbSource
 from huaxia.repo_parser.business_view import build_repo_business_rows
 from huaxia.repo_parser.contracts import (
     REPO_PARSER_SCHEMA_VERSION,
@@ -44,12 +45,25 @@ def _default_fuzzy_service() -> EsFuzzyService:
     es_url = (os.environ.get('ES_BASE_URL') or '').strip()
     es_index = (os.environ.get('ES_INDEX') or 'huaxia_entity_master').strip()
     es_api_key = (os.environ.get('ES_API_KEY') or '').strip() or None
+    raw_sync_dir = (os.environ.get('ES_SYNC_DIR') or os.environ.get('SYNC_DATA_DIR') or '').strip()
+    if raw_sync_dir:
+        sync_dir = Path(raw_sync_dir) if Path(raw_sync_dir).is_absolute() else (ROOT / raw_sync_dir)
+    else:
+        sync_dir = None if es_url else (samples if samples.is_dir() else None)
+    try:
+        es_timeout = int(os.environ.get('ES_TIMEOUT_SECONDS', '10'))
+    except ValueError:
+        es_timeout = 10
     return EsFuzzyService(
         es_base_url=es_url or None,
         es_index=es_index,
         es_api_key=es_api_key,
-        sync_dir=None if es_url else (samples if samples.is_dir() else None),
+        es_timeout=es_timeout,
+        ca_file=(os.environ.get('HTTP_CA_FILE') or '').strip() or None,
+        sync_dir=sync_dir,
         index_schema_path=schema_p if schema_p.is_file() else None,
+        source_mode=os.environ.get('MASTER_DATA_SOURCE_MODE', 'file_schedule'),
+        db_source=MasterDataDbSource.from_env(),
         use_env_credentials=bool(es_url),
     )
 
@@ -359,7 +373,7 @@ class RepoPipeline:
         if mutated:
             for r_inq in rule_inqs:
                 rf = r_inq.get('fields') or {}
-                missing = [k for k in CORE_FIELDS if rf.get(k) in (None, '')]
+                missing = _missing(rf)
                 r_inq['missing_fields'] = missing
                 if not missing and not r_inq.get('issues') and r_inq.get('status') in ('draft', 'pending_confirmation'):
                     r_inq['status'] = 'confirmed'
@@ -432,15 +446,18 @@ class RepoPipeline:
             llm_ms = 0.0
             merge_ms = 0.0
 
-            # 兼容现网完整 Dify 1.18 资金工作流直连模式（mode=='dify' 或 auto+client 且未启用规则仲裁策略）
-            if (
+            if eff_mm_mode == 'dify' and eff_llm and (client is None or not hasattr(client, 'parse')):
+                raise RuntimeError('DIFY_CLIENT_NOT_CONFIGURED')
+
+            # 兼容现网完整 Dify 1.18 资金工作流直连模式（mode=='dify' 强制走工作流；auto+client 且未启用规则仲裁策略时也直连）
+            use_dify_direct = (
                 eff_mm_mode != 'dsl'
                 and eff_llm
                 and client is not None
                 and hasattr(client, 'parse')
-                and self.policy_mode == 'off'
-                and not req.options.force_llm
-            ):
+                and (eff_mm_mode == 'dify' or (self.policy_mode == 'off' and not req.options.force_llm))
+            )
+            if use_dify_direct:
                 t_llm0 = time.perf_counter()
                 try:
                     parsed, proof = client.parse(req.message, dify_state_in, req.history[-16:], image_paths=image_paths)
@@ -546,11 +563,35 @@ class RepoPipeline:
                         })
                         fallbacks.append(f'REPO-LLM:{type(exc).__name__}')
 
+            # 若 Dify 视觉 OCR 已在工作流内完成转录，将归一化 OCR 文本回传给宿主消息副本，供后续 ES/押券/业务行/MQ 使用
+            eff_msg = req.message
+            ma_out = final_res.get('message_analysis') if isinstance(final_res.get('message_analysis'), dict) else {}
+            src_entry = (
+                ((final_state or {}).get('sources') or {}).get(str(req.message.get('message_id') or ''))
+                if isinstance(final_state, dict)
+                else None
+            )
+            ocr_norm = str(
+                ma_out.get('ocr_text_normalized')
+                or ma_out.get('transcription')
+                or (src_entry.get('ocr_text_normalized') if isinstance(src_entry, dict) else '')
+                or (src_entry.get('transcription') if isinstance(src_entry, dict) else '')
+                or ''
+            ).strip()
+            if ocr_norm and ocr_norm not in str(req.message.get('raw_text') or ''):
+                eff_msg = {
+                    **req.message,
+                    'source_raw_text': req.message.get('raw_text', ''),
+                    'raw_text': (str(req.message.get('raw_text') or '') + '\n' + ocr_norm).strip(),
+                    'ocr_text_normalized': ocr_norm,
+                    'transcription': ocr_norm,
+                }
+
             # 核心强制步骤 1：在 repo_parser 解析动作内调用加固后的模糊匹配接口识别产品户、机构、债券、资管计划
             t_fz0 = time.perf_counter()
             enriched_res, es_resolved = enrich_repo_result_with_fuzzy_entities(
                 final_res,
-                message=req.message,
+                message=eff_msg,
                 fuzzy_service=eff_fuzzy,
                 previous_collaterals=(req.state or {}).get('collateral_records'),
                 prev_deals=prev_deals,
@@ -558,6 +599,15 @@ class RepoPipeline:
             )
             final_state = enriched_res.get('state') if isinstance(enriched_res.get('state'), dict) else final_state
             risk_flags.extend(es_resolved.get('risk_flags') or [])
+            for es_w in (es_resolved.get('es_warnings') or []):
+                if isinstance(es_w, dict):
+                    w_code = str(es_w.get('code') or 'ES_DEGRADED')
+                    fb_tag = f'es_fuzzy:{w_code}'
+                    if fb_tag not in fallbacks:
+                        fallbacks.append(fb_tag)
+                    rf_item = {'source': 'es_fuzzy', 'code': w_code, 'reason': str(es_w.get('message') or w_code)}
+                    if rf_item not in risk_flags:
+                        risk_flags.append(rf_item)
             # 逐券身份冲突已经是具体待核依据，避免再追加一条泛化的重复风险。
             identity_conflict = any(f.get('code') == 'BOND_IDENTITY_CONFLICT' for f in risk_flags)
             if enriched_res.get('processing_status') == 'needs_clarification' and not identity_conflict:
@@ -606,7 +656,7 @@ class RepoPipeline:
 
             b_rows = build_repo_business_rows(
                 enriched_res,
-                message=req.message,
+                message=eff_msg,
                 parser_trace=trace,
                 review_flags=risk_flags,
                 es_resolved=es_resolved,
@@ -615,11 +665,11 @@ class RepoPipeline:
             # 核心强制步骤 2：在 repo_parser 解析动作内一次性构造并锁定资金四路业务 Kafka 报文（严禁进入现券森浦三队列）
             if prev_mq_ledger and isinstance(enriched_res.get('state'), dict) and '_repo_mq_ledger' not in enriched_res['state']:
                 enriched_res['state']['_repo_mq_ledger'] = prev_mq_ledger
-            session_id = str(req.options.session_id or req.message.get('conversation_id') or '')
+            session_id = str(req.options.session_id or eff_msg.get('conversation_id') or '')
             session_epoch = str(req.options.session_epoch or '')
             mq_messages = build_repo_mq_messages(
                 enriched_res,
-                message=req.message,
+                message=eff_msg,
                 session_id=session_id,
                 session_epoch=session_epoch,
                 es_resolved=es_resolved,

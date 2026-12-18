@@ -130,14 +130,17 @@ class DifyCircuitBreaker:
             self._opened_until = 0.0
             self._half_open_probe = False
 
+    def release_probe(self) -> None:
+        """异常早退未记成功/失败时归还半开探针名额，防止熔断器永久锁死。"""
+        with self._lock:
+            self._half_open_probe = False
+
     def record_failure(self, *, is_transport_failure: bool) -> None:
         now = time.monotonic()
         with self._lock:
             if not is_transport_failure:
                 if self._half_open_probe:
                     self._half_open_probe = False
-                    self._opened_until = 0.0
-                    self._failures = 0
                 return
             if self._half_open_probe:
                 self._half_open_probe = False
@@ -163,11 +166,35 @@ class DifyCircuitBreaker:
 
 def _is_transient_transport_error(exc: Exception) -> bool:
     return (
-        isinstance(exc, TimeoutError)
+        isinstance(exc, (TimeoutError, ssl.SSLError, json.JSONDecodeError))
         or (isinstance(exc, urllib.error.HTTPError) and exc.code in _TRANSIENT_HTTP_CODES)
         or (isinstance(exc, urllib.error.URLError) and not isinstance(exc, urllib.error.HTTPError))
         or isinstance(exc, (http.client.IncompleteRead, http.client.RemoteDisconnected, http.client.HTTPException, ConnectionError))
     )
+
+
+def _extract_dify_http_error(exc: urllib.error.HTTPError) -> tuple[str, str]:
+    """安全提取 Dify HTTPError 的脱敏 code/message 并关闭响应句柄防 FD 泄漏。"""
+    code, msg = '', ''
+    try:
+        raw = exc.read(512)
+        if raw:
+            text = raw.decode('utf-8', 'replace').strip()
+            try:
+                body = json.loads(text)
+                if isinstance(body, dict):
+                    code = str(body.get('code') or '').strip()[:64]
+                    msg = str(body.get('message') or body.get('error') or '').strip()[:160]
+            except (TypeError, ValueError):
+                msg = text[:160]
+    except Exception:  # noqa: BLE001
+        pass
+    finally:
+        try:
+            exc.close()
+        except Exception:  # noqa: BLE001
+            pass
+    return code, msg
 
 
 def _is_transient_parse_error(exc: Exception) -> bool:
@@ -198,7 +225,7 @@ class DifyContextClient:
         if api_key is not None:
             self.key = str(api_key).strip()
         elif key_file is not None:
-            self.key = Path(key_file).read_text().strip()
+            self.key = Path(key_file).read_text(encoding='utf-8-sig').strip()
         else:
             self.key = ''
         self.timeout = int(timeout)
@@ -237,10 +264,17 @@ class DifyContextClient:
             headers=headers,
             method='POST' if data is not None else 'GET',
         )
-        with self._opener().open(request, timeout=self.timeout) as r:
-            return json.load(r)
+        try:
+            with self._opener().open(request, timeout=self.timeout) as r:
+                return json.load(r)
+        except urllib.error.HTTPError as exc:
+            dify_code, dify_msg = _extract_dify_http_error(exc)
+            exc.http_status = int(getattr(exc, 'code', 0) or 0)
+            exc.dify_code = dify_code
+            exc.dify_message = dify_msg
+            raise
 
-    def upload(self, path):
+    def upload(self, path, *, _skip_cb=False):
         if isinstance(path, dict):
             raw = path['bytes']
             digest = hashlib.sha256(raw).hexdigest() if isinstance(raw, bytes) else None
@@ -265,23 +299,42 @@ class DifyContextClient:
             f'--{boundary}\r\nContent-Disposition: form-data; name="file"; filename="original.{ext}"\r\nContent-Type: {mime}\r\n\r\n'
         ).encode()
         body_bytes = header + raw + f'\r\n--{boundary}--\r\n'.encode()
-        cb = getattr(self, '_circuit_breaker', None)
+        cb = None if _skip_cb else getattr(self, '_circuit_breaker', None)
+        probe_owned = False
+        settled = False
         if cb is not None:
-            cb.before_call()
+            probe_owned = cb.before_call()
         response = None
-        for attempt in range(DIFY_MAX_ATTEMPTS):
-            try:
-                response = self._request('/files/upload', body_bytes, 'multipart/form-data; boundary=' + boundary)
-                if cb is not None:
-                    cb.record_success()
-                break
-            except (urllib.error.HTTPError, TimeoutError, urllib.error.URLError, http.client.HTTPException, ConnectionError) as exc:
-                transient = _is_transient_transport_error(exc)
-                if not transient or attempt >= DIFY_MAX_ATTEMPTS - 1:
+        try:
+            for attempt in range(DIFY_MAX_ATTEMPTS):
+                try:
+                    response = self._request('/files/upload', body_bytes, 'multipart/form-data; boundary=' + boundary)
+                    if not isinstance(response, dict) or not response.get('id'):
+                        raise DifyRunError('DIFY_UPLOAD_ID_MISSING', status='failed')
                     if cb is not None:
-                        cb.record_failure(is_transport_failure=transient)
-                    raise
-                time.sleep(_retry_delay(attempt))
+                        cb.record_success()
+                        settled = True
+                    break
+                except (
+                    urllib.error.HTTPError,
+                    TimeoutError,
+                    urllib.error.URLError,
+                    http.client.HTTPException,
+                    ConnectionError,
+                    ssl.SSLError,
+                    json.JSONDecodeError,
+                    DifyRunError,
+                ) as exc:
+                    transient = _is_transient_transport_error(exc)
+                    if not transient or attempt >= DIFY_MAX_ATTEMPTS - 1:
+                        if cb is not None:
+                            cb.record_failure(is_transport_failure=transient)
+                            settled = True
+                        raise
+                    time.sleep(_retry_delay(attempt))
+        finally:
+            if cb is not None and probe_owned and not settled:
+                cb.release_probe()
         return (
             {'type': 'image', 'transfer_method': 'local_file', 'upload_file_id': response['id']},
             {'sha256': digest, 'bytes': len(raw), 'resized': False},
@@ -290,76 +343,100 @@ class DifyContextClient:
     def parse(self, message, state=None, history=None, image_paths=None, master_data=None):
         started = time.monotonic()
         cb = getattr(self, '_circuit_breaker', None)
+        probe_owned = False
+        settled = False
         if cb is not None:
-            cb.before_call()
-        files = []
-        image_evidence = []
-        for path in image_paths or []:
-            file_item, proof = self.upload(path)
-            files.append(file_item)
-            image_evidence.append(proof)
-        # 宿主专用 _repo_mq_ledger 绝不送入 Dify 工作流输入，避免扩大 state_json 与泄露内部账本。
-        clean_state = (
-            {k: v for k, v in state.items() if k != '_repo_mq_ledger'}
-            if isinstance(state, dict)
-            else {}
-        )
-        inputs = {
-            'message_json': json.dumps(message, ensure_ascii=False),
-            'state_json': json.dumps(clean_state, ensure_ascii=False),
-            'history_json': json.dumps(history or [], ensure_ascii=False),
-            'images': files,
-        }
-        if master_data is not None:
-            inputs['master_data_json'] = json.dumps(master_data, ensure_ascii=False)
-        payload = json.dumps({'inputs': inputs, 'response_mode': 'blocking', 'user': 'huaxia-native-context'}, ensure_ascii=False).encode()
-        attempts = []
-        model_retries = DIFY_MODEL_OUTPUT_RETRIES
-        attempt = 0
-        while True:
-            try:
-                body = self._request('/workflows/run', payload)
-                data = body.get('data', {})
-                if data.get('status') != 'succeeded':
-                    raise DifyRunError(data.get('error') or 'WORKFLOW_NOT_SUCCEEDED', body.get('workflow_run_id'), status=data.get('status'))
-                run_id = body.get('workflow_run_id') or data.get('id')
-                if getattr(self, 'require_run_id', False) and not str(run_id or '').strip():
-                    raise DifyRunError('DIFY_RUN_ID_MISSING', run_id=None, status='failed')
-                attempts.append({'attempt': len(attempts) + 1, 'status': 'succeeded', 'workflow_run_id': run_id})
-                # A run that succeeded but whose model output could not be parsed is re-run once (stateless input).
-                if model_retries > 0 and _model_output_invalid(data.get('outputs') or {}):
-                    model_retries -= 1
-                    attempts[-1]['status'] = 'model_output_invalid'
-                    attempts[-1]['retried'] = True
-                    continue
-                if cb is not None:
-                    cb.record_success()
-                break
-            except (urllib.error.HTTPError, DifyRunError, TimeoutError, urllib.error.URLError, http.client.HTTPException, ConnectionError) as exc:
-                transient = _is_transient_parse_error(exc)
-                is_transport = _is_transient_transport_error(exc)
-                attempts.append({
-                    'attempt': len(attempts) + 1,
-                    'status': 'failed',
-                    'error_type': type(exc).__name__,
-                    'http_status': getattr(exc, 'code', None),
-                    'workflow_run_id': getattr(exc, 'run_id', None),
-                    'transient': transient,
-                    'server_outcome': (
-                        'unknown'
-                        if isinstance(exc, (TimeoutError, urllib.error.URLError, http.client.HTTPException, ConnectionError))
-                        and not isinstance(exc, urllib.error.HTTPError)
-                        else 'responded'
-                    ),
-                })
-                if not transient or attempt >= DIFY_MAX_ATTEMPTS - 1:
+            probe_owned = cb.before_call()
+        try:
+            files = []
+            image_evidence = []
+            for path in image_paths or []:
+                file_item, proof = self.upload(path, _skip_cb=True)
+                files.append(file_item)
+                image_evidence.append(proof)
+            # 宿主专用 _repo_mq_ledger 绝不送入 Dify 工作流输入，避免扩大 state_json 与泄露内部账本。
+            clean_state = (
+                {k: v for k, v in state.items() if k != '_repo_mq_ledger'}
+                if isinstance(state, dict)
+                else {}
+            )
+            inputs = {
+                'message_json': json.dumps(message, ensure_ascii=False),
+                'state_json': json.dumps(clean_state, ensure_ascii=False),
+                'history_json': json.dumps(history or [], ensure_ascii=False),
+                'images': files,
+            }
+            if master_data is not None:
+                inputs['master_data_json'] = json.dumps(master_data, ensure_ascii=False)
+            payload = json.dumps({'inputs': inputs, 'response_mode': 'blocking', 'user': 'huaxia-native-context'}, ensure_ascii=False).encode()
+            attempts = []
+            model_retries = DIFY_MODEL_OUTPUT_RETRIES
+            attempt = 0
+            while True:
+                try:
+                    body = self._request('/workflows/run', payload)
+                    if not isinstance(body, dict):
+                        raise DifyRunError('DIFY_INVALID_RESPONSE_BODY', status='failed')
+                    data = body.get('data') or {}
+                    if not isinstance(data, dict) or data.get('status') != 'succeeded':
+                        raise DifyRunError(
+                            (data.get('error') if isinstance(data, dict) else None) or 'WORKFLOW_NOT_SUCCEEDED',
+                            body.get('workflow_run_id'),
+                            status=data.get('status') if isinstance(data, dict) else 'failed',
+                        )
+                    run_id = body.get('workflow_run_id') or data.get('id')
+                    if getattr(self, 'require_run_id', False) and not str(run_id or '').strip():
+                        raise DifyRunError('DIFY_RUN_ID_MISSING', run_id=None, status='failed')
+                    attempts.append({'attempt': len(attempts) + 1, 'status': 'succeeded', 'workflow_run_id': run_id})
+                    # A run that succeeded but whose model output could not be parsed is re-run once (stateless input).
+                    if model_retries > 0 and _model_output_invalid(data.get('outputs') or {}):
+                        model_retries -= 1
+                        attempts[-1]['status'] = 'model_output_invalid'
+                        attempts[-1]['retried'] = True
+                        continue
                     if cb is not None:
-                        cb.record_failure(is_transport_failure=is_transport)
-                    exc.attempts = list(attempts)
-                    exc.elapsed_seconds = time.monotonic() - started
-                    raise
-                time.sleep(_retry_delay(attempt))
-                attempt += 1
+                        cb.record_success()
+                        settled = True
+                    break
+                except (
+                    urllib.error.HTTPError,
+                    DifyRunError,
+                    TimeoutError,
+                    urllib.error.URLError,
+                    http.client.HTTPException,
+                    ConnectionError,
+                    ssl.SSLError,
+                    json.JSONDecodeError,
+                ) as exc:
+                    transient = _is_transient_parse_error(exc)
+                    is_transport = _is_transient_transport_error(exc) or (isinstance(exc, DifyRunError) and transient)
+                    attempts.append({
+                        'attempt': len(attempts) + 1,
+                        'status': 'failed',
+                        'error_type': type(exc).__name__,
+                        'http_status': getattr(exc, 'code', None),
+                        'dify_code': getattr(exc, 'dify_code', None),
+                        'workflow_run_id': getattr(exc, 'run_id', None),
+                        'transient': transient,
+                        'server_outcome': (
+                            'unknown'
+                            if isinstance(exc, (TimeoutError, urllib.error.URLError, http.client.HTTPException, ConnectionError, ssl.SSLError))
+                            and not isinstance(exc, urllib.error.HTTPError)
+                            else 'responded'
+                        ),
+                    })
+                    if not transient or attempt >= DIFY_MAX_ATTEMPTS - 1:
+                        if cb is not None:
+                            cb.record_failure(is_transport_failure=is_transport)
+                            settled = True
+                        exc.attempts = list(attempts)
+                        exc.elapsed_seconds = time.monotonic() - started
+                        raise
+                    time.sleep(_retry_delay(attempt))
+                    attempt += 1
+        finally:
+            if cb is not None and probe_owned and not settled:
+                cb.release_probe()
         out = data['outputs']
         result = json.loads(out['result_json'])
         result['state'] = json.loads(out['state_json'])

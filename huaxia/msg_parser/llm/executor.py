@@ -81,6 +81,8 @@ class FlowExecutor:
         self._flow_sems: dict[str, threading.Semaphore] = {}
         self._breakers: dict[str, CircuitBreaker] = {}
         self._global_sem = threading.Semaphore(max(1, int(config.global_concurrency)))
+        self._pool_lock = threading.Lock()
+        self._pool: concurrent.futures.ThreadPoolExecutor | None = None
 
         for fid, fcfg in config.flows.items():
             if clients and fid in clients:
@@ -108,6 +110,20 @@ class FlowExecutor:
                         clock=clock,
                     ),
                 )
+
+    def _get_pool(self) -> concurrent.futures.ThreadPoolExecutor:
+        with self._pool_lock:
+            if self._pool is None:
+                max_w = max(4, int(self.config.global_concurrency) * 2)
+                self._pool = concurrent.futures.ThreadPoolExecutor(max_workers=max_w, thread_name_prefix='hx-flow')
+            return self._pool
+
+    def close(self) -> None:
+        with self._pool_lock:
+            pool = self._pool
+            self._pool = None
+        if pool is not None:
+            pool.shutdown(wait=False)
 
     def get_client(self, flow: str) -> Any | None:
         return self._clients.get(flow)
@@ -140,14 +156,11 @@ class FlowExecutor:
         if client is None:
             return FlowResult(flow=flow, segment_id=seg_id, status='skipped_policy', latency_ms=0.0, attempts=0, error_code='CLIENT_NOT_CONFIGURED')
 
-        cb = self._breakers[flow]
-        if not cb.allow():
-            return FlowResult(flow=flow, segment_id=seg_id, status='circuit_open', latency_ms=0.0, attempts=0, error_code='CIRCUIT_OPEN')
-
         fcfg = self._flow_cfg(flow)
         flow_timeout_s = float(call.timeout_ms or fcfg.timeout_ms or self.config.timeout_ms) / 1000.0
         max_attempts = 1 + max(0, int(fcfg.max_retries))
         fsem = self._flow_sems[flow]
+        cb = self._breakers[flow]
 
         rem_before_sem = dl.remaining_s()
         if rem_before_sem <= 0.0:
@@ -160,97 +173,113 @@ class FlowExecutor:
             if rem_flow_sem <= 0.0 or not fsem.acquire(timeout=rem_flow_sem):
                 return FlowResult(flow=flow, segment_id=seg_id, status='skipped_deadline', latency_ms=(time.perf_counter() - t0) * 1000, attempts=0, error_code='DEADLINE_EXPIRED')
             try:
-                attempts = 0
-                last_err_code = 'UPSTREAM_ERROR'
-                while attempts < max_attempts:
-                    rem = dl.remaining_s()
-                    if rem <= 0.0:
-                        return FlowResult(
-                            flow=flow,
-                            segment_id=seg_id,
-                            status='timeout' if attempts > 0 else 'skipped_deadline',
-                            latency_ms=(time.perf_counter() - t0) * 1000,
-                            attempts=attempts,
-                            error_code='DEADLINE_EXPIRED',
-                        )
-                    attempts += 1
-                    eff_timeout = min(flow_timeout_s, rem)
-                    try:
-                        if call.files:
-                            raw_res = client.run(call.inputs, timeout_s=eff_timeout, files=call.files)
-                        else:
-                            raw_res = client.run(call.inputs, timeout_s=eff_timeout)
-                        cb.record_success()
-                        raw_txt = getattr(raw_res, 'text', '')
-                        run_id = getattr(raw_res, 'run_id', None)
-                        parsed, schema_err = parse_output(flow, raw_txt)
-                        if parsed is None:
+                if not cb.allow():
+                    return FlowResult(flow=flow, segment_id=seg_id, status='circuit_open', latency_ms=(time.perf_counter() - t0) * 1000, attempts=0, error_code='CIRCUIT_OPEN')
+                cb_settled = False
+                try:
+                    attempts = 0
+                    last_err_code = 'UPSTREAM_ERROR'
+                    while attempts < max_attempts:
+                        rem = dl.remaining_s()
+                        if rem <= 0.0:
+                            if attempts > 0:
+                                cb.record_failure()
+                                cb_settled = True
                             return FlowResult(
                                 flow=flow,
                                 segment_id=seg_id,
-                                status='bad_output',
-                                output=None,
+                                status='timeout' if attempts > 0 else 'skipped_deadline',
+                                latency_ms=(time.perf_counter() - t0) * 1000,
+                                attempts=attempts,
+                                error_code='DEADLINE_EXPIRED',
+                            )
+                        attempts += 1
+                        eff_timeout = min(flow_timeout_s, rem)
+                        try:
+                            if call.files:
+                                raw_res = client.run(call.inputs, timeout_s=eff_timeout, files=call.files)
+                            else:
+                                raw_res = client.run(call.inputs, timeout_s=eff_timeout)
+                            cb.record_success()
+                            cb_settled = True
+                            raw_txt = getattr(raw_res, 'text', '')
+                            run_id = getattr(raw_res, 'run_id', None)
+                            parsed, schema_err = parse_output(flow, raw_txt)
+                            if parsed is None:
+                                return FlowResult(
+                                    flow=flow,
+                                    segment_id=seg_id,
+                                    status='bad_output',
+                                    output=None,
+                                    run_id=run_id,
+                                    latency_ms=(time.perf_counter() - t0) * 1000,
+                                    attempts=attempts,
+                                    error_code=schema_err or 'SCHEMA_INVALID',
+                                    raw_text=raw_txt,
+                                )
+                            return FlowResult(
+                                flow=flow,
+                                segment_id=seg_id,
+                                status='ok',
+                                output=parsed,
                                 run_id=run_id,
                                 latency_ms=(time.perf_counter() - t0) * 1000,
                                 attempts=attempts,
-                                error_code=schema_err or 'SCHEMA_INVALID',
+                                error_code=None,
                                 raw_text=raw_txt,
                             )
-                        return FlowResult(
-                            flow=flow,
-                            segment_id=seg_id,
-                            status='ok',
-                            output=parsed,
-                            run_id=run_id,
-                            latency_ms=(time.perf_counter() - t0) * 1000,
-                            attempts=attempts,
-                            error_code=None,
-                            raw_text=raw_txt,
-                        )
-                    except (TimeoutError, socket.timeout):
-                        cb.record_failure()
-                        return FlowResult(
-                            flow=flow,
-                            segment_id=seg_id,
-                            status='timeout',
-                            latency_ms=(time.perf_counter() - t0) * 1000,
-                            attempts=attempts,
-                            error_code='TIMEOUT',
-                        )
-                    except Exception as exc:  # noqa: BLE001
-                        last_err_code = str(getattr(exc, 'code', None) or type(exc).__name__)
-                        if is_transient(exc):
-                            if attempts < max_attempts and not dl.expired(0.02):
-                                backoff = min(0.05 * (2 ** (attempts - 1)), dl.remaining_s())
-                                if backoff > 0:
-                                    self._sleep(backoff)
-                                continue
+                        except (TimeoutError, socket.timeout):
                             cb.record_failure()
+                            cb_settled = True
                             return FlowResult(
                                 flow=flow,
                                 segment_id=seg_id,
-                                status='transient_error',
+                                status='timeout',
+                                latency_ms=(time.perf_counter() - t0) * 1000,
+                                attempts=attempts,
+                                error_code='TIMEOUT',
+                            )
+                        except Exception as exc:  # noqa: BLE001
+                            last_err_code = str(getattr(exc, 'code', None) or type(exc).__name__)
+                            if is_transient(exc):
+                                if attempts < max_attempts and not dl.expired(0.02):
+                                    backoff = min(0.05 * (2 ** (attempts - 1)), dl.remaining_s())
+                                    if backoff > 0:
+                                        self._sleep(backoff)
+                                    continue
+                                cb.record_failure()
+                                cb_settled = True
+                                return FlowResult(
+                                    flow=flow,
+                                    segment_id=seg_id,
+                                    status='transient_error',
+                                    latency_ms=(time.perf_counter() - t0) * 1000,
+                                    attempts=attempts,
+                                    error_code=last_err_code,
+                                )
+                            cb.record_failure()
+                            cb_settled = True
+                            return FlowResult(
+                                flow=flow,
+                                segment_id=seg_id,
+                                status='error',
                                 latency_ms=(time.perf_counter() - t0) * 1000,
                                 attempts=attempts,
                                 error_code=last_err_code,
                             )
-                        cb.record_failure()
-                        return FlowResult(
-                            flow=flow,
-                            segment_id=seg_id,
-                            status='error',
-                            latency_ms=(time.perf_counter() - t0) * 1000,
-                            attempts=attempts,
-                            error_code=last_err_code,
-                        )
-                return FlowResult(
-                    flow=flow,
-                    segment_id=seg_id,
-                    status='transient_error',
-                    latency_ms=(time.perf_counter() - t0) * 1000,
-                    attempts=attempts,
-                    error_code=last_err_code,
-                )
+                    cb.record_failure()
+                    cb_settled = True
+                    return FlowResult(
+                        flow=flow,
+                        segment_id=seg_id,
+                        status='transient_error',
+                        latency_ms=(time.perf_counter() - t0) * 1000,
+                        attempts=attempts,
+                        error_code=last_err_code,
+                    )
+                finally:
+                    if not cb_settled:
+                        cb.release_probe()
             finally:
                 fsem.release()
         finally:
@@ -262,21 +291,20 @@ class FlowExecutor:
         dl = deadline or Deadline(self.config.deadline_ms, clock=self._clock)
         if len(calls) == 1:
             return [self.run_one(calls[0], dl)]
-        max_w = min(len(calls), max(2, int(self.config.global_concurrency) * 2))
+        pool = self._get_pool()
         results: list[FlowResult | None] = [None] * len(calls)
-        with concurrent.futures.ThreadPoolExecutor(max_workers=max_w, thread_name_prefix='hx-flow') as pool:
-            fut_map = {pool.submit(self.run_one, c, dl): idx for idx, c in enumerate(calls)}
-            for fut in concurrent.futures.as_completed(fut_map):
-                idx = fut_map[fut]
-                try:
-                    results[idx] = fut.result()
-                except Exception as exc:  # noqa: BLE001
-                    c = calls[idx]
-                    results[idx] = FlowResult(
-                        flow=str(c.flow),
-                        segment_id=str(c.segment_id),
-                        status='error',
-                        attempts=1,
-                        error_code=type(exc).__name__,
-                    )
+        fut_map = {pool.submit(self.run_one, c, dl): idx for idx, c in enumerate(calls)}
+        for fut in concurrent.futures.as_completed(fut_map):
+            idx = fut_map[fut]
+            try:
+                results[idx] = fut.result()
+            except Exception as exc:  # noqa: BLE001
+                c = calls[idx]
+                results[idx] = FlowResult(
+                    flow=str(c.flow),
+                    segment_id=str(c.segment_id),
+                    status='error',
+                    attempts=1,
+                    error_code=type(exc).__name__,
+                )
         return [r for r in results if r is not None]

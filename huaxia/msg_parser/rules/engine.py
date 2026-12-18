@@ -147,6 +147,20 @@ class RuleEngine:
         enriched = _apply_spot_canonical_enrichment(enriched, msg)
         packed = _spot_output_pack(enriched)
         res = json.loads(packed['result_json'])
+        if 'entity_lookup_requests' not in res and packed.get('entity_lookup_requests_json'):
+            try:
+                parsed_reqs = json.loads(packed['entity_lookup_requests_json'])
+                if isinstance(parsed_reqs, list):
+                    res['entity_lookup_requests'] = parsed_reqs
+            except (TypeError, ValueError):
+                pass
+        if 'deal_results' not in res and packed.get('deal_results_json'):
+            try:
+                parsed_deals = json.loads(packed['deal_results_json'])
+                if isinstance(parsed_deals, list):
+                    res['deal_results'] = parsed_deals
+            except (TypeError, ValueError):
+                pass
         st_after = json.loads(packed['state_json'])
         res['state'] = st_after
 

@@ -31,6 +31,8 @@
     "dynamic": "strict",
     "properties": {
       "entity_id": {"type": "keyword"},
+      "primary_key": {"type": "keyword"},
+      "business_id": {"type": "keyword"},
       "entity_type": {"type": "keyword"},
       "name": {
         "type": "text",
@@ -65,6 +67,8 @@
         "dynamic": "strict",
         "properties": {
           "active": {"type": "boolean"},
+          "primary_key": {"type": "keyword"},
+          "business_id": {"type": "keyword"},
           "institution_id": {"type": "keyword"},
           "product_id": {"type": "keyword"},
           "account_id": {"type": "keyword"},

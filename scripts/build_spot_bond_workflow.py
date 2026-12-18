@@ -44,24 +44,28 @@ def _assemble_code(*paths: Path, tail: str) -> str:
 
 
 def _verify_sandbox_bundle(compiled_src: str, smoke_args: tuple) -> None:
-    """构建期沙箱自检：模拟 Dify 隔离环境（屏蔽 huaxia 包导入）验证内联代码可编译且 main 可直接执行。"""
-    class _BlockHuaxia:
-        def find_spec(self, fullname, path=None, target=None):
-            if fullname == 'huaxia' or fullname.startswith('huaxia.'):
-                raise ModuleNotFoundError(f'Blocked in Dify sandbox check: {fullname}')
-            return None
+    """构建期严格沙箱自检：模拟 Dify 1.18 seccomp 隔离环境（彻底屏蔽 huaxia 及 os/pathlib/logging/subprocess/socket/threading/http）。"""
+    forbidden_stdlib = frozenset({
+        'os', 'pathlib', 'logging', 'subprocess', 'socket',
+        'threading', 'multiprocessing', 'shutil', 'tempfile', 'http',
+    })
+    orig_import = __import__
 
-    blocker = _BlockHuaxia()
-    ns: dict = {'__name__': '__dify_sandbox__'}
-    sys.meta_path.insert(0, blocker)
-    try:
-        exec(compile(compiled_src, '<dify-spot-sandbox-check>', 'exec'), ns)
-        res = ns['main'](*smoke_args)
-        if not isinstance(res, dict):
-            raise RuntimeError('Dify code node main() must return dict')
-    finally:
-        if blocker in sys.meta_path:
-            sys.meta_path.remove(blocker)
+    def _sandbox_import(name, globals=None, locals=None, fromlist=(), level=0):
+        root_mod = str(name).split('.', 1)[0]
+        if root_mod == 'huaxia':
+            raise ModuleNotFoundError(f'Blocked in Dify sandbox check: {name}')
+        if root_mod in forbidden_stdlib:
+            raise PermissionError(f'Dify sandbox forbidden stdlib: {name}')
+        return orig_import(name, globals, locals, fromlist, level)
+
+    safe_builtins = dict(vars(__builtins__) if hasattr(__builtins__, '__dict__') else __builtins__)
+    safe_builtins['__import__'] = _sandbox_import
+    ns: dict = {'__name__': '__dify_sandbox__', '__builtins__': safe_builtins}
+    exec(compile(compiled_src, '<dify-spot-sandbox-check>', 'exec'), ns)
+    res = ns['main'](*smoke_args)
+    if not isinstance(res, dict):
+        raise RuntimeError('Dify code node main() must return dict')
 
 
 def build_015() -> dict:
@@ -231,7 +235,7 @@ def build_015() -> dict:
             'required': False,
             'max_length': 16,
             'allowed_file_types': ['image'],
-            'allowed_file_extensions': ['.png', '.jpg', '.jpeg', '.webp'],
+            'allowed_file_extensions': ['.png', '.jpg', '.jpeg', '.webp', '.gif'],
             'allowed_file_upload_methods': ['local_file', 'remote_url'],
         }
     )

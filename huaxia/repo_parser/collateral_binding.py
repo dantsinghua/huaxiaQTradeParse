@@ -238,7 +238,7 @@ def _publish_turn(result, mid, item, errors):
     if errors:
         result['processing_status'] = 'needs_clarification'
     elif original and not issues and result.get('processing_status') == 'needs_clarification':
-        result['processing_status'] = 'success'
+        result['processing_status'] = 'ok'
 
 
 def guard_short_reply(result, message, before):

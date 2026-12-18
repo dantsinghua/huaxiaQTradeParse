@@ -25,26 +25,30 @@ def _strip_future(code: str) -> str:
 
 
 def _verify_money_sandbox_bundle(label: str, compiled_src: str, smoke_args: tuple, check_fn=None) -> None:
-    """构建期沙箱自检：模拟 Dify 隔离环境（彻底屏蔽 huaxia 导入）验证所有资金代码节点无缺失全局符号。"""
-    class _BlockHuaxia:
-        def find_spec(self, fullname, path=None, target=None):
-            if fullname == 'huaxia' or fullname.startswith('huaxia.'):
-                raise ModuleNotFoundError(f'Blocked in Dify sandbox check ({label}): {fullname}')
-            return None
+    """构建期严格沙箱自检：模拟 Dify 1.18 seccomp 隔离环境（彻底屏蔽 huaxia 及 os/pathlib/logging/subprocess/socket/threading/http 导入）。"""
+    forbidden_stdlib = frozenset({
+        'os', 'pathlib', 'logging', 'subprocess', 'socket',
+        'threading', 'multiprocessing', 'shutil', 'tempfile', 'http',
+    })
+    orig_import = __import__
 
-    blocker = _BlockHuaxia()
-    ns: dict = {'__name__': '__dify_sandbox__'}
-    sys.meta_path.insert(0, blocker)
-    try:
-        exec(compile(compiled_src, f'<dify-money-{label}>', 'exec'), ns)
-        out = ns['main'](*smoke_args)
-        if not isinstance(out, dict):
-            raise RuntimeError(f'{label}: main() must return dict')
-        if check_fn is not None:
-            check_fn(out)
-    finally:
-        if blocker in sys.meta_path:
-            sys.meta_path.remove(blocker)
+    def _sandbox_import(name, globals=None, locals=None, fromlist=(), level=0):
+        root_mod = str(name).split('.', 1)[0]
+        if root_mod == 'huaxia':
+            raise ModuleNotFoundError(f'Blocked in Dify sandbox check ({label}): {name}')
+        if root_mod in forbidden_stdlib:
+            raise PermissionError(f'Dify sandbox forbidden stdlib ({label}): {name}')
+        return orig_import(name, globals, locals, fromlist, level)
+
+    safe_builtins = dict(vars(__builtins__) if hasattr(__builtins__, '__dict__') else __builtins__)
+    safe_builtins['__import__'] = _sandbox_import
+    ns: dict = {'__name__': '__dify_sandbox__', '__builtins__': safe_builtins}
+    exec(compile(compiled_src, f'<dify-money-{label}>', 'exec'), ns)
+    out = ns['main'](*smoke_args)
+    if not isinstance(out, dict):
+        raise RuntimeError(f'{label}: main() must return dict')
+    if check_fn is not None:
+        check_fn(out)
 
 
 def build():
@@ -63,8 +67,8 @@ def build():
     guards=_strip_future((ROOT/'huaxia/context_guards.py').read_text())
     guards+='\n'+_strip_future((ROOT/'huaxia/funding_blocks.py').read_text())
     ocr_code=_strip_future((ROOT/'huaxia/ocr_normalize.py').read_text())
-    # 收敛资金多档归属核验与独立成交账本进入工作流（彻底消除宿主二道改写）
-    rules_src = _strip_future((ROOT/'huaxia/repo_parser/rules.py').read_text()).split('\n@dataclasses.dataclass\nclass RepoRuleOutcome:', 1)[0]
+    # 收敛资金多档归属核验与独立成交账本进入工作流（彻底消除宿主二道改写，且剥离宿主专用 dataclasses/Path/ROOT）
+    rules_src = _strip_future((ROOT/'huaxia/repo_parser/rules.py').read_text()).split('\n# --- HOST_ONLY_REPO_RULE_ENGINE ---', 1)[0]
     converged_repo_code='\n'.join([
         _strip_future((ROOT/'huaxia/bond_identity.py').read_text()),
         _strip_future((ROOT/'huaxia/repo_parser/targets.py').read_text()),
@@ -96,7 +100,7 @@ def build():
     variables=[{'variable':k,'label':label,'type':'paragraph','required':required,'default':'','max_length':100000 if k=='message_json' else 1000000} for k,label,required in
                [('message_json','当前消息JSON',True),('state_json','之前会话状态JSON',False),('history_json','同会话先前消息JSON',False),('master_data_json','经授权的标准名称快照',False)]]
     variables.append({'variable':'images','label':'当前消息原图','type':'file-list','required':False,'max_length':16,'allowed_file_types':['image'],
-                      'allowed_file_extensions':['.png','.jpg','.jpeg','.webp'],'allowed_file_upload_methods':['local_file','remote_url']})
+                      'allowed_file_extensions':['.png','.jpg','.jpeg','.webp','.gif'],'allowed_file_upload_methods':['local_file','remote_url']})
     # M5: one code node decides image presence by branch (no imgyes/imgno marker nodes in the sandbox).
     pre_body=engine+'\ndef _pre_main(message_json,state_json,history_json,has_img,master_data_json,images_present=None):\n    if images_present is not None:\n        has_img = images_present in (True, "yes", "true", "1") if not isinstance(images_present, list) else bool(images_present)\n    return prepare_context(message_json,state_json,history_json,has_img,master_data_json)\n'
     pre_code=pre_body+'def main(message_json,state_json="{}",history_json="[]",master_data_json="[]",images_present=None):\n    return _pre_main(message_json,state_json,history_json,False,master_data_json,images_present)\n'

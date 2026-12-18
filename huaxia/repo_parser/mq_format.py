@@ -489,19 +489,27 @@ def build_repo_mq_messages(
         # 同一方向+期限（或引用被改价的原行情消息 / base_quote_id）复用同一个 QT- 编号
         # 一条原消息可有多个档位。先认内部编号，只有唯一匹配时才按消息号回退。
         slot_key = ''
+        matched_explicit = False
         for internal in (q.get('quote_snapshot_id'), q.get('quote_id'), q.get('base_quote_id')):
             if internal:
                 keys = [key for key, meta in quotes_ledger.items() if str(internal) in (meta.get('internal_quote_ids') or [])]
                 if len(keys) == 1:
                     slot_key = keys[0]
+                    matched_explicit = True
                     break
         if not slot_key and reply_to_id:
             keys = [key for key, meta in quotes_ledger.items() if reply_to_id == meta.get('source_message_id')
                     or reply_to_id in (meta.get('message_ids') or [])]
             if len(keys) == 1:
                 slot_key = keys[0]
+                matched_explicit = True
         if not slot_key:
             slot_key = f'{inst_std or raw_inst}|{q_dir}|{q_tenor}' if (q_dir or q_tenor) else str(q.get('quote_id') or f'q-{q_idx}')
+        # 若该槽位上一笔行情已撤单且本轮非显式引用/同一内部报价，按新行情开新 QT- 编号，避免复活已撤销行情
+        if not matched_explicit and q_status != 'cancelled':
+            prev_slot_meta = quotes_ledger.get(slot_key)
+            if isinstance(prev_slot_meta, dict) and ((prev_slot_meta.get('last_snapshot') or {}).get('status') == 'cancelled'):
+                slot_key = f'{slot_key}|{msg_id or "msg"}#{q_idx}'
         # 同一条消息内的多行行情（如「出隔夜 2e AAA / 出隔夜 0.7e 押存单」）各自建 QT，后一行不得覆盖前一行
         if slot_key in slots_used_in_message:
             slot_key = f'{slot_key}|{msg_id or "msg"}#{q_idx}'
@@ -669,13 +677,26 @@ def build_repo_mq_messages(
             or (linked_deal is not None and str(linked_deal.get('status') or '') in ('withdrawn', 'cancelled'))
         )
 
-        # 渐进补齐：后一条消息未出现的字段保持此前已确定的值；尚不知道的金额/利率为 None (JSON null)，绝不填 0
+        # 渐进补齐：后一条消息未出现的字段保持此前已确定的值；若期限变更或字段明确在 missing/clear 列表中，绝不复活旧快照利率/金额
+        prev_tenor = str(prev_snap.get('tenor') or '').strip()
         direction = str(inf.get('funding_direction') or prev_snap.get('direction') or '').strip()
-        tenor = str(inf.get('tenor') or prev_snap.get('tenor') or '').strip()
+        tenor = str(inf.get('tenor') or prev_tenor or '').strip()
+        tenor_changed = bool(prev_tenor and tenor and tenor != prev_tenor)
+        missing_set = set(inq.get('missing_fields') or ()) | set(inq.get('clear_fields') or ())
         amt_raw = inf.get('amount_wan')
-        amt_val = float(amt_raw) if isinstance(amt_raw, (int, float)) and not isinstance(amt_raw, bool) else prev_snap.get('amountWan')
+        if isinstance(amt_raw, (int, float)) and not isinstance(amt_raw, bool):
+            amt_val = float(amt_raw)
+        elif 'amount_wan' in missing_set:
+            amt_val = None
+        else:
+            amt_val = prev_snap.get('amountWan')
         rate_raw = inf.get('rate_pct')
-        rate_val = float(rate_raw) if isinstance(rate_raw, (int, float)) and not isinstance(rate_raw, bool) else prev_snap.get('ratePct')
+        if isinstance(rate_raw, (int, float)) and not isinstance(rate_raw, bool):
+            rate_val = float(rate_raw)
+        elif tenor_changed or 'rate_pct' in missing_set:
+            rate_val = None
+        else:
+            rate_val = prev_snap.get('ratePct')
         if invalid_price and not is_cancelled:
             rate_val = None
 
@@ -1005,6 +1026,24 @@ def build_repo_mq_messages(
                 event_seq_hint=ev_seq,
                 id_scope=id_scope,
             ))
+
+    # 长会话账本有界收敛：保留仍活跃或近期业务编号，防止 _repo_mq_ledger 无上限增长
+    if len(quotes_ledger) > 200:
+        active_q_keys = {
+            k for k, meta in quotes_ledger.items()
+            if isinstance(meta, dict) and ((meta.get('last_snapshot') or {}).get('status') != 'cancelled')
+        }
+        recent_q_keys = set(list(quotes_ledger.keys())[-200:])
+        keep_q = active_q_keys | recent_q_keys
+        ledger['quotes'] = {k: v for k, v in quotes_ledger.items() if k in keep_q}
+    if len(inq_ledger) > 200:
+        active_i_keys = set(merged_inqs_map.keys())
+        recent_i_keys = set(list(inq_ledger.keys())[-200:])
+        keep_i = active_i_keys | recent_i_keys
+        ledger['inquiries'] = {k: v for k, v in inq_ledger.items() if k in keep_i}
+    if len(col_ledger) > 150:
+        recent_c_keys = set(list(col_ledger.keys())[-150:])
+        ledger['collaterals'] = {k: v for k, v in col_ledger.items() if k in recent_c_keys}
 
     return mq_items
 

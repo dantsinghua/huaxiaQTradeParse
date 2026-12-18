@@ -150,7 +150,17 @@ class _BondSearch:
     def fuzzy_match(self, request):
         key = request['text']
         if key not in self.cache:
-            answers = self.service.fuzzy_match(request).get('matches') or []
+            if hasattr(self.service, 'fuzzy_match_cached'):
+                resp = self.service.fuzzy_match_cached(
+                    request.get('text') or '',
+                    entity_types=request.get('entity_types'),
+                    top_k=int(request.get('top_k') or 8),
+                    min_score=float(request.get('min_score') or 0.55),
+                    respect_circuit_breaker=True,
+                )
+            else:
+                resp = self.service.fuzzy_match(request)
+            answers = resp.get('matches') or []
             self.cache[key] = {'matches': [_combined(hit) for hit in answers]}
         return self.cache[key]
 

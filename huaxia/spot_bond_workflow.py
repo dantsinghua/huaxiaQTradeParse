@@ -263,12 +263,21 @@ def _build_spot_entity_lookup_requests(
         if dkey in seen:
             continue
         seen.add(dkey)
-        reqs.append({
+        req_item = {
             'ref': f'llm-hint-{idx}',
             'role': 'llm_hint',
             'raw_text': htxt,
             'entity_types': htypes,
-        })
+        }
+        if htypes == ['bond']:
+            bm = re.fullmatch(r'([0-9]{6,12})(?:\.([A-Za-z]{2,4}))?', htxt)
+            if bm:
+                req_item['code'] = bm.group(1)
+                if bm.group(2):
+                    req_item['market'] = bm.group(2).upper()
+            else:
+                req_item['name'] = htxt
+        reqs.append(req_item)
     return reqs
 
 
@@ -424,7 +433,7 @@ def _apply_spot_canonical_enrichment(result_with_state: dict, message: dict) -> 
                 src_text, counterparty_name=cp_name, sender_name=sender_name, broker_raw=inf.get('broker_raw'),
             ) or b_id
         inf['on_behalf_of_comp_id'] = b_id
-        if compact_state:
+        if compact_state and not (is_touched and ('price_type' in inf or 'side_code' in inf)):
             return
         settl = ext['extract_settlement_quebee'](inf.get('settlement_raw'), src_text, msg_time)
         conds = ext['extract_trade_conditions'](src_text)
@@ -998,7 +1007,7 @@ def prepare_spot_context(
     if not isinstance(history, list):
         raise ValueError('HISTORY_ARRAY_REQUIRED')
 
-    security = _spot_security_scan({'message': message, 'state': state, 'history': history})
+    security = _spot_security_scan({'message': message, 'history': history})
     if security['verdict'] == 'block':
         sec_base_str = _ensure_state_under_limit(security_base_state, max_chars=72000)
         blocked = _security_spot_output(message, security_base_state, security)
@@ -1147,7 +1156,7 @@ def prepare_spot_prompt(
     # 若 state 已包含 pre 节点的预演态，回退至本轮前态 original_state 构造给大模型的因果上下文
     prompt_state = original_state if str(message.get('message_id', '')) in (state.get('seen_message_ids') or []) else state
 
-    sec = _spot_security_scan({'message': message, 'state': state, 'history': history, 'ocr_output': ocr_output})
+    sec = _spot_security_scan({'message': message, 'history': history, 'ocr_output': ocr_output})
     if sec['verdict'] == 'block':
         blocked = _security_spot_output(message, original_state, sec)
         return dict(blocked, payload_json='', message_json='{}', security_blocked='yes')
@@ -1439,9 +1448,15 @@ def finalize_spot_context(
                         inq['fields'][fk] = fv
                         mutated = True
                     elif fk == 'our_direction' and fv in ('bid', 'ofr'):
-                        # 仅当原文明确含对应我方方向线索时补齐缺失的 our_direction
-                        bid_cue = bool(re.search(r'(?:bid|买|收|点|要|拿|tkn|给我)', raw_text, re.I))
-                        ofr_cue = bool(re.search(r'(?:ofr|offer|卖|出|给|gvn|给你)', raw_text, re.I))
+                        # 仅当原文明确含对应方向线索时补齐缺失的 our_direction；对方发来消息时买卖词需按我方视角翻转
+                        msg_dir_u = str(message.get('message_direction') or 'sent').strip().lower()
+                        self_bid_cue = bool(re.search(r'(?:bid|买|收|点|要|拿|tkn|给我)', raw_text, re.I))
+                        self_ofr_cue = bool(re.search(r'(?:ofr|offer|卖|出|给(?!我)|gvn|给你)', raw_text, re.I))
+                        if msg_dir_u == 'received':
+                            # 对手说 "出/ofr/卖/给你" -> 我方是 bid；对手说 "收/bid/买/点/tkn" -> 我方是 ofr
+                            bid_cue, ofr_cue = self_ofr_cue, self_bid_cue
+                        else:
+                            bid_cue, ofr_cue = self_bid_cue, self_ofr_cue
                         if (fv == 'bid' and bid_cue and not ofr_cue) or (fv == 'ofr' and ofr_cue and not bid_cue):
                             inq['fields'][fk] = fv
                             mutated = True
@@ -1523,6 +1538,17 @@ def finalize_spot_context(
         out.setdefault('message_analysis', {})['llm_invoked'] = True
         out['message_analysis']['llm_event_count'] = len(valid_llm_events)
         out['message_analysis']['llm_patch_applied'] = any_inquiry_mutated
+    if message.get('ocr_status') == 'ok' and message.get('ocr_text_normalized'):
+        ma = out.setdefault('message_analysis', {})
+        ma['ocr_text_raw'] = message.get('ocr_text_raw') or ''
+        ma['ocr_text_normalized'] = message.get('ocr_text_normalized') or ''
+        ma['transcription'] = message.get('transcription') or ma['ocr_text_normalized']
+        mid_k = str(message.get('message_id') or '')
+        src_map = (out.get('state') or {}).get('sources')
+        if mid_k and isinstance(src_map, dict) and isinstance(src_map.get(mid_k), dict):
+            src_map[mid_k]['ocr_text_raw'] = ma['ocr_text_raw']
+            src_map[mid_k]['ocr_text_normalized'] = ma['ocr_text_normalized']
+            src_map[mid_k]['transcription'] = ma['transcription']
     if message.get('ocr_status') == 'failed':
         # 视觉开启但转录失败：文字照常解析，图片内容未知，需人工查看
         ocr_issue = {'message_id': str(message.get('message_id', '')), 'code': 'OCR_FAILED'}

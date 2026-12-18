@@ -16,7 +16,7 @@
 """
 from __future__ import annotations
 
-from collections import Counter, defaultdict
+from collections import Counter, defaultdict, deque
 import re
 from typing import Any
 
@@ -437,7 +437,7 @@ class SpotBusinessSheetBuilder:
         self.coverage_rows: list[dict[str, Any]] = []
         self.legacy_rows: list[dict[str, Any]] = []
         self.mismatches: list[dict[str, Any]] = []
-        self._quote_hist: dict[str, list[dict[str, Any]]] = defaultdict(list)
+        self._quote_hist: dict[str, deque[dict[str, Any]]] = defaultdict(lambda: deque(maxlen=200))
         self._deal_snap: dict[tuple[str, str], dict[str, Any]] = {}
         self._deal_counted: set[tuple[str, str]] = set()
         self._latest_inq: dict[tuple[str, str], dict[str, Any]] = {}

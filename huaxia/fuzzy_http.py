@@ -36,6 +36,7 @@ class SearchBudget:
         self._pool = _CONNECT_POOLS.get(pool, _CONNECT_SLOTS)
         self._lock = threading.Lock()
         self._closed = False
+        self._timed_out = False
         self.timer = None
         self.sock = None
 
@@ -84,7 +85,7 @@ class SearchBudget:
             _safe_close_conn(conn)
             raise errors[0]
         with self._lock:
-            if self._closed:
+            if self._closed or self._timed_out or time.monotonic() >= self.deadline:
                 _safe_close_conn(conn)
                 raise MatchDeadline()
             self.sock = conn.sock
@@ -98,11 +99,13 @@ class SearchBudget:
 
     def _interrupt(self):
         with self._lock:
+            self._timed_out = True
             sock = self.sock
         if sock is not None:
             try:
-                sock.shutdown(socket.SHUT_RDWR)
-            except OSError:
+                # 必须直接调用底层 socket.socket.shutdown，避免 SSLSocket.shutdown() 跨线程置空 _sslobj 导致密文泄漏或 ValueError
+                socket.socket.shutdown(sock, socket.SHUT_RDWR)
+            except (OSError, TypeError, ValueError):
                 pass  # 此时连接可能已关闭。
 
     def close(self):

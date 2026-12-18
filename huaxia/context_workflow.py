@@ -119,7 +119,7 @@ def _compact_money_state(state, *, current_mid=None, max_chars=74000):
     if len(s_json) <= max_chars:
         return s_json
 
-    # 阶段 2：保留所有活跃询价、最近 40 条消息和当前消息引用的 sources，清理更早已完成消息正文
+    # 阶段 2：保留所有活跃询价、活跃行情、最近 40 条消息和当前消息引用的 sources，清理更早已完成消息正文
     sources = state.get('sources')
     if isinstance(sources, dict) and len(sources) > 40:
         keep_ids = {str(current_mid)} if current_mid else set()
@@ -129,6 +129,14 @@ def _compact_money_state(state, *, current_mid=None, max_chars=74000):
                     if inq.get(k):
                         keep_ids.add(str(inq[k]))
                 for fs in (inq.get('field_sources') or {}).values():
+                    if isinstance(fs, dict):
+                        for mid in (fs.get('message_ids') or []):
+                            keep_ids.add(str(mid))
+        for q in (state.get('quotes') or []):
+            if isinstance(q, dict) and q.get('status') not in ('cancelled', 'withdrawn') and not q.get('superseded_by_quote_id'):
+                if q.get('source_message_id'):
+                    keep_ids.add(str(q['source_message_id']))
+                for fs in (q.get('field_sources') or {}).values():
                     if isinstance(fs, dict):
                         for mid in (fs.get('message_ids') or []):
                             keep_ids.add(str(mid))
@@ -142,7 +150,7 @@ def _compact_money_state(state, *, current_mid=None, max_chars=74000):
     if len(s_json) <= max_chars:
         return s_json
 
-    # 阶段 3：裁剪过长的历史 quotes / collateral_records / issues / ack_proposals
+    # 阶段 3：裁剪过长的历史 quotes / collateral_records / issues / ack_proposals / deals
     if isinstance(state.get('quotes'), list) and len(state['quotes']) > 40:
         state['quotes'] = state['quotes'][-40:]
     if isinstance(state.get('collateral_records'), list) and len(state['collateral_records']) > 25:
@@ -151,6 +159,47 @@ def _compact_money_state(state, *, current_mid=None, max_chars=74000):
         state['issues'] = state['issues'][-40:]
     if isinstance(state.get('ack_proposals'), list) and len(state['ack_proposals']) > 10:
         state['ack_proposals'] = state['ack_proposals'][-10:]
+    if isinstance(state.get('deals'), list) and len(state['deals']) > 30:
+        state['deals'] = state['deals'][-30:]
+    s_json = _compact_money_json(state)
+    if len(s_json) <= max_chars:
+        return s_json
+
+    # 阶段 3b：长会话兜底——淘汰已撤单与陈旧已确认询价，同步裁剪 business_quotes / message_quote_links / blocked_inquiries / amendment_messages
+    inqs = state.get('inquiries')
+    if isinstance(inqs, list) and len(inqs) > 20:
+        active_inqs = [i for i in inqs if isinstance(i, dict) and i.get('status') not in ('cancelled', 'confirmed')]
+        confirmed_inqs = [i for i in inqs if isinstance(i, dict) and i.get('status') == 'confirmed']
+        cancelled_inqs = [i for i in inqs if isinstance(i, dict) and i.get('status') == 'cancelled']
+        keep_confirmed = confirmed_inqs[-15:]
+        keep_cancelled = cancelled_inqs[-5:] if len(active_inqs) + len(keep_confirmed) < 20 else []
+        kept_ids = {i.get('inquiry_id') for i in [*active_inqs, *keep_confirmed, *keep_cancelled]}
+        state['inquiries'] = [i for i in inqs if isinstance(i, dict) and i.get('inquiry_id') in kept_ids]
+        valid_eids = (
+            {i.get('inquiry_id') for i in state['inquiries'] if isinstance(i, dict)}
+            | {i.get('business_quote_id') for i in state['inquiries'] if isinstance(i, dict) and i.get('business_quote_id')}
+            | {q.get('quote_id') for q in (state.get('quotes') or []) if isinstance(q, dict)}
+            | {q.get('business_quote_id') for q in (state.get('quotes') or []) if isinstance(q, dict) and q.get('business_quote_id')}
+        )
+        if isinstance(state.get('business_quotes'), dict):
+            state['business_quotes'] = {
+                k: v for k, v in state['business_quotes'].items()
+                if k in valid_eids or (isinstance(v, dict) and v.get('entity_id') in valid_eids)
+            }
+        if isinstance(state.get('message_quote_links'), dict):
+            cleaned_links = {}
+            for mk, eids in list(state['message_quote_links'].items())[-60:]:
+                kept_e = [eid for eid in (eids or []) if eid in valid_eids]
+                if kept_e:
+                    cleaned_links[mk] = kept_e
+            state['message_quote_links'] = cleaned_links
+        if isinstance(state.get('blocked_inquiries'), dict):
+            state['blocked_inquiries'] = {
+                k: v for k, v in state['blocked_inquiries'].items() if k in valid_eids
+            }
+        if isinstance(state.get('amendment_messages'), dict) and len(state['amendment_messages']) > 20:
+            am_items = list(state['amendment_messages'].items())[-20:]
+            state['amendment_messages'] = dict(am_items)
     s_json = _compact_money_json(state)
     if len(s_json) <= max_chars:
         return s_json
@@ -168,7 +217,106 @@ def _compact_money_state(state, *, current_mid=None, max_chars=74000):
                     if isinstance(sv.get(tk), str) and len(sv[tk]) > 240:
                         sv[tk] = sv[tk][:240]
                 sv.pop('ocr_replacements', None)
-    return _compact_money_json(state)
+    s_json = _compact_money_json(state)
+    if len(s_json) <= max_chars:
+        return s_json
+
+    # 阶段 5：极端长会话最终保底，同步清理孤儿 business_quotes 并渐进收缩直至严守 Dify 80KB 单字符串上限
+    def _prune_orphans():
+        valid_eids = (
+            {i.get('inquiry_id') for i in (state.get('inquiries') or []) if isinstance(i, dict)}
+            | {i.get('business_quote_id') for i in (state.get('inquiries') or []) if isinstance(i, dict) and i.get('business_quote_id')}
+            | {q.get('quote_id') for q in (state.get('quotes') or []) if isinstance(q, dict)}
+            | {q.get('business_quote_id') for q in (state.get('quotes') or []) if isinstance(q, dict) and q.get('business_quote_id')}
+        )
+        if isinstance(state.get('business_quotes'), dict):
+            state['business_quotes'] = {
+                k: v for k, v in state['business_quotes'].items()
+                if k in valid_eids or (isinstance(v, dict) and v.get('entity_id') in valid_eids)
+            }
+        if isinstance(state.get('message_quote_links'), dict):
+            cleaned_links = {}
+            for mk, eids in list(state['message_quote_links'].items())[-60:]:
+                kept_e = [eid for eid in (eids or []) if eid in valid_eids]
+                if kept_e:
+                    cleaned_links[mk] = kept_e
+            state['message_quote_links'] = cleaned_links
+        if isinstance(state.get('blocked_inquiries'), dict):
+            state['blocked_inquiries'] = {
+                k: v for k, v in state['blocked_inquiries'].items() if k in valid_eids
+            }
+
+    if isinstance(state.get('inquiries'), list):
+        for inq in state['inquiries']:
+            if isinstance(inq, dict) and isinstance(inq.get('history'), list):
+                inq['history'] = inq['history'][-1:]
+        if len(state['inquiries']) > 15:
+            state['inquiries'] = state['inquiries'][-15:]
+    if isinstance(state.get('quotes'), list) and len(state['quotes']) > 15:
+        state['quotes'] = state['quotes'][-15:]
+    if isinstance(state.get('sources'), dict) and len(state['sources']) > 20:
+        cur_k = str(current_mid) if current_mid else ''
+        tail_items = list(state['sources'].items())[-20:]
+        trimmed_sources = dict(tail_items)
+        if cur_k and cur_k in state['sources']:
+            trimmed_sources[cur_k] = state['sources'][cur_k]
+        state['sources'] = trimmed_sources
+    if isinstance(state.get('collateral_records'), list) and len(state['collateral_records']) > 10:
+        state['collateral_records'] = state['collateral_records'][-10:]
+    if isinstance(state.get('deals'), list) and len(state['deals']) > 15:
+        state['deals'] = state['deals'][-15:]
+    _prune_orphans()
+    s_json = _compact_money_json(state)
+    # 阶段 5b：仍超限时，先剥离行情可选空值与冗余字段，再按批次裁剪最老行情/询价/来源直至 <= max_chars
+    if len(s_json) > max_chars:
+        core_keep = frozenset({
+            'our_account_raw', 'funding_direction', 'huaxia_repo_direction', 'tenor',
+            'amount_wan', 'rate_pct', 'counterparty_account_raw',
+            'counterparty_institution_raw', 'our_trader_raw', 'counterparty_trader_raw',
+        })
+        for q in (state.get('quotes') or []):
+            if isinstance(q, dict) and isinstance(q.get('fields'), dict):
+                q['fields'] = {
+                    k: v for k, v in q['fields'].items()
+                    if k in core_keep or (v is not None and v != [] and k != 'additional_conditions')
+                }
+        if isinstance(state.get('business_quotes'), dict):
+            for bq in state['business_quotes'].values():
+                if isinstance(bq, dict) and isinstance(bq.get('fields'), dict):
+                    bq['fields'] = {
+                        k: v for k, v in bq['fields'].items()
+                        if k in core_keep or (v is not None and v != [] and k != 'additional_conditions')
+                    }
+        s_json = _compact_money_json(state)
+    while len(s_json) > max_chars:
+        progressed = False
+        if isinstance(state.get('quotes'), list) and len(state['quotes']) > 3:
+            drop_n = max(1, (len(state['quotes']) - 3) // 2)
+            del state['quotes'][:drop_n]
+            _prune_orphans()
+            progressed = True
+        elif isinstance(state.get('inquiries'), list) and len(state['inquiries']) > 3:
+            drop_n = max(1, (len(state['inquiries']) - 3) // 2)
+            del state['inquiries'][:drop_n]
+            _prune_orphans()
+            progressed = True
+        elif isinstance(state.get('sources'), dict) and len(state['sources']) > 5:
+            cur_k = str(current_mid) if current_mid else ''
+            non_cur = [k for k in state['sources'] if k != cur_k]
+            drop_n = max(1, (len(non_cur) - 4) // 2)
+            for k in non_cur[:drop_n]:
+                del state['sources'][k]
+                progressed = True
+        elif isinstance(state.get('collateral_records'), list) and len(state['collateral_records']) > 2:
+            state['collateral_records'] = state['collateral_records'][-2:]
+            progressed = True
+        elif isinstance(state.get('deals'), list) and len(state['deals']) > 2:
+            state['deals'] = state['deals'][-2:]
+            progressed = True
+        if not progressed:
+            break
+        s_json = _compact_money_json(state)
+    return s_json
 
 
 def _classify_money_entity_types(raw_name, *, default_types):
@@ -299,6 +447,19 @@ def _finalize_money_workflow_result(result_with_state, message, security_base_st
         col_hints = _MONEY_COL_HINT_RE.findall(raw_txt)
         if col_hints:
             result_with_state.setdefault('message_analysis', {})['collateral_type_hints'] = list(dict.fromkeys(col_hints))
+
+    if message.get('ocr_status') == 'ok' and message.get('ocr_text_normalized'):
+        ma = result_with_state.setdefault('message_analysis', {})
+        ma['ocr_text_raw'] = message.get('ocr_text_raw') or ''
+        ma['ocr_text_normalized'] = message.get('ocr_text_normalized') or ''
+        ma['transcription'] = message.get('transcription') or ma['ocr_text_normalized']
+    elif message.get('ocr_status') == 'failed':
+        ocr_issue = {'message_id': str(message.get('message_id', '')), 'code': 'OCR_FAILED'}
+        if ocr_issue not in result_with_state.setdefault('issues', []):
+            result_with_state['issues'].append(ocr_issue)
+        if isinstance(st, dict) and ocr_issue not in st.setdefault('issues', []):
+            st['issues'].append(ocr_issue)
+        result_with_state['processing_status'] = 'needs_clarification'
 
     result_with_state['entity_lookup_requests'] = _build_money_entity_lookup_requests(result_with_state, message)
     return result_with_state
@@ -505,7 +666,8 @@ def prepare_context(message_json, state_json='{}', history_json='[]', images_pre
     history = json.loads(history_json or '[]')
     if not isinstance(history, list):
         raise ValueError('HISTORY_ARRAY_REQUIRED')
-    security = _context_security_scan({'message': message, 'state': state, 'history': history})
+    # 仅扫描外部不可信输入（当前消息与增量历史）；历史已入库 state 已在先前轮次逐轮校验，避免长会话触达节点上限
+    security = _context_security_scan({'message': message, 'history': history})
     if security['verdict'] == 'block':
         output = _security_context_output(message, state, security)
         return dict(output, fast='yes', image_mode='no', message_json='{}', security_base_state_json=json.dumps(security_base_state, ensure_ascii=False), history_json='[]', master_data_json='[]')
@@ -530,9 +692,10 @@ def prepare_context(message_json, state_json='{}', history_json='[]', images_pre
                 e['_record_source'](state, old)
     fast = None
     detail = None
-    raw = message['raw_text'].strip()
+    raw_orig = message['raw_text'].strip()
+    raw = _guard_handler('cg_strip_broker')(raw_orig).strip()
     kind = message.get('content_type', 'text')
-    has_pic_tag = bool(re.search('\\[/pic/[^\\]]+\\]', raw, re.I))
+    has_pic_tag = bool(re.search('\\[/pic/[^\\]]+\\]', raw_orig, re.I))
     text_fast = kind == 'text' and not (has_pic_tag and images_present)
     standalone_terms = re.fullmatch('\\s*(\\d+(?:\\.\\d+)?\\s*(?:kw|k|w|e|亿|万))\\s*[,，]?\\s*(隔夜|O/N|ON|\\d+\\s*(?:[dDmM天日]|个月))\\s*', raw, re.I)
     active = [i for i in state['inquiries'] if i['status'] != 'cancelled']
@@ -540,7 +703,7 @@ def prepare_context(message_json, state_json='{}', history_json='[]', images_pre
     special = None
     is_private = e['_privacy_filtered'](message)
     proposal = None
-    pure_image = bool(has_pic_tag and not re.sub(r'\[/pic/[^\]]+\]', '', raw, flags=re.I).strip())
+    pure_image = bool(has_pic_tag and not re.sub(r'\[/pic/[^\]]+\]', '', raw_orig, flags=re.I).strip())
     if text_fast and not has_pic_tag:
         special, detail = _structured_turn(message, state, e)
     nonassertive = text_fast and not is_private and _guard_handler('cg_nonassertive_instruction')(raw)
@@ -698,7 +861,7 @@ def prepare_prompt(message_json, state_json, history_json='[]', ocr_output='', s
     state = json.loads(state_json)
     original_state = json.loads(security_base_state_json) if security_base_state_json else copy.deepcopy(state)
     history = json.loads(history_json or '[]')
-    security = _context_security_scan({'message': message, 'state': state, 'history': history, 'ocr_output': ocr_output})
+    security = _context_security_scan({'message': message, 'history': history, 'ocr_output': ocr_output})
     if security['verdict'] == 'block':
         return _security_prompt_output(message, original_state, security)
     has_ocr_text = isinstance(ocr_output, str) and bool(ocr_output.strip())
@@ -709,20 +872,61 @@ def prepare_prompt(message_json, state_json, history_json='[]', ocr_output='', s
     if needs_ocr and (not has_ocr_text):
         return _security_prompt_output(message, original_state, {'rule_version': 'prompt-security-1.0', 'verdict': 'block', 'rule_ids': ['OCR_TRANSCRIPTION_MISSING'], 'findings': []})
     if ocr_output:
-        value = _unwrap_model_json_text(ocr_output)
-        doc = json.loads(value)
-        transcription = doc.get('transcription')
-        if not isinstance(transcription, str) or not transcription.strip():
-            raise ValueError('TRANSCRIPTION_REQUIRED')
-        message['source_raw_text'] = message['raw_text']
-        # OCR 转录同义词归一化（只作用于 OCR 文本，聊天原文保留在 source_raw_text）；留痕原文与替换明细。
-        trace = _ocr_trace(transcription)
-        transcription = trace['ocr_text_normalized'] or transcription
-        message['ocr_text_raw'] = trace['ocr_text_raw']
-        message['ocr_text_normalized'] = trace['ocr_text_normalized']
-        message['ocr_replacements'] = trace['ocr_replacements']
-        message['raw_text'] = (message['raw_text'] + '\n' + transcription).strip()
-        message['transcription'] = transcription
+        ocr_failed = False
+        transcription = ''
+        try:
+            value = _unwrap_model_json_text(ocr_output)
+            doc = json.loads(value)
+            if not isinstance(doc, dict):
+                raise ValueError('TRANSCRIPTION_REQUIRED')
+            raw_tr = doc.get('transcription')
+            if not isinstance(raw_tr, str) or not raw_tr.strip():
+                raise ValueError('TRANSCRIPTION_REQUIRED')
+            transcription = raw_tr.strip()
+        except (ValueError, TypeError):
+            ocr_failed = True
+        if ocr_failed:
+            message['ocr_status'] = 'failed'
+            non_pic_text = re.sub(r'\[/(?:pic|face)/[^\]]+\]', '', str(message.get('raw_text') or ''), flags=re.I).strip()
+            if not non_pic_text:
+                if not isinstance(original_state, dict) or 'inquiries' not in original_state:
+                    original_state = e['load_state'](original_state, message)
+                e['_record_source'](original_state, message)
+                if message['message_id'] not in original_state.get('seen_message_ids', []):
+                    original_state.setdefault('seen_message_ids', []).append(message['message_id'])
+                issue = {'message_id': message['message_id'], 'code': 'OCR_FAILED'}
+                original_state.setdefault('issues', []).append(issue)
+                out_fail = e['_state_output'](original_state, [], message, 'needs_clarification')
+                if issue not in out_fail.setdefault('issues', []):
+                    out_fail['issues'].append(issue)
+                out_fail['message_analysis'] = {
+                    'intent': 'OTHER',
+                    'target_quote_id': None,
+                    'candidate_quote_ids': [],
+                    'target_resolution': 'OCR_FAILED',
+                    'reason': '图片转录失败（OCR_FAILED），坏转录未送模型，需人工查看原图',
+                }
+                packed = _pack_money_output(
+                    out_fail,
+                    extra={
+                        'payload_json': '',
+                        'message_json': _compact_money_json(message),
+                        'collateral_mode': 'no',
+                        'security_blocked': 'yes',
+                    },
+                )
+                return packed
+        else:
+            message['source_raw_text'] = message['raw_text']
+            # OCR 转录同义词归一化（只作用于 OCR 文本，聊天原文保留在 source_raw_text）；留痕原文与替换明细。
+            trace = _ocr_trace(transcription)
+            transcription = trace['ocr_text_normalized'] or transcription
+            message['ocr_text_raw'] = trace['ocr_text_raw']
+            message['ocr_text_normalized'] = trace['ocr_text_normalized']
+            message['ocr_replacements'] = trace['ocr_replacements']
+            message['raw_text'] = (message['raw_text'] + '\n' + transcription).strip()
+            message['transcription'] = transcription
+            message['ocr_status'] = 'ok'
     payload = e['model_prompt_payload'](message, state, history)
     payload['business_records'] = list(_amendment_handler('am_sync')(state).values())
     payload['reference'] = {'reply_to_message_id': message.get('reply_to_message_id'), 'reply_reference': e['_message_model_view'](message).get('reply_reference')}
@@ -743,7 +947,7 @@ def contextual_result(model_output, message_json, state_json, master_data_json='
         parsed_for_scan, repeated = _decode_event_output(model_output)
     except (ValueError, TypeError):
         parsed_for_scan, repeated = model_output, False
-    security = _context_security_scan({'message': message, 'state': state, 'raw_model_output': model_output, 'model_output': parsed_for_scan})
+    security = _context_security_scan({'message': message, 'raw_model_output': model_output, 'model_output': parsed_for_scan})
     if security['verdict'] == 'block':
         return _security_context_output(message, security_base_state, security)
     parsed_for_scan, guard_actions = _guard_model_events(parsed_for_scan, message, state)
