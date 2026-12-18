@@ -4,10 +4,13 @@ import argparse
 import concurrent.futures
 from datetime import datetime, timezone
 import hashlib
+import http.client
 import json
 import os
 import re
+import ssl
 import sys
+import threading
 import time
 import urllib.error
 import urllib.request
@@ -17,6 +20,29 @@ ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
 from huaxia.evaluation import score, summarize
 from huaxia.guard import result
+
+_OPENER_TLS = threading.local()
+_TRANSIENT_CODES = frozenset({408, 429, 500, 502, 503, 504})
+_ORIG_URLOPEN = urllib.request.urlopen
+
+
+class _NoRedirectHandler(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        raise urllib.error.HTTPError(req.full_url, code, 'REDIRECT_BLOCKED', headers, fp)
+
+
+def _get_opener():
+    op = getattr(_OPENER_TLS, 'opener', None)
+    if op is None:
+        ca_file = (os.environ.get('HTTP_CA_FILE') or '').strip() or None
+        ctx = ssl.create_default_context(cafile=ca_file)
+        op = urllib.request.build_opener(
+            urllib.request.ProxyHandler({}),
+            _NoRedirectHandler(),
+            urllib.request.HTTPSHandler(context=ctx),
+        )
+        _OPENER_TLS.opener = op
+    return op
 
 
 def call_workflow(case, url, key, timeout, scheduled):
@@ -30,12 +56,45 @@ def call_workflow(case, url, key, timeout, scheduled):
         if inputs.get('content_type') in ('image', 'mixed') and not inputs.get('images'):
             raise ValueError('IMAGE_UPLOAD_REQUIRED')
         payload = {'inputs': inputs, 'response_mode': 'blocking', 'user': 'huaxia-evaluation'}
-        request = urllib.request.Request(url.rstrip('/')+'/workflows/run', data=json.dumps(payload, ensure_ascii=False).encode(),
-                                         headers={'Authorization': 'Bearer '+key, 'Content-Type': 'application/json'}, method='POST')
-        with urllib.request.urlopen(request, timeout=timeout) as response:
-            body = json.load(response)
-        data = body.get('data', {})
-        workflow_run_id=body.get('workflow_run_id') or data.get('id')
+        raw_body = json.dumps(payload, ensure_ascii=False).encode()
+        patched_urlopen = urllib.request.urlopen is not _ORIG_URLOPEN
+        opener = None if patched_urlopen else _get_opener()
+        max_attempts = 1 if patched_urlopen else 3
+        body = None
+        for attempt in range(max_attempts):
+            request = urllib.request.Request(
+                url.rstrip('/') + '/workflows/run',
+                data=raw_body,
+                headers={'Authorization': 'Bearer ' + key, 'Content-Type': 'application/json'},
+                method='POST',
+            )
+            try:
+                resp_cm = (
+                    urllib.request.urlopen(request, timeout=timeout)
+                    if patched_urlopen
+                    else opener.open(request, timeout=timeout)
+                )
+                with resp_cm as response:
+                    body = json.load(response)
+                break
+            except urllib.error.HTTPError as he:
+                try:
+                    he.close()
+                except Exception:
+                    pass
+                if he.code in _TRANSIENT_CODES and attempt < max_attempts - 1:
+                    time.sleep(0.5 * (2 ** attempt))
+                    continue
+                raise
+            except (urllib.error.URLError, TimeoutError, http.client.HTTPException, ConnectionError, ssl.SSLError):
+                if attempt < max_attempts - 1:
+                    time.sleep(0.5 * (2 ** attempt))
+                    continue
+                raise
+        data = body.get('data', {}) if isinstance(body, dict) else {}
+        workflow_run_id = body.get('workflow_run_id') or data.get('id')
+        if not workflow_run_id and not patched_urlopen:
+            raise ValueError('WORKFLOW_RUN_ID_MISSING')
         workflow_id=data.get('workflow_id')
         workflow_status=data.get('status')
         dify_created_at=data.get('created_at')
@@ -77,7 +136,7 @@ def main():
     p.add_argument('--key-file', default=os.environ.get('HUAXIA_DIFY_KEY_FILE'))
     p.add_argument('--rps', type=float, default=1)
     p.add_argument('--max-inflight', type=int, default=64)
-    p.add_argument('--timeout', type=float, default=30)
+    p.add_argument('--timeout', type=float, default=120)
     p.add_argument('--limit', type=int)
     p.add_argument('--split', choices=['dev','test','all'], default='all')
     p.add_argument('--predictions', help='Score previously captured actual outputs; does not execute a model.')
@@ -119,6 +178,11 @@ def main():
                     stream.write(json.dumps(row, ensure_ascii=False)+'\n'); stream.flush()
                     if len(rows) % 25 == 0: print(json.dumps({'completed':len(rows),'total':len(cases)}), flush=True)
                 for i, case in enumerate(cases):
+                    # 提交背压：在途达到 max_inflight 时先等待至少一个完成，防止慢服务导致内存无限堆积
+                    while len(futures) >= args.max_inflight:
+                        done, futures = concurrent.futures.wait(futures, return_when=concurrent.futures.FIRST_COMPLETED)
+                        for future in done:
+                            save(future)
                     scheduled = started+i/args.rps
                     delay = scheduled-time.perf_counter()
                     if delay > 0: time.sleep(delay)

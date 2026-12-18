@@ -77,6 +77,7 @@ def _sheet_rows(raw, member):
         _members(book, workbook=True)
     workbook = _open(raw)
     cached = None
+    cached_col8_by_sheet = {}
     try:
         _check(bool(workbook.worksheets))
         for sheet, ws in enumerate(workbook.worksheets, 1):
@@ -107,7 +108,19 @@ def _sheet_rows(raw, member):
                     if cells[7].data_type == 'f':
                         if cached is None:
                             cached = _open(raw, cache=True)
-                        cache_cell = cached.worksheets[sheet - 1].cell(row, 8)
+                        # 单次流式扫描第 8 列缓存值，避免只读工作表 .cell(row, 8) 每行从头重扫 O(R^2)
+                        sheet_map = cached_col8_by_sheet.get(sheet)
+                        if sheet_map is None:
+                            cws = cached.worksheets[sheet - 1]
+                            cws.reset_dimensions()
+                            sheet_map = {
+                                r_idx: (c_row[0] if c_row else None)
+                                for r_idx, c_row in enumerate(
+                                    cws.iter_rows(min_row=2, min_col=8, max_col=8), 2
+                                )
+                            }
+                            cached_col8_by_sheet[sheet] = sheet_map
+                        cache_cell = sheet_map.get(row)
                     text, kind = _text(cells[7], cache_cell)
                 yield {
                     'member': member,

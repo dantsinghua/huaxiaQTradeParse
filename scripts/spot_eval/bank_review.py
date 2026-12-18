@@ -45,20 +45,30 @@ def _same_bond(mark, actual):
 
 
 def _match_slots(marked, records):
-    """同券优先，方向和档位次序辅助。禁止靠预期价格寻找碰巧相等的另一档。"""
-    if not records:
+    """同券优先，方向和档位次序辅助。禁止靠预期价格寻找碰巧相等的另一档。按短边矩形增广。"""
+    if not marked or not records:
         return {}
+    from functools import lru_cache
+    rows, cols = sorted((len(marked), len(records)))
+    transposed = len(marked) > len(records)
 
-    def cost_row(i):
+    def _cost(i, j):
         slot, mark, _ = marked[i]
-        costs = []
-        for j, row in enumerate(records):
-            identity = _same_bond(mark, row)
-            side = filled(mark.get("side")) and bare(mark["side"]) == bare(row.get("side"))
-            costs.append(-100 - 10 * side + min(abs(slot - j), 4) if identity else 100)
-        return costs + [0] * max(0, len(marked) - len(records))
+        row = records[j]
+        identity = _same_bond(mark, row)
+        if not identity:
+            return 0
+        side = filled(mark.get("side")) and bare(mark["side"]) == bare(row.get("side"))
+        return -100 - 10 * side + min(abs(slot - j), 4)
 
-    return minimum_cost_pairs(len(marked), max(len(marked), len(records)), cost_row)
+    @lru_cache(maxsize=max(1, 262_144 // cols))
+    def cost_row(r):
+        if transposed:
+            return [_cost(c, r) for c in range(cols)]
+        return [_cost(r, c) for c in range(cols)]
+
+    links = minimum_cost_pairs(rows, cols, cost_row)
+    return {j: i for i, j in links.items()} if transposed else links
 
 
 def adjudicate(gold, records, *, direction, failed=False):

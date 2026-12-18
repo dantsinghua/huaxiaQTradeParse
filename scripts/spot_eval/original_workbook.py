@@ -3,6 +3,8 @@ from __future__ import annotations
 
 import argparse
 from collections import defaultdict
+from contextlib import closing
+from functools import lru_cache
 import hashlib
 import json
 import os
@@ -42,6 +44,26 @@ ANNOTATIONS = {
 }
 
 
+@lru_cache(maxsize=64)
+def _cached_fill(color):
+    return PatternFill('solid', fgColor=color)
+
+
+@lru_cache(maxsize=64)
+def _cached_font(heading, color):
+    return Font(
+        name='Arial',
+        size=10 if not heading else 11,
+        bold=heading or color in (ERROR, PALE),
+        color='FFFFFF' if heading else '8E301D' if color == ERROR else '12554E' if color == PALE else '1B3444',
+    )
+
+
+@lru_cache(maxsize=16)
+def _cached_align(center):
+    return Alignment(horizontal='center' if center else 'left', vertical='center', wrap_text=True)
+
+
 def _cell(ws, r, c, value, *, color=None, heading=False, formula=False, center=False):
     cell = ws.cell(r, c)
     if filled(value):
@@ -53,10 +75,9 @@ def _cell(ws, r, c, value, *, color=None, heading=False, formula=False, center=F
         if isinstance(value, float) and not value.is_integer():
             cell.number_format = '0.0##########'
     color = color or ('F2F7F9' if r % 2 == 0 else 'FFFFFF')
-    cell.fill = PatternFill('solid', fgColor=color)
-    cell.font = Font(name='Arial', size=10 if not heading else 11, bold=heading or color in (ERROR, PALE),
-                     color='FFFFFF' if heading else '8E301D' if color == ERROR else '12554E' if color == PALE else '1B3444')
-    cell.alignment = Alignment(horizontal='center' if center or heading else 'left', vertical='center', wrap_text=True)
+    cell.fill = _cached_fill(color)
+    cell.font = _cached_font(bool(heading), color)
+    cell.alignment = _cached_align(bool(center or heading))
     return cell
 
 
@@ -182,6 +203,7 @@ def _result_book(report, items, parties, events, path):
     trace = _table(wb, '运行记录', ('原消息行', '序号', '原表', '单元格', '业务行数', '工作流状态',
                                     '工作流耗时（秒）', '模型用量（Token）', 'Dify 运行编号', '工作流版本', '会话编号'),
                    (12, 9, 24, 12, 12, 21, 16, 16, 43, 43, 30), freeze=2, tab=BLUE)
+    details_row = 2
     for row, item, party in zip(report, items, parties, strict=True):
         r = row['index'] + 1
         event, recs = events[item['mid']], row['records']
@@ -190,8 +212,9 @@ def _result_book(report, items, parties, events, path):
         _row(ws, r, meta + [_stack(recs, k) for k in KEYS], height=height)
         _comment(ws.cell(r, 6), _identities(recs))
         for slot, a in enumerate(recs, 1):
-            _row(details, details.max_row + 1, [r, slot, a.get('code'), a.get('name'), *_values(a),
+            _row(details, details_row, [r, slot, a.get('code'), a.get('name'), *_values(a),
                  _describe(a), a.get('quote_id') or a.get('market_quote_id'), a.get('inq_id') or a.get('linked_inquiry'), a.get('deal_id')], height=51)
+            details_row += 1
         _row(trace, r, [r, meta[2], party.get('source_sheet'), party.get('source_cell'), len(recs), event['status'],
                         round(event['seconds'], 4), event['tokens'], event['run'], event['workflow'], item['session']])
     _comment(ws['F1'], '每行一条原消息。多档以相同编号逐行对应，破折号表示该档没有值。逐档明细页可查看全部档位、证券和业务编号。')
@@ -199,7 +222,10 @@ def _result_book(report, items, parties, events, path):
     for sheet in wb:
         _finish(sheet)
     _bond_columns(ws, [r['records'] for r in report])
-    wb.save(path)
+    try:
+        wb.save(path)
+    finally:
+        wb.close()
 
 
 def _audit_sheet(wb, review, moves, result):
@@ -216,15 +242,17 @@ def _audit_sheet(wb, review, moves, result):
                 (11, 12, 20, 24, 24, 24, 70, 31), freeze=2, tab='AD6E0E')
     categories = {'correction': '明确错标', 'field_move': '列位还原', 'uncertain': '存疑·仍核对',
                   'not_annotated': '原表未标', 'alignment_only': '仅作关联'}
+    ws_row = 2
     for kind, label in categories.items():
         for d in by_key[kind]:
             field = FIELDS.get(d['field'], {'code': '证券代码', 'name': '证券简称'}.get(d['field'], d['field']))
             if kind == 'field_move':
                 field = FIELDS[d["source_field"]] + " → " + FIELDS[d["target_field"]]
             coords = '、'.join(f"第{x['sheet']}表 {x['cell']}" for x in d.get('cells') or [])
-            _row(ws, ws.max_row + 1, [d['index'], d['slot'], label, field, d['original'], d['revised'],
+            _row(ws, ws_row, [d['index'], d['slot'], label, field, d['original'], d['revised'],
                  d['reason'], coords or f"标准表 {d['canonical_sheet']} 第 {d['canonical_row']} 行"],
                  notes=[3] if kind == 'uncertain' else [], height=68 if len(d['reason']) > 62 else 40)
+            ws_row += 1
     _finish(ws)
     return old
 
@@ -297,6 +325,8 @@ def _comparison_book(report, items, parties, gold, audit, moves, path, proof, to
     failed = _table(wb, '不一致明细', labels, widths, freeze=3, tab='B3482D')
     original = _table(wb, '修订前原标注', MESSAGE + COLUMNS, SOURCE_WIDTHS + WIDTHS, freeze=5, tab=BLUE)
     old = _audit_sheet(wb, audit, moves, gold)
+    detail_row = 2
+    failed_row = 2
     for row, item, party, label, originals in zip(report, items, parties, gold, old, strict=True):
         n = row['index']
         source = _source(item, party)
@@ -332,16 +362,23 @@ def _comparison_book(report, items, parties, gold, audit, moves, path, proof, to
                       len(d['fields']), len(d['bad']), verdict, '、'.join(FIELDS[k] for k in d['bad']),
                       desc, '、'.join(FIELDS[k] for k in d['fields']), _describe(a), *_values(a), *_values(g)]
             red = {len(first) + 1 + offset + KEYS.index(k) for offset in (0, len(KEYS)) for k in d['bad']}
-            for sheet in (detail, failed) if d['bad'] else (detail,):
-                _row(sheet, sheet.max_row+1, values, alert=red, notes=[12] if g.get('uncertain_fields') else [],
+            _row(detail, detail_row, values, alert=red, notes=[12] if g.get('uncertain_fields') else [],
+                 status=10, height=58)
+            detail_row += 1
+            if d['bad']:
+                _row(failed, failed_row, values, alert=red, notes=[12] if g.get('uncertain_fields') else [],
                      status=10, height=58)
+                failed_row += 1
         _comment(main.cell(n+2, 23), '\n'.join(notes))
     _finish(main, 2)
     for sheet in (detail, failed, original):
         _finish(sheet)
     _bond_columns(main, [r['records'] for r in report], header=2, expected=[g['gold'] for g in gold])
     _summary(wb, len(items), proof, totals, sum(not m['gold'] for m in gold))
-    wb.save(path)
+    try:
+        wb.save(path)
+    finally:
+        wb.close()
 
 
 def generate(source, parties_path, labels_dir, database, proof_path, destination):
@@ -355,7 +392,7 @@ def generate(source, parties_path, labels_dir, database, proof_path, destination
     if len(messages) != 1138 or len(parties) != len(messages) or proof['runs'] != len(messages):
         raise ValueError('ORIGINAL_COUNT_MISMATCH')
     sig = hashlib.sha256(source.read_bytes()).hexdigest()
-    with sqlite3.connect(f'file:{database}?mode=ro', uri=True) as db:
+    with closing(sqlite3.connect(f'file:{database}?mode=ro', uri=True)) as db:
         m_hash = db.execute("select value from manifest where key='messages'").fetchone()
         verified = db.execute('select count(*),count(distinct run),count(distinct sid),sum(tokens>0) '
                               'from ok where workflow=? and model=?', (proof['workflow_id'], 'tokenplan')).fetchone()

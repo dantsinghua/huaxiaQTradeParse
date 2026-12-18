@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import argparse
 import json
+from contextlib import closing
 import sqlite3
 from collections import Counter
 from hashlib import sha256
@@ -68,7 +69,7 @@ def _identity(rows):
 
 def _verified_run(items, database, workflow_id, proof):
     """先逐条核对请求摘要和服务端运行编号，再读取实测。"""
-    with sqlite3.connect(f"file:{database}?mode=ro", uri=True) as db:
+    with closing(sqlite3.connect(f"file:{database}?mode=ro", uri=True)) as db:
         data = db.execute("SELECT run, workflow, model FROM ok").fetchall()
         ids = {r[0] for r in data}
         digest = db.execute("SELECT value FROM manifest WHERE key='messages'").fetchone()[0]
@@ -108,6 +109,7 @@ def _trace(book, items, events, parts, part_events):
         freeze=4,
         tab=BLUE,
     )
+    trace_row = 2
     for label, rows, executions in (("整条消息", items, events), ("拆分复核·不另计分", parts, part_events)):
         for i, item in enumerate(rows, 1):
             ev = executions[item["mid"]]
@@ -124,7 +126,8 @@ def _trace(book, items, events, parts, part_events):
                 ev["workflow"],
                 item["session"],
             ]
-            _row(trace, trace.max_row + 1, values, height=29)
+            _row(trace, trace_row, values, height=29)
+            trace_row += 1
     _finish(trace)
 
 
@@ -240,6 +243,8 @@ def _new_tables(book1, book2, reviews):
         inp.cell(1, 20),
         "此页供测试台现券批量测试首次导入或后补标注。反馈只参与结果核对，空白表示不按三类扣分。",
     )
+    details_row = 2
+    pairs_row = 2
     for i, review in enumerate(reviews, 1):
         item = review["item"]
         actual, marks = review["actual"], review["marks"]
@@ -251,7 +256,7 @@ def _new_tables(book1, book2, reviews):
         for slot, a in enumerate(actual, 1):
             _row(
                 details,
-                details.max_row + 1,
+                details_row,
                 locator
                 + [slot]
                 + [a.get(k) for k in (*ID_KEYS, *KEYS)]
@@ -262,6 +267,7 @@ def _new_tables(book1, book2, reviews):
                 ],
                 height=40,
             )
+            details_row += 1
         diff_keys = set()
         for detail in pair_details(marks, actual):
             a, g = detail["actual"], detail["gold"]
@@ -280,7 +286,7 @@ def _new_tables(book1, book2, reviews):
             )
             _row(
                 pairs,
-                pairs.max_row + 1,
+                pairs_row,
                 locator
                 + [
                     detail["slot"],
@@ -296,6 +302,7 @@ def _new_tables(book1, book2, reviews):
                 + [z.get(k) for z in (a, g) for k in KEYS],
                 height=38,
             )
+            pairs_row += 1
         summary = [
             "、".join(v for k, v in FIELDS.items() if k in diff_keys),
             review["feedback"],
@@ -561,10 +568,11 @@ def _issue_tables(book, reviews, missing, skipped, deals, refs):
         (26, 12, 12, 12, 25, 21, 85),
         freeze=2,
     )
+    audit_row = 2
     for t, r, _ in skipped:
         _row(
             audit,
-            audit.max_row + 1,
+            audit_row,
             [
                 "原文空白或仅说明",
                 t + 1,
@@ -576,11 +584,12 @@ def _issue_tables(book, reviews, missing, skipped, deals, refs):
             ],
             height=40,
         )
+        audit_row += 1
     for d in missing:
         locations = "、".join(f"第{tab + 1}页第{r}行" for tab, r in d["candidates"])
         _row(
             audit,
-            audit.max_row + 1,
+            audit_row,
             [
                 "成交标注未关联",
                 6,
@@ -594,11 +603,12 @@ def _issue_tables(book, reviews, missing, skipped, deals, refs):
             ],
             height=52,
         )
+        audit_row += 1
     for d in deals:
         if d["sheet"] is not None and "BOND_TEXT_MISMATCH" in d["note"]:
             _row(
                 audit,
-                audit.max_row + 1,
+                audit_row,
                 [
                     "成交券字段需复核",
                     6,
@@ -610,6 +620,7 @@ def _issue_tables(book, reviews, missing, skipped, deals, refs):
                 ],
                 height=50,
             )
+            audit_row += 1
     _finish(audit)
     return ws, cases, audit
 
@@ -673,27 +684,29 @@ def generate(expected_path, feedback_path, runs, workflow, destination):
     current = {k: business_rows(v) for k, v in events.items()}
     refs = standard_references([m["payload"] for m in items])
     expected = load_workbook(expected_path, data_only=True, keep_links=False)
-    feedback = align(expected_path, feedback_path)
-    reviews = _feedback_rows(items, current, expected, feedback)
-    counts = {
-        "skip": len(skip),
-        "conversation": sum(m["tab"] < 3 for m in items),
-        "quotes": sum(m["tab"] == 3 for m in items),
-        "comments": len(feedback),
-        "current": len(reviews),
-        "missing_deals": len(missing),
-    }
-    results, comparison, audit = _empty(), _empty(), _empty()
-    raw, check = _new_tables(results, comparison, reviews)
-    _trace(results, items, events, parts, part_events)
-    hashes = (
-        sha256(expected_path.read_bytes()).hexdigest(),
-        sha256(feedback_path.read_bytes()).hexdigest(),
-        proof["source_sha256"],
-    )
-    summary = _comparison_summary(comparison, counts, hashes, proof)
-    plan, cases, problems = _issue_tables(audit, reviews, missing, skip, read_deals(expected), refs)
-    expected.close()
+    try:
+        feedback = align(expected_path, feedback_path)
+        reviews = _feedback_rows(items, current, expected, feedback)
+        counts = {
+            "skip": len(skip),
+            "conversation": sum(m["tab"] < 3 for m in items),
+            "quotes": sum(m["tab"] == 3 for m in items),
+            "comments": len(feedback),
+            "current": len(reviews),
+            "missing_deals": len(missing),
+        }
+        results, comparison, audit = _empty(), _empty(), _empty()
+        raw, check = _new_tables(results, comparison, reviews)
+        _trace(results, items, events, parts, part_events)
+        hashes = (
+            sha256(expected_path.read_bytes()).hexdigest(),
+            sha256(feedback_path.read_bytes()).hexdigest(),
+            proof["source_sha256"],
+        )
+        summary = _comparison_summary(comparison, counts, hashes, proof)
+        plan, cases, problems = _issue_tables(audit, reviews, missing, skip, read_deals(expected), refs)
+    finally:
+        expected.close()
     _front(results, raw, results["1216逐档解析"])
     _front(comparison, summary, check, comparison["1216逐档对照"], comparison[FEEDBACK_SHEET])
     _front(audit, plan, cases, problems)

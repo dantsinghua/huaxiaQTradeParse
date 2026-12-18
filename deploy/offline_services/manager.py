@@ -212,6 +212,7 @@ def check_dify():
         print('not_initialized')
         return 3
     rec, web = config('receiver'), config('web')
+    failed = False
     apps = list(app_settings(rec, 'receiver')) + list(app_settings(test_config(rec), 'tester'))
     for name, prefix, mode in [
         ('batch.spot', 'MSG_TESTER_BATCH_', batch_engine(web)),
@@ -225,12 +226,23 @@ def check_dify():
         api_key = web.get(prefix + 'API_KEY', '').strip()
         if not url and not raw_path and not api_key:
             continue
-        k = api_key or (BASE / raw_path).read_text(encoding='utf-8').strip()
-        apps.append((name, url, k, None, None))
-    if not apps:
+        if api_key:
+            k = api_key
+        elif raw_path:
+            key_p = Path(raw_path) if Path(raw_path).is_absolute() else (BASE / raw_path)
+            if not key_p.is_file():
+                print(name, 'error=KeyFileNotFound')
+                failed = True
+                continue
+            k = key_p.read_text(encoding='utf-8-sig').strip()
+        else:
+            print(name, 'error=MissingApiKey')
+            failed = True
+            continue
+        apps.append((name, url, k, None, web.get('HTTP_CA_FILE') or rec.get('HTTP_CA_FILE')))
+    if not apps and not failed:
         print('dify=no_remote_app')
         return 3
-    failed = False
     for name, url, key, title, ca in apps:
         try:
             client = LiveDify118Client(url, key, workflow_name=title, timeout=12, ca_file=ca)
@@ -575,8 +587,16 @@ def existing(name, requested):
     return locate(name, requested)
 
 
-def probe(port, path, method='GET'):
-    conn = http.client.HTTPConnection('127.0.0.1', port, timeout=2)
+def _probe_host_for(name):
+    host_key = 'MSG_RECEIVER_HOST' if name == 'receiver' else 'MSG_TESTER_HOST'
+    raw = (config(name).get(host_key) or '').strip()
+    if raw and raw not in ('0.0.0.0', '::', '*'):
+        return raw
+    return '127.0.0.1'
+
+
+def probe(port, path, method='GET', host='127.0.0.1'):
+    conn = http.client.HTTPConnection(host, port, timeout=2)
     try:
         conn.request(method, path)
         res = conn.getresponse()
@@ -589,12 +609,13 @@ def probe(port, path, method='GET'):
 
 
 def healthy(name, ports):
+    host = _probe_host_for(name)
     if name == 'receiver':
-        return probe(ports[name], '/v1/messages', 'OPTIONS')[0] in (200, 204)
-    code, body = probe(ports[name], '/api/meta')
+        return probe(ports[name], '/v1/messages', 'OPTIONS', host=host)[0] in (200, 204)
+    code, body = probe(ports[name], '/api/meta', host=host)
     if code != 200 or body.get('service') != 'msg_tester_web':
         return False
-    code, result = probe(ports[name], '/api/health')
+    code, result = probe(ports[name], '/api/health', host=host)
     return (
         code == 200
         and result.get('tester_web') == 'ok'

@@ -125,6 +125,19 @@ class RunStore:
         self.done = self.db.execute('select count(*) from ok').fetchone()[0]
         self.call = 0
 
+    def close(self):
+        with self.mu:
+            try:
+                self.db.close()
+            except Exception:
+                pass
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, exc_type, exc, tb):
+        self.close()
+
     def resume(self, sid, ms):
         with self.mu:
             results = self.db.execute('select seq,mid,digest from ok where sid=? order by seq', (sid,)).fetchall()

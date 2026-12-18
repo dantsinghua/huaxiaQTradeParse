@@ -24,6 +24,11 @@ from scripts.export_excel_results import Workbook
 
 XLSX_NS = {'m': 'http://schemas.openxmlformats.org/spreadsheetml/2006/main'}
 MAX_XLSX_UNCOMPRESSED_BYTES = 64 * 1024 * 1024
+MAX_XLSX_ROWS = 50_000
+MAX_XLSX_COLS = 64
+MAX_IMPORT_TEXT_CHARS = 16 * 1024 * 1024
+MAX_CSV_IMPORT_BYTES = 16 * 1024 * 1024
+_CELL_REF_RE = re.compile(r'([A-Z]{1,3})([1-9]\d{0,6})')
 
 TEMPLATE_SAMPLE_ROWS = [
     {
@@ -126,11 +131,16 @@ def build_template_csv_bytes() -> bytes:
 
 
 def _col_index_from_ref(cell_ref: str) -> int:
-    letters = re.sub(r'\d+', '', cell_ref).upper()
+    m = _CELL_REF_RE.fullmatch(str(cell_ref or '').strip().upper())
+    if not m:
+        raise ValueError('XLSX_CELL_REF_INVALID')
     idx = 0
-    for ch in letters:
+    for ch in m.group(1):
         idx = idx * 26 + (ord(ch) - ord('A') + 1)
-    return max(0, idx - 1)
+    col = idx - 1
+    if col < 0 or col >= MAX_XLSX_COLS:
+        raise ValueError('XLSX_COLUMN_LIMIT_EXCEEDED')
+    return col
 
 
 def rows_to_batch_messages(raw_rows: list[list[str]]) -> list[dict]:
@@ -185,6 +195,8 @@ def _xlsx_matrix(raw_bytes: bytes) -> list[list[str]]:
             data = fp.read(rem + 1)
         if len(data) > rem:
             raise ValueError('XLSX_ZIP_SIZE_LIMIT_EXCEEDED')
+        if b'<!DOCTYPE' in data or b'<!ENTITY' in data or b'\x00' in data:
+            raise ValueError('XLSX_XML_UNSAFE')
         budget_used += len(data)
         return data
 
@@ -212,10 +224,16 @@ def _xlsx_matrix(raw_bytes: bytes) -> list[list[str]]:
         sheet_entry = target if target.startswith('xl/') else f'xl/{target}'
         root = ET.fromstring(_read_bounded(zf, sheet_entry))
         matrix: list[list[str]] = []
-        for r in root.findall('.//m:sheetData/m:row', XLSX_NS):
+        total_chars = 0
+        for row_num, r in enumerate(root.findall('.//m:sheetData/m:row', XLSX_NS), 1):
+            if row_num > MAX_XLSX_ROWS:
+                raise ValueError('XLSX_ROW_LIMIT_EXCEEDED')
             row_cells: dict[int, str] = {}
-            for c in r.findall('m:c', XLSX_NS):
-                col_idx = _col_index_from_ref(c.attrib.get('r', 'A1'))
+            for c_idx, c in enumerate(r.findall('m:c', XLSX_NS)):
+                ref = c.attrib.get('r')
+                col_idx = _col_index_from_ref(ref) if ref else c_idx
+                if col_idx >= MAX_XLSX_COLS:
+                    raise ValueError('XLSX_COLUMN_LIMIT_EXCEEDED')
                 t = c.attrib.get('t')
                 if t == 's':
                     raw_s_idx = (c.findtext('m:v', '', XLSX_NS) or '').strip()
@@ -233,9 +251,12 @@ def _xlsx_matrix(raw_bytes: bytes) -> list[list[str]]:
                     val = ''.join(x.text or '' for x in c.findall('.//m:t', XLSX_NS))
                 else:
                     val = c.findtext('m:v', '', XLSX_NS)
+                total_chars += len(val)
+                if total_chars > MAX_IMPORT_TEXT_CHARS:
+                    raise ValueError('XLSX_TEXT_LIMIT_EXCEEDED')
                 row_cells[col_idx] = val
             if row_cells:
-                max_c = max(row_cells)
+                max_c = min(max(row_cells), MAX_XLSX_COLS - 1)
                 matrix.append([row_cells.get(i, '') for i in range(max_c + 1)])
     return matrix
 
@@ -245,18 +266,27 @@ def parse_four_column_xlsx(raw_bytes: bytes) -> list[dict]:
 
 
 def parse_four_column_text(raw_text: str) -> list[dict]:
+    if len(raw_text) > MAX_IMPORT_TEXT_CHARS:
+        raise ValueError('CSV_SIZE_LIMIT_EXCEEDED')
     s = raw_text.lstrip('\ufeff').strip()
     if not s:
         raise ValueError('EMPTY_IMPORT_TEXT')
     first_line = s.splitlines()[0]
     delimiter = '\t' if '\t' in first_line else ','
     reader = csv.reader(io.StringIO(s), delimiter=delimiter)
-    return rows_to_batch_messages(list(reader))
+    rows: list[list[str]] = []
+    for idx, r in enumerate(reader, 1):
+        if idx > MAX_XLSX_ROWS:
+            raise ValueError('CSV_ROW_LIMIT_EXCEEDED')
+        rows.append(r)
+    return rows_to_batch_messages(rows)
 
 
 def decode_uploaded_messages(filename: str, raw: bytes) -> list[dict]:
     if filename.lower().endswith('.xlsx') or raw[:4] == b'PK\x03\x04':
         return parse_four_column_xlsx(raw)
+    if len(raw) > MAX_CSV_IMPORT_BYTES:
+        raise ValueError('CSV_SIZE_LIMIT_EXCEEDED')
     text = None
     for enc in ('utf-8-sig', 'gb18030', 'utf-8'):
         try:

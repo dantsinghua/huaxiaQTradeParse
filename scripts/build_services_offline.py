@@ -129,6 +129,7 @@ def install_services(root: Path) -> None:
             'MSG_TESTER_HOST': '127.0.0.1',
             'MSG_TESTER_PORT': '18182',
             'MSG_TESTER_BATCH_MODE': 'dify',
+            'HTTP_CA_FILE': '',
             'AUTO_BIND_SPOT_DOWNSTREAM': 'false',
         },
     )

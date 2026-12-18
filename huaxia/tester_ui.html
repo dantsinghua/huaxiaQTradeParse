@@ -3107,12 +3107,19 @@
       const strip = document.getElementById('preset-strip');
       const isSpot = currentDomain === 'spot_bond';
       const filtered = presetCatalog.filter(p => p.domain === currentDomain).slice(0, 3);
-      let html = `<span class="preset-label" id="preset-strip-label">${isSpot ? '现券演示流：' : '资金演示流：'}</span>`;
-      filtered.forEach(p => {
+      const pillCls = isSpot ? '' : ' money-pill';
+      strip.innerHTML = `<span class="preset-label" id="preset-strip-label">${isSpot ? '现券演示流：' : '资金演示流：'}</span>` + filtered.map((p, idx) => {
         const fullTitle = p.label || '';
-        html += `<button class="preset-pill${isSpot ? '' : ' money-pill'}" title="${escapeHtml(fullTitle)}" onclick="runPresetSequential('${escapeHtml(p.preset_id)}')">${escapeHtml(fullTitle)}</button>`;
+        return `<button class="preset-pill${pillCls}" type="button" data-preset-idx="${idx}" title="${escapeHtml(fullTitle)}">${escapeHtml(fullTitle)}</button>`;
+      }).join('');
+      strip.querySelectorAll('button.preset-pill').forEach(btn => {
+        const idx = Number(btn.getAttribute('data-preset-idx'));
+        const preset = filtered[idx];
+        if (preset) {
+          const pid = String(preset.preset_id || '');
+          btn.addEventListener('click', () => runPresetSequential(pid));
+        }
       });
-      strip.innerHTML = html;
     }
 
     async function checkBackendHealth() {
@@ -3130,8 +3137,9 @@
         } else {
           document.getElementById('backend-status-text').textContent = 'msg_receiver 离线';
         }
-        if (data.tester_config && data.tester_config.demo_step_delay_ms !== undefined && !playback.running) {
+        if (!window._stepDelayInitialized && data.tester_config && data.tester_config.demo_step_delay_ms !== undefined && !playback.running) {
           setPlaybackDelay(data.tester_config.demo_step_delay_ms);
+          window._stepDelayInitialized = true;
         }
         if (data.mock_downstream_counts) {
           document.getElementById('cnt-inquiry').textContent = data.mock_downstream_counts.inquiry || 0;
@@ -4708,6 +4716,12 @@
       testerMqSeen.add(ev.mq_message_id);
       testerMqOrdered.push(ev);
       testerMqOrdered.sort((a, b) => (Number(a.sendTime || 0) - Number(b.sendTime || 0)) || (Number(a.seq || 0) - Number(b.seq || 0)));
+      if (testerMqOrdered.length > 1500) {
+        const dropped = testerMqOrdered.splice(0, testerMqOrdered.length - 1500);
+        for (const d of dropped) {
+          if (d && d.mq_message_id) testerMqSeen.delete(d.mq_message_id);
+        }
+      }
     }
 
     function renderTesterMqStream() {
@@ -5139,6 +5153,8 @@
     async function syncFromConfiguredDir() {
       const toast = document.getElementById('es-sync-toast');
       const dirVal = document.getElementById('es-cfg-dir')?.value?.trim() || '';
+      const esBtns = document.querySelectorAll('#btn-es-upload, [onclick*="syncFromConfiguredDir"], [onclick*="saveEsConnectionConfig"]');
+      esBtns.forEach(b => { b.disabled = true; });
       toast.textContent = `⏳ 正在从配置目录 ${dirVal || 'ES_SYNC_DIR'} 抓取最新同步文件...`;
       try {
         const resp = await fetch('/api/es/sync', {
@@ -5156,6 +5172,8 @@
         await runEsFuzzyQuery();
       } catch (err) {
         toast.textContent = '❌ 同步异常: ' + err;
+      } finally {
+        esBtns.forEach(b => { b.disabled = false; });
       }
     }
 
@@ -5188,6 +5206,8 @@
         alert('请选择 1~4 个 hx_yingmi_{bond|org|plan|prod}_es_sync_${yyyymmdd}.txt 文件（或直接选择整包 .zip 压缩包）');
         return;
       }
+      const uploadBtn = document.getElementById('btn-es-upload');
+      if (uploadBtn) uploadBtn.disabled = true;
       const files = Array.from(inp.files);
       toast.textContent = `⏳ 正在上传并同步 ${files.length} 个文件...`;
       try {
@@ -5229,6 +5249,8 @@
         await runEsFuzzyQuery();
       } catch (err) {
         toast.textContent = '❌ 上传异常: ' + err;
+      } finally {
+        if (uploadBtn) uploadBtn.disabled = false;
       }
     }
 

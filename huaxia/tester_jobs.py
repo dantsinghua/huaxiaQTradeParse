@@ -5,6 +5,7 @@ import hashlib
 import http.client
 import json
 import logging
+import os
 import threading
 import time
 import urllib.error
@@ -206,7 +207,9 @@ class TesterJobs:
                     raise
             if not wait:
                 return job.response()
-        job.done.wait()
+        wait_timeout = max(5.0, float(os.environ.get('TESTER_JOB_WAIT_TIMEOUT_SECONDS') or 300))
+        if not job.done.wait(timeout=wait_timeout):
+            return 504, {'error': 'PARSE_WAIT_TIMEOUT', 'state': job.state, 'stage': job.stage}
         return job.response(sync=True)
 
     def dispatch(self, item: dict, _prev: str) -> tuple[dict, str]:

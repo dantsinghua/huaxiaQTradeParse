@@ -557,7 +557,7 @@
       extra:['多出实测','warn'], raw:['实测',''], unparsed:verdicts.unparsed
     };
     const fields = money ? window.TesterMoney.fields : ['意图','证券代码','证券简称','本方方向','本方价格','本方数量','市场bid','市场bid量','市场ofr','市场ofr量','成交价','清算日期','对手方'];
-    let task = null, filter = 'all', following = true, current = null;
+    let task = null, filter = 'all', following = true, current = null, pollRetryCount = 0;
     let keys = [], pageKeys = [], page = 0, activeKey = null;
     let busy = false, checking = null, timer = 0, detailId = 0, detailRequest;
     let deferredPoll = null, deferredDetails = false;
@@ -617,7 +617,7 @@
       const gold = mode === 'gold';
       const done = m.completed + m.failed;
       const percent = m.total ? Math.min(100, 100 * done / m.total) : 0;
-      $('jobMode').textContent = (gold ? '带标注' : '原始语料') + (task.engine === 'dsl' ? ' · 本地规则' : ' · Dify 工作流');
+      $('jobMode').textContent = (gold ? '带标注' : '原始语料') + ' · Dify 工作流';
       const phaseTag = phases[phase] || [phase || '—', ''];
       $('phase').textContent = phaseTag[0];
       $('phase').className = 'tag ' + phaseTag[1];
@@ -673,16 +673,18 @@
       const matched = [], unlabeled = [], unparsed = [], differences = [];
       const groups = {matched, unlabeled, unparsed, fail:differences, bank:[], remaining:[]};
       let last = null;
+      let firstRunning = null;
       activeKey = null;
       for (const row of rows.values()) {
         groups[group(row)].push(row.key);
         if (row.verdict === 'fail') differences.push(row.key);
         if (row.bank_review?.status === 'failed') groups.bank.push(row.key);
         if (row.bank_review?.replay === '仍有差异') groups.remaining.push(row.key);
-        if (row.state === 'running') activeKey = row.key;
-        if (row.state === 'done' || row.state === 'failed') last = row.key;
+        if (row.state === 'running' && firstRunning === null) firstRunning = row.key;
+        if (row.state === 'done' || row.state === 'failed' || row.state === 'skipped_after_error') last = row.key;
       }
-      activeKey ??= last;
+      // 并发多会话执行时优先保持当前聚焦的运行中消息，避免列表频繁跳页抖动
+      activeKey = (current && rows.get(current)?.state === 'running') ? current : (firstRunning ?? last);
       if (filter !== 'all') keys = groups[filter];
       else keys = task.phase === 'completed' ? matched.concat(unlabeled, unparsed) : Array.from(rows.keys());
       for (const button of $('filters').children) button.setAttribute('aria-pressed', button.dataset.filter === filter);
@@ -898,7 +900,13 @@
         details = details.filter(detail => hasFields(detail.actual) || (money && present(detail.gold['意图'])));
       }
       if (!details.length) {
-        const hint = {pending:'等待开始解析', running:'正在解析这条消息…', failed:'本条解析失败', missing:'未找到对应的原始消息'};
+        const hint = {
+          pending: '等待开始解析',
+          running: '正在解析这条消息…',
+          failed: '本条解析失败',
+          skipped_after_error: '前序消息解析失败，同会话后续消息已跳过',
+          missing: '未找到对应的原始消息',
+        };
         panel.append(node('p','empty',hint[row.state] || '本条消息未产生业务明细'));
         return;
       }
@@ -1115,6 +1123,7 @@
         if (snapshot.id !== id || (task && snapshot.version < task.version)) {
           throw new Error('任务编号或版本与当前批次不一致。');
         }
+        pollRetryCount = 0;
         deferredPoll = null;
         const previous = checking;
         checking = null;
@@ -1127,10 +1136,13 @@
       } catch (err) {
         if (ticket !== pollId || (task && task.id !== id)) return;
         if (err.status === 404 || err.status === 410 || err.status === 409) {
+          pollRetryCount = 0;
           expire(err.status===409 ? err.message : '当前批次不存在或已失效，请重新上传文件。');
         } else {
-          notice(err.message + ' 正在自动重连…', true);
-          schedule(id,3000);
+          pollRetryCount = Math.min((pollRetryCount || 0) + 1, 5);
+          const backoffMs = Math.min(30000, 3000 * Math.pow(2, pollRetryCount - 1));
+          notice(err.message + ' ' + Math.round(backoffMs / 1000) + '秒后自动重连…', true);
+          schedule(id, backoffMs);
         }
       } finally {
         if (ticket === pollId) pollRequest = null;

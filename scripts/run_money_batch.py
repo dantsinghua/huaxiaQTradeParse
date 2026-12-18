@@ -52,6 +52,7 @@ from huaxia.repo_parser import (
     build_repo_business_rows,
     build_repo_parser_driver,
 )
+from huaxia.repo_parser.fuzzy_enrichment import enrich_repo_result_with_fuzzy_entities
 from huaxia.repo_parser.rules import sync_repo_deals
 from huaxia.repo_parser.targets import reconcile_money_target
 from scripts.export_excel_results import NS, Workbook, sanitize_xml_text, scalar
@@ -708,12 +709,11 @@ def run_batch(
         return prev_state
 
     mq_fuzzy_service = build_local_fuzzy_service() if effective_mode in ('dify', 'local') else None
-    mq_lock = threading.Lock()
 
     def _attach_mq(result: dict, message: dict, prev_state: dict, ev: dict) -> None:
+        # 每会话已由 session_locks 保证串行且 EsFuzzyService 线程安全，移除全局 mq_lock 释放跨会话并行度
         try:
-            with mq_lock:
-                ev['repo_mq_count'] = attach_runtime_repo_mq(result, message, prev_state, mq_fuzzy_service)
+            ev['repo_mq_count'] = attach_runtime_repo_mq(result, message, prev_state, mq_fuzzy_service)
         except Exception as exc:  # noqa: BLE001
             ev['repo_mq_error'] = f'{type(exc).__name__}: {str(exc)[:240]}'
             logger.warning('repo_mq_build_failed | msg=%s err=%s', message.get('message_id'), ev['repo_mq_error'])
@@ -724,10 +724,23 @@ def run_batch(
         prev_deal_seq = int((prev_state or {}).get('deal_seq') or 0) if isinstance(prev_state, dict) else 0
         if effective_mode == 'dify' and dify_client is not None:
             result, proof = dify_client.parse(message, state=_state_for_engine(prev_state), history=history[-16:])
-            if not result.get('targets_reconciled'):
-                result = reconcile_money_target(message, prev_state, result)
-            if isinstance(result.get('state'), dict) and not result.get('deals_synced'):
-                sync_repo_deals(result['state'], result, message, prev_deals=prev_deals, prev_deal_seq=prev_deal_seq)
+            is_blocked = result.get('processing_status') == 'security_blocked'
+            if is_blocked:
+                result['state'] = deepcopy(prev_state) if isinstance(prev_state, dict) else {}
+            else:
+                if not result.get('targets_reconciled'):
+                    result = reconcile_money_target(message, prev_state, result)
+                if isinstance(result.get('state'), dict) and not result.get('deals_synced'):
+                    sync_repo_deals(result['state'], result, message, prev_deals=prev_deals, prev_deal_seq=prev_deal_seq)
+                if mq_fuzzy_service is not None:
+                    result, _ = enrich_repo_result_with_fuzzy_entities(
+                        result,
+                        message=message,
+                        fuzzy_service=mq_fuzzy_service,
+                        previous_collaterals=(prev_state or {}).get('collateral_records') if isinstance(prev_state, dict) else None,
+                        prev_deals=prev_deals,
+                        prev_deal_seq=prev_deal_seq,
+                    )
             elapsed_ms = round((time.perf_counter() - t0) * 1000.0, 3)
             used_llm_flag = (
                 proof.get('used_llm')
@@ -747,7 +760,8 @@ def run_batch(
                 'review_flags': [],
                 'business_rows': build_repo_business_rows(result, message=message, parser_trace=p_trace),
             }
-            _attach_mq(result, message, prev_state, ev)
+            if not is_blocked:
+                _attach_mq(result, message, prev_state, ev)
             return result, ev
         if effective_mode == 'repo_parser' and repo_driver is not None:
             rp_resp = repo_driver.parse(message, prev_state, history[-16:])
@@ -794,14 +808,15 @@ def run_batch(
     if not resume:
         partial_runs_path.unlink(missing_ok=True)
 
+    partial_fp = partial_runs_path.open('a', encoding='utf-8')
+
     def _append_partial_turns(rows: list[dict]) -> None:
         if not rows:
             return
         with partial_lock:
-            with partial_runs_path.open('a', encoding='utf-8') as pf:
-                for r in rows:
-                    pf.write(json.dumps(r, ensure_ascii=False) + '\n')
-                pf.flush()
+            for r in rows:
+                partial_fp.write(json.dumps(r, ensure_ascii=False) + '\n')
+            partial_fp.flush()
 
     def _try_resume_repo_case(idx: int, case: dict) -> dict | None:
         nonlocal resumed_cases_count, resumed_turns_count
@@ -1066,11 +1081,17 @@ def run_batch(
                 lk.release()
 
     wall_t0 = time.perf_counter()
-    with ThreadPoolExecutor(max_workers=max_workers) as pool:
-        repo_futs = [pool.submit(_execute_repo_case, i, c) for i, c in enumerate(ctx_cases, 1)]
-        col_futs = [pool.submit(_execute_collateral_case, i, c) for i, c in enumerate(col_cases, 1)]
-        repo_results = [f.result() for f in repo_futs]
-        col_results = [f.result() for f in col_futs]
+    try:
+        with ThreadPoolExecutor(max_workers=max_workers) as pool:
+            repo_futs = [pool.submit(_execute_repo_case, i, c) for i, c in enumerate(ctx_cases, 1)]
+            col_futs = [pool.submit(_execute_collateral_case, i, c) for i, c in enumerate(col_cases, 1)]
+            repo_results = [f.result() for f in repo_futs]
+            col_results = [f.result() for f in col_futs]
+    finally:
+        try:
+            partial_fp.close()
+        except Exception:
+            pass
     wall_elapsed_s = round(time.perf_counter() - wall_t0, 3)
 
     repo_turns = [t for c in repo_results for t in c['turns']]

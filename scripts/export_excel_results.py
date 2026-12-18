@@ -98,47 +98,76 @@ class Workbook:
             if not math.isfinite(value): raise ValueError('Nonfinite cell')
             return f'<c r="{ref}" s="{style}" t="n"><v>{repr(value)}</v></c>'
         return f'<c r="{ref}" s="{style}" t="inlineStr"><is><t xml:space="preserve">{txt(value)}</t></is></c>'
-    def _sheet_xml(self,sheet):
-        columns,rows=sheet['columns'],sheet['rows'];n=len(columns);last=max(4,len(rows)+4)
-        pane=f'<pane xSplit="{sheet["freeze"]}" ySplit="4" topLeftCell="{colname(sheet["freeze"]+1)}5" activePane="bottomRight" state="frozen"/>'
-        parts=[f'<?xml version="1.0" encoding="UTF-8" standalone="yes"?><worksheet xmlns="{NS}" xmlns:r="{RNS}">',
-               f'<dimension ref="A1:{colname(n)}{last}"/><sheetViews><sheetView workbookViewId="0" showGridLines="0">{pane}<selection pane="bottomRight" activeCell="A5" sqref="A5"/></sheetView></sheetViews>',
-               '<sheetFormatPr defaultRowHeight="24"/><cols>']
-        for index,(key,label) in enumerate(columns,1):
-            if key in ('raw_text','rendered_text','expected_json','actual_json','annotation_note','reason','detail','source','evidence','requirement','scope','description','result_note'):width=70
-            elif key.endswith('_raw') or key in ('pricing_conditions','direction_evidence','evidence_text'):width=32
-            elif key in ('case_id','parent_case_id','message_id'):width=34
-            elif key in ('test_id','test_method','code_sha256','sha256'):width=42
-            elif key in ('item_no','bond_no','part_no','condition_no'):width=10
-            elif key in ('source_sheet','title','status','expected_status','result_basis'):width=26
-            else:width=max(14,min(28,len(label)*1.5))
-            parts.append(f'<col min="{index}" max="{index}" width="{width}" customWidth="1"/>')
-        parts.append('</cols><sheetData>')
-        for r,value,style,height in [(1,self.title+'｜'+sheet['name'],1,30),(2,sheet['note'],2,40),(3,sheet['source'],3,28)]:
-            parts.append(f'<row r="{r}" ht="{height}" customHeight="1">'+self._cell('A'+str(r),value,style)+'</row>')
-        parts.append('<row r="4" ht="42" customHeight="1">')
-        for c,(key,label) in enumerate(columns,1):parts.append(self._cell(colname(c)+'4',label+'\n'+key,4))
-        parts.append('</row>')
-        for index,row in enumerate(rows,5):
-            long=any(len(str(scalar(row.get(k)) or ''))>90 for k,_ in columns)
-            parts.append(f'<row r="{index}" ht="{72 if long else 34}" customHeight="1">')
-            for c,(key,label) in enumerate(columns,1):
-                value=scalar(row.get(key));base=5 if index%2 else 6;style=base
-                if isinstance(value,(int,float)):
-                    if key=='rate_pct':style=9 if base==5 else 10
-                    elif key=='discount_ratio':style=11 if base==5 else 12
-                    else:style=7 if base==5 else 8
-                elif key in ('bond_code','source_cell','message_id','case_id'):style=13 if base==5 else 14
-                elif value in ('通过','已通过固定反例复验','已通过本地测试'):style=15
-                elif isinstance(value,str) and (value=='未执行' or value.startswith('未执行：')):style=16
-                elif value in ('不通过','阻塞','无法连接'):style=17
-                parts.append(self._cell(colname(c)+str(index),value,style))
-            parts.append('</row>')
-        parts.extend(['</sheetData>',f'<autoFilter ref="A4:{colname(n)}{last}"/>',
-                      '<mergeCells count="3">'+''.join(f'<mergeCell ref="A{r}:{colname(n)}{r}"/>' for r in (1,2,3))+'</mergeCells>',
-                      '<pageMargins left="0.25" right="0.25" top="0.5" bottom="0.5" header="0.2" footer="0.2"/>',
-                      '<pageSetup paperSize="9" orientation="landscape" fitToWidth="1" fitToHeight="0"/>',
-                      '<headerFooter><oddFooter>&amp;L华夏理财｜数据快照&amp;R第 &amp;P 页</oddFooter></headerFooter></worksheet>'])
+    def _write_sheet_xml(self, sheet, write):
+        columns, rows = sheet['columns'], sheet['rows']
+        n = len(columns)
+        last = max(4, len(rows) + 4)
+        col_refs = [colname(c) for c in range(1, n + 1)]
+        pane = f'<pane xSplit="{sheet["freeze"]}" ySplit="4" topLeftCell="{colname(sheet["freeze"]+1)}5" activePane="bottomRight" state="frozen"/>'
+        write(
+            f'<?xml version="1.0" encoding="UTF-8" standalone="yes"?><worksheet xmlns="{NS}" xmlns:r="{RNS}">'
+            f'<dimension ref="A1:{colname(n)}{last}"/><sheetViews><sheetView workbookViewId="0" showGridLines="0">{pane}'
+            '<selection pane="bottomRight" activeCell="A5" sqref="A5"/></sheetView></sheetViews>'
+            '<sheetFormatPr defaultRowHeight="24"/><cols>'
+        )
+        for index, (key, label) in enumerate(columns, 1):
+            if key in ('raw_text', 'rendered_text', 'expected_json', 'actual_json', 'annotation_note', 'reason', 'detail', 'source', 'evidence', 'requirement', 'scope', 'description', 'result_note'):
+                width = 70
+            elif key.endswith('_raw') or key in ('pricing_conditions', 'direction_evidence', 'evidence_text'):
+                width = 32
+            elif key in ('case_id', 'parent_case_id', 'message_id'):
+                width = 34
+            elif key in ('test_id', 'test_method', 'code_sha256', 'sha256'):
+                width = 42
+            elif key in ('item_no', 'bond_no', 'part_no', 'condition_no'):
+                width = 10
+            elif key in ('source_sheet', 'title', 'status', 'expected_status', 'result_basis'):
+                width = 26
+            else:
+                width = max(14, min(28, len(label) * 1.5))
+            write(f'<col min="{index}" max="{index}" width="{width}" customWidth="1"/>')
+        write('</cols><sheetData>')
+        for r, value, style, height in [(1, self.title + '｜' + sheet['name'], 1, 30), (2, sheet['note'], 2, 40), (3, sheet['source'], 3, 28)]:
+            write(f'<row r="{r}" ht="{height}" customHeight="1">' + self._cell('A' + str(r), value, style) + '</row>')
+        write('<row r="4" ht="42" customHeight="1">' + ''.join(self._cell(col_refs[c] + '4', label + '\n' + key, 4) for c, (key, label) in enumerate(columns)) + '</row>')
+        for index, row in enumerate(rows, 5):
+            # 每格只执行一次 scalar() 避免重复 json.dumps
+            vals = [scalar(row.get(k)) for k, _ in columns]
+            long_row = any(len(str(v or '')) > 90 for v in vals)
+            base = 5 if index % 2 else 6
+            row_parts = [f'<row r="{index}" ht="{72 if long_row else 34}" customHeight="1">']
+            idx_str = str(index)
+            for c, ((key, _), value) in enumerate(zip(columns, vals)):
+                style = base
+                if isinstance(value, (int, float)):
+                    if key == 'rate_pct':
+                        style = 9 if base == 5 else 10
+                    elif key == 'discount_ratio':
+                        style = 11 if base == 5 else 12
+                    else:
+                        style = 7 if base == 5 else 8
+                elif key in ('bond_code', 'source_cell', 'message_id', 'case_id'):
+                    style = 13 if base == 5 else 14
+                elif value in ('通过', '已通过固定反例复验', '已通过本地测试'):
+                    style = 15
+                elif isinstance(value, str) and (value == '未执行' or value.startswith('未执行：')):
+                    style = 16
+                elif value in ('不通过', '阻塞', '无法连接'):
+                    style = 17
+                row_parts.append(self._cell(col_refs[c] + idx_str, value, style))
+            row_parts.append('</row>')
+            write(''.join(row_parts))
+        write(
+            f'</sheetData><autoFilter ref="A4:{colname(n)}{last}"/>'
+            '<mergeCells count="3">' + ''.join(f'<mergeCell ref="A{r}:{colname(n)}{r}"/>' for r in (1, 2, 3)) + '</mergeCells>'
+            '<pageMargins left="0.25" right="0.25" top="0.5" bottom="0.5" header="0.2" footer="0.2"/>'
+            '<pageSetup paperSize="9" orientation="landscape" fitToWidth="1" fitToHeight="0"/>'
+            '<headerFooter><oddFooter>&amp;L华夏理财｜数据快照&amp;R第 &amp;P 页</oddFooter></headerFooter></worksheet>'
+        )
+
+    def _sheet_xml(self, sheet):
+        parts = []
+        self._write_sheet_xml(sheet, parts.append)
         return ''.join(parts)
     def _styles(self):
         fonts='<fonts count="4"><font><sz val="10"/><name val="Arial"/><color rgb="FF263445"/></font><font><b/><sz val="16"/><name val="Arial"/><color rgb="FFFFFFFF"/></font><font><b/><sz val="10"/><name val="Arial"/><color rgb="FFFFFFFF"/></font><font><sz val="10"/><name val="Arial"/><color rgb="FF835000"/></font></fonts>'
@@ -162,7 +191,9 @@ class Workbook:
             z.writestr('xl/workbook.xml',workbook)
             z.writestr('xl/_rels/workbook.xml.rels',f'<Relationships xmlns="{PN}">{relations}</Relationships>')
             z.writestr('xl/styles.xml',self._styles())
-            for index,sheet in enumerate(self.sheets,1):z.writestr(f'xl/worksheets/sheet{index}.xml',self._sheet_xml(sheet))
+            for index, sheet in enumerate(self.sheets, 1):
+                with z.open(f'xl/worksheets/sheet{index}.xml', 'w') as fp:
+                    self._write_sheet_xml(sheet, lambda s, _fp=fp: _fp.write(s.encode('utf-8')))
 
 
 def field_columns(keys):return [(k,LABEL.get(k,k)) for k in keys]
@@ -180,33 +211,54 @@ def common(case,item=None,index=None):
 
 def validate_file(path,book):
     ns={'s':NS};checked=0
+    row_tag = f'{{{NS}}}row'
+    f_tag = f'{{{NS}}}f'
+    c_tag = f'{{{NS}}}c'
+    v_tag = f'{{{NS}}}v'
+    is_tag = f'{{{NS}}}is'
+    t_tag = f'{{{NS}}}t'
     with zipfile.ZipFile(path) as z:
         assert z.testzip() is None
         for name in z.namelist():
-            if name.endswith(('.xml','.rels')):ET.fromstring(z.read(name))
+            if name.endswith(('.xml','.rels')) and not name.startswith('xl/worksheets/sheet'):
+                ET.fromstring(z.read(name))
         root=ET.fromstring(z.read('xl/workbook.xml'))
         assert [s.attrib['name'] for s in root.find('s:sheets',ns)]==[s['name'] for s in book.sheets]
         for number,sheet in enumerate(book.sheets,1):
-            root=ET.fromstring(z.read(f'xl/worksheets/sheet{number}.xml'))
-            assert not root.findall('.//s:f',ns),'Unexpected formula'
-            assert not [c for c in root.findall('.//s:c',ns) if c.get('t')=='e'],'Excel error'
-            data=root.find('s:sheetData',ns)
-            assert len(data)==len(sheet['rows'])+4
-            for i,row in enumerate(sheet['rows'],5):
-                cells={c.attrib['r']:c for c in data[i-1]}
-                for c,(key,label) in enumerate(sheet['columns'],1):
-                    expected=scalar(row.get(key));cell=cells[colname(c)+str(i)]
-                    if expected is None:
-                        assert cell.find('s:v',ns) is None and cell.find('s:is',ns) is None
-                    elif isinstance(expected,(int,float)):
-                        actual=float(cell.find('s:v',ns).text)
-                        assert math.isclose(actual,expected,rel_tol=1e-12,abs_tol=1e-12),(sheet['name'],i,key)
-                    else:
-                        actual=''.join(t.text or '' for t in cell.findall('.//s:t',ns))
-                        assert actual==sanitize_xml_text(expected),(sheet['name'],i,key)
-                    if key=='bond_code' and expected is not None:assert cell.get('t')=='inlineStr'
-                    checked+=1
+            col_refs = [colname(c) for c in range(1, len(sheet['columns']) + 1)]
+            row_count = 0
+            with z.open(f'xl/worksheets/sheet{number}.xml') as fp:
+                for _, elem in ET.iterparse(fp, events=('end',)):
+                    if elem.tag == f_tag:
+                        raise AssertionError('Unexpected formula')
+                    if elem.tag == c_tag and elem.get('t') == 'e':
+                        raise AssertionError('Excel error')
+                    if elem.tag == row_tag:
+                        row_count += 1
+                        if row_count >= 5:
+                            i = row_count
+                            row = sheet['rows'][i - 5]
+                            cells = {c.attrib['r']: c for c in elem}
+                            idx_str = str(i)
+                            for c_idx, (key, _label) in enumerate(sheet['columns']):
+                                expected = scalar(row.get(key))
+                                cell = cells[col_refs[c_idx] + idx_str]
+                                if expected is None:
+                                    assert cell.find(v_tag) is None and cell.find(is_tag) is None
+                                elif isinstance(expected, (int, float)):
+                                    actual = float(cell.find(v_tag).text)
+                                    assert math.isclose(actual, expected, rel_tol=1e-12, abs_tol=1e-12), (sheet['name'], i, key)
+                                else:
+                                    actual = ''.join(t.text or '' for t in cell.findall(f'.//{t_tag}'))
+                                    assert actual == sanitize_xml_text(expected), (sheet['name'], i, key)
+                                if key == 'bond_code' and expected is not None:
+                                    assert cell.get('t') == 'inlineStr'
+                                checked += 1
+                        elem.clear()
+            assert row_count == len(sheet['rows']) + 4
     rel_file = str(path.relative_to(ROOT)) if path.resolve().is_relative_to(ROOT.resolve()) else path.name
-    return {'file':rel_file,'sha256':hashlib.sha256(path.read_bytes()).hexdigest(),'bytes':path.stat().st_size,
+    with path.open('rb') as hfp:
+        file_sha = hashlib.file_digest(hfp, 'sha256').hexdigest()
+    return {'file':rel_file,'sha256':file_sha,'bytes':path.stat().st_size,
             'sheets':[{'name':s['name'],'data_rows':len(s['rows'])} for s in book.sheets],
             'roundtrip_cells_checked':checked,'formula_cells':0,'excel_error_cells':0,'validation':'passed'}

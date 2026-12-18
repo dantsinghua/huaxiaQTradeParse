@@ -47,8 +47,9 @@ def clean(text):
         return ''
     s = re.split(r'\n\s*--我方发起成交\s*[:：]', s, maxsplit=1)[0]
     s = ANNOTATION.sub('', s)
-    s = re.sub(r'(?m)[ \t]*——[^\n]*', '', s)
-    s = re.sub(r'[ \t]*[（(](?:需要回复[^）)]*|针对行权的[^）)]*)[）)]\s*$', '', s)
+    s = '\n'.join(line.split('——', 1)[0].rstrip(' \t') if '——' in line else line for line in s.split('\n'))
+    s = s.rstrip()
+    s = re.sub(r'[ \t]*[（(](?:需要回复[^）)]*|针对行权的[^）)]*)[）)]$', '', s)
     return s.strip()
 
 

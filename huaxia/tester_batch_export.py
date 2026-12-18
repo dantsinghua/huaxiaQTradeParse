@@ -20,7 +20,21 @@ _COMMENT_TYPES = (
     '<Override PartName="/xl/comments1.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.comments+xml"/>'
 )
 
-_STATES = {'pending': '未开始', 'running': '解析中', 'done': '已完成', 'failed': '失败', 'missing': '未解析'}
+_STATES = {
+    'pending': '未开始',
+    'running': '解析中',
+    'done': '已完成',
+    'failed': '失败',
+    'skipped_after_error': '前序失败已跳过',
+    'missing': '未解析',
+}
+_MAX_EXCEL_CELL_CHARS = 32_767
+
+
+def _safe_excel_cell(value):
+    if isinstance(value, str) and len(value) > _MAX_EXCEL_CELL_CHARS:
+        return value[:_MAX_EXCEL_CELL_CHARS - 3] + '...'
+    return value
 _RATES = {MONEY_LABELS[key] for key in MONEY_RATES}
 _LABELS = {
     'pass': '一致',
@@ -118,8 +132,8 @@ def _write_notes(book, column, notes):
         shapes.write(b'</xml>')
 
 
-def export_batch(job):
-    """保留明细次序、重复次数和两侧未匹配行。按原始消息合并收发双方等元数据。"""
+def export_batch(job, *, sink=None):
+    """保留明细次序、重复次数和两侧未匹配行。按原始消息合并收发双方等元数据；传入 `sink` 时流式写入文件并返回 None。"""
     gold = job.mode == 'gold'
     domain = getattr(job, 'domain', 'spot_bond')
     money = domain == MONEY_DOMAIN
@@ -182,12 +196,12 @@ def export_batch(job):
         '实测押券要求': 32,
         '风险标记': 48,
     }
-    sink = BytesIO()
+    out_sink = sink if sink is not None else BytesIO()
     inputs = {m['mid']: m for m in getattr(job, 'items', ()) if m.get('session') and m.get('direction')}
     note_column = len(BATCH_FIELDS) + 1 if gold and not money else 3
     notes = []
     styles, percent = _money_styles(writer._styles()) if money else (writer._styles(), {})
-    with ZipFile(sink, 'w', compression=ZIP_DEFLATED) as book, ZipFile(BytesIO(template_bytes('gold', domain=domain))) as shell:
+    with ZipFile(out_sink, 'w', compression=ZIP_DEFLATED) as book, ZipFile(BytesIO(template_bytes('gold', domain=domain))) as shell:
         for path in shell.namelist():
             if path == 'xl/styles.xml':
                 book.writestr(path, styles)
@@ -226,7 +240,7 @@ def export_batch(job):
                     cells.extend(_values(row, detail, gold, fields))
                     cells.extend(
                         [
-                            _STATES[row['state']],
+                            _STATES.get(row['state'], str(row.get('state') or '')),
                             None if row['seconds'] is None else round(1000 * row['seconds'], 3),
                             row['error'] if money or not row.get('warning') else
                             ' / '.join(filter(None, (row['error'], '匹配提示 · ' + row['warning']))),
@@ -274,7 +288,7 @@ def export_batch(job):
                                 value = float(value)
                             if type(value) in (int, float):
                                 style = percent[style, value % 1 != 0]
-                        output(writer._cell(f'{colname(j)}{r}', value, style))
+                        output(writer._cell(f'{colname(j)}{r}', _safe_excel_cell(value), style))
                     output('</row>')
                     r += 1
             output('</sheetData>')
@@ -285,4 +299,4 @@ def export_batch(job):
             output('</worksheet>')
         if notes:
             _write_notes(book, note_column, notes)
-    return sink.getvalue()
+    return None if sink is not None else out_sink.getvalue()

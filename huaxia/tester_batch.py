@@ -105,8 +105,9 @@ class WorkflowParser:
             if sid not in self.sessions:
                 self.sessions[sid] = ({}, deque(maxlen=16), SpotBusinessSheetBuilder(fuzzy_service=self.fuzzy_service))
             state, history, builder = self.sessions[sid]
-            state_copy = deepcopy(state)
-            history_list = list(history)
+        # 同一会话严格串行，深拷贝放在全局锁外，避免跨会话并发互相阻塞
+        state_copy = deepcopy(state)
+        history_list = list(history)
         before, risk = prepare_reference(payload, state_copy, self.fuzzy_service, history_list, prior_ticket=prior_ticket)
         result, evidence = self.client.parse(payload, state=deepcopy(before), history=history_list)
         ev = evidence if isinstance(evidence, dict) else {}
@@ -128,6 +129,10 @@ class WorkflowParser:
             self.sessions[sid] = after, history, builder
         return records, ev.get('workflow_run_id', '')
 
+    def release_session(self, sid):
+        with self._state_lock:
+            self.sessions.pop(sid, None)
+
 
 def _project(builder, payload, result, after):
     sid = payload['conversation_id']
@@ -137,32 +142,37 @@ def _project(builder, payload, result, after):
         for q in result.get('quote_results') or []
         if q.get('quote_id') and (q.get('fields') or {}).get('has_trailing_phrase')
     }
-    builder.add_message(payload, result, state=after, session_key=sid, source_kind='现券测试台批量解析')
-    records = []
-    for kind, rows in (
-        ('行情', builder.quote_rows),
-        ('询价', builder.inquiry_rows),
-        ('成交', builder.deal_rows),
-    ):
-        for row in rows:
-            rec = convert(row, kind)
-            for issue in result.get('issues') or []:
-                if issue.get('source') == 'bond_identity' and issue.get('target_ref') in (
-                    rec.get('inq_id'), rec.get('quote_id'), rec.get('deal_id')
-                ):
-                    rec['risk'] = ' / '.join(filter(None, [issue.get('reason'), rec.get('risk')]))
-            if row.get('broker_name'):
-                rec['broker_name'] = row['broker_name']
-            if kind == '询价':
-                rec['verified_inquiry'] = rec.get('inq_id') in ids
-            if rec.get('quote_id') in tails:
-                rec['tail'] = True
-            records.append(rec)
-        rows.clear()
-    records.extend(rec for mid, rec in bond_info_records(builder.legacy_rows) if mid == payload['message_id'])
-    builder.coverage_rows.clear()
-    builder.legacy_rows.clear()
-    return records
+    try:
+        builder.add_message(payload, result, state=after, session_key=sid, source_kind='现券测试台批量解析')
+        records = []
+        for kind, rows in (
+            ('行情', builder.quote_rows),
+            ('询价', builder.inquiry_rows),
+            ('成交', builder.deal_rows),
+        ):
+            for row in rows:
+                rec = convert(row, kind)
+                for issue in result.get('issues') or []:
+                    if issue.get('source') == 'bond_identity' and issue.get('target_ref') in (
+                        rec.get('inq_id'), rec.get('quote_id'), rec.get('deal_id')
+                    ):
+                        rec['risk'] = ' / '.join(filter(None, [issue.get('reason'), rec.get('risk')]))
+                if row.get('broker_name'):
+                    rec['broker_name'] = row['broker_name']
+                if kind == '询价':
+                    rec['verified_inquiry'] = rec.get('inq_id') in ids
+                if rec.get('quote_id') in tails:
+                    rec['tail'] = True
+                records.append(rec)
+            rows.clear()
+        records.extend(rec for mid, rec in bond_info_records(builder.legacy_rows) if mid == payload['message_id'])
+        return records
+    finally:
+        builder.quote_rows.clear()
+        builder.inquiry_rows.clear()
+        builder.deal_rows.clear()
+        builder.coverage_rows.clear()
+        builder.legacy_rows.clear()
 
 
 def local_parts(item, fuzzy_service=None):
@@ -300,20 +310,25 @@ class _MoneyLookup(EsFuzzyService):
             cache = self.bonds if bond else self.cache
             if key in cache:
                 cache.move_to_end(key)
-                return cache[key]
+                return deepcopy(cache[key])
         result = _gateway_match(self, payload)
         if result is None:
             return {'matches': []}
         with self._cache_lock:
             cache = self.bonds if bond else self.cache
             if bond:
-                cache[key] = {'matches': result['matches']}
-                self.bond_hits += len(result['matches'])
-                while len(cache) > 2048 or self.bond_hits > 4096:
+                if key in cache:
+                    self.bond_hits -= len(cache[key].get('matches') or ())
+                entry = {'matches': deepcopy(result['matches'])}
+                cache[key] = entry
+                cache.move_to_end(key)
+                self.bond_hits += len(entry['matches'])
+                while len(cache) > 2048 or (self.bond_hits > 4096 and len(cache) > 1):
                     _, expired = cache.popitem(last=False)
-                    self.bond_hits -= len(expired['matches'])
+                    self.bond_hits = max(0, self.bond_hits - len(expired.get('matches') or ()))
             else:
-                cache[key] = result
+                cache[key] = deepcopy(result)
+                cache.move_to_end(key)
                 if len(cache) > 512:
                     cache.popitem(last=False)
         return result
@@ -369,9 +384,11 @@ class MoneyWorkflowParser:
             day = self.message_days.get((sid, msg.get('reply_to_message_id')), _scope_date(msg))
             key = (sid, day)
             before, history = self.sessions.get(key, ({}, deque(maxlen=16)))
-            before_copy = deepcopy(before)
-            history_copy = deepcopy(list(history))
-            memory_copy = deepcopy(self.price_memory.get(key, {}))
+            memory_ref = self.price_memory.get(key, {})
+        # 同会话严格串行，深拷贝放在全局锁外，降低跨会话锁竞争
+        before_copy = deepcopy(before)
+        history_copy = deepcopy(list(history))
+        memory_copy = deepcopy(memory_ref)
         result, evidence = self.client.parse(msg, state=before_copy, history=history_copy)
         ev = evidence if isinstance(evidence, dict) else {}
         if self.workflow_id and ev.get('workflow_id') != self.workflow_id:
@@ -402,6 +419,15 @@ class MoneyWorkflowParser:
             cur_hist.append(msg)
             self.sessions[key] = result['state'], cur_hist
         return rows, ev.get('workflow_run_id', '')
+
+    def release_session(self, sid):
+        with self._state_lock:
+            for k in [k for k in self.sessions if k[0] == sid]:
+                self.sessions.pop(k, None)
+            for k in [k for k in self.price_memory if k[0] == sid]:
+                self.price_memory.pop(k, None)
+            for k in [k for k in self.message_days if k[0] == sid]:
+                self.message_days.pop(k, None)
 
 
 class _TesterBondLookup:
@@ -473,10 +499,7 @@ def configured_parser(*, tester_gateway=None, domain='spot_bond'):
             )
         except (OSError, ValueError):
             raise BatchError(503, '资金跑批密钥文件不可读或为空。') from None
-        entities = _MoneyLookup(tester_gateway) if tester_gateway else EsFuzzyService(
-            sync_dir=Path(__file__).resolve().parents[1] / 'datasets' / 'es_sync_samples',
-            use_env_credentials=False, preserve_existing=True,
-        )
+        entities = _MoneyLookup(tester_gateway) if tester_gateway else local_fuzzy_service()
         return MoneyWorkflowParser(client, workflow_id, entities)
     if domain != 'spot_bond':
         raise BatchError(400, '跑批类型无效。')
@@ -500,7 +523,7 @@ def configured_parser(*, tester_gateway=None, domain='spot_bond'):
         )
     except (OSError, ValueError):
         raise BatchError(503, '现券跑批密钥文件不可读或为空。') from None
-    return WorkflowParser(client, os.environ.get('MSG_TESTER_BATCH_WORKFLOW_ID', ''), securities())
+    return WorkflowParser(client, os.environ.get('MSG_TESTER_BATCH_WORKFLOW_ID', '').strip(), securities())
 
 
 def _fields(record):
@@ -681,6 +704,7 @@ class BatchJob:
         self.log = deque(maxlen=4096)
         self.lock = threading.RLock()
         self.finished_event = threading.Event()
+        self.last_access = time.monotonic()
 
     def _update(self, key):
         self.version += 1
@@ -734,12 +758,16 @@ class BatchJob:
 
     def snapshot(self, since=None):
         with self.lock:
+            self.last_access = time.monotonic()
             reset = (
                 since is None
                 or not self.reset_version <= since <= self.version
                 or since < self.version - len(self.log)
             )
-            keys = self.rows if reset else dict.fromkeys(k for version, k in self.log if version > since and k)
+            if not reset and since == self.version:
+                keys = ()
+            else:
+                keys = self.rows if reset else dict.fromkeys(k for version, k in self.log if version > since and k)
             return {
                 'id': self.id,
                 'phase': self.phase,
@@ -754,8 +782,26 @@ class BatchJob:
                 'error': self.error,
             }
 
+    def export_snapshot(self):
+        """在短临界区内构造不可变导出快照，使 XLSX 压缩完全无锁进行。"""
+        from types import SimpleNamespace
+        with self.lock:
+            self.last_access = time.monotonic()
+            if self.phase != 'completed':
+                raise BatchError(409, '本批尚未完成。')
+            return SimpleNamespace(
+                id=self.id,
+                mode=self.mode,
+                domain=self.domain,
+                items=list(self.items),
+                rows={k: dict(v) for k, v in self.rows.items()},
+                details={k: list(v) for k, v in self.details.items()},
+                version=self.version,
+            )
+
     def detail(self, key):
         with self.lock:
+            self.last_access = time.monotonic()
             if key not in self.rows:
                 raise BatchError(404, '找不到这条消息。')
             return {
@@ -769,6 +815,7 @@ class BatchJob:
 
     def start(self, factory, serial):
         with self.lock:
+            self.last_access = time.monotonic()
             if self.phase != 'ready':
                 raise BatchError(409, '本批已开始，不能重复执行。')
             self.phase = 'starting'
@@ -787,12 +834,19 @@ class BatchJob:
             self.workflow_id = str(getattr(parser, 'workflow_id', '') or '')
             self.phase = 'running' if acquired_now else 'queued'
             self._update(None)
-            threading.Thread(
-                target=self._run,
-                args=(parser, serial, acquired_now),
-                name=self.domain + '-batch',
-                daemon=True,
-            ).start()
+            try:
+                threading.Thread(
+                    target=self._run,
+                    args=(parser, serial, acquired_now),
+                    name=self.domain + '-batch',
+                    daemon=True,
+                ).start()
+            except Exception:
+                self.phase = 'ready'
+                self._update(None)
+                if acquired_now:
+                    serial.release()
+                raise
             return self.snapshot()
 
     def _run_one_item(self, parser, ordinal, item, start_t, abort_event, fatal_holder, broken_sessions):
@@ -801,15 +855,26 @@ class BatchJob:
         key = item['mid']
         sess_key = item['session']
         if sess_key in broken_sessions and self.halt_session_on_error:
+            skip_err = '前序消息解析失败，同会话后续消息已跳过。'
+            skip_details = (
+                self._grade(item, item['gold'], [])
+                if self.mode == 'gold' else _plain([], fields=self.fields)
+            )
+            skip_biz = business_rows({'records': []}) if self.domain == 'spot_bond' else None
+            skip_totals = Counter()
+            skip_row_patch = {'state': 'skipped_after_error', 'seconds': 0.0, 'error': skip_err}
+            if self.mode == 'gold':
+                _mark(skip_row_patch, skip_details, skip_totals)
+                if self.domain == 'spot_bond':
+                    _review_spot(skip_row_patch, item, item, skip_biz, skip_totals)
             with self.lock:
                 row = self.rows[key]
                 self.results[key], self.run_ids[key] = [], ''
-                self.details[key] = _plain([], fields=self.fields)
-                row.update(
-                    state='skipped_after_error',
-                    seconds=0.0,
-                    error='前序消息解析失败，同会话后续消息已跳过。',
-                )
+                self.details[key] = skip_details
+                if self.domain == 'spot_bond':
+                    self.business[key] = skip_biz
+                row.update(skip_row_patch)
+                self.totals.update(skip_totals)
                 self.failed += 1
                 self.elapsed = time.monotonic() - start_t
                 self._update(key)
@@ -852,13 +917,28 @@ class BatchJob:
             fatal, error = exc, str(exc)
             records, rid = [], ''
         except (OSError, http.client.HTTPException, DifyRunError, ValueError, KeyError, TypeError) as exc:
+            http_status = getattr(exc, 'http_status', None) or getattr(exc, 'code', None)
+            dify_code = re.sub(r'[\r\n]+', ' ', str(getattr(exc, 'dify_code', '') or '')).strip()[:64]
+            dify_msg = re.sub(r'[\r\n]+', ' ', str(getattr(exc, 'dify_message', '') or '')).strip()[:160]
             logging.getLogger(__name__).warning(
-                '[BATCH] id=%s domain=%s row=%d exception=%s ms=%.1f',
-                self.id[:12], self.domain, ordinal, type(exc).__name__, (time.monotonic() - then) * 1000)
+                '[BATCH] id=%s domain=%s row=%d exception=%s http_status=%s dify_code=%s detail=%s ms=%.1f',
+                self.id[:12], self.domain, ordinal, type(exc).__name__,
+                http_status or '-', dify_code or '-', dify_msg or '-', (time.monotonic() - then) * 1000)
+            diag_tag = ''
+            if http_status:
+                diag_tag = f'（HTTP {http_status}{(" " + dify_code) if dify_code else ""}）'
+            elif isinstance(exc, DifyRunError):
+                diag_tag = f'（Dify {dify_code or "workflow_failed"}）'
+            elif isinstance(exc, TimeoutError):
+                diag_tag = '（请求超时）'
+            elif isinstance(exc, ValueError) and str(exc) in (
+                'workflow_blocked', 'workflow_identity', 'MONEY_WORKFLOW_RESULT_INVALID'
+            ):
+                diag_tag = f'（{exc}）'
             error = (
-                '本条解析失败，同会话后续消息将跳过。'
+                f'本条解析失败{diag_tag}，同会话后续消息将跳过。'
                 if self.halt_session_on_error
-                else '本条解析失败，后续消息沿用上一条成功状态。'
+                else f'本条解析失败{diag_tag}，后续消息沿用上一条成功状态。'
             )
             records, rid = [], ''
             broken_sessions.add(sess_key)
@@ -878,8 +958,21 @@ class BatchJob:
         used_llm = getattr(parser, 'last_used_llm', None)
         wf_id = str(getattr(parser, 'last_workflow_id', '') or '')
         biz_rows = getattr(parser, 'last_business_rows', None) if self.domain == 'spot_bond' else None
+        actual_biz = (biz_rows or business_rows({'records': records})) if self.domain == 'spot_bond' else None
         match_unavail = bool(getattr(self.fuzzy_service, 'unavailable', False))
         match_warn = getattr(self.fuzzy_service, 'match_warning', '') if match_unavail else ''
+        # 评分与行方复核在锁外执行，避免大消息评分阻塞其他并发会话与状态轮询
+        row_patch: dict = {'state': 'failed' if error else 'done', 'seconds': seconds, 'error': error}
+        local_totals = Counter()
+        if self.mode == 'gold':
+            try:
+                _mark(row_patch, details, local_totals)
+                if self.domain == 'spot_bond':
+                    _review_spot(row_patch, item, item, actual_biz, local_totals)
+            except Exception as rev_exc:  # noqa: BLE001
+                logging.getLogger(__name__).warning(
+                    '[BATCH] id=%s domain=%s row=%d review_exception=%s',
+                    self.id[:12], self.domain, ordinal, type(rev_exc).__name__)
         with self.lock:
             row = self.rows[key]
             self.results[key], self.run_ids[key], self.details[key] = records, rid, details
@@ -889,23 +982,15 @@ class BatchJob:
             if wf_id and not self.workflow_id:
                 self.workflow_id = wf_id
             if self.domain == 'spot_bond':
-                self.business[key] = biz_rows or business_rows({'records': records})
-            row.update(state='failed' if error else 'done', seconds=seconds, error=error)
+                self.business[key] = actual_biz
+            row.update(row_patch)
             if match_unavail:
                 row['warning'] = match_warn or '模糊匹配服务不可用，主数据未核实'
             self.failed += int(bool(error))
             self.finished += int(not error)
             self.duration += seconds
             self.elapsed = time.monotonic() - start_t
-            if self.mode == 'gold':
-                try:
-                    _mark(row, details, self.totals)
-                    if self.domain == 'spot_bond':
-                        _review_spot(row, item, item, self.business[key], self.totals)
-                except Exception as rev_exc:  # noqa: BLE001
-                    logging.getLogger(__name__).warning(
-                        '[BATCH] id=%s domain=%s row=%d review_exception=%s',
-                        self.id[:12], self.domain, ordinal, type(rev_exc).__name__)
+            self.totals.update(local_totals)
             self._update(key)
         if fatal is not None:
             with self.lock:
@@ -915,10 +1000,15 @@ class BatchJob:
 
     def _run_session_items(self, parser, session_entries, start_t, abort_event, fatal_holder):
         broken_sessions: set[str] = set()
-        for ordinal, item in session_entries:
-            if abort_event.is_set():
-                return
-            self._run_one_item(parser, ordinal, item, start_t, abort_event, fatal_holder, broken_sessions)
+        sess_key = session_entries[0][1]['session'] if session_entries else ''
+        try:
+            for ordinal, item in session_entries:
+                if abort_event.is_set():
+                    return
+                self._run_one_item(parser, ordinal, item, start_t, abort_event, fatal_holder, broken_sessions)
+        finally:
+            if sess_key and hasattr(parser, 'release_session'):
+                parser.release_session(self.id + '-' + sess_key)
 
     def _run(self, parser, serial, already_acquired=False):
         held = bool(already_acquired)
@@ -951,14 +1041,25 @@ class BatchJob:
                         pool.submit(self._run_session_items, parser, entries, start, abort_event, fatal_holder)
                         for entries in session_groups.values()
                     ]
-                    for fut in futures:
-                        fut.result()
+                    try:
+                        for fut in futures:
+                            fut.result()
+                    except BaseException:
+                        abort_event.set()
+                        raise
             else:
                 broken_sessions: set[str] = set()
-                for ordinal, item in enumerate(self.items, 1):
-                    if abort_event.is_set():
-                        break
-                    self._run_one_item(parser, ordinal, item, start, abort_event, fatal_holder, broken_sessions)
+                seen_sessions: set[str] = set()
+                try:
+                    for ordinal, item in enumerate(self.items, 1):
+                        if abort_event.is_set():
+                            break
+                        seen_sessions.add(item['session'])
+                        self._run_one_item(parser, ordinal, item, start, abort_event, fatal_holder, broken_sessions)
+                finally:
+                    if hasattr(parser, 'release_session'):
+                        for sk in seen_sessions:
+                            parser.release_session(self.id + '-' + sk)
             if fatal_holder[0] is not None:
                 raise fatal_holder[0]
             with self.lock:
@@ -984,55 +1085,65 @@ class BatchJob:
 
     def attach(self, labels):
         with self.lock:
+            self.last_access = time.monotonic()
             if self.phase != 'completed':
                 raise BatchError(409, '请等待本批解析完成后再核对。')
-            bank = self.domain == 'spot_bond' and any(_bank_label(label) for label in labels)
-            partial = set() if self.domain == MONEY_DOMAIN or bank else None
-            links, missing = associate(self.items, labels, partial_repeats=partial)
-            if bank:
-                _check_bank_links(self.items, links, partial)
-            # 先完整构造，后替换。失败时旧视图和原实测保持不变。
-            rows, details = {}, {}
-            totals = Counter(matched=len(links), unparsed=len(missing), unlabeled=len(self.items) - len(links))
+            start_version = self.version
+            items_snap = list(self.items)
+            rows_snap = {k: dict(v) for k, v in self.rows.items()}
+            results_snap = {k: self.results[k] for k in self.results}
+            business_snap = {k: self.business[k] for k in self.business}
+        # 关联与评分全部在锁外完成，避免大表补标阻塞状态轮询与其他请求
+        bank = self.domain == 'spot_bond' and any(_bank_label(label) for label in labels)
+        partial = set() if self.domain == MONEY_DOMAIN or bank else None
+        links, missing = associate(items_snap, labels, partial_repeats=partial)
+        if bank:
+            _check_bank_links(items_snap, links, partial)
+        rows, details = {}, {}
+        totals = Counter(matched=len(links), unparsed=len(missing), unlabeled=len(items_snap) - len(links))
 
-            def clean_row(key):
-                return {k: v for k, v in self.rows[key].items() if k not in ('label_warning', 'bank_input', 'bank_review')}
+        def clean_row(key):
+            return {k: v for k, v in rows_snap[key].items() if k not in ('label_warning', 'bank_input', 'bank_review')}
 
-            for item in self.items:
-                key = item['mid']
-                if key in links:
-                    rows[key] = clean_row(key)
-                    if partial and key in partial:
-                        rows[key]['label_warning'] = '同文重复且仅部分标注，按出现顺序关联，请核对'
-                    details[key] = self._grade(item, links[key]['gold'], self.results[key])
-                    _mark(rows[key], details[key], totals)
-                    if self.domain == 'spot_bond':
-                        actual = self.business.get(key) or business_rows({'records': self.results[key]})
-                        _review_spot(rows[key], item, links[key], actual, totals)
-            for item in self.items:
-                key = item['mid']
-                if key not in links:
-                    rows[key] = dict(clean_row(key), verdict='unlabeled')
-                    details[key] = _plain(self.results[key], fields=self.fields)
-                    if self.domain == 'spot_bond':
-                        _count_original(totals, [], self.results[key], failed=bool(rows[key].get('error')))
-            for i, item in enumerate(missing):
-                key = f'u{i + 1}'
-                rows[key] = _row(item, key, 'missing')
-                details[key] = _plain(item['gold'], missing=True, fields=self.fields)
-                if self.domain == 'spot_bond' and _bank_label(item):
-                    totals['bank_unparsed'] += 1
-                    rows[key]['bank_input'] = bool(item.get('bank_input'))
-                    rows[key]['bank_review'] = {
-                        'status': 'unparsed', 'category': '未关联', 'bad': [], 'recovered': False,
-                        'observed_bad': [], 'replay': '未关联',
-                        'basis': '没有找到对应的原始消息，单列为未解析，不计入行方分母',
-                    }
+        for item in items_snap:
+            key = item['mid']
+            if key in links:
+                rows[key] = clean_row(key)
+                if partial and key in partial:
+                    rows[key]['label_warning'] = '同文重复且仅部分标注，按出现顺序关联，请核对'
+                details[key] = self._grade(item, links[key]['gold'], results_snap[key])
+                _mark(rows[key], details[key], totals)
+                if self.domain == 'spot_bond':
+                    actual = business_snap.get(key) or business_rows({'records': results_snap[key]})
+                    _review_spot(rows[key], item, links[key], actual, totals)
+        for item in items_snap:
+            key = item['mid']
+            if key not in links:
+                rows[key] = dict(clean_row(key), verdict='unlabeled')
+                details[key] = _plain(results_snap[key], fields=self.fields)
+                if self.domain == 'spot_bond':
+                    _count_original(totals, [], results_snap[key], failed=bool(rows[key].get('error')))
+        for i, item in enumerate(missing):
+            key = f'u{i + 1}'
+            rows[key] = _row(item, key, 'missing')
+            details[key] = _plain(item['gold'], missing=True, fields=self.fields)
+            if self.domain == 'spot_bond' and _bank_label(item):
+                totals['bank_unparsed'] += 1
+                rows[key]['bank_input'] = bool(item.get('bank_input'))
+                rows[key]['bank_review'] = {
+                    'status': 'unparsed', 'category': '未关联', 'bad': [], 'recovered': False,
+                    'observed_bad': [], 'replay': '未关联',
+                    'basis': '没有找到对应的原始消息，单列为未解析，不计入行方分母',
+                }
+        with self.lock:
+            if self.phase != 'completed' or self.version != start_version:
+                raise BatchError(409, '批次状态在核对期间发生变化，请重试。')
             self.rows, self.details, self.totals = rows, details, totals
             self.mode = 'gold'
             self.version += 1
             self.reset_version = self.version
             self.log.clear()
+            self.last_access = time.monotonic()
             return self.snapshot()
 
 
@@ -1046,6 +1157,32 @@ class BatchService:
         self.lock = threading.Lock()
         conc = max_concurrent if max_concurrent is not None else int(os.environ.get('BATCH_MAX_CONCURRENT_JOBS') or 2)
         self.serial = threading.Semaphore(max(1, conc))
+        self.idle_ttl_seconds = max(60.0, float(os.environ.get('BATCH_IDLE_TTL_SECONDS') or 1800))
+        self.max_total_rows = max(1000, int(os.environ.get('BATCH_MAX_TOTAL_ROWS') or 100_000))
+
+    def _evict_expired_locked(self):
+        now = time.monotonic()
+        expired = [
+            k for k, j in self.jobs.items()
+            if j.phase in ('completed', 'failed', 'ready') and (now - j.last_access) > self.idle_ttl_seconds
+        ]
+        for k in expired:
+            self.jobs.pop(k, None)
+
+    def _evict_for_capacity_locked(self, incoming_rows: int):
+        self._evict_expired_locked()
+        while len(self.jobs) >= self.limit or (
+            self.jobs and (sum(len(j.rows) for j in self.jobs.values()) + incoming_rows) > self.max_total_rows
+        ):
+            # 优先淘汰已完成/已失败/未开始批次，仅当所有槽位均在真实运行或排队时才报 409。
+            key = next((k for k, prior in self.jobs.items() if prior.phase in ('completed', 'failed')), None)
+            if key is None:
+                key = next((k for k, prior in self.jobs.items() if prior.phase == 'ready'), None)
+            if key is None:
+                if len(self.jobs) >= self.limit:
+                    raise BatchError(409, '现有测试批次都在执行，请稍后再试。')
+                break
+            self.jobs.pop(key)
 
     def load(self, filename, data, mode='auto', trader=''):
         job = BatchJob(
@@ -1054,22 +1191,17 @@ class BatchService:
             halt_session_on_error=self.halt_session_on_error,
         )
         with self.lock:
-            while len(self.jobs) >= self.limit:
-                # 优先淘汰已完成/已失败/未开始批次，仅当所有槽位均在真实运行或排队时才报 409。
-                key = next((k for k, prior in self.jobs.items() if prior.phase in ('completed', 'failed')), None)
-                if key is None:
-                    key = next((k for k, prior in self.jobs.items() if prior.phase == 'ready'), None)
-                if key is None:
-                    raise BatchError(409, '现有测试批次都在执行，请稍后再试。')
-                self.jobs.pop(key)
+            self._evict_for_capacity_locked(len(job.rows))
             self.jobs[job.id] = job
         return job.snapshot()
 
     def get(self, ident):
         with self.lock:
+            self._evict_expired_locked()
             if ident not in self.jobs:
                 raise BatchError(404, '本批已失效，请重新上传。')
             self.jobs.move_to_end(ident)
+            self.jobs[ident].last_access = time.monotonic()
             return self.jobs[ident]
 
     def start(self, ident):

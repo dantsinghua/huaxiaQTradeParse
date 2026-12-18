@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """One fixed-arrival-rate run of independent, captured Dify state snapshots."""
 import argparse
-from concurrent.futures import ThreadPoolExecutor, as_completed
+from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, as_completed, wait
 from copy import deepcopy
 from datetime import datetime, timezone
 import hashlib
@@ -261,6 +261,11 @@ def main(argv=None):
         with ThreadPoolExecutor(max_workers=args.max_inflight) as pool:
             pending = set()
             for index, snapshot in enumerate(snapshots):
+                # 提交背压：在途数量触顶时先等待至少一个请求完成再继续提交，避免大队列 OOM
+                while len(pending) >= args.max_inflight:
+                    done, pending = wait(pending, return_when=FIRST_COMPLETED)
+                    for future in done:
+                        save(future)
                 scheduled = origin + index / args.rps
                 delay = scheduled - time.monotonic()
                 if delay > 0:

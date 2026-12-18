@@ -23,6 +23,7 @@ import os
 from pathlib import Path
 import re
 import signal
+import socket
 import socketserver
 import sys
 import tempfile
@@ -217,7 +218,13 @@ class ReceiverGatewayClient:
             with self._opener.open(req, timeout=self.timeout) as resp:
                 return resp.status, json.loads(resp.read().decode('utf-8'))
         except urllib.error.HTTPError as he:
-            raw = he.read().decode('utf-8', errors='replace')
+            try:
+                raw = he.read().decode('utf-8', errors='replace')
+            finally:
+                try:
+                    he.close()
+                except Exception:
+                    pass
             try:
                 return he.code, json.loads(raw)
             except Exception:
@@ -234,7 +241,13 @@ class ReceiverGatewayClient:
             with self._opener.open(req, timeout=self.timeout) as resp:
                 return resp.status, json.loads(resp.read().decode('utf-8'))
         except urllib.error.HTTPError as he:
-            raw = he.read().decode('utf-8', errors='replace')
+            try:
+                raw = he.read().decode('utf-8', errors='replace')
+            finally:
+                try:
+                    he.close()
+                except Exception:
+                    pass
             try:
                 return he.code, json.loads(raw)
             except Exception:
@@ -251,6 +264,34 @@ class TesterWebHTTPServer(socketserver.ThreadingMixIn, http.server.HTTPServer):
     daemon_threads = True
     allow_reuse_address = True
     request_timeout = 60
+    max_concurrent = 64
+
+    def __init__(self, *args, **kwargs):
+        super().__init__(*args, **kwargs)
+        self._conn_sem = threading.Semaphore(max(8, int(os.environ.get('MSG_TESTER_MAX_CONCURRENT') or self.max_concurrent)))
+
+    def process_request(self, request, client_address):
+        if not self._conn_sem.acquire(blocking=False):
+            try:
+                request.sendall(
+                    b'HTTP/1.1 503 Service Unavailable\r\nContent-Type: application/json\r\n'
+                    b'Connection: close\r\nContent-Length: 31\r\n\r\n{"error":"SERVER_OVERLOADED"}\r\n'
+                )
+            except OSError:
+                pass
+            self.shutdown_request(request)
+            return
+        try:
+            super().process_request(request, client_address)
+        except Exception:
+            self._conn_sem.release()
+            raise
+
+    def process_request_thread(self, request, client_address):
+        try:
+            super().process_request_thread(request, client_address)
+        finally:
+            self._conn_sem.release()
 
     def server_activate(self):
         super().server_activate()
@@ -295,6 +336,7 @@ def make_tester_handler(
 ):
     spot_batches = batch_service if batch_service is not None else BatchService()
     money_batches = money_batch_service if money_batch_service is not None else BatchService(domain=MONEY_DOMAIN)
+    export_sem = threading.Semaphore(2)
     catalog = preset_catalog if preset_catalog is not None else build_preset_catalog()
     ui_cfg = dict(web_config or {})
     ui_cfg.setdefault('default_domain', 'spot_bond')
@@ -499,11 +541,29 @@ def make_tester_handler(
                         detail, version = job.detail(key), job.version
                     return reply(200, detail, version)
                 if is_get and action == 'export.xlsx':
-                    with job.lock:
-                        if job.phase != 'completed':
-                            raise BatchError(409, '本批尚未完成。')
-                        data, version = export_batch(job), job.version
-                    return workbook(data, prefix + '-batch-' + job.id[:8], version)
+                    if not export_sem.acquire(blocking=False):
+                        raise BatchError(429, '当前导出任务较多，请稍后再试。')
+                    try:
+                        snap = job.export_snapshot()
+                        version = snap.version
+                        import tempfile as _tmpmod
+                        with _tmpmod.SpooledTemporaryFile(max_size=4 * 1024 * 1024) as spooled:
+                            export_batch(snap, sink=spooled)
+                            spooled.seek(0, os.SEEK_END)
+                            size = spooled.tell()
+                            spooled.seek(0)
+                            self.send_response(200)
+                            self.send_header('Content-Type', 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet')
+                            self.send_header('Content-Disposition', f'attachment; filename="{prefix}-batch-{job.id[:8]}.xlsx"')
+                            self.send_header('Content-Length', str(size))
+                            self.send_header('Cache-Control', 'no-store')
+                            self.send_header('X-Batch-Version', str(version))
+                            self.end_headers()
+                            while chunk := spooled.read(65536):
+                                self.wfile.write(chunk)
+                            return
+                    finally:
+                        export_sem.release()
                 if not is_get and action == 'start':
                     return reply(200, batches.start(ident))
                 raise BatchError(405, '此操作不适用于本批次。')
@@ -918,6 +978,11 @@ def make_tester_handler(
             finally:
                 done_evt.set()
                 upstream.close()
+                try:
+                    client_sock.shutdown(socket.SHUT_RDWR)
+                except OSError:
+                    pass
+                bt.join(timeout=2.0)
 
     if web_config and web_config.get('auto_bind_spot_downstream') is True:
         url = urllib.parse.urlsplit(gateway.base_url)

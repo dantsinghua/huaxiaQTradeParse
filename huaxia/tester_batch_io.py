@@ -172,10 +172,14 @@ def template_bytes(mode: str, *, domain: str = 'spot_bond') -> bytes:
     return content.getvalue()
 
 
-def _chunks(archive, path):
+def _chunks(archive, path, *, max_bytes=_MAX_INFLATED):
+    total = 0
     with archive.open(path) as source:
         tail = b''
         while chunk := source.read(65536):
+            total += len(chunk)
+            if total > max_bytes:
+                raise _Invalid(_SIZE_ERROR)
             window = tail + chunk
             if b'<!DOCTYPE' in window or b'<!ENTITY' in window or b'\x00' in window:
                 raise _Invalid('工作簿包含不支持的 XML 内容')
@@ -186,15 +190,16 @@ def _chunks(archive, path):
 def _xml(archive, path):
     if archive.getinfo(path).file_size > 8 * 1024 * 1024:
         raise _Invalid(_SIZE_ERROR)
-    return ET.fromstring(b''.join(_chunks(archive, path)))
+    return ET.fromstring(b''.join(_chunks(archive, path, max_bytes=8 * 1024 * 1024)))
 
 
 def _records(archive, path, name):
-    # 分块读取，每次只保留一行、一个共享字符串或一条批注。
+    # 分块读取，每次只保留一行、一个共享字符串或一条批注；同时硬上限总 XML 节点数防节点炸弹。
     parser = ET.XMLPullParser(('start', 'end'))
     stack = []
     record = None
     nodes = 0
+    total_nodes = 0
     tag = f'{{{_MAIN}}}{name}'
     collection = {'row': 'sheetData', 'si': 'sst', 'comment': 'commentList'}[name]
     parent = f'{{{_MAIN}}}{collection}'
@@ -202,7 +207,8 @@ def _records(archive, path, name):
         parser.feed(chunk)
         for event, element in parser.read_events():
             if event == 'start':
-                if len(stack) >= 128:
+                total_nodes += 1
+                if total_nodes > 8_000_000 or len(stack) >= 128:
                     raise _Invalid(_SIZE_ERROR)
                 if element.tag == tag:
                     if record is not None or not stack or stack[-1].tag != parent:
@@ -276,7 +282,11 @@ def _workbook(archive):
     sheets = []
     for sheet in book.findall(f'{{{_MAIN}}}sheets/{{{_MAIN}}}sheet'):
         if sheet.get('state', 'visible') == 'visible':
-            path = targets[sheet.attrib[f'{{{_DOC}}}id']]
+            rid = sheet.attrib.get(f'{{{_DOC}}}id')
+            path = targets.get(rid) if rid else None
+            if not path:
+                # 跳过图表工作表 (chartsheet) 等非 worksheet 页签，避免 KeyError
+                continue
             folder, name = posixpath.split(path)
             parts = comment_parts.get(posixpath.join(folder, '_rels', name + '.rels'), ())
             comments = parts[0] if len(parts) == 1 and parts[0] in archive.namelist() else None

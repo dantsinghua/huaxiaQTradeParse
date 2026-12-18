@@ -89,6 +89,8 @@ class SessionParallelDispatcher:
         initial_states: dict[str, str] | None = None,
         on_step_done: Callable[[dict], None] | None = None,
         halt_session_on_error: bool = False,
+        retain_state_json: bool = True,
+        max_order_history: int = 2000,
     ) -> None:
         if max_workers < 1:
             raise ValueError('MAX_WORKERS_MUST_BE_POSITIVE')
@@ -96,6 +98,8 @@ class SessionParallelDispatcher:
         self._max_workers = int(max_workers)
         self._on_step_done = on_step_done
         self._halt_session_on_error = bool(halt_session_on_error)
+        self._retain_state_json = bool(retain_state_json)
+        self._max_order_history = max(16, int(max_order_history))
         self._pool = ThreadPoolExecutor(max_workers=self._max_workers, thread_name_prefix='hx-session')
         self._coord_lock = threading.Lock()
         self._session_locks: dict[str, threading.Lock] = {}
@@ -113,7 +117,7 @@ class SessionParallelDispatcher:
         self._max_intra_session_concurrency = 0
         self._intra_session_violations = 0
         self._processed_per_session: dict[str, int] = {}
-        self._execution_order_per_session: dict[str, list[str]] = {}
+        self._execution_order_per_session: dict[str, deque[str]] = {}
 
     def close(self) -> None:
         self._pool.shutdown(wait=True)
@@ -127,6 +131,21 @@ class SessionParallelDispatcher:
     def get_session_state(self, session_key: str) -> str:
         with self._coord_lock:
             return self._states.get(session_key, '{}')
+
+    def evict_session(self, session_key: str) -> bool:
+        """安全淘汰空闲会话状态与锁表，避免长期运行后按 session_key 无上限堆积内存。"""
+        with self._coord_lock:
+            if session_key in self._session_active:
+                return False
+            q = self._session_queues.get(session_key)
+            if q:
+                return False
+            self._states.pop(session_key, None)
+            self._session_locks.pop(session_key, None)
+            self._session_queues.pop(session_key, None)
+            self._in_flight_per_session.pop(session_key, None)
+            self._faulted_sessions.pop(session_key, None)
+            return True
 
     def stats(self) -> dict:
         with self._coord_lock:
@@ -195,7 +214,11 @@ class SessionParallelDispatcher:
                     if already_faulted:
                         with self._coord_lock:
                             self._processed_per_session[session_key] = self._processed_per_session.get(session_key, 0) + 1
-                            self._execution_order_per_session.setdefault(session_key, []).append(str(message.get('message_id', '')))
+                            ord_q = self._execution_order_per_session.get(session_key)
+                            if ord_q is None:
+                                ord_q = deque(maxlen=self._max_order_history)
+                                self._execution_order_per_session[session_key] = ord_q
+                            ord_q.append(str(message.get('message_id', '')))
                             self._blocked_messages += 1
                         step_payload = {
                             'session_key': session_key,
@@ -204,7 +227,7 @@ class SessionParallelDispatcher:
                             'error': 'BLOCKED_AFTER_PREVIOUS_ERROR',
                             'elapsed_ms': 0.0,
                             'result': _make_error_spot_result(message, 'BLOCKED_AFTER_PREVIOUS_ERROR', blocked=True),
-                            'state_json': prev_state,
+                            'state_json': prev_state if self._retain_state_json else '{}',
                         }
                         if self._on_step_done is not None:
                             try:
@@ -218,7 +241,11 @@ class SessionParallelDispatcher:
                         with self._coord_lock:
                             self._states[session_key] = next_state
                             self._processed_per_session[session_key] = self._processed_per_session.get(session_key, 0) + 1
-                            self._execution_order_per_session.setdefault(session_key, []).append(str(message.get('message_id', '')))
+                            ord_q = self._execution_order_per_session.get(session_key)
+                            if ord_q is None:
+                                ord_q = deque(maxlen=self._max_order_history)
+                                self._execution_order_per_session[session_key] = ord_q
+                            ord_q.append(str(message.get('message_id', '')))
                         step_payload = {
                             'session_key': session_key,
                             'message_id': message.get('message_id'),
@@ -226,7 +253,7 @@ class SessionParallelDispatcher:
                             'error': None,
                             'elapsed_ms': elapsed_ms,
                             'result': result_obj,
-                            'state_json': next_state,
+                            'state_json': next_state if self._retain_state_json else '{}',
                         }
                         if self._on_step_done is not None:
                             try:
@@ -245,7 +272,11 @@ class SessionParallelDispatcher:
                         with self._coord_lock:
                             self._faulted_sessions[session_key] = err_str
                             self._processed_per_session[session_key] = self._processed_per_session.get(session_key, 0) + 1
-                            self._execution_order_per_session.setdefault(session_key, []).append(str(message.get('message_id', '')))
+                            ord_q = self._execution_order_per_session.get(session_key)
+                            if ord_q is None:
+                                ord_q = deque(maxlen=self._max_order_history)
+                                self._execution_order_per_session[session_key] = ord_q
+                            ord_q.append(str(message.get('message_id', '')))
                             self._failed_messages += 1
                         err_res = _make_error_spot_result(message, err_str, blocked=False)
                         if getattr(exc, 'run_id', None) or getattr(exc, 'attempts', None):
@@ -262,7 +293,7 @@ class SessionParallelDispatcher:
                             'error': err_str,
                             'elapsed_ms': elapsed_ms,
                             'result': err_res,
-                            'state_json': prev_state,
+                            'state_json': prev_state if self._retain_state_json else '{}',
                         }
                         if self._on_step_done is not None:
                             try:

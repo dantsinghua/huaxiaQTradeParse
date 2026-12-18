@@ -215,20 +215,33 @@ def _equal(key, gold, actual):
 
 
 def pair_details(gold, actual):
-    """一对一对齐，证券身份仅用于关联。保留每条实测及原标注的独立行号。"""
+    """一对一对齐，证券身份仅用于关联。保留每条实测及原标注的独立行号。按短边矩形增广。"""
     checks = [_checks(g) for g in gold]
-    cols = max(len(gold), len(actual))
     links = {}
     if gold and actual:
-        def cost_row(i):
+        from functools import lru_cache
+        rows, cols = sorted((len(gold), len(actual)))
+        transposed = len(gold) > len(actual)
+
+        def _cost(i, j):
+            if not checks[i]:
+                return 0
             g = gold[i]
-            def cost(j, a):
-                same = bond_match(g, a)
-                same_intent = 'intent' in checks[i] and bare(a.get('intent')) == bare(g.get('intent'))
-                score = 10000 * same + 1200 * same_intent + 100 * sum(_equal(k, g, a) for k in checks[i])
-                return -(score + max(1, 20 - abs(i - j))) * (1 if checks[i] else 0)
-            return [cost(j, a) for j, a in enumerate(actual)] + [0] * (cols - len(actual))
-        links = minimum_cost_pairs(len(gold), cols, cost_row)
+            a = actual[j]
+            same = bond_match(g, a)
+            same_intent = 'intent' in checks[i] and bare(a.get('intent')) == bare(g.get('intent'))
+            score = 10000 * same + 1200 * same_intent + 100 * sum(_equal(k, g, a) for k in checks[i])
+            return -(score + max(1, 20 - abs(i - j)))
+
+        @lru_cache(maxsize=max(1, 262_144 // cols))
+        def cost_row(r):
+            if transposed:
+                return [_cost(c, r) for c in range(cols)]
+            return [_cost(r, c) for c in range(cols)]
+
+        links = minimum_cost_pairs(rows, cols, cost_row)
+        if transposed:
+            links = {j: i for i, j in links.items()}
     used = set()
     for i, g in enumerate(gold):
         j = links.get(i, len(actual))

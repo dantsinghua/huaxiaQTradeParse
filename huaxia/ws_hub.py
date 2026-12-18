@@ -18,6 +18,7 @@ import logging
 import os
 import queue
 import socket
+import ssl
 import struct
 import threading
 import time
@@ -570,8 +571,19 @@ class SimpleWebSocketClient:
         port = parsed.port or (443 if parsed.scheme == 'wss' else 80)
         path_q = (parsed.path or '/') + (f'?{parsed.query}' if parsed.query else '')
 
-        self._sock = socket.create_connection((host, port), timeout=timeout_s)
-        self._sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+        raw_sock = socket.create_connection((host, port), timeout=timeout_s)
+        raw_sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+        if parsed.scheme == 'wss':
+            ca_file = (os.environ.get('HTTP_CA_FILE') or '').strip() or None
+            ctx = ssl.create_default_context(cafile=ca_file)
+            try:
+                self._sock = ctx.wrap_socket(raw_sock, server_hostname=host)
+            except Exception:
+                raw_sock.close()
+                raise
+        else:
+            self._sock = raw_sock
+        self._max_frame_bytes = 16 * 1024 * 1024
         raw_key = base64.b64encode(os.urandom(16)).decode('ascii')
         expected_accept = compute_ws_accept(raw_key)
 
@@ -609,32 +621,40 @@ class SimpleWebSocketClient:
             raise ConnectionError('WS_ACCEPT_MISMATCH')
         self._leftover = bytearray(leftover)
 
-    def _read_exact(self, n: int) -> bytes:
-        out = bytearray()
-        if self._leftover:
-            take = min(n, len(self._leftover))
-            out.extend(self._leftover[:take])
-            del self._leftover[:take]
-        while len(out) < n:
-            chunk = self._sock.recv(n - len(out))
+    def _ensure_buffered(self, n: int) -> None:
+        while len(self._leftover) < n:
+            chunk = self._sock.recv(min(65536, max(4096, n - len(self._leftover))))
             if not chunk:
                 raise ConnectionError('WS_CLIENT_EOF')
-            out.extend(chunk)
-        return bytes(out)
+            self._leftover.extend(chunk)
 
     def recv_json(self, *, timeout_s: float = 10.0) -> dict[str, Any]:
         self._sock.settimeout(timeout_s)
+        max_bytes = getattr(self, '_max_frame_bytes', 16 * 1024 * 1024)
         while True:
-            b0, b1 = self._read_exact(2)
+            # 先把完整帧头与负载累积到 self._leftover 再消费，避免 TimeoutError 截断半帧导致后续帧错位
+            self._ensure_buffered(2)
+            b0, b1 = self._leftover[0], self._leftover[1]
             opcode = b0 & 0x0F
             is_masked = bool(b1 & 0x80)
             length = b1 & 0x7F
+            pos = 2
             if length == 126:
-                (length,) = struct.unpack('>H', self._read_exact(2))
+                self._ensure_buffered(pos + 2)
+                (length,) = struct.unpack('>H', bytes(self._leftover[pos:pos + 2]))
+                pos += 2
             elif length == 127:
-                (length,) = struct.unpack('>Q', self._read_exact(8))
-            mask_key = self._read_exact(4) if is_masked else b''
-            data = self._read_exact(length) if length > 0 else b''
+                self._ensure_buffered(pos + 8)
+                (length,) = struct.unpack('>Q', bytes(self._leftover[pos:pos + 8]))
+                pos += 8
+            if length > max_bytes:
+                raise ValueError('WS_FRAME_TOO_LARGE')
+            mask_len = 4 if is_masked else 0
+            total_len = pos + mask_len + length
+            self._ensure_buffered(total_len)
+            mask_key = bytes(self._leftover[pos:pos + mask_len]) if is_masked else b''
+            data = bytes(self._leftover[pos + mask_len:total_len]) if length > 0 else b''
+            del self._leftover[:total_len]
             if is_masked and data:
                 data = bytes(b ^ mask_key[i & 3] for i, b in enumerate(data))
             if opcode == 0x9:  # Ping -> send masked Pong

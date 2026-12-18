@@ -51,6 +51,7 @@ from huaxia.bond_parser.business_sheets import SpotBusinessSheetBuilder
 from huaxia.context_client import DifyContextClient, DifyRunError, workflow_used_model
 from huaxia.es_sync_fuzzy import EsFuzzyService
 from huaxia.session_dispatcher import derive_session_key, make_spot_bond_step_handler, run_spot_bond_sessions
+from huaxia.spot_reference import add_reference_risk, prepare_reference
 from scripts.build_and_test_multi_quote_single_reply import build_cases as build_mq_cases, evaluate_cases as evaluate_mq_cases
 from scripts.export_excel_results import NS, RNS, Workbook, colname
 from scripts.export_spot_business_excel import (
@@ -503,8 +504,12 @@ def _load_saved_spot_steps(output_dir: Path) -> dict[str, dict]:
             if not is_ok:
                 continue
             res_copy = dict(rec['result'])
-            if rec.get('workflow_run_id') and '_dify_proof' not in res_copy:
-                res_copy['_dify_proof'] = {'workflow_run_id': rec['workflow_run_id']}
+            if (rec.get('workflow_run_id') or rec.get('workflow_id') or 'used_llm' in rec) and '_dify_proof' not in res_copy:
+                res_copy['_dify_proof'] = {
+                    'workflow_run_id': rec.get('workflow_run_id'),
+                    'workflow_id': rec.get('workflow_id'),
+                    **({'used_llm': rec.get('used_llm')} if 'used_llm' in rec else {}),
+                }
             by_mid[str(mid)] = {
                 'session_key': rec.get('session_key') or rec.get('session_id'),
                 'message_id': str(mid),
@@ -714,31 +719,36 @@ def run_batch(
 
     pending_messages = [m for m in messages if str(m.get('message_id')) not in resumed_step_by_mid]
 
+    # 单个持久文件句柄写 runs.partial.jsonl，避免每条消息重复 open/close，同时补齐 resume 所需的 workflow_id / used_llm
+    partial_fp = partial_runs_path.open('a', encoding='utf-8')
+
     def _on_step_done(step_payload: dict) -> None:
+        res_obj = step_payload.get('result') or {}
+        proof = res_obj.get('_dify_proof') or {}
         with partial_lock:
-            with partial_runs_path.open('a', encoding='utf-8') as pf:
-                pf.write(
-                    json.dumps(
-                        {
-                            'session_key': step_payload.get('session_key'),
-                            'message_id': step_payload.get('message_id'),
-                            'execution_status': step_payload.get('execution', 'succeeded'),
-                            'execution': step_payload.get('execution', 'succeeded'),
-                            'error': step_payload.get('error'),
-                            'elapsed_ms': step_payload.get('elapsed_ms', 0.0),
-                            'result': step_payload.get('result'),
-                            'state_json': step_payload.get('state_json', '{}'),
-                        },
-                        ensure_ascii=False,
-                    )
-                    + '\n'
+            partial_fp.write(
+                json.dumps(
+                    {
+                        'session_key': step_payload.get('session_key'),
+                        'message_id': step_payload.get('message_id'),
+                        'execution_status': step_payload.get('execution', 'succeeded'),
+                        'execution': step_payload.get('execution', 'succeeded'),
+                        'error': step_payload.get('error'),
+                        'elapsed_ms': step_payload.get('elapsed_ms', 0.0),
+                        'workflow_run_id': proof.get('workflow_run_id'),
+                        'workflow_id': proof.get('workflow_id'),
+                        **({'used_llm': proof.get('used_llm')} if 'used_llm' in proof else {}),
+                        'result': res_obj,
+                        'state_json': step_payload.get('state_json', '{}'),
+                    },
+                    ensure_ascii=False,
                 )
-                pf.flush()
+                + '\n'
+            )
+            partial_fp.flush()
         with progress_lock:
             done_counter[0] += 1
             idx_done = done_counter[0]
-        res_obj = step_payload.get('result') or {}
-        proof = res_obj.get('_dify_proof') or {}
         if effective_mode == 'dify' or idx_done in (1, total_msgs) or idx_done % 100 == 0:
             logger.info(
                 'step_completed | progress=%d/%d session=%s message_id=%s exec=%s status=%s quotes=%d inq=%d run_id=%s elapsed_ms=%.2f',
@@ -754,41 +764,91 @@ def run_batch(
                 step_payload.get('elapsed_ms', 0.0),
             )
 
+    # 现券 --mode dify 同样启用 prepare_reference / add_reference_risk，保证与 Web 跑批口径完全一致
+    eff_step_handler = bond_step_handler
+    if effective_mode == 'dify' and dify_client is not None and eff_step_handler is None:
+        dify_hist_map: dict[str, list[dict]] = {}
+        dify_hist_lock = threading.Lock()
+
+        def _dify_ref_step(message: dict, prev_state_json: str) -> tuple[dict, str]:
+            conv_key = derive_session_key(message)
+            with dify_hist_lock:
+                hist_slice = list(dify_hist_map.get(conv_key, ()))
+            prev_state = json.loads(prev_state_json) if prev_state_json and prev_state_json != '{}' else {}
+            wire_msg = {k: v for k, v in message.items() if k != 'original_images'}
+            before_st, ref_risk = prepare_reference(wire_msg, prev_state, es_fuzzy_svc, hist_slice)
+            res, proof = dify_client.parse(wire_msg, before_st, hist_slice, [])
+            is_blocked = res.get('processing_status') == 'security_blocked'
+            if is_blocked:
+                next_st = prev_state_json or '{}'
+            else:
+                add_reference_risk(res, ref_risk)
+                next_st = json.dumps(res.get('state', {}), ensure_ascii=False, allow_nan=False)
+                with dify_hist_lock:
+                    arr = dify_hist_map.setdefault(conv_key, [])
+                    arr.append(wire_msg)
+                    if len(arr) > 16:
+                        del arr[:-16]
+            clean_res = {k: v for k, v in res.items() if k != 'state'}
+            clean_res['_dify_proof'] = {
+                'workflow_run_id': proof.get('workflow_run_id'),
+                'workflow_id': proof.get('workflow_id'),
+                'dify_elapsed_seconds': proof.get('dify_elapsed_seconds'),
+                'total_tokens': proof.get('total_tokens'),
+                'used_llm': proof.get('used_llm'),
+                'attempts': len(proof.get('attempts') or ()),
+            }
+            return clean_res, next_st
+
+        eff_step_handler = _dify_ref_step
+
     # 按会话键 session_id（即 a1-b1 / a1-b2 / a1-b3）并行调度，同一会话内消息流严格串行！
-    if pending_messages:
-        fresh_outputs, concurrency_audit = run_spot_bond_sessions(
-            pending_messages,
-            max_workers=max_workers,
-            dsl_pre_fn=dify_pre_main,
-            dify_client=dify_client,
-            step_handler=bond_step_handler,
-            session_key_fn=derive_session_key,
-            on_step_done=_on_step_done,
-            halt_session_on_error=True,
-        )
-        fresh_iter = iter(fresh_outputs)
-        dispatched_outputs = [
-            resumed_step_by_mid[str(m['message_id'])]
-            if str(m.get('message_id')) in resumed_step_by_mid
-            else next(fresh_iter)
-            for m in messages
-        ]
-        concurrency_audit['total_sessions'] = len(sessions_msgs)
-        concurrency_audit['total_messages'] = len(messages)
-    else:
-        dispatched_outputs = [resumed_step_by_mid[str(m['message_id'])] for m in messages]
-        concurrency_audit = {
-            'max_workers': max_workers,
-            'total_sessions': len(sessions_msgs),
-            'total_messages': len(messages),
-            'peak_parallel_sessions': 0,
-            'max_intra_session_concurrency': 0,
-            'intra_session_violations': 0,
-            'failed_messages': 0,
-            'blocked_messages': 0,
-            'faulted_sessions': {},
-            'messages_per_session': {k: len(v) for k, v in sessions_msgs.items()},
-        }
+    try:
+        if pending_messages:
+            fresh_outputs, concurrency_audit = run_spot_bond_sessions(
+                pending_messages,
+                max_workers=max_workers,
+                dsl_pre_fn=dify_pre_main,
+                dify_client=dify_client,
+                step_handler=eff_step_handler,
+                session_key_fn=derive_session_key,
+                on_step_done=_on_step_done,
+                halt_session_on_error=True,
+            )
+            fresh_iter = iter(fresh_outputs)
+            dispatched_outputs = [
+                resumed_step_by_mid[str(m['message_id'])]
+                if str(m.get('message_id')) in resumed_step_by_mid
+                else next(fresh_iter)
+                for m in messages
+            ]
+            concurrency_audit['total_sessions'] = len(sessions_msgs)
+            concurrency_audit['total_messages'] = len(messages)
+        else:
+            dispatched_outputs = [resumed_step_by_mid[str(m['message_id'])] for m in messages]
+            concurrency_audit = {
+                'max_workers': max_workers,
+                'total_sessions': len(sessions_msgs),
+                'total_messages': len(messages),
+                'peak_parallel_sessions': 0,
+                'max_intra_session_concurrency': 0,
+                'intra_session_violations': 0,
+                'failed_messages': 0,
+                'blocked_messages': 0,
+                'faulted_sessions': {},
+                'messages_per_session': {k: len(v) for k, v in sessions_msgs.items()},
+            }
+    finally:
+        try:
+            partial_fp.close()
+        except Exception:
+            pass
+        if bond_driver is not None:
+            try:
+                bond_driver.close()
+            except Exception:
+                pass
+            bond_driver = None
 
     for msg, step_out in zip(messages, dispatched_outputs):
         cid = msg.get('conversation_id') or derive_session_key(msg)
@@ -1211,11 +1271,10 @@ def run_batch(
 
     total_elapsed_s = round(time.perf_counter() - t_batch_start, 3)
 
-    # 写入 runs.jsonl 并清理增量检查点
-    runs_path.write_text(
-        '\n'.join(json.dumps(r, ensure_ascii=False, allow_nan=False) for r in run_records) + '\n',
-        encoding='utf-8',
-    )
+    # 流式写入 runs.jsonl（避免大列表 '\n'.join 瞬间翻倍内存）并清理增量检查点
+    with runs_path.open('w', encoding='utf-8') as rfp:
+        for r in run_records:
+            rfp.write(json.dumps(r, ensure_ascii=False, allow_nan=False) + '\n')
     partial_runs_path.unlink(missing_ok=True)
 
     # 同步执行 20 组『多报价->单券回复』专项验证集并写入主表专页

@@ -22,7 +22,7 @@
 from __future__ import annotations
 
 import argparse
-from collections import defaultdict
+from collections import Counter, defaultdict
 from datetime import datetime, timedelta, timezone
 import json
 import os
@@ -382,14 +382,17 @@ def run_batch_corpus(
     if runs_out is not None:
         runs_out.parent.mkdir(parents=True, exist_ok=True)
         runs_out.write_text('\n'.join(run_lines) + '\n', encoding='utf-8')
+    per_row_counts = Counter(
+        r.get('corpus_row') for r in rows if r.get('intent_category') != '未解析出报价'
+    )
     stats = {
         'corpus_rows': len(corpus),
         'parsed_rows': parsed,
         'unparsed_rows': unparsed,
-        'quote_rows': sum(1 for r in rows if r.get('intent_category') != '未解析出报价'),
+        'quote_rows': sum(per_row_counts.values()),
         'engine': engine_label,
         'per_row': [
-            {'corpus_row': rn, 'quotes': sum(1 for r in rows if r.get('corpus_row') == rn and r.get('intent_category') != '未解析出报价')}
+            {'corpus_row': rn, 'quotes': per_row_counts.get(rn, 0)}
             for rn, _ in corpus
         ],
     }

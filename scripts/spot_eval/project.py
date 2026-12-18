@@ -157,8 +157,9 @@ def local_fuzzy_service(root=None):
 
 def project(items, run_db, root=None, *, include_context=False):
     """用实际工作流返回的结果和状态构建原业务三表，保留所有无业务输出消息。"""
+    from contextlib import closing
     es = local_fuzzy_service(root)
-    with sqlite3.connect(f'file:{run_db}?mode=ro', uri=True) as con:
+    with closing(sqlite3.connect(f'file:{run_db}?mode=ro', uri=True)) as con:
         if con.execute('select count(*)from ok').fetchone()[0] != len(items):
             raise ValueError('incomplete_run')
         result = {}
@@ -536,21 +537,33 @@ def rank(std, act, x, y):
 
 
 def assign(g, a, *, unscored=()):
-    """最大权一对一。重复标的也只消耗一条实测记录。"""
+    """最大权一对一。重复标的也只消耗一条实测记录。按短边矩形增广，避免大数量差退化为 O(max^3)。"""
     if not g:
         return [(None, rec) for rec in a]
     if not a:
         return [(rec, None) for rec in g]
-    n = max(len(g), len(a))
-    cost = [[-rank(g[i], a[j], i, j) if i < len(g) and j < len(a) else 0 for j in range(n)] for i in range(n)]
-    if unscored:
-        # 计分档优先。其总权重相差一分也高于所有不计分档能得到的总分。
-        scale = 1 + sum(-min(cost[i]) for i in unscored)
-        for i in range(len(g)):
-            if i not in unscored:
-                cost[i] = [value * scale for value in cost[i]]
-    mapping = minimum_cost_pairs(n, n, cost.__getitem__)
-    return [(g[i] if i < len(g) else None, a[mapping[i]] if mapping[i] < len(a) else None) for i in range(n)]
+    from functools import lru_cache
+    scale = 1 + len(unscored) * 15_000 if unscored else 1
+    rows, cols = sorted((len(g), len(a)))
+    transposed = len(g) > len(a)
+
+    def _edge_cost(i, j):
+        c = -rank(g[i], a[j], i, j)
+        return c if (not unscored or i in unscored) else c * scale
+
+    @lru_cache(maxsize=max(1, 262_144 // cols))
+    def cost_row(r):
+        if transposed:
+            return [_edge_cost(c, r) for c in range(cols)]
+        return [_edge_cost(r, c) for c in range(cols)]
+
+    links = minimum_cost_pairs(rows, cols, cost_row)
+    if transposed:
+        links = {j: i for i, j in links.items()}
+    matched_a = set(links.values())
+    pairs = [(g[i], a[links[i]] if i in links else None) for i in range(len(g))]
+    pairs.extend((None, a[j]) for j in range(len(a)) if j not in matched_a)
+    return pairs
 
 
 def minimum_cost_pairs(row_count, n, cost_row):

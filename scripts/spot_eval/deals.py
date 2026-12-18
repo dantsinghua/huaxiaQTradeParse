@@ -166,12 +166,23 @@ def read_deals(workbook):
     for g, details in groups.items():
         by_text[_compact(details[0][1][0])].append(g)
     anchors = {gs[0]: messages[t][0] for t, gs in by_text.items() if len(gs) == len(messages[t]) == 1}
-    ordered = list(anchors.values()) == sorted(anchors.values())
+    sorted_anchor_items = sorted(anchors.items())
+    ordered = [p for _, p in sorted_anchor_items] == sorted(p for _, p in sorted_anchor_items)
+    anchor_keys = [a for a, _ in sorted_anchor_items]
+    anchor_vals = [p for _, p in sorted_anchor_items]
+
+    import bisect
 
     def in_window(group, position):
-        return ordered and all(
-            (a < group and p < position) or (a > group and p > position) for a, p in anchors.items() if a != group
-        )
+        if not ordered:
+            return False
+        idx = bisect.bisect_left(anchor_keys, group)
+        if idx > 0 and not (anchor_vals[idx - 1] < position):
+            return False
+        nxt = idx + 1 if (idx < len(anchor_keys) and anchor_keys[idx] == group) else idx
+        if nxt < len(anchor_keys) and not (anchor_vals[nxt] > position):
+            return False
+        return True
 
     results = []
     for g, details in groups.items():
