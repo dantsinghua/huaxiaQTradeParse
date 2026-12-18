@@ -447,7 +447,8 @@ def read_es_sample_bytes(kind: str) -> tuple[str, bytes] | None:
     if clean_k not in ('bond', 'org', 'plan', 'prod'):
         return None
     fname = f'hx_yingmi_{clean_k}_es_sync_20261208.txt'
-    sample_p = ROOT / 'datasets' / 'es_sync_samples' / fname
-    if not sample_p.is_file():
-        return None
-    return fname, sample_p.read_bytes()
+    for folder in ('es_templates', 'es_sync_samples'):
+        sample_p = ROOT / 'datasets' / folder / fname
+        if sample_p.is_file():
+            return fname, sample_p.read_bytes()
+    return None

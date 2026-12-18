@@ -628,16 +628,15 @@ def make_tester_handler(
                 return self._send_json(code, res)
             if path.startswith('/api/es/sample/'):
                 kind = path[len('/api/es/sample/'):].strip().lower()
-                if kind in ('bond', 'org', 'plan', 'prod'):
-                    fname = f'hx_yingmi_{kind}_es_sync_20261208.txt'
-                    sample_p = ROOT / 'datasets' / 'es_sync_samples' / fname
-                    if sample_p.is_file():
-                        return self._send_bytes(
-                            200,
-                            'text/plain; charset=utf-8',
-                            sample_p.read_bytes(),
-                            {'Content-Disposition': f'attachment; filename="{fname}"'},
-                        )
+                sample = read_es_sample_bytes(kind)
+                if sample is not None:
+                    fname, data = sample
+                    return self._send_bytes(
+                        200,
+                        'text/plain; charset=utf-8',
+                        data,
+                        {'Content-Disposition': f'attachment; filename="{fname}"'},
+                    )
                 return self._send_json(404, {'error': 'SAMPLE_NOT_FOUND'})
             if path == '/api/mq/outbox':
                 q_str = ('?' + parsed.query) if parsed.query else ''
