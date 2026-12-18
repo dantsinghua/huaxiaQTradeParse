@@ -171,6 +171,86 @@ def check_es():
     return 0 if ok else 1
 
 
+def app_settings(cfg, scope):
+    """只处理本实例显式配置的应用，不从宿主机或其他实例补密钥。"""
+    from huaxia.msg_receiver_service import _parse_bool_flag
+
+    active = _parse_bool_flag(cfg.get('LLM_ENABLED'), True)
+    for kind, label, title in [('SPOT_BOND', 'spot', '华夏现券多券上下文识别'),
+                               ('MONEY', 'money', '华夏资金上下文识别')]:
+        prefix = f'DIFY_{kind}_'
+        mode = (cfg.get(prefix + 'MODE') or cfg.get('ENGINE_MODE') or 'auto').strip().lower()
+        url = cfg.get(prefix + 'BASE_URL', '').strip()
+        key = cfg.get(prefix + 'API_KEY', '').strip()
+        if scope == 'receiver' and kind == 'MONEY':
+            url = url or cfg.get('DIFY_BASE_URL', '').strip()
+            key = key or cfg.get('DIFY_API_KEY', '').strip()
+        if mode not in ('dify', 'auto', 'dsl', 'local'):
+            raise ServiceError(f'{scope} {prefix}MODE 请填 auto、dify 或 dsl')
+        if mode == 'dify' and (not active or not url or not key):
+            raise ServiceError(f'{scope} {prefix}MODE=dify 需要启用 LLM_ENABLED 并填写该应用的 BASE_URL 与 API_KEY')
+        if active and mode in ('auto', 'dify') and url and key:
+            endpoint = urllib.parse.urlsplit(url)
+            if (endpoint.scheme not in ('http', 'https') or not endpoint.hostname or
+                    endpoint.username is not None or endpoint.query or endpoint.fragment):
+                raise ServiceError(f'{scope} 请核对 {prefix}BASE_URL')
+            yield scope + '.' + label, url, key, cfg.get(prefix + 'WORKFLOW_NAME') or title, cfg.get('HTTP_CA_FILE')
+
+
+def test_config(rec):
+    from huaxia.msg_receiver_service import _parse_env_value
+    from huaxia.tester_live_runtime import tester_paths, tester_settings
+
+    return tester_settings(tester_paths(rec, BASE) / 'tester.env', _parse_env_value)
+
+
+def check_dify():
+    """显式执行时只调已配置应用的 GET /info，不触发工作流，不输出响应正文。"""
+    from huaxia.msg_receiver_service import LiveDify118Client
+
+    if not all(env_file(name).is_file() for name in SERVICES):
+        print('not_initialized')
+        return 3
+    rec, web = config('receiver'), config('web')
+    apps = list(app_settings(rec, 'receiver')) + list(app_settings(test_config(rec), 'tester'))
+    for name, prefix, mode in [
+        ('batch.spot', 'MSG_TESTER_BATCH_', batch_engine(web)),
+        ('batch.money', 'MSG_TESTER_MONEY_BATCH_',
+         web.get('MSG_TESTER_MONEY_BATCH_MODE', '').strip().lower() or batch_engine(web)),
+    ]:
+        if mode != 'dify':
+            continue
+        url = web.get(prefix + 'DIFY_URL', '').strip()
+        raw_path = web.get(prefix + 'KEY_FILE', '').strip()
+        api_key = web.get(prefix + 'API_KEY', '').strip()
+        if not url and not raw_path and not api_key:
+            continue
+        k = api_key or (BASE / raw_path).read_text(encoding='utf-8').strip()
+        apps.append((name, url, k, None, None))
+    if not apps:
+        print('dify=no_remote_app')
+        return 3
+    failed = False
+    for name, url, key, title, ca in apps:
+        try:
+            client = LiveDify118Client(url, key, workflow_name=title, timeout=12, ca_file=ca)
+            result = client.probe_info()
+            if not result['actual_workflow_name'] or not result['name_matched']:
+                print(name, 'info=unexpected_app')
+                failed = True
+            else:
+                print(name, 'info=ok', 'name=matched' if title else 'name=not_checked')
+        except urllib.error.HTTPError as exc:
+            exc.close()
+            print(name, 'http=' + str(exc.code))
+            failed = True
+        except Exception as exc:
+            print(name, 'error=' + type(exc).__name__)
+            failed = True
+    print('dify_checked=' + str(len(apps)))
+    return int(failed)
+
+
 def initialize():
     from huaxia.msg_receiver_service import _format_env_value
 
@@ -262,6 +342,9 @@ def validate(cfg, ports):
     if not all(p.is_file() for p in (UI_HTML_PATH, BATCH_UI_PATH, LIVE_JS_PATH, MONEY_JS_PATH)):
         raise ServiceError('缺少测试台页面或脚本')
     tester_paths(rec, BASE)
+    # 这里只做离线语法核验，网络检查由运维显式调用 ./dify-check.sh。
+    for scope, values in [('receiver', rec), ('tester', test_config(rec))]:
+        list(app_settings(values, scope))
     for dom, key, filename in (
         ('spot_bond', 'DIFY_SPOT_BOND_DSL_PATH', 'huaxia-spot-bond-context.yml'),
         ('money_market', 'DIFY_MONEY_DSL_PATH', 'huaxia-context.yml'),
@@ -271,27 +354,43 @@ def validate(cfg, ports):
     engine = batch_engine(web)
     if engine != 'dify':
         raise ServiceError('MSG_TESTER_BATCH_MODE 必须为 dify（跑批测试已禁止本地 dsl 模式）')
-    path = web.get('MSG_TESTER_BATCH_KEY_FILE', '').strip()
-    api_key = web.get('MSG_TESTER_BATCH_API_KEY', '').strip()
-    if not web.get('MSG_TESTER_BATCH_DIFY_URL', '').strip() or (not api_key and (not path or not (BASE / path).is_file())):
-        raise ServiceError('请配置跑批专用的 Dify 地址与密钥文件')
     money = web.get('MSG_TESTER_MONEY_BATCH_MODE', '').strip().lower() or engine
     if money != 'dify':
         raise ServiceError('MSG_TESTER_MONEY_BATCH_MODE 必须为 dify（资金跑批已禁止本地 dsl 模式）')
-    if any(web.get(k, '').strip() for k in (
-        'MSG_TESTER_MONEY_BATCH_MODE', 'MSG_TESTER_MONEY_BATCH_DIFY_URL',
-        'MSG_TESTER_MONEY_BATCH_KEY_FILE', 'MSG_TESTER_MONEY_BATCH_API_KEY',
-        'MSG_TESTER_MONEY_BATCH_WORKFLOW_ID',
-    )):
-        mpath = web.get('MSG_TESTER_MONEY_BATCH_KEY_FILE', '').strip()
-        mkey = web.get('MSG_TESTER_MONEY_BATCH_API_KEY', '').strip()
-        if not web.get('MSG_TESTER_MONEY_BATCH_DIFY_URL', '').strip() or (not mkey and (not mpath or not (BASE / mpath).is_file())):
-            raise ServiceError('请配置资金跑批专用的 Dify 地址与密钥文件')
+    batch_states = {}
+    for label, key_name, prefix in (
+        ('现券', 'spot', 'MSG_TESTER_BATCH_'),
+        ('资金', 'money', 'MSG_TESTER_MONEY_BATCH_'),
+    ):
+        url_raw = web.get(prefix + 'DIFY_URL', '').strip()
+        raw_path = web.get(prefix + 'KEY_FILE', '').strip()
+        api_key = web.get(prefix + 'API_KEY', '').strip()
+        wf_id = web.get(prefix + 'WORKFLOW_ID', '').strip()
+        if not any((url_raw, raw_path, api_key, wf_id)):
+            # 允许空机首次零接入自检与启动 18182 以便导入 Dify；未填 URL/密钥前跑批接口将严格返回 503。
+            batch_states[key_name] = 'dify(unconfigured)'
+            continue
+        url = urllib.parse.urlsplit(url_raw)
+        if url.scheme not in ('http', 'https') or not url.hostname:
+            raise ServiceError(f'{label}跑批请核对 {prefix}DIFY_URL')
+        if not api_key:
+            key_path = BASE / raw_path
+            if not raw_path or not key_path.is_file():
+                raise ServiceError(f'{label}跑批需要独立的 {prefix}DIFY_URL 与 {prefix}KEY_FILE')
+            try:
+                if not key_path.read_text(encoding='utf-8').strip():
+                    raise ServiceError(label + '跑批密钥文件为空')
+            except (OSError, UnicodeError):
+                raise ServiceError(label + '跑批密钥文件不可读') from None
+        batch_states[key_name] = 'dify'
     backend = rec.get('DB_BACKEND', 'auto').lower()
     uses_mysql = backend == 'mysql' or (backend == 'auto' and rec.get('MYSQL_HOST'))
     if uses_mysql and rec.get('DB_AUTO_MIGRATE', '').lower() not in ('false', '0', 'no'):
         raise ServiceError('外部 MySQL 不自动迁移，请核实表结构并配置 DB_AUTO_MIGRATE=false')
-    print(f'config=ok batch={engine} link=127.0.0.1:{link_port} workflows=2')
+    print(
+        f'config=ok batch={batch_states["spot"]} link=127.0.0.1:{link_port} '
+        f'workflows=2 money_batch={batch_states["money"]}'
+    )
     return link_port
 
 
@@ -662,14 +761,27 @@ def manage(action):
 
 def main():
     parser = argparse.ArgumentParser(description='华夏理财离线服务管理')
-    actions = ('start', 'stop', 'restart', 'status', 'verify', 'check-config', 'es-check', 'init', 'logs')
+    actions = ('start', 'stop', 'restart', 'status', 'verify', 'check-config', 'selftest', 'es-check', 'dify-check', 'init', 'logs')
     parser.add_argument('action', choices=actions, nargs='?', default='status')
     action = parser.parse_args().action
     rc = 1
     change = action in ('start', 'stop', 'restart', 'init')
     try:
+        if action == 'selftest':
+            verify()
+            script = BASE / 'ops/selftest.py'
+            if not script.is_file():
+                raise ServiceError('缺少自检脚本 ops/selftest.py')
+            return subprocess.run(
+                [sys.executable, '-I', '-S', '-B', str(script)],
+                cwd=BASE,
+                env={**os.environ, 'LD_LIBRARY_PATH': str(BASE / 'python/lib')},
+                check=False,
+            ).returncode
         if action == 'es-check':
             return check_es()
+        if action == 'dify-check':
+            return check_dify()
         # 同用户同机的并发升级、启动和停止串行，不依赖之前安装的 PID 文件。
         fd = os.open(
             f'/tmp/huaxia-services-{os.geteuid()}.lock',

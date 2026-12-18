@@ -98,6 +98,9 @@ def install_services(root: Path) -> None:
         else:
             copy_file(ROOT / rel, root / rel, executable=False)
     (root / 'datasets/es_sync_samples').mkdir(parents=True, exist_ok=True)
+    for sample in sorted((ROOT / 'datasets/es_sync_samples').glob('hx_yingmi_*')):
+        if sample.is_file() and sample.suffix in ('.txt', '.ok'):
+            copy_file(sample, root / 'datasets/es_templates' / sample.name, executable=False)
     private = {'MSG_TESTER_INTERNAL_PORT': '18185', 'MSG_TESTER_INTERNAL_KEY': ''}
     template(
         root,
@@ -125,21 +128,40 @@ def install_services(root: Path) -> None:
             **private,
             'MSG_TESTER_HOST': '127.0.0.1',
             'MSG_TESTER_PORT': '18182',
-            'MSG_TESTER_BATCH_MODE': 'dsl',
+            'MSG_TESTER_BATCH_MODE': 'dify',
             'AUTO_BIND_SPOT_DOWNSTREAM': 'false',
         },
     )
     copy_file(OPS / 'service-ctl.sh', root / 'service-ctl.sh', executable=True)
     copy_file(OPS / 'manager.py', root / 'ops/manager.py', executable=False)
+    copy_file(OPS / 'selftest.py', root / 'ops/selftest.py', executable=False)
     copy_file(OPS / 'README.md', root / 'README.md', executable=False)
     copy_file(ROOT / 'docs/资金跑批测试页-表结构与验收.md', root / 'README-money-batch.md', executable=False)
-    for action in ('init', 'verify', 'check-config', 'es-check', 'start', 'stop', 'restart', 'status', 'logs'):
+    for action in (
+        'init',
+        'verify',
+        'check-config',
+        'es-check',
+        'dify-check',
+        'start',
+        'stop',
+        'restart',
+        'status',
+        'logs',
+    ):
         write_text_file(
             root / (action + '.sh'),
             '#!/bin/sh\nset -eu\nBASE=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd -P)\n'
             f'exec "$BASE/service-ctl.sh" {action} "$@"\n',
             executable=True,
         )
+    write_text_file(
+        root / 'selftest.sh',
+        '#!/bin/sh\nset -eu\numask 077\nbase=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd -P)\ncd "$base"\n'
+        './verify.sh\nexport LD_LIBRARY_PATH="$base/python/lib"\n'
+        'exec "$base/python/bin/python3.12" -I -S -B "$base/ops/selftest.py"\n',
+        executable=True,
+    )
 
 
 def check_layout(root: Path) -> None:
@@ -213,6 +235,7 @@ def build(output: Path, prefix: Path, wheelhouse: Path, revision: str) -> Path:
         for cmd in (
             ['./verify.sh'],
             ['./check-config.sh'],
+            ['./selftest.sh'],
             [
                 './python/bin/python3.12',
                 '-I',
