@@ -9,6 +9,7 @@ from __future__ import annotations
 from datetime import datetime, timezone
 import hashlib
 import json
+import os
 from pathlib import Path
 import re
 import sqlite3
@@ -375,7 +376,18 @@ def _reason(exc):
     return value if re.fullmatch(r"[a-z][a-z0-9_]{0,159}", value) else "native_read_failed"
 
 
-def normalize_row(account_dir, table, row, read_images, *, captured_at, historical):
+def _parse_own_trader_uins(own_trader_uins=None) -> frozenset[str]:
+    raw = own_trader_uins if own_trader_uins is not None else os.environ.get("OWN_TRADER_UINS", "")
+    if isinstance(raw, str):
+        items = re.split(r"[,，;\s]+", raw)
+    elif isinstance(raw, (list, tuple, set, frozenset)):
+        items = raw
+    else:
+        return frozenset()
+    return frozenset(str(x or "").strip() for x in items if str(x or "").strip())
+
+
+def normalize_row(account_dir, table, row, read_images, *, captured_at, historical, own_trader_uins=None):
     account = _account_id(account_dir)
     match = _TABLE.fullmatch(table)
     if match is None:
@@ -398,7 +410,17 @@ def normalize_row(account_dir, table, row, read_images, *, captured_at, historic
     # Immutable source row identity, not inferred sender/person or capture time.
     # Replacement of a row with different metadata/body is a distinct event.
     mid = _row_message_id(account, table, row)
-    direction = "sent" if sender_id == account else "received"
+    transport_direction = "sent" if sender_id == account else "received"
+    own_uins = _parse_own_trader_uins(own_trader_uins)
+    if sender_id == account:
+        direction = "sent"
+        sender_party_role = "own_trader"
+    elif sender_id in own_uins:
+        direction = "sent"
+        sender_party_role = "own_colleague"
+    else:
+        direction = "received"
+        sender_party_role = "counterparty"
     kind = "mixed" if parsed["text"] and images else "image" if images else "text"
     status = "partial" if parsed["unsupported_types"] or any(
         image["status"] != "available" for image in images) else "decoded"
@@ -413,7 +435,8 @@ def normalize_row(account_dir, table, row, read_images, *, captured_at, historic
             "peer": peer, "peer_id_kind": "group_internal_id" if match[1] == "group" else "uin",
             "conversation_type": "group" if match[1] == "group" else "private",
             "conversation_id": f"qidian:{account}:{table}",
-            "direction": direction, "transport_direction": direction,
+            "direction": direction, "transport_direction": transport_direction,
+            "sender_party_role": sender_party_role,
             "time": sent, "sent_at": datetime.fromtimestamp(sent, timezone.utc).isoformat(),
             "historical": historical, "capture_mode": "historical_bootstrap" if historical else "since_snapshot",
             "message_type": kind, "text": parsed["text"], "segments": parsed["segments"],

@@ -30,7 +30,8 @@ CG_ACCOUNT_QUESTION = _cg_re.compile(r'[?？]|吗|怎么|哪[个里儿]?|什么|
 CG_DEAL_DOCUMENT = _cg_re.compile(r'成交(?:单号?|记录|回报|明细|价格?|编号|金额|信息|确认单|数量|量|结果)|交易(?:编号|流水号)')
 # 单要素应答（利率OK/金额没问题/期限可以/价格OK…）: agreeing on one term is never a deal confirmation or review release.
 CG_TERM_WORDS = r'(?:利率|价格|价钱|价|金额|量|数量|期限|天数|账户|户名|户|对手|押品|押券|券|清算|方向)'
-CG_SINGLE_TERM_ACK_WORD = r'(?:ok[的a]?|okk+|可以|没问题|行|好[的滴嘞]?|收到|同意|对[的]?|没毛病|接受|也?可以|都?行)'
+CG_SINGLE_TERM_ACK_WORD = r'(?:ok[的a]?|okk+|可以|没问题|行|好[的滴嘞]?|收到|同意|认可|合适|能接受|接受|满足|对[的]?|没毛病|也?可以|都?行)(?:的|啦|啊|呀|吧)?'
+CG_MEDIA_TAG = _cg_re.compile(r'\[/(?:pic|image|file|face)/[^\]]*\]', _cg_re.I)
 
 
 def cg_no_numeric_question(message):
@@ -45,8 +46,9 @@ def cg_no_numeric_volume_change(message):
     return bool(CG_VOLUME_CHANGE.search(raw)) and not CG_NUMERIC.search(raw)
 
 
+CG_CONDITIONAL = _cg_re.compile(r'如果|要是|假如|若|倘若|前提|的话')
 CG_CONDITION = _cg_re.compile(
-    r'如果|假如|假设|假定|要是|一旦|若|除非|暂缓|待定|禁止|考虑|打算|搁置|再(?:看|说|议|想)|'
+    r'如果|假如|假设|假定|要是|一旦|若|倘若|前提|除非|暂缓|待定|禁止|考虑|打算|搁置|再(?:看|说|议|想)|'
     r'(?:尚?未|还?没(?:有)?|待)(?:决定|确定|确认|定下|执行)|(?<!行)不(?:行|合适|妥|执行|同意|允许)|'
     r'(?:^|[，,；;。\n])\s*(?:暂时|先|暂)?(?:不要|别动|不动|不改)\s*(?=[，,；;。\n]|$)')
 CG_INSTRUCTION_QUESTION = _cg_re.compile(r'[?？]|吗|是否|能否|可否|要不要|行不行|可以不|可不可以|行不$|好不好|(?:行|可以|合适)(?:么|吧)')
@@ -119,9 +121,12 @@ def cg_target_selector(text):
 
 def cg_nonassertive_instruction(raw):
     """否定、询问和假设不能触发撤销、改量、改价、改期限、清算或押券。"""
-    if not CG_ANY_INSTRUCTION.search(raw or ''):
+    text = raw or ''
+    if CG_CONDITIONAL.search(text) and _cg_re.search(r'成交|done|敲定|发前台', text, _cg_re.I):
+        return True
+    if not CG_ANY_INSTRUCTION.search(text):
         return False
-    if CG_CONDITION.search(raw) or CG_INSTRUCTION_QUESTION.search(raw):
+    if CG_CONDITION.search(text) or CG_CONDITIONAL.search(text) or CG_INSTRUCTION_QUESTION.search(text):
         return True
     if not (CG_NEGATED.search(raw) or CG_KEEP.search(raw)):
         return False
@@ -170,11 +175,15 @@ def _cg_garbage(value):
 
 def cg_is_single_term_ack(raw):
     """"利率OK" / "金额没问题" / "期限可以": a term word plus an acknowledgement, nothing else (no number)."""
-    text = cg_strip_broker(raw)
+    text = CG_MEDIA_TAG.sub(' ', cg_strip_broker(raw)).strip()
     if not text or CG_NUMERIC.search(text):
         return False
     core = _cg_re.sub(CG_DECOR + '+', '', text)
-    return bool(_cg_re.fullmatch(r'(?:' + CG_TERM_WORDS + r'(?:也|都|这边|那边)?' + CG_SINGLE_TERM_ACK_WORD + r')+', core, _cg_re.I))
+    if not core or len(core) > 64:
+        return False
+    return bool(_cg_re.fullmatch(
+        r'(?:(?:这[个笔]?|那[个笔]?)?' + CG_TERM_WORDS + r'(?:也|都|这边|那边|还)?' + CG_SINGLE_TERM_ACK_WORD + r')+',
+        core, _cg_re.I))
 
 
 def cg_known_accounts(state):
@@ -247,7 +256,7 @@ def cg_guard_events(events, message, state):
             actions.append('G9_NO_NUMERIC_VOLUME_CHANGE:' + kind)
             continue
         # G11: agreeing on a single term ("利率OK") confirms nothing: no change, no deal, no review release
-        if single_term_ack and kind in ('open', 'update', 'ambiguous', 'cancel'):
+        if single_term_ack and kind in ('open', 'update', 'ambiguous', 'cancel', 'ack'):
             actions.append('G11_SINGLE_TERM_ACK:' + kind)
             continue
         fields = event.get('fields')
@@ -375,6 +384,8 @@ CG_BROKER_PREFIX = _cg_re.compile(
     r'^\s*(?:[【\[]\s*' + CG_BROKER_NAMES + r'\s*[】\]]|' + CG_BROKER_NAMES
     + r'\s*(?:\d{1,3}\s*' + CG_BROKER_NUM_SEP + r'|[)）:：])|' + CG_BROKER_NAMES + r'(?=\s*\d{1,2}\s*[:：]\s*\d)|'
     + CG_BROKER_NAMES + r'\s+(?=\S))\s*')
+CG_BROKER_TAG_ANYWHERE = _cg_re.compile(r'[【\[]\s*' + CG_BROKER_NAMES + r'\s*[】\]]')
+CG_BROKER_SUFFIX = _cg_re.compile(r'(?:^|\s+)' + CG_BROKER_NAMES + r'\s*$')
 CG_AFTER_BROKER_NUM = _cg_re.compile(r'^\s*\d{1,3}\s*' + CG_BROKER_NUM_SEP + r'\s*')
 CG_FACE = r'\[/face/[^\]]*\]'
 CG_DECOR = r'(?:' + CG_FACE + r'|[\s,，.。!！~～、…·:：;；\-—^_]|[哈呀啊哦噢呢啦嘞滴哒吧嗷呐呗嘛])'
@@ -390,27 +401,39 @@ CG_DEAL_NEGATION = _cg_re.compile(r'不|别|没法|拿不了|不行|算了|\bref
 CG_NUMERIC_TOKEN = _cg_re.compile(r'[0-9０-９]+(?:\.[0-9]+)?\s*(?:%|bp|BP|kw|KW|[eEwWkK]|亿|万)?')
 
 
-def cg_strip_broker(raw):
-    """A broker name / numbered broker prefix is decoration (AGENTS.md)."""
-    text = str(raw or '').replace('\xa0', ' ')
+def _cg_strip_broker_line(line):
     previous = None
-    while previous != text:
-        previous = text
-        nxt = CG_BROKER_PREFIX.sub('', text, count=1)
-        if nxt != text:
-            text = nxt
-            text = CG_AFTER_BROKER_NUM.sub('', text, count=1)
-    return text.strip()
+    while previous != line:
+        previous = line
+        nxt = CG_BROKER_PREFIX.sub('', line, count=1)
+        if nxt != line:
+            line = CG_AFTER_BROKER_NUM.sub('', nxt, count=1)
+    if CG_BROKER_TAG_ANYWHERE.search(line):
+        line = CG_BROKER_TAG_ANYWHERE.sub(' ', line)
+        line = _cg_re.sub(r'[ \t]{2,}', ' ', line)
+    previous = None
+    while previous != line:
+        previous = line
+        line = CG_BROKER_SUFFIX.sub('', line)
+    return line.strip()
+
+
+def cg_strip_broker(raw):
+    """A broker name / numbered broker prefix / bracketed broker tag is decoration (AGENTS.md)."""
+    text = str(raw or '').replace('\xa0', ' ')
+    if '\n' not in text:
+        return _cg_strip_broker_line(text)
+    cleaned = [_cg_strip_broker_line(line) for line in text.splitlines()]
+    return '\n'.join(line for line in cleaned if line).strip()
 
 
 def cg_is_ack(raw):
     """Only confirmation words plus decoration, no price / amount / bond."""
-    text = cg_strip_broker(raw)
+    text = CG_MEDIA_TAG.sub(' ', cg_strip_broker(raw)).strip()
     if not text:
         return False
     # 长度熔断 + 连续重复应答词字符归一化，彻底消除 O(2^N) ReDoS
-    no_face = _cg_re.sub(CG_FACE, ' ', text)
-    if len(no_face) > 64:
+    if len(text) > 64:
         return False
     # 7 位以上连续的 1 是数字（量/编号），不是应答「1」，须在折叠前拦截。
     if _cg_re.search(r'1{7,}', text):

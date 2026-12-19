@@ -7,6 +7,33 @@ import math as fast_math
 import re as fast_re
 import unicodedata as fast_unicode
 
+if 'has_explicit_own_institution_evidence' not in globals():
+    from huaxia.identity import (
+        classify_institution_tier,
+        extract_identity_profile,
+        has_explicit_own_institution_evidence,
+        is_external_lookalike,
+    )
+
+
+def _fast_strip_broker(raw):
+    fn = globals().get('cg_strip_broker')
+    if fn is None:
+        from huaxia.context_guards import cg_strip_broker as fn
+    return fn(raw)
+
+
+def _fast_is_explicitly_external(name, profile):
+    s = str(name or '').strip()
+    if not s:
+        return False
+    if is_external_lookalike(s, profile):
+        return True
+    for group in ('peer_wealth_managers', 'external_institution_keywords'):
+        if any(tok and tok in s for tok in (profile.get(group) or ())):
+            return True
+    return False
+
 
 FAST_AMOUNT = r'(?:[0-9]+(?:\.[0-9]+)?\s*(?:kw|k|w|e|亿元|万元|亿|万|元)|[1-9][0-9]*)'
 FAST_RATE = r'(?:[0-9]+\.[0-9]+\s*%?|[0-9]+\s*%)'
@@ -159,6 +186,7 @@ def fast_terms(raw, message, state, engine):
     labels = {'本方账户': 'our_account_raw', '对手账户': 'counterparty_account_raw',
               '方向': 'funding_direction', '金额': 'amount_wan', '期限': 'tenor', '利率': 'rate_pct'}
     fields = {}
+    raw_dir = None
     for line in raw.splitlines():
         match = fast_match(r'([^:：]+)[:：]\s*(.+)', line.strip())
         if not match or match[1] not in labels or labels[match[1]] in fields:
@@ -168,9 +196,9 @@ def fast_terms(raw, message, state, engine):
             if not fast_account(value):
                 return None
         elif key == 'funding_direction':
-            if value not in ('借', '出'):
+            if value not in ('借', '出', '正回购', '逆回购'):
                 return None
-            value = engine['_direction_from_source'](message, 'sender')
+            raw_dir = value
         elif key == 'tenor':
             if not fast_match(FAST_TENOR, value):
                 return None
@@ -184,9 +212,34 @@ def fast_terms(raw, message, state, engine):
         fields[key] = value
     if not {'funding_direction', 'amount_wan', 'tenor', 'rate_pct', 'our_account_raw'} <= fields.keys():
         return None
+    dir_subject = 'sender'
+    if message.get('message_direction') == 'received':
+        profile = extract_identity_profile(message, state)
+        raw_our = fields.get('our_account_raw')
+        raw_cp = fields.get('counterparty_account_raw')
+        our_tier = classify_institution_tier(raw_our, profile) if raw_our else 0
+        cp_tier = classify_institution_tier(raw_cp, profile) if raw_cp else 0
+        if our_tier >= 1 and our_tier > cp_tier:
+            if not has_explicit_own_institution_evidence(raw, profile):
+                return None
+            dir_subject = 'local'
+        elif our_tier == 0 and (
+            cp_tier >= 1
+            or (_fast_is_explicitly_external(raw_our, profile) and raw_cp and not _fast_is_explicitly_external(raw_cp, profile))
+        ):
+            fields['our_account_raw'] = raw_cp
+            fields['counterparty_account_raw'] = raw_our
+            dir_subject = 'sender'
+    resolved_dir = engine['_direction_from_source'](message, dir_subject) if raw_dir else None
+    if resolved_dir is None:
+        return None
+    fields['funding_direction'] = resolved_dir
     active = [i for i in state['inquiries'] if i.get('status') != 'cancelled']
     if not active:
-        return [fast_event('open', fields, message)]
+        ev = fast_event('open', fields, message)
+        if dir_subject != 'sender':
+            ev['direction_subject'] = dir_subject
+        return [ev]
     candidates = [i for i in active if all(i['fields'].get(k) in (None, fields[k]) for k in
                   ('our_account_raw', 'tenor', 'funding_direction'))]
     if len(candidates) != 1:
@@ -198,7 +251,10 @@ def fast_terms(raw, message, state, engine):
         return None
     if target['fields'].get('counterparty_account_raw') and fields.get('counterparty_account_raw') not in (None, target['fields']['counterparty_account_raw']):
         return None
-    return [fast_event('update', {k: v for k, v in fields.items() if target['fields'].get(k) != v}, message, target)]
+    ev = fast_event('update', {k: v for k, v in fields.items() if target['fields'].get(k) != v}, message, target)
+    if dir_subject != 'sender':
+        ev['direction_subject'] = dir_subject
+    return [ev]
 
 
 def fast_market_move(raw, message, state, engine):
@@ -246,14 +302,29 @@ def context_fast_events(message, state, engine) -> list[dict] | None:
         return [{'event_type': 'collateral'}]
     if '\n' in raw:
         return fast_terms(original.strip(), message, state, engine)
-    # Entire message must be a sender-side inventory broadcast, without accounts.
-    quote = fast_match(r'(借|出)\s*(' + FAST_TENOR + r')\s+(' + FAST_AMOUNT + r')\s+(' + FAST_RATE + ')', raw)
+    # Entire message must be a sender-side inventory broadcast (or broker-relayed own-institution broadcast), without accounts.
+    stripped = _fast_strip_broker(raw)
+    quote = fast_match(r'(?:([^\s,，:：]{1,32}?)\s*)?(借|出|正回购|逆回购)\s*(' + FAST_TENOR + r')\s+(' + FAST_AMOUNT + r')\s+(' + FAST_RATE + ')', stripped)
     if quote:
-        direction = engine['_direction_from_source'](message, 'sender')
-        amount = fast_number(quote[3], engine)
-        rate = fast_number(quote[4], engine, True)
+        lead = (quote[1] or '').strip()
+        dir_subject = 'sender'
+        if lead:
+            profile = extract_identity_profile(message, state)
+            org_aliases = set(profile.get('org_aliases') or ())
+            if (message['message_direction'] == 'received'
+                    and lead in org_aliases
+                    and has_explicit_own_institution_evidence(lead, profile)):
+                dir_subject = 'local'
+            else:
+                return None
+        direction = engine['_direction_from_source'](message, dir_subject)
+        amount = fast_number(quote[4], engine)
+        rate = fast_number(quote[5], engine, True)
         if direction is None or amount is None or rate is None:
             return None
-        return [fast_event('quote', {'funding_direction': direction, 'tenor': engine['_tenor'](quote[2]),
-                                    'amount_wan': amount, 'rate_pct': rate}, message)]
+        ev = fast_event('quote', {'funding_direction': direction, 'tenor': engine['_tenor'](quote[3]),
+                                  'amount_wan': amount, 'rate_pct': rate}, message)
+        if dir_subject != 'sender':
+            ev['direction_subject'] = dir_subject
+        return [ev]
     return fast_market_move(raw, message, state, engine) or fast_reply(raw, message, state, engine) or fast_update(raw, message, state, engine)

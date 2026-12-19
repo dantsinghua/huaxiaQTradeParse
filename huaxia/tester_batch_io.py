@@ -13,6 +13,7 @@ from itertools import chain
 from zipfile import ZIP_DEFLATED, BadZipFile, ZipFile
 from zlib import error as ZlibError
 
+from huaxia.identity import classify_institution_tier, is_own_trader_name, is_own_trader_uin
 from huaxia.money_fields import MONEY_AMOUNTS, MONEY_DOMAIN, MONEY_HEADERS, MONEY_KEYS, MONEY_RATES
 from huaxia.tester_xls import is_percent_format
 from scripts.export_excel_results import Workbook
@@ -625,10 +626,12 @@ def _explicit_direction(value, tab, row):
     return None
 
 
-def _role(fields, trader, tab, row, note_direction):
+def _role(fields, trader, tab, row, note_direction, *, identity_profile=None):
     sender = fields['sender'].strip()
     our = fields.get('trader', '').strip() or trader.strip()
     explicit = _explicit_direction(fields.get('direction', ''), tab, row)
+    sender_org = fields.get('sender_org', '').strip()
+    receiver_org = fields.get('receiver_org', '').strip()
     if explicit:
         sent = explicit == 'sent'
     elif our:
@@ -636,7 +639,21 @@ def _role(fields, trader, tab, row, note_direction):
     elif note_direction:
         sent = note_direction == 'sent'
     else:
-        sent = bool(re.fullmatch(r'(?:本方|我方|交易员)[A-Za-z0-9]*', sender))
+        sent = None
+        if sender_org or receiver_org:
+            s_tier = classify_institution_tier(sender_org, identity_profile) if sender_org else None
+            r_tier = classify_institution_tier(receiver_org, identity_profile) if receiver_org else None
+            if s_tier is not None and s_tier >= 2:
+                sent = True
+            elif r_tier is not None and r_tier >= 2 and s_tier == 0:
+                sent = False
+            elif s_tier == 0:
+                sent = False
+        if sent is None and identity_profile is not None:
+            if is_own_trader_uin(sender, identity_profile) or is_own_trader_name(sender, identity_profile):
+                sent = True
+        if sent is None:
+            sent = bool(re.fullmatch(r'(?:本方|我方|交易员)[A-Za-z0-9]*', sender))
     receiver = fields.get('receiver', '').strip()
     if sent:
         return 'sent', sender, receiver or '对方'
@@ -695,7 +712,7 @@ def _money_parties(fields, context, tab, row):
     return sender, receiver, 'sent' if sent else 'received'
 
 
-def _read(filename, raw, mode, trader, *, money=False):
+def _read(filename, raw, mode, trader, *, money=False, identity_profile=None):
     items = []
     restored_sessions = set()
     count = chars = sessions = 0
@@ -767,7 +784,14 @@ def _read(filename, raw, mode, trader, *, money=False):
                     our, peer = (sender, receiver) if direction == 'sent' else (receiver, sender)
                 else:
                     receiver = fields.get('receiver', '').strip()
-                    direction, our, peer = _role(fields, trader, tab, row, context[1] if context else '')
+                    direction, our, peer = _role(
+                        fields,
+                        trader,
+                        tab,
+                        row,
+                        context[1] if context else '',
+                        identity_profile=identity_profile,
+                    )
                 restored = context is not None and not group
                 sessions_by_group = note_groups if restored else groups
                 key = context[0] if restored else group
@@ -878,7 +902,7 @@ def _read(filename, raw, mode, trader, *, money=False):
 
 
 def import_workbook(filename: str, raw: bytes, mode: str = 'auto', trader: str = '', *,
-                    domain: str = 'spot_bond') -> tuple[str, list[dict]]:
+                    domain: str = 'spot_bond', identity_profile=None) -> tuple[str, list[dict]]:
     """整份验证完成后才返回消息，拒绝部分成功及在错误里泄露单元格内容。"""
     if domain not in ('spot_bond', MONEY_DOMAIN):
         raise ValueError('跑批类型无效')
@@ -889,7 +913,7 @@ def import_workbook(filename: str, raw: bytes, mode: str = 'auto', trader: str =
     if len(raw) > MAX_BYTES:
         raise ValueError('Excel 文件不能超过 16 MiB')
     try:
-        return _read(filename, raw, mode, trader, money=domain == MONEY_DOMAIN)
+        return _read(filename, raw, mode, trader, money=domain == MONEY_DOMAIN, identity_profile=identity_profile)
     except _Invalid:
         raise
     except (

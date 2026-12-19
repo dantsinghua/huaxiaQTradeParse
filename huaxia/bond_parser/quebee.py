@@ -254,23 +254,29 @@ def enrich_spot_result_with_quebee_fields(
         inst_code_cache[s] = code
         return code
 
-    global_oco = extract_oco_flag(raw_text)
-    if global_oco != '0' and len(res.get('quote_results') or []) > 1:
-        # 券行内的互斥条件只约束该券。仅独立的组合标题可由各行继承。
-        first_line = raw_text.strip().split('\n', 1)[0]
-        if any(extract_oco_flag(q.get('evidence_text')) != '0'
-               for q in res['quote_results'] if isinstance(q, dict)):
-            global_oco = extract_oco_flag(first_line) if not re.search(r'\d', first_line) else '0'
-    global_private = extract_private_quote_flag(raw_text)
-    global_conds = extract_trade_conditions(raw_text)
-    global_broker_id = extract_broker_comp_id(
-        raw_text,
-        counterparty_name=cp_name,
-        sender_name=sender_name,
-    )
-
     # 当 Dify 工作流已产出规范 Quebee 语义字段（quebee_fields_canonical=True）时，宿主仅做 ES 主数据代码/简称回填与只读透传，绝不再跑冲突正则。
     is_canonical = bool(res.get('quebee_fields_canonical'))
+    _globals_cache: dict[str, Any] = {}
+
+    def _get_global_extracts() -> tuple[str, str, dict[str, str], str]:
+        if 'computed' not in _globals_cache:
+            g_oco = extract_oco_flag(raw_text)
+            if g_oco != '0' and len(res.get('quote_results') or []) > 1:
+                # 券行内的互斥条件只约束该券。仅独立的组合标题可由各行继承。
+                first_line = raw_text.strip().split('\n', 1)[0]
+                if any(extract_oco_flag(q.get('evidence_text')) != '0'
+                       for q in res['quote_results'] if isinstance(q, dict)):
+                    g_oco = extract_oco_flag(first_line) if not re.search(r'\d', first_line) else '0'
+            g_priv = extract_private_quote_flag(raw_text)
+            g_conds = extract_trade_conditions(raw_text)
+            g_broker = extract_broker_comp_id(
+                raw_text,
+                counterparty_name=cp_name,
+                sender_name=sender_name,
+            )
+            _globals_cache['computed'] = (g_oco, g_priv, g_conds, g_broker)
+        return _globals_cache['computed']
+
     for q in res.get('quote_results') or []:
         if not isinstance(q, dict):
             continue
@@ -313,6 +319,7 @@ def enrich_spot_result_with_quebee_fields(
                 if qf.get('ofr_volume_wan') is not None
                 else (qf.get('bid_volume_wan') if qf.get('bid_volume_wan') is not None else p_single_vol)
             )
+        global_oco, global_private, global_conds, global_broker_id = _get_global_extracts()
         seg_oco = extract_oco_flag(ev_text)
         oco_val = seg_oco if seg_oco != '0' else global_oco
         seg_priv = extract_private_quote_flag(ev_text)
@@ -427,6 +434,7 @@ def enrich_spot_result_with_quebee_fields(
             inf['bargain_flag'] = extract_bargain_flag(raw_text) if is_touched else inf.get('bargain_flag', '0')
         if is_touched or 'quote_divided_flag' not in inf:
             inf['quote_divided_flag'] = extract_quote_divided_flag(raw_text) if is_touched else inf.get('quote_divided_flag', 'N')
+        global_oco, global_private, _, _ = _get_global_extracts()
         if is_touched or 'oco_flag' not in inf:
             new_oco = global_oco if is_touched else '0'
             inf['oco_flag'] = new_oco if (is_touched and (new_oco != '0' or 'oco_flag' not in inf)) else inf.get('oco_flag', '0')
@@ -493,7 +501,7 @@ def enrich_spot_result_with_quebee_fields(
     if isinstance(state.get('inquiries'), list):
         for inq in state['inquiries']:
             if isinstance(inq, dict) and inq.get('inquiry_id'):
-                _enrich_inquiry_dict(inq, recompute_derived=True)
+                _enrich_inquiry_dict(inq, recompute_derived=not is_canonical)
 
     # 3. 丰富成交单 deal_results
     for d in res.get('deal_results') or []:
@@ -609,11 +617,10 @@ def _resolve_our_direction_for_quote(
             if pfid and str(fz.get('fuzzy_inquiry_id') or '') == pfid:
                 return f_od
 
-    # 存在在谈业务时，已成交记录不能改变当前方向。仅存历史的会话沿用原有回退。
+    # 存在在谈业务时，已成交记录不能改变当前方向；已结案的其他券方向也不外溢给无关新券（仅保留同券历史）。
     if not active_dirs:
         if previous_bond:
             return previous_bond
-        active_dirs = previous_dirs
     if len(active_dirs) == 1:
         return next(iter(active_dirs))
 
@@ -684,8 +691,12 @@ def build_quebee_mq_messages(
 
     msg_id = str(message.get('message_id') or '')
     raw_text = str(message.get('raw_text') or '')
-    # origMsg 只发聊天原文。OCR 归一化文本仅供解析，不改动原文（AGENTS.md）。
-    orig_text = str(message.get('source_raw_text') or raw_text)
+    # origMsg 只发聊天原文。OCR 归一化文本仅供解析，不改动原文（AGENTS.md）；空字符串 source_raw_text 不可回落 raw_text。
+    orig_text = str(
+        message['source_raw_text']
+        if ('source_raw_text' in message and message['source_raw_text'] is not None)
+        else raw_text
+    )
     raw_st = message.get('send_time_ms') if message.get('send_time_ms') is not None else message.get('sendTime')
     eff_time_src = raw_st if (raw_st is not None and str(raw_st).strip() != '') else message.get('message_time')
     send_time_ms = format_epoch_ms(eff_time_src)

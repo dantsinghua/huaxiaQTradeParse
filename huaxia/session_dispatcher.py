@@ -7,7 +7,7 @@
 """
 from __future__ import annotations
 
-from collections import deque
+from collections import OrderedDict, deque
 from concurrent.futures import Future, ThreadPoolExecutor
 import json
 import threading
@@ -104,15 +104,19 @@ class SessionParallelDispatcher:
         halt_session_on_error: bool = False,
         retain_state_json: bool = True,
         max_order_history: int = 2000,
+        quantum: int = 1,
+        on_evict: Callable[[str], None] | None = None,
     ) -> None:
         if max_workers < 1:
             raise ValueError('MAX_WORKERS_MUST_BE_POSITIVE')
         self._step_handler = step_handler
         self._max_workers = int(max_workers)
         self._on_step_done = on_step_done
+        self._on_evict = on_evict
         self._halt_session_on_error = bool(halt_session_on_error)
         self._retain_state_json = bool(retain_state_json)
         self._max_order_history = max(16, int(max_order_history))
+        self._quantum = max(1, int(quantum))
         self._pool = ThreadPoolExecutor(max_workers=self._max_workers, thread_name_prefix='hx-session')
         self._coord_lock = threading.Lock()
         self._session_locks: dict[str, threading.Lock] = {}
@@ -168,7 +172,13 @@ class SessionParallelDispatcher:
             if processed is not None:
                 self._evicted_sessions += 1
                 self._evicted_messages += int(processed)
-            return True
+        for hook in (self._on_evict, getattr(self._step_handler, 'evict_session', None)):
+            if callable(hook):
+                try:
+                    hook(session_key)
+                except Exception:
+                    pass
+        return True
 
     def stats(self) -> dict:
         with self._coord_lock:
@@ -201,107 +211,160 @@ class SessionParallelDispatcher:
             if should_schedule:
                 self._session_active.add(skey)
         if should_schedule:
-            self._pool.submit(self._drain_session_queue, skey)
+            try:
+                self._pool.submit(self._drain_session_queue, skey)
+            except BaseException:
+                with self._coord_lock:
+                    self._session_active.discard(skey)
+                raise
         return fut
 
     def _drain_session_queue(self, session_key: str) -> None:
-        session_lock = self._session_locks[session_key]
-        while True:
-            with self._coord_lock:
-                q = self._session_queues.get(session_key)
-                if not q:
-                    self._session_active.discard(session_key)
-                    return
-                message, fut = q.popleft()
+        owns_active = True
+        try:
+            processed_in_quantum = 0
+            while processed_in_quantum < self._quantum:
+                message = None
+                fut: Future | None = None
+                session_lock: threading.Lock | None = None
+                while True:
+                    with self._coord_lock:
+                        q = self._session_queues.get(session_key)
+                        if not q:
+                            self._session_active.discard(session_key)
+                            owns_active = False
+                            return
+                        session_lock = self._session_locks.get(session_key)
+                        message, fut = q.popleft()
+                    if fut.set_running_or_notify_cancel():
+                        break
 
-            if not fut.set_running_or_notify_cancel():
-                continue
+                if session_lock is None:
+                    with self._coord_lock:
+                        session_lock = self._session_locks.setdefault(session_key, threading.Lock())
 
-            # 会话级互斥锁：严格保证同一会话在任意时刻最多只有 1 条消息执行
-            with session_lock:
-                with self._coord_lock:
-                    cur_in_flight = self._in_flight_per_session.get(session_key, 0) + 1
-                    self._in_flight_per_session[session_key] = cur_in_flight
-                    if cur_in_flight > self._max_intra_session_concurrency:
-                        self._max_intra_session_concurrency = cur_in_flight
-                    if cur_in_flight > 1:
-                        self._intra_session_violations += 1
-                    self._active_sessions_now += 1
-                    if self._active_sessions_now > self._peak_parallel_sessions:
-                        self._peak_parallel_sessions = self._active_sessions_now
-                    prev_state = self._states.get(session_key, '{}')
-                    already_faulted = self._halt_session_on_error and (session_key in self._faulted_sessions)
+                outcome_payload = None
+                outcome_exc: BaseException | None = None
+                # 会话级互斥锁：严格保证同一会话在任意时刻最多只有 1 条消息执行
+                with session_lock:
+                    with self._coord_lock:
+                        cur_in_flight = self._in_flight_per_session.get(session_key, 0) + 1
+                        self._in_flight_per_session[session_key] = cur_in_flight
+                        if cur_in_flight > self._max_intra_session_concurrency:
+                            self._max_intra_session_concurrency = cur_in_flight
+                        if cur_in_flight > 1:
+                            self._intra_session_violations += 1
+                        self._active_sessions_now += 1
+                        if self._active_sessions_now > self._peak_parallel_sessions:
+                            self._peak_parallel_sessions = self._active_sessions_now
+                        prev_state = self._states.get(session_key, '{}')
+                        already_faulted = self._halt_session_on_error and (session_key in self._faulted_sessions)
 
-                t0 = time.perf_counter()
-                try:
-                    if cur_in_flight > 1:
-                        raise RuntimeError(f'INTRA_SESSION_SERIAL_VIOLATION:{session_key}')
-                    next_state = prev_state
-                    if already_faulted:
-                        execution = 'blocked_after_failed_message'
-                        error = 'BLOCKED_AFTER_PREVIOUS_ERROR'
-                        result_obj = _make_error_spot_result(message, error, blocked=True)
-                        elapsed_ms = 0.0
-                    else:
-                        try:
-                            result_obj, next_state = self._step_handler(message, prev_state)
-                            execution, error = 'succeeded', None
-                        except Exception as exc:
-                            if not self._halt_session_on_error or str(exc).startswith('INTRA_SESSION_SERIAL_VIOLATION:'):
-                                raise
-                            execution = 'failed'
-                            error = f'{type(exc).__name__}: {str(exc)[:240]}'
-                            result_obj = _make_error_spot_result(message, error)
-                            if getattr(exc, 'run_id', None) or getattr(exc, 'attempts', None):
-                                result_obj['_dify_proof'] = {
-                                    'workflow_run_id': getattr(exc, 'run_id', None),
-                                    'workflow_id': None,
-                                    'dify_elapsed_seconds': None,
-                                    'attempts': len(getattr(exc, 'attempts', None) or ()),
-                                }
-                        elapsed_ms = round((time.perf_counter() - t0) * 1000.0, 3)
-
-                    step_payload = {
-                        'session_key': session_key,
-                        'message_id': message.get('message_id'),
-                        'execution': execution,
-                        'error': error,
-                        'elapsed_ms': elapsed_ms,
-                        'result': result_obj,
-                        'state_json': next_state if self._retain_state_json else '{}',
-                    }
-                    # 回调负责必要持久化。失败时让 Future 抛出原异常，不重入回调或提交新状态。
-                    persisted = False
+                    t0 = time.perf_counter()
                     try:
-                        if self._on_step_done is not None:
-                            self._on_step_done(step_payload)
-                        persisted = True
+                        if cur_in_flight > 1:
+                            raise RuntimeError(f'INTRA_SESSION_SERIAL_VIOLATION:{session_key}')
+                        next_state = prev_state
+                        if already_faulted:
+                            execution = 'blocked_after_failed_message'
+                            error = 'BLOCKED_AFTER_PREVIOUS_ERROR'
+                            result_obj = _make_error_spot_result(message, error, blocked=True)
+                            elapsed_ms = 0.0
+                        else:
+                            try:
+                                result_obj, next_state = self._step_handler(message, prev_state)
+                                execution, error = 'succeeded', None
+                            except Exception as exc:
+                                if not self._halt_session_on_error or str(exc).startswith('INTRA_SESSION_SERIAL_VIOLATION:'):
+                                    raise
+                                execution = 'failed'
+                                error = f'{type(exc).__name__}: {str(exc)[:240]}'
+                                result_obj = _make_error_spot_result(message, error)
+                                if getattr(exc, 'run_id', None) or getattr(exc, 'attempts', None):
+                                    result_obj['_dify_proof'] = {
+                                        'workflow_run_id': getattr(exc, 'run_id', None),
+                                        'workflow_id': None,
+                                        'dify_elapsed_seconds': None,
+                                        'attempts': len(getattr(exc, 'attempts', None) or ()),
+                                    }
+                            elapsed_ms = round((time.perf_counter() - t0) * 1000.0, 3)
+
+                        step_payload = {
+                            'session_key': session_key,
+                            'message_id': message.get('message_id'),
+                            'execution': execution,
+                            'error': error,
+                            'elapsed_ms': elapsed_ms,
+                            'result': result_obj,
+                            'state_json': next_state if self._retain_state_json else '{}',
+                        }
+                        # 回调负责必要持久化。失败时让 Future 抛出原异常，不重入回调或提交新状态。
+                        persisted = False
+                        try:
+                            if self._on_step_done is not None:
+                                self._on_step_done(step_payload)
+                            persisted = True
+                        finally:
+                            with self._coord_lock:
+                                if not persisted:
+                                    self._failed_messages += 1
+                                    self._faulted_sessions[session_key] = 'ON_STEP_DONE_FAILED'
+                                elif execution == 'succeeded':
+                                    self._states[session_key] = next_state
+                                elif execution == 'failed':
+                                    self._faulted_sessions[session_key] = error
+                                    self._failed_messages += 1
+                                else:
+                                    self._blocked_messages += 1
+                                self._processed_per_session[session_key] = self._processed_per_session.get(session_key, 0) + 1
+                                order = self._execution_order_per_session.get(session_key)
+                                if order is None:
+                                    order = deque(maxlen=self._max_order_history)
+                                    self._execution_order_per_session[session_key] = order
+                                order.append(str(message.get('message_id', '')))
+                        outcome_payload = step_payload
+                        del step_payload, result_obj
+                    except BaseException as exc:
+                        outcome_exc = exc
                     finally:
                         with self._coord_lock:
-                            if not persisted:
-                                self._failed_messages += 1
-                                self._faulted_sessions[session_key] = 'ON_STEP_DONE_FAILED'
-                            elif execution == 'succeeded':
-                                self._states[session_key] = next_state
-                            elif execution == 'failed':
-                                self._faulted_sessions[session_key] = error
-                                self._failed_messages += 1
-                            else:
-                                self._blocked_messages += 1
-                            self._processed_per_session[session_key] = self._processed_per_session.get(session_key, 0) + 1
-                            order = self._execution_order_per_session.get(session_key)
-                            if order is None:
-                                order = deque(maxlen=self._max_order_history)
-                                self._execution_order_per_session[session_key] = order
-                            order.append(str(message.get('message_id', '')))
-                    fut.set_result(step_payload)
-                    del step_payload, result_obj
-                except BaseException as exc:
-                    fut.set_exception(exc)
-                finally:
-                    with self._coord_lock:
-                        self._in_flight_per_session[session_key] = max(0, self._in_flight_per_session.get(session_key, 1) - 1)
-                        self._active_sessions_now = max(0, self._active_sessions_now - 1)
+                            self._in_flight_per_session[session_key] = max(0, self._in_flight_per_session.get(session_key, 1) - 1)
+                            self._active_sessions_now = max(0, self._active_sessions_now - 1)
+
+                processed_in_quantum += 1
+                need_resubmit = False
+                is_last_in_quantum = processed_in_quantum >= self._quantum
+                with self._coord_lock:
+                    q = self._session_queues.get(session_key)
+                    if not q:
+                        # 队空时先释放 _session_active 再唤醒 Future，保证 fut.result() 后立即 evict_session 零自旋成功
+                        self._session_active.discard(session_key)
+                        owns_active = False
+                    elif is_last_in_quantum:
+                        need_resubmit = True
+
+                if need_resubmit:
+                    # 公平跨会话调度：时间片用尽且队非空时重新入线程池队尾，避免突发会话长期独占工作线程
+                    try:
+                        self._pool.submit(self._drain_session_queue, session_key)
+                        owns_active = False
+                    except BaseException:
+                        with self._coord_lock:
+                            self._session_active.discard(session_key)
+                            owns_active = False
+
+                if outcome_exc is not None:
+                    fut.set_exception(outcome_exc)
+                else:
+                    fut.set_result(outcome_payload)
+                del outcome_payload, outcome_exc
+
+                if not owns_active:
+                    return
+        finally:
+            if owns_active:
+                with self._coord_lock:
+                    self._session_active.discard(session_key)
 
     def run_batch(self, messages: list[dict], *, session_key_fn: Callable[[dict], str] | None = None) -> list[dict]:
         """批量输入消息流：不同会话并行执行，同一会话按输入先后顺序严格串行执行，最终按原消息顺序返回结果。"""
@@ -329,8 +392,14 @@ class SessionParallelDispatcher:
                 if skey not in self._session_active:
                     self._session_active.add(skey)
                     to_schedule.append(skey)
-        for skey in to_schedule:
-            self._pool.submit(self._drain_session_queue, skey)
+        for idx, skey in enumerate(to_schedule):
+            try:
+                self._pool.submit(self._drain_session_queue, skey)
+            except BaseException:
+                with self._coord_lock:
+                    for rem_key in to_schedule[idx:]:
+                        self._session_active.discard(rem_key)
+                raise
         return [f.result() for f in futures]
 
 
@@ -345,6 +414,7 @@ def make_spot_bond_step_handler(
     dify_client=None,
     master_data_json: str = '[]',
     history_window: int = 16,
+    max_history_sessions: int = 2048,
 ) -> StepHandler:
     """构建现券（Spot Bond）单步会话状态归约处理器（支持线上 Dify 1.18 /v1/workflows/run 或离线内嵌节点）。"""
     if dify_client is not None:
@@ -353,13 +423,18 @@ def make_spot_bond_step_handler(
             if isinstance(master_data_json, str) and master_data_json.strip() not in ('', '[]')
             else None
         )
-        session_histories: dict[tuple, list[dict]] = {}
+        max_hist = max(1, int(max_history_sessions))
+        session_histories: OrderedDict[tuple, list[dict]] = OrderedDict()
         hist_lock = threading.Lock()
 
         def _live_spot_step(message: dict, prev_state_json: str) -> tuple[dict, str]:
             conv_key = (derive_session_key(message), *_message_scope(message))
             with hist_lock:
-                history_slice = list(session_histories.get(conv_key, ()))
+                if conv_key in session_histories:
+                    session_histories.move_to_end(conv_key)
+                    history_slice = list(session_histories[conv_key])
+                else:
+                    history_slice = []
             prev_state = json.loads(prev_state_json) if prev_state_json and prev_state_json != '{}' else {}
             wire_msg = {k: v for k, v in message.items() if k != 'original_images'}
             res, proof = dify_client.parse(
@@ -386,12 +461,26 @@ def make_spot_bond_step_handler(
             }
             if history_window > 0 and not is_blocked:
                 with hist_lock:
-                    arr = session_histories.setdefault(conv_key, [])
+                    arr = session_histories.get(conv_key)
+                    if arr is None:
+                        arr = []
+                        session_histories[conv_key] = arr
+                    else:
+                        session_histories.move_to_end(conv_key)
                     arr.append(wire_msg)
                     if len(arr) > history_window:
                         del arr[:-history_window]
+                    while len(session_histories) > max_hist:
+                        session_histories.popitem(last=False)
             return clean_res, next_st
 
+        def _evict_spot_history(session_key: str) -> None:
+            with hist_lock:
+                for ck in [k for k in session_histories if k[0] == session_key]:
+                    session_histories.pop(ck, None)
+
+        _live_spot_step.evict_session = _evict_spot_history  # type: ignore[attr-defined]
+        _live_spot_step._session_histories = session_histories  # type: ignore[attr-defined]
         return _live_spot_step
 
     if dsl_pre_fn is None:
@@ -418,6 +507,7 @@ def make_money_market_step_handler(
     llm_fn: Callable[[str], str] | None = None,
     dify_client=None,
     master_data_json: str = '[]',
+    max_history_sessions: int = 2048,
 ) -> StepHandler:
     """构建华夏资金（Money Market）单步会话状态归约处理器（支持本地完整工作流管线或线上 DifyContextClient）。"""
     from huaxia.context_engine import _scope_date
@@ -437,7 +527,8 @@ def make_money_market_step_handler(
 
     if dify_client is not None:
         master_obj = json.loads(master_data_json) if isinstance(master_data_json, str) and master_data_json != '[]' else None
-        money_histories: dict[tuple, list[dict]] = {}
+        max_hist = max(1, int(max_history_sessions))
+        money_histories: OrderedDict[tuple, list[dict]] = OrderedDict()
         hist_lock = threading.Lock()
 
         def _live_step(message: dict, prev_state_json: str) -> tuple[dict, str]:
@@ -445,7 +536,11 @@ def make_money_market_step_handler(
             eff_state_json = _resolve_prev_state_for_date(message, prev_state_json)
             prev_state = json.loads(eff_state_json) if eff_state_json != '{}' else None
             with hist_lock:
-                hist_slice = list(money_histories.get(conv_key, ()))
+                if conv_key in money_histories:
+                    money_histories.move_to_end(conv_key)
+                    hist_slice = list(money_histories[conv_key])
+                else:
+                    hist_slice = []
             res, proof = dify_client.parse(message, prev_state, hist_slice, [], master_data=master_obj)
             validate_workflow_identity(message, res, res.get('state') or {})
             is_blocked = res.get('processing_status') == 'security_blocked'
@@ -454,10 +549,17 @@ def make_money_market_step_handler(
             else:
                 next_st = json.dumps(res.get('state', {}), ensure_ascii=False)
                 with hist_lock:
-                    arr = money_histories.setdefault(conv_key, [])
+                    arr = money_histories.get(conv_key)
+                    if arr is None:
+                        arr = []
+                        money_histories[conv_key] = arr
+                    else:
+                        money_histories.move_to_end(conv_key)
                     arr.append({k: v for k, v in message.items() if k != 'original_images'})
                     if len(arr) > 16:
                         del arr[:-16]
+                    while len(money_histories) > max_hist:
+                        money_histories.popitem(last=False)
             clean_res = {k: v for k, v in res.items() if k != 'state'}
             if isinstance(proof, dict):
                 clean_res['_dify_proof'] = {
@@ -470,6 +572,13 @@ def make_money_market_step_handler(
                 }
             return clean_res, next_st
 
+        def _evict_money_history(session_key: str) -> None:
+            with hist_lock:
+                for ck in [k for k in money_histories if k[0] == session_key]:
+                    money_histories.pop(ck, None)
+
+        _live_step.evict_session = _evict_money_history  # type: ignore[attr-defined]
+        _live_step._money_histories = money_histories  # type: ignore[attr-defined]
         return _live_step
 
     if dsl_pre_fn is None:

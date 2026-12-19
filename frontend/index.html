@@ -40,6 +40,7 @@
       </div>
       <button class="ghost-btn" onclick="window.hxApp.openConnectionModal()">🔌 后端连接</button>
       <button class="ghost-btn" onclick="window.hxApp.openConfigModal()">⚙️ 工作流配置</button>
+      <button class="ghost-btn" id="identity-config-open" onclick="window.hxApp.openIdentityModal()">🪪 本方交易员UIN配置</button>
       <button class="ghost-btn" onclick="window.hxApp.openImportModal()">↑ 批量导入</button>
       <a class="ghost-btn js-dl-xlsx" href="#" download="会话语料批量导入模板.xlsx">↓ Excel 模板</a>
     </div>
@@ -899,6 +900,107 @@
       <div id="conn-probe-msg" class="mono" style="font-size:11.5px;color:#6EE7B7;min-height:18px;"></div>
       <div style="display:flex;justify-content:flex-end;gap:8px;margin-top:8px;">
         <button class="btn-primary-send" onclick="window.hxApp.saveConnectionConfig()">保存并测试连接</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- ==================== 弹窗 4：本方机构与本方交易员 UIN 清单热配置 ==================== -->
+  <div class="modal-mask" id="identity-modal" onclick="window.hxApp.onMaskClick(event, 'identity-modal')">
+    <div class="modal-box" style="width:min(920px, 95vw);">
+      <div class="modal-head">
+        <h3>🪪 本方机构与本方交易员 UIN 清单（在测交易员，均为本方交易员）</h3>
+        <button class="ghost-btn" type="button" onclick="window.hxApp.closeModal('identity-modal')">✕ 关闭</button>
+      </div>
+      <div style="padding:10px 12px;border-radius:11px;background:rgba(59,130,246,0.12);border:1px solid rgba(96,165,250,0.34);font-size:12px;line-height:1.6;color:#DBEAFE;margin-bottom:12px;">
+        <strong>本方机构与本方交易员 UIN 清单（在测交易员，均为本方交易员）</strong>：
+        页面维护的本方交易员 UIN（含在测交易员）、本方机构别名与机器人清单保存后实时热生效并持久化到数据库（直连 <code>/v1/identity/config</code>）。
+      </div>
+
+      <div class="wf-section" style="margin-bottom:12px;">
+        <div style="display:flex;justify-content:space-between;align-items:center;gap:8px;flex-wrap:wrap;">
+          <div style="display:flex;align-items:center;gap:8px;">
+            <strong style="font-size:13px;color:#93C5FD;">👤 本方交易员 UIN 清单</strong>
+            <span class="mini-badge mono" id="id-traders-count">0 人</span>
+          </div>
+          <button class="ghost-btn" type="button" id="id-add-trader-btn" onclick="window.hxApp.addIdentityTraderRow()">+ 新增交易员 UIN</button>
+        </div>
+        <div class="table-scroll" style="max-height:220px;">
+          <table class="glass-tbl">
+            <thead>
+              <tr>
+                <th style="width:24%;">UIN（必填）</th>
+                <th style="width:20%;">交易员姓名（可选）</th>
+                <th style="width:24%;">部门/备注（可选）</th>
+                <th style="width:12%;text-align:center;">在测交易员</th>
+                <th style="width:10%;text-align:center;">启用</th>
+                <th style="width:10%;text-align:center;">操作</th>
+              </tr>
+            </thead>
+            <tbody id="id-traders-tbody"></tbody>
+          </table>
+        </div>
+        <div style="display:flex;gap:8px;align-items:flex-end;flex-wrap:wrap;margin-top:4px;">
+          <div class="wf-field" style="flex:1;min-width:240px;">
+            <span>批量粘贴 UIN（逗号、分号或换行分隔，一次批量追加，自动去重）</span>
+            <textarea id="id-bulk-uins" class="dark-textarea" style="height:56px;font-size:12px;" placeholder="例如：10086, 10087&#10;20001 张三 固收一部"></textarea>
+          </div>
+          <button class="ghost-btn" type="button" id="id-bulk-append-btn" onclick="window.hxApp.bulkAppendIdentityUins()" style="height:36px;">＋ 批量追加 UIN</button>
+        </div>
+      </div>
+
+      <div class="wf-section">
+        <strong style="font-size:13px;color:#6EE7B7;">🏦 本方机构与防误判配置</strong>
+        <div class="wf-grid" style="margin-top:2px;">
+          <div class="wf-field">
+            <span>本方机构主名称</span>
+            <input type="text" id="id-canonical-name" class="dark-input" value="华夏理财" placeholder="华夏理财" />
+          </div>
+          <div class="wf-field">
+            <span>本方机构别名（逗号分隔）</span>
+            <input type="text" id="id-org-aliases" class="dark-input" value="华夏理财, 华夏理财有限责任公司, 华理" placeholder="华夏理财, 华夏理财有限责任公司, 华理" />
+          </div>
+          <div class="wf-field">
+            <span>本方产品前缀（逗号分隔）</span>
+            <input type="text" id="id-product-prefixes" class="dark-input" placeholder="华夏合盈, 华夏固收, 华夏龙盈, 华夏悦享..." />
+          </div>
+          <div class="wf-field">
+            <span>本方精确产品户名（逗号分隔，可补充挂在外部信托通道下的本方专户全称）</span>
+            <input type="text" id="id-account-names" class="dark-input" placeholder="例如：XX信托-华夏专户1号" />
+          </div>
+          <div class="wf-field">
+            <span>本方机器人 UIN（逗号分隔）</span>
+            <input type="text" id="id-bot-uins" class="dark-input mono" placeholder="例如：900001, 900002" />
+          </div>
+          <div class="wf-field">
+            <span>本方机器人名称关键词（逗号分隔）</span>
+            <input type="text" id="id-bot-name-patterns" class="dark-input" value="华夏理财机器人" placeholder="华夏理财机器人" />
+          </div>
+        </div>
+        <div class="wf-field">
+          <span>外部同名近邻排除名单（逗号分隔，严防华夏银行/华夏基金等外部机构误判为本方）</span>
+          <input type="text" id="id-external-lookalikes" class="dark-input" placeholder="华夏银行, 华夏基金, 华夏久盈, 华夏人寿..." />
+        </div>
+        <div style="display:flex;flex-direction:column;gap:7px;margin-top:4px;font-size:12px;color:var(--text-secondary);">
+          <label style="cursor:pointer;">
+            <input type="checkbox" id="id-treat-test-as-own" checked />
+            <strong>在测交易员均为本方交易员</strong> (<code class="mono">treat_active_test_traders_as_own</code>)
+          </label>
+          <label style="cursor:pointer;">
+            <input type="checkbox" id="id-enable-test-masks" checked />
+            兼容脱敏测试语料占位词 <code>中国理财/中国/XX理财</code> (<code class="mono">enable_test_mask_aliases</code>，生产建议关闭)
+          </label>
+          <label style="cursor:pointer;">
+            <input type="checkbox" id="id-persist-env" checked />
+            同时写回后端配置文件 (<code class="mono">persist_env</code>)
+          </label>
+        </div>
+      </div>
+
+      <div id="id-save-output" class="mono" style="margin-top:10px;font-size:11.5px;color:#FCD34D;min-height:18px;"></div>
+
+      <div style="display:flex;justify-content:flex-end;align-items:center;gap:10px;margin-top:12px;flex-wrap:wrap;">
+        <button class="ghost-btn" type="button" onclick="window.hxApp.closeModal('identity-modal')">取消</button>
+        <button class="btn-primary-send" type="button" id="id-save-btn" onclick="window.hxApp.saveIdentityConfig()">💾 保存并热生效</button>
       </div>
     </div>
   </div>

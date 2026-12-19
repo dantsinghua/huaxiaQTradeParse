@@ -2423,6 +2423,255 @@ async function saveWorkflowsConfig() {
   }
 }
 
+const DEFAULT_IDENTITY_CONFIG = {
+  canonical_name: '华夏理财',
+  org_aliases: ['华夏理财', '华夏理财有限责任公司', '华理'],
+  own_product_prefixes: [
+    '华夏合盈', '华夏固收', '华夏龙盈', '华夏悦享', '华夏稳健',
+    '华夏现金', '华夏添益', '华夏惠盈', '华夏增盈', '华夏纯债',
+  ],
+  own_account_names: [],
+  own_bot_uins: [],
+  own_bot_name_patterns: ['华夏理财机器人'],
+  external_lookalikes: [
+    '华夏银行', '华夏基金', '华夏基金管理', '华夏久盈', '华夏人寿', '华夏保险',
+    '华夏证券', '华夏期货', '华夏资管', '华夏信托', '华夏金融租赁',
+  ],
+  own_traders: [],
+  own_trader_uins: [],
+  treat_active_test_traders_as_own: true,
+  enable_test_mask_aliases: true,
+};
+
+function parseIdentityCsvList(raw) {
+  const out = [];
+  const seen = new Set();
+  String(raw || '').split(/[,，;；\n]+/).forEach(part => {
+    const s = part.trim();
+    if (s && !seen.has(s)) {
+      seen.add(s);
+      out.push(s);
+    }
+  });
+  return out;
+}
+
+function formatIdentityCsvList(arr) {
+  return Array.isArray(arr) ? arr.map(v => String(v ?? '').trim()).filter(Boolean).join(', ') : '';
+}
+
+function buildIdentityTraderRowHtml(row = {}) {
+  const uin = escapeHtml(row.uin || '');
+  const name = escapeHtml(row.name || '');
+  const note = escapeHtml(row.note || '');
+  const isTestChecked = row.is_test === false ? '' : ' checked';
+  const enabledChecked = row.enabled === false ? '' : ' checked';
+  return `<tr class="id-trader-row">
+    <td><input type="text" class="dark-input mono id-tr-uin" value="${uin}" placeholder="必填 UIN" style="padding:5px 7px;font-size:12px;" /></td>
+    <td><input type="text" class="dark-input id-tr-name" value="${name}" placeholder="姓名(可选)" style="padding:5px 7px;font-size:12px;" /></td>
+    <td><input type="text" class="dark-input id-tr-note" value="${note}" placeholder="部门/备注(可选)" style="padding:5px 7px;font-size:12px;" /></td>
+    <td style="text-align:center;"><input type="checkbox" class="id-tr-test"${isTestChecked} title="在测交易员" /></td>
+    <td style="text-align:center;"><input type="checkbox" class="id-tr-enabled"${enabledChecked} title="启用" /></td>
+    <td style="text-align:center;"><button type="button" class="ghost-btn" style="padding:3px 8px;font-size:11px;color:#FCA5A5;" onclick="window.hxApp.removeIdentityTraderRow(this)">删除</button></td>
+  </tr>`;
+}
+
+function updateIdentityTraderCount() {
+  const tbody = document.getElementById('id-traders-tbody');
+  if (!tbody) return;
+  const rows = tbody.querySelectorAll('tr.id-trader-row');
+  const countEl = document.getElementById('id-traders-count');
+  if (countEl) countEl.textContent = `${rows.length} 人`;
+  if (!rows.length && !tbody.querySelector('tr.id-trader-empty')) {
+    tbody.innerHTML = `<tr class="id-trader-empty"><td colspan="6" style="text-align:center;color:var(--text-muted);padding:12px;">暂未配置本方交易员 UIN，点击「+ 新增交易员 UIN」或在下方批量粘贴添加</td></tr>`;
+  }
+}
+
+function renderIdentityTraders(traders) {
+  const tbody = document.getElementById('id-traders-tbody');
+  if (!tbody) return;
+  const list = Array.isArray(traders) ? traders : [];
+  if (!list.length) {
+    tbody.innerHTML = '';
+    updateIdentityTraderCount();
+    return;
+  }
+  tbody.innerHTML = list.map(item => buildIdentityTraderRowHtml(
+    typeof item === 'string'
+      ? { uin: item, name: '', note: '', is_test: true, enabled: true }
+      : (item || {})
+  )).join('');
+  updateIdentityTraderCount();
+}
+
+function addIdentityTraderRow(row = {}) {
+  const tbody = document.getElementById('id-traders-tbody');
+  if (!tbody) return;
+  const emptyRow = tbody.querySelector('tr.id-trader-empty');
+  if (emptyRow) emptyRow.remove();
+  tbody.insertAdjacentHTML('beforeend', buildIdentityTraderRowHtml(row));
+  updateIdentityTraderCount();
+  const lastInput = tbody.querySelector('tr.id-trader-row:last-child .id-tr-uin');
+  if (lastInput && !row.uin) lastInput.focus();
+}
+
+function removeIdentityTraderRow(btn) {
+  const tr = btn?.closest('tr');
+  if (tr) tr.remove();
+  updateIdentityTraderCount();
+}
+
+function bulkAppendIdentityUins() {
+  const ta = document.getElementById('id-bulk-uins');
+  const outEl = document.getElementById('id-save-output');
+  const raw = (ta?.value || '').trim();
+  if (!raw) {
+    if (outEl) outEl.textContent = '请先在批量输入框粘贴一个或多个交易员 UIN。';
+    return;
+  }
+  const existing = new Set();
+  document.querySelectorAll('#id-traders-tbody tr.id-trader-row .id-tr-uin').forEach(inp => {
+    const v = inp.value.trim();
+    if (v) existing.add(v);
+  });
+  const added = [];
+  raw.split(/\r?\n/).forEach(line => {
+    const trimmed = line.trim();
+    if (!trimmed) return;
+    if (/[,，;；]/.test(trimmed)) {
+      trimmed.split(/[,，;；]+/).forEach(tok => {
+        const uin = tok.trim();
+        if (uin && !existing.has(uin)) {
+          existing.add(uin);
+          added.push({ uin, name: '', note: '', is_test: true, enabled: true });
+        }
+      });
+    } else {
+      const cols = trimmed.split(/[\t\s]+/);
+      const uin = (cols[0] || '').trim();
+      if (uin && !existing.has(uin)) {
+        existing.add(uin);
+        added.push({
+          uin,
+          name: (cols[1] || '').trim(),
+          note: cols.slice(2).join(' ').trim(),
+          is_test: true,
+          enabled: true,
+        });
+      }
+    }
+  });
+  if (!added.length) {
+    if (outEl) outEl.textContent = 'ℹ️ 粘贴的 UIN 均已存在于清单中，未重复追加。';
+    return;
+  }
+  const tbody = document.getElementById('id-traders-tbody');
+  const emptyRow = tbody.querySelector('tr.id-trader-empty');
+  if (emptyRow) emptyRow.remove();
+  tbody.insertAdjacentHTML('beforeend', added.map(buildIdentityTraderRowHtml).join(''));
+  ta.value = '';
+  updateIdentityTraderCount();
+  if (outEl) outEl.textContent = `✅ 已批量追加 ${added.length} 条交易员 UIN（默认标记为在测交易员并启用），请点击「保存并热生效」。`;
+}
+
+function populateIdentityForm(raw) {
+  const prof = (raw && (raw.identity_profile || raw.profile || raw.own_identity)) || raw || {};
+  const merged = { ...DEFAULT_IDENTITY_CONFIG, ...prof };
+  document.getElementById('id-canonical-name').value = merged.canonical_name || '华夏理财';
+  document.getElementById('id-org-aliases').value = formatIdentityCsvList(merged.org_aliases);
+  document.getElementById('id-product-prefixes').value = formatIdentityCsvList(merged.own_product_prefixes);
+  document.getElementById('id-account-names').value = formatIdentityCsvList(merged.own_account_names);
+  document.getElementById('id-bot-uins').value = formatIdentityCsvList(merged.own_bot_uins);
+  document.getElementById('id-bot-name-patterns').value = formatIdentityCsvList(merged.own_bot_name_patterns);
+  document.getElementById('id-external-lookalikes').value = formatIdentityCsvList(merged.external_lookalikes);
+  document.getElementById('id-treat-test-as-own').checked = merged.treat_active_test_traders_as_own !== false;
+  document.getElementById('id-enable-test-masks').checked = merged.enable_test_mask_aliases !== false;
+  let traders = Array.isArray(merged.own_traders) ? merged.own_traders : [];
+  if (!traders.length && Array.isArray(merged.own_trader_uins) && merged.own_trader_uins.length) {
+    traders = merged.own_trader_uins.map(u => ({ uin: String(u), name: '', note: '', is_test: true, enabled: true }));
+  }
+  renderIdentityTraders(traders);
+}
+
+async function openIdentityModal() {
+  const outEl = document.getElementById('id-save-output');
+  if (outEl) outEl.textContent = '';
+  const bulkEl = document.getElementById('id-bulk-uins');
+  if (bulkEl) bulkEl.value = '';
+  populateIdentityForm(DEFAULT_IDENTITY_CONFIG);
+  document.getElementById('identity-modal')?.classList.add('open');
+  try {
+    const { ok, status, data } = await api.getIdentityConfig();
+    if (!ok) {
+      if (outEl) outEl.textContent = `⚠️ 读取当前身份配置失败（已显示默认值）: ${data?.error || status}`;
+      return;
+    }
+    populateIdentityForm(data);
+  } catch (err) {
+    if (outEl) outEl.textContent = `⚠️ 读取身份配置异常（已显示默认值）: ${err}`;
+  }
+}
+
+async function saveIdentityConfig() {
+  const outEl = document.getElementById('id-save-output');
+  const saveBtn = document.getElementById('id-save-btn');
+  const ownTraders = [];
+  const seenUins = new Set();
+  const rows = document.querySelectorAll('#id-traders-tbody tr.id-trader-row');
+  for (const tr of rows) {
+    const uin = (tr.querySelector('.id-tr-uin')?.value || '').trim();
+    const name = (tr.querySelector('.id-tr-name')?.value || '').trim();
+    const note = (tr.querySelector('.id-tr-note')?.value || '').trim();
+    const is_test = Boolean(tr.querySelector('.id-tr-test')?.checked);
+    const enabled = Boolean(tr.querySelector('.id-tr-enabled')?.checked);
+    if (!uin && !name && !note) continue;
+    if (!uin) {
+      outEl.textContent = '❌ 存在未填写 UIN 的交易员行，请补全必填 UIN 或删除该行。';
+      tr.querySelector('.id-tr-uin')?.focus();
+      return;
+    }
+    if (seenUins.has(uin)) {
+      outEl.textContent = `❌ 检测到重复交易员 UIN：${uin}，请去重后再保存。`;
+      tr.querySelector('.id-tr-uin')?.focus();
+      return;
+    }
+    seenUins.add(uin);
+    ownTraders.push({ uin, name, note, is_test, enabled });
+  }
+  const canonicalName = (document.getElementById('id-canonical-name')?.value || '').trim() || '华夏理财';
+  const payload = {
+    canonical_name: canonicalName,
+    org_aliases: parseIdentityCsvList(document.getElementById('id-org-aliases')?.value),
+    own_product_prefixes: parseIdentityCsvList(document.getElementById('id-product-prefixes')?.value),
+    own_account_names: parseIdentityCsvList(document.getElementById('id-account-names')?.value),
+    own_bot_uins: parseIdentityCsvList(document.getElementById('id-bot-uins')?.value),
+    own_bot_name_patterns: parseIdentityCsvList(document.getElementById('id-bot-name-patterns')?.value),
+    external_lookalikes: parseIdentityCsvList(document.getElementById('id-external-lookalikes')?.value),
+    own_traders: ownTraders,
+    own_trader_uins: ownTraders.filter(t => t.enabled).map(t => t.uin),
+    treat_active_test_traders_as_own: Boolean(document.getElementById('id-treat-test-as-own')?.checked),
+    enable_test_mask_aliases: Boolean(document.getElementById('id-enable-test-masks')?.checked),
+    persist_env: Boolean(document.getElementById('id-persist-env')?.checked),
+  };
+  if (saveBtn) saveBtn.disabled = true;
+  outEl.textContent = '⏳ 正在保存本方机构与交易员 UIN 配置并热生效...';
+  try {
+    const { ok, status, data } = await api.updateIdentityConfig(payload);
+    if (!ok) {
+      outEl.textContent = `❌ 保存失败: ${data?.error || status}`;
+      return;
+    }
+    populateIdentityForm(data);
+    const activeCnt = ownTraders.filter(t => t.enabled).length;
+    outEl.textContent = `✅ 本方交易员 UIN 配置已热生效并持久化（启用 ${activeCnt} 人）！`;
+    setTimeout(() => closeModal('identity-modal'), 800);
+  } catch (err) {
+    outEl.textContent = `❌ 保存异常: ${err}`;
+  } finally {
+    if (saveBtn) saveBtn.disabled = false;
+  }
+}
+
 function closeModal(id) {
   document.getElementById(id)?.classList.remove('open');
 }
@@ -3170,6 +3419,7 @@ function bindKeyboardAndGlobals() {
       closeModal('import-modal');
       closeModal('config-modal');
       closeModal('conn-modal');
+      closeModal('identity-modal');
     }
   });
 
@@ -3194,6 +3444,11 @@ function bindKeyboardAndGlobals() {
     copyPreJson,
     openImportModal,
     openConfigModal,
+    openIdentityModal,
+    saveIdentityConfig,
+    addIdentityTraderRow,
+    removeIdentityTraderRow,
+    bulkAppendIdentityUins,
     openConnectionModal,
     saveConnectionConfig,
     probeWorkflow,

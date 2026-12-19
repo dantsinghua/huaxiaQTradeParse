@@ -11,6 +11,13 @@ if 'pack_workflow_object' not in globals():
         loads_workflow_field, loads_workflow_object, pack_workflow_field, pack_workflow_object, workflow_side_json,
     )
 
+if 'classify_institution_tier' not in globals():
+    from huaxia.identity import (
+        classify_institution_tier,
+        extract_identity_profile,
+        resolve_sender_party,
+    )
+
 
 def _unwrap_spot_model_json_text(raw):
     """剥离 Dify 1.18 推理模型可能附带的 <details...Thinking...</details> / <think>...</think> 前缀与代码块围栏。"""
@@ -313,6 +320,29 @@ def _build_spot_entity_lookup_requests(
     return reqs
 
 
+def _effective_workflow_direction(message: dict, state: dict | None = None) -> str:
+    """DIR-P0-2/P0-3：与上下文引擎共用同一方向口径，缺省 message_direction 一律按统一规则归一，不再默落 'sent'。"""
+    e = _spot_engine()
+    prof = extract_identity_profile(message, state)
+    resolver = e.get('_resolve_effective_message_direction')
+    if callable(resolver):
+        return resolver(message, prof)[0]
+    raw_dir = message.get('message_direction')
+    if raw_dir in ('sent', 'received'):
+        return raw_dir
+    d, _ = resolve_sender_party(
+        sender_id=message.get('sender_id'),
+        sender_name=message.get('sender_name'),
+        sender_org=message.get('sender_org') or message.get('sender_institution'),
+        self_id=message.get('self_id'),
+        raw_role=message.get('sender_party_role') or message.get('role_raw'),
+        our_party=message.get('our_party'),
+        counterparty=message.get('counterparty_name'),
+        profile=prof,
+    )
+    return d if d in ('sent', 'received') else 'received'
+
+
 def _apply_spot_canonical_enrichment(result_with_state: dict, message: dict) -> dict:
     """在现券 Dify 工作流内部完成统一语义字段抽取（星标、P 拆分与量、OCO、暗盘、行权、价格类型、清算速度、经纪商码），
     确保所有解析规则收敛于 Dify 工作流，宿主仅做 ES 主数据补齐与只读序列化。"""
@@ -321,11 +351,11 @@ def _apply_spot_canonical_enrichment(result_with_state: dict, message: dict) -> 
     ext = _spot_extractors()
     raw_text = str(message.get('raw_text') or '')
     msg_time = message.get('message_time')
-    msg_dir = str(message.get('message_direction') or 'sent').strip().lower()
+    state = result_with_state.get('state') if isinstance(result_with_state.get('state'), dict) else {}
+    msg_dir = _effective_workflow_direction(message, state)
     cp_name = str(message.get('counterparty_name') or '')
     sender_name = str(message.get('sender_name') or '')
     intents = list(result_with_state.get('message_intents') or [])
-    state = result_with_state.get('state') if isinstance(result_with_state.get('state'), dict) else {}
 
     global_oco = ext['extract_oco_flag'](raw_text)
     q_list = result_with_state.get('quote_results') or []
@@ -594,19 +624,21 @@ def _security_spot_output(message: dict, state: dict, security: dict) -> dict:
     return _spot_output_pack(result)
 
 
-def _enrich_with_master_data(result_with_state: dict, master_data_json: str | list | dict) -> dict:
-    """若传入标准债券主数据快照，为仅有简称无代码的记录自动补齐标准券码与市场后缀。"""
+def _build_master_data_index(
+    master_data_json: str | list | dict,
+) -> tuple[dict[str, tuple[str, str | None, str]], dict[str, tuple[str, str | None, str]], set[str]] | None:
+    """V-03：把标准债券主数据快照一次性反序列化并索引为 (by_name, by_code)，避免 history 重放时 O(H*M) 重复解析。"""
     if not master_data_json:
-        return result_with_state
+        return None
     master = json.loads(master_data_json) if isinstance(master_data_json, str) else master_data_json
     if isinstance(master, dict):
         raw_rows = master.get('records')
     elif isinstance(master, list):
         raw_rows = master
     else:
-        return result_with_state
+        return None
     if not isinstance(raw_rows, list) or not raw_rows:
-        return result_with_state
+        return None
 
     # 若包含 entity_id 多版本记录，先选最高版本再校验审核与启用状态，防止停用/未审新版被旧版覆盖复活
     latest_by_eid: dict[str, dict] = {}
@@ -674,7 +706,24 @@ def _enrich_with_master_data(result_with_state: dict, master_data_json: str | li
             by_code[code] = (code, mkt, name)
 
     if not by_name and not by_code:
+        return None
+    return by_name, by_code, ambiguous_names
+
+
+def _enrich_with_master_data(
+    result_with_state: dict,
+    master_data_json: str | list | dict,
+    *,
+    master_index: tuple[dict[str, tuple[str, str | None, str]], dict[str, tuple[str, str | None, str]], set[str]] | None = None,
+) -> dict:
+    """若传入标准债券主数据快照，为仅有简称无代码的记录自动补齐标准券码与市场后缀。"""
+    if master_index is None:
+        master_index = _build_master_data_index(master_data_json)
+    if not master_index:
         return result_with_state
+    by_name, by_code, ambiguous_names = master_index
+    e = _spot_engine()
+    norm_name = lambda s: re.sub(r'\s+', '', str(s or '')).upper()
 
     def fill_fields(f: dict) -> None:
         if not isinstance(f, dict):
@@ -995,6 +1044,9 @@ def prepare_spot_context(
             master_data_json='[]',
         )
 
+    # V-03：在 history 重放前仅解析并索引一次 master_data_json（O(M + H) 替代 O(H * M)）
+    master_index = _build_master_data_index(master_data_json)
+
     # 若调用方未持久化 state_json 而传入了同会话前序 history_json，按序重放建态
     for old in history:
         e['validate_spot_message'](old)
@@ -1007,7 +1059,7 @@ def prepare_spot_context(
         if (str(old['message_id']) not in state.get('seen_message_ids', [])
                 and str(old['message_id']) not in (state.get('message_quote_links') or {})):
             replayed = e['process_spot_message'](old, state)
-            state = _enrich_with_master_data(replayed, master_data_json)['state']
+            state = _enrich_with_master_data(replayed, master_data_json, master_index=master_index)['state']
 
     # 记录处理本轮消息前的干净前态快照，供 fast='no' 支路（textprompt -> Qwen LLM -> textmerge）无重复建态使用
     pre_turn_state = copy.deepcopy(state)
@@ -1025,7 +1077,7 @@ def prepare_spot_context(
     vision = 'off' if not llm_enabled else _effective_vision(message)
 
     def _pack_fast(out_obj: dict) -> dict:
-        out_obj = _enrich_with_master_data(out_obj, master_data_json)
+        out_obj = _enrich_with_master_data(out_obj, master_data_json, master_index=master_index)
         out_obj = _apply_spot_canonical_enrichment(out_obj, message)
         out_obj['entity_lookup_requests'] = _build_spot_entity_lookup_requests(out_obj, message)
         packed_obj = _spot_output_pack(out_obj)
@@ -1049,7 +1101,7 @@ def prepare_spot_context(
             ))
         out = e['process_spot_message'](message, copy.deepcopy(pre_turn_state))
         _add_notice(out, 'IMAGE_SKIPPED', message)
-        out = _enrich_with_master_data(out, master_data_json)
+        out = _enrich_with_master_data(out, master_data_json, master_index=master_index)
         needs_llm = bool(llm_enabled and out.get('message_analysis', {}).get('needs_llm_fallback'))
         if not needs_llm:
             out = _apply_spot_canonical_enrichment(out, message)
@@ -1094,7 +1146,7 @@ def prepare_spot_context(
         ))
 
     out = e['process_spot_message'](message, copy.deepcopy(pre_turn_state))
-    out = _enrich_with_master_data(out, master_data_json)
+    out = _enrich_with_master_data(out, master_data_json, master_index=master_index)
     needs_llm = bool(llm_enabled and out.get('message_analysis', {}).get('needs_llm_fallback'))
     if not needs_llm:
         out = _apply_spot_canonical_enrichment(out, message)
@@ -1302,7 +1354,7 @@ def finalize_spot_context(
     # 运行证据绑定上下文状态归约，并融合真实大模型提取且通过八道零恶化仲裁门控校验的要素
     out = e['process_spot_message'](message, base_state)
     raw_text = str(message.get('raw_text') or '')
-    msg_dir = str(message.get('message_direction') or 'sent').strip().lower()
+    msg_dir = _effective_workflow_direction(message, out.get('state'))
     llm_enabled = _is_spot_llm_enabled(message)
     if not llm_enabled:
         llm_invoked = False
@@ -1417,7 +1469,7 @@ def finalize_spot_context(
                         mutated = True
                     elif fk == 'our_direction' and fv in ('bid', 'ofr'):
                         # 仅当原文明确含对应方向线索时补齐缺失的 our_direction；对方发来消息时买卖词需按我方视角翻转
-                        msg_dir_u = str(message.get('message_direction') or 'sent').strip().lower()
+                        msg_dir_u = msg_dir
                         self_bid_cue, self_ofr_cue = _spot_self_direction_cues(
                             raw_text, e,
                             bond_names=(fields.get('bond_name'), inq['fields'].get('bond_name')),

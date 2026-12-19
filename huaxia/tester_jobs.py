@@ -165,6 +165,13 @@ class TesterJobs:
                         for key in list(cache):
                             if key[:2] == scope:
                                 del cache[key]
+            if completed:
+                evict = getattr(getattr(self.hub, '_dispatcher', None), 'evict_session', None)
+                if callable(evict):
+                    try:
+                        evict(f'tester::{domain}::{sid}')
+                    except Exception:
+                        pass
 
     def _cached(self, key):
         return self._active.get(key) or self._finished.get(key) or self._failed.get(key)
@@ -214,9 +221,16 @@ class TesterJobs:
                 job = _Job(key, digest)
                 self._active[key] = job
                 try:
+                    wrapper = {
+                        '_tester_job': job,
+                        'message_id': key[2],
+                        'source_account_id': str(payload.get('source_account_id') or '').strip(),
+                        'conversation_id': str(payload.get('conversation_id') or key[1]).strip(),
+                        'body': payload,
+                    }
                     self.hub._dispatcher.submit(
-                        {'_tester_job': job, 'message_id': key[2], 'body': payload},
-                        session_key=f'{key[0]}::{key[1]}',
+                        wrapper,
+                        session_key=f'tester::{key[0]}::{key[1]}',
                     )
                 except Exception:
                     del self._active[key]

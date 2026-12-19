@@ -12,6 +12,12 @@ def _bond_identity_in_sandbox() -> bool:
     return bool(globals().get('_DIFY_SANDBOX')) or '__file__' not in globals()
 
 
+_monotonic = None
+if not _bond_identity_in_sandbox():
+    import time as _time  # noqa: PLC0415
+    _monotonic = _time.monotonic
+
+
 _BOND_IDENTITY_FUZZY_ERRORS = None
 if not _bond_identity_in_sandbox():
     try:
@@ -21,10 +27,15 @@ if not _bond_identity_in_sandbox():
         pass
 if not _BOND_IDENTITY_FUZZY_ERRORS:  # Dify Python3 隔离沙箱内不访问远端 ES，也不尝试导入 huaxia.*
     class MatchDeadline(TimeoutError):  # type: ignore[no-redef]
-        reason = 'MATCH_DEADLINE'
+        def __init__(self, reason: str = 'MATCH_DEADLINE') -> None:
+            self.reason = reason
+            super().__init__(reason)
 
     class EsResponseError(RuntimeError):  # type: ignore[no-redef]
-        reason = 'ES_HTTP_ERROR'
+        def __init__(self, reason: str = 'ES_HTTP_ERROR', status: Any = None) -> None:
+            self.reason = reason
+            self.status = status
+            super().__init__(reason)
 
     class MasterRefreshError(RuntimeError):  # type: ignore[no-redef]
         pass
@@ -176,8 +187,20 @@ def bond_search_matches(response: Any) -> list[dict]:
     return hits
 
 
-def _search(service: Any, query: str, *, abort_on_transport_error: bool = False) -> list[dict]:
+def _search(
+    service: Any,
+    query: str,
+    *,
+    abort_on_transport_error: bool = False,
+    deadline: float | None = None,
+) -> list[dict]:
     if not query or service is None:
+        return []
+    if deadline is not None and _monotonic is not None and _monotonic() >= deadline:
+        failure = _BondSearchAborted(MatchDeadline('TURN_BUDGET_EXCEEDED'))
+        if abort_on_transport_error:
+            raise failure
+        _log_warning('[BOND_IDENTITY] search skipped: %s', failure.reason)
         return []
     try:
         if callable(getattr(type(service), 'fuzzy_match_cached', None)):
@@ -186,18 +209,29 @@ def _search(service: Any, query: str, *, abort_on_transport_error: bool = False)
                 respect_circuit_breaker=True,
             )
             hits = bond_search_matches(res)
-        elif hasattr(service, 'fuzzy_match'):
-            hits = bond_search_matches(service.fuzzy_match({'text': query, 'entity_types': ['bond'], 'size': 100}))
-        elif hasattr(service, 'lookup_best_entity'):
-            hit = service.lookup_best_entity(query, ('bond',))
-            hits = [] if hit is None else [hit]
-        elif hasattr(service, 'search_entities'):
-            hits = service.search_entities(query, entity_types=['bond'], top_k=100)
-        elif hasattr(service, 'search'):
-            res = service.search(query, category='bond', size=100)
-            hits = res.get('items', res.get('hits')) if isinstance(res, dict) else res
         else:
-            return []
+            es_base = getattr(service, 'es_base_url', None)
+            cb = getattr(service, 'circuit_breaker', None)
+            if (
+                isinstance(es_base, str)
+                and es_base
+                and cb is not None
+                and callable(getattr(cb, 'is_open', None))
+                and cb.is_open() is True
+            ):
+                raise EsResponseError('ES_CIRCUIT_OPEN')
+            if hasattr(service, 'fuzzy_match'):
+                hits = bond_search_matches(service.fuzzy_match({'text': query, 'entity_types': ['bond'], 'size': 100}))
+            elif hasattr(service, 'lookup_best_entity'):
+                hit = service.lookup_best_entity(query, ('bond',))
+                hits = [] if hit is None else [hit]
+            elif hasattr(service, 'search_entities'):
+                hits = service.search_entities(query, entity_types=['bond'], top_k=100)
+            elif hasattr(service, 'search'):
+                res = service.search(query, category='bond', size=100)
+                hits = res.get('items', res.get('hits')) if isinstance(res, dict) else res
+            else:
+                return []
         if not isinstance(hits, (list, tuple)) or not all(_valid_bond_hit(h) for h in hits):
             raise EsResponseError('ES_INVALID_RESPONSE')
         return [h for h in hits if h.get('match_status') != 'ambiguous']
@@ -265,6 +299,7 @@ def resolve_bond_identity(
     name: str = '',
     *,
     warnings: list[dict] | None = None,
+    deadline: float | None = None,
 ) -> tuple[dict | None, dict | None]:
     """先限制原文明示条件，再消歧。仅独立可验证的码名冲突才标记为主数据冲突。"""
     name = str(name or '').strip()
@@ -276,16 +311,34 @@ def resolve_bond_identity(
         return None, _risk('market', str(market), suffix, f'券码 {combined} 的市场与所填市场 {market} 不一致')
 
     try:
-        code_hits = [h for h in _search(service, combined, abort_on_transport_error=True) if bond_hit_matches(h, digits)]
+        code_hits = (
+            [h for h in _search(service, combined, abort_on_transport_error=True, deadline=deadline) if bond_hit_matches(h, digits)]
+            if combined
+            else []
+        )
         if suffix and digits and not code_hits:
-            code_hits = [h for h in _search(service, digits, abort_on_transport_error=True) if bond_hit_matches(h, digits)]
+            code_hits = [
+                h for h in _search(service, digits, abort_on_transport_error=True, deadline=deadline)
+                if bond_hit_matches(h, digits)
+            ]
         exact_code = [h for h in code_hits if bond_hit_matches(h, digits, suffix)]
         if exact_code and not name:
             return _bond_select(exact_code, suffix, name, combined)
+        if exact_code and combined and bond_name_key(name) in (bond_name_key(combined), bond_name_key(digits)):
+            return _bond_select(exact_code, suffix, '', combined)
         compatible = [h for h in exact_code if _name_matches(name, h)]
         if compatible:
             return _bond_select(compatible, suffix, name, combined)
-        name_hits = [h for h in _search(service, name, abort_on_transport_error=True) if bond_hit_matches(h, name=name)]
+        # 若显式市场与已命中的同数字代码+同简称主数据市场直接冲突，无需再发第 3 次按简称查 ES。
+        if suffix and code_hits and not exact_code and name and any(_name_matches(name, h) for h in code_hits):
+            name_hits = []
+        elif name:
+            name_hits = [
+                h for h in _search(service, name, abort_on_transport_error=True, deadline=deadline)
+                if bond_hit_matches(h, name=name)
+            ]
+        else:
+            name_hits = []
     except _BondSearchAborted as aborted:
         reason = aborted.reason
         if warnings is not None:

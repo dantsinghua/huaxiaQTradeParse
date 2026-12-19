@@ -21,7 +21,7 @@ import yaml
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
-from huaxia import guard
+from huaxia import context_engine, guard
 from huaxia.evaluation import score, summarize
 from huaxia.master_data import MasterData
 
@@ -120,13 +120,49 @@ class DirectionAcceptance(unittest.TestCase):
         self.safe_direction('出隔夜1亿', 'sent', {'funding_direction': '出', 'direction_subject': 'counterparty'}, '出', '逆回购')
 
     def test_explicit_huaxia_subject_overrides_transport(self):
-        """AR03：华夏借的原文主体优先于received元数据。"""
-        self.safe_direction('华夏借隔夜1亿', 'received', {'funding_direction': '借'}, '借', '正回购')
+        """AR03：华夏理财借的原文主体优先于received元数据。"""
+        self.safe_direction('华夏理财借隔夜1亿', 'received', {'funding_direction': '借'}, '借', '正回购')
 
     def test_grounded_subject_overrides_work(self):
         for transport in ('sent', 'received'):
-            self.check('华夏借隔夜1亿', transport, {'funding_direction': '借', 'direction_subject': 'huaxia'}, 'success', '借', '正回购')
+            self.check('华夏理财借隔夜1亿', transport, {'funding_direction': '借', 'direction_subject': 'huaxia'}, 'success', '借', '正回购')
             self.check('对手借隔夜1亿', transport, {'funding_direction': '借', 'direction_subject': 'counterparty'}, 'success', '借', '逆回购')
+
+    def test_external_huaxia_and_bare_huaxia_rejected_as_local_subject_on_received(self):
+        """DIR-P0-5：received 消息中华夏银行与裸简称「华夏」不得命中本方主体。"""
+        for text in ('华夏银行借隔夜1亿', '华夏借隔夜1亿'):
+            with self.subTest(text=text):
+                # 1) context_engine._direction_from_source(..., subject='local') 必须拒绝
+                msg = {
+                    'message_id': 'dir-p0-5',
+                    'conversation_id': 'acceptance',
+                    'message_direction': 'received',
+                    'raw_text': text,
+                }
+                with self.assertRaisesRegex(context_engine.ContextError, 'LOCAL_SUBJECT_WITHOUT_EVIDENCE'):
+                    context_engine._direction_from_source(msg, 'local')
+                # 2) guard.validate 显式声明 direction_subject='huaxia' 必须拒绝
+                rejected = guard.validate(
+                    proposal(text, funding_direction='借', direction_subject='huaxia'),
+                    'acceptance', text, 'received',
+                )
+                self.assertEqual(rejected['processing_status'], 'parse_error', rejected)
+                self.assertIn('HUAXIA_SUBJECT_WITHOUT_EVIDENCE', rejected.get('issues') or [], rejected)
+                # 3) 未强行覆盖主体时按 received(对手方借 -> 本方逆回购) 处理
+                default_out = guard.validate(
+                    proposal(text, funding_direction='借'),
+                    'acceptance', text, 'received',
+                )
+                self.assertEqual(default_out['processing_status'], 'success', default_out)
+                self.assertEqual(
+                    (
+                        default_out['items'][0]['funding_direction'],
+                        default_out['items'][0]['huaxia_repo_direction'],
+                        default_out['items'][0]['direction_subject'],
+                    ),
+                    ('借', '逆回购', 'sender'),
+                    default_out,
+                )
 
     def test_negated_direction_not_accepted(self):
         """AR04：不出与只借不能按字符命中接受出。"""
@@ -275,7 +311,7 @@ class FixBoundaryAcceptance(unittest.TestCase):
         cls.validators = {'local': guard.validate, 'dsl': code_nodes()['textguard']['validate']}
 
     def test_ar11_short_direction_evidence_keeps_huaxia_subject(self):
-        source = '华夏借隔夜1亿'
+        source = '华夏理财借隔夜1亿'
         doc = proposal(source, funding_direction='借', direction_evidence='借')
         for name, validate in self.validators.items():
             with self.subTest(implementation=name):
@@ -286,7 +322,7 @@ class FixBoundaryAcceptance(unittest.TestCase):
                 self.assertEqual((out['items'][0]['funding_direction'], out['items'][0]['huaxia_repo_direction']), ('借', '正回购'), out)
 
     def test_ar11_both_evidence_fields_shortened_restore_source_subject(self):
-        source = '华夏借隔夜1亿'
+        source = '华夏理财借隔夜1亿'
         doc = proposal('借隔夜1亿', funding_direction='借', direction_evidence='借隔夜1亿')
         for name, validate in self.validators.items():
             with self.subTest(implementation=name):

@@ -3,6 +3,30 @@ import math
 import re
 from decimal import Decimal
 
+if 'has_explicit_own_institution_evidence' not in globals():
+    from huaxia.identity import extract_identity_profile, has_explicit_own_institution_evidence
+
+
+_FB_DIR_VERB_RE = re.compile(
+    r'(?<!不)(?<!没)(?<!未)(?:借出|出借|融入|融出|正回购|逆回购|借(?!出|期)|'
+    r'(?<!发)(?<!借)出(?=$|\s|给|隔夜|O/N|ON(?![A-Za-z])|资金|宽松|整量|存单|信用|利率|上清|中债|在账|在库|国股|地方|二级|社保|货币|早还|CD|\d))|'
+    r'(?<![固增应净丰创])(?<!不)(?<!没)(?<!未)收(?=$|\s|资金|隔夜|O/N|ON(?![A-Za-z])|国股|信用|大?整量|\d(?!\d*号))',
+    re.I,
+)
+
+
+def _fb_dir_subject(seg, message, state=None):
+    if message.get('message_direction') != 'received':
+        return 'sender'
+    m = _FB_DIR_VERB_RE.search(seg or '')
+    if not m:
+        return 'sender'
+    lead = (seg or '')[:m.start()].strip()
+    if not lead:
+        return 'sender'
+    profile = extract_identity_profile(message, state)
+    return 'local' if has_explicit_own_institution_evidence(lead, profile) else 'sender'
+
 
 FB_TENOR = re.compile(r'隔夜|O/N|(?<![A-Z])ON(?![A-Z])|[1-9]\d*\s*(?:个月|天|日|月|[DM])', re.I)
 FB_GRADE = re.compile(r'(?<![A-Z])(?:AAA|AA[+＋\-]?|A[+＋-])(?=$|[^A-Z])', re.I)
@@ -103,7 +127,8 @@ def fb_allocation(message, state, e, guard, lines):
     header = lines[0]
     account = fb_account(header, state, guard)
     periods, totals = e['_source_tenors'](header), e['_amounts'](header)
-    direction = e['_direction_from_source']({**message, 'raw_text': header}, 'sender')
+    header_subj = _fb_dir_subject(header, message, state)
+    direction = e['_direction_from_source']({**message, 'raw_text': header}, header_subj)
     if not account or not direction or len(periods) != 1 or not totals:
         return None
     header_rates = e['_rates'](header)
@@ -135,7 +160,7 @@ def fb_allocation(message, state, e, guard, lines):
     if len(rates) > 1 and (header_rates or any(c['rate_pct'] is None for c in children)):
         return fb_fact(message, state, e, 'ALLOCATION_UNCLEAR', warning='分户利率与主单冲突或适用范围不明')
     common_rate = next(iter(rates)) if len(rates) == 1 else None
-    sent = message['message_direction'] == 'sent'
+    sent = message['message_direction'] == 'sent' or header_subj == 'local'
     slot, other = ('our_account_raw', 'counterparty_account_raw') if sent else ('counterparty_account_raw', 'our_account_raw')
     common = {slot: account, 'tenor': tenor, 'funding_direction': direction, 'amount_wan': totals[0]}
     if common_rate is not None:
@@ -164,8 +189,8 @@ def fb_allocation(message, state, e, guard, lines):
 def fb_list(message, state, e, guard, lines):
     """一行一个明确账户和一组本方要素。重列保留明细，不能把旧单的存在当作拒绝拆行的理由。"""
     sent = message['message_direction'] == 'sent'
-    slot = 'our_account_raw' if sent else 'counterparty_account_raw'
     fields_list = []
+    subjects_list = []
     uncertain = False
     for line in lines:
         account = fb_account(line, state, guard)
@@ -175,27 +200,36 @@ def fb_list(message, state, e, guard, lines):
         if (guard('CG_NONASSERTIVE').search(body) or guard('CG_DEAL_NEGATION').search(body)
                 or re.search(r'约|左右|上下|起量|起步|至少|最低|最多|或(?:者)?|以下|以上|以内|起(?:做|借)?|多|余量', body)):
             uncertain = True
-        direction = e['_direction_from_source']({**message, 'raw_text': body}, 'sender')
+        subj = _fb_dir_subject(line, message, state)
+        src_text = line if subj == 'local' else body
+        direction = e['_direction_from_source']({**message, 'raw_text': src_text}, subj)
         amounts, tenors, rates = e['_amounts'](body), e['_source_tenors'](body), e['_rates'](body)
         if not e['_exact_money_terms'](body, amounts, rates) or len(rates) > 1:
             uncertain = True
         if not direction or len(amounts) != 1 or len(tenors) != 1:
             return None
-        fields = {slot: account, 'funding_direction': direction, 'amount_wan': amounts[0],
+        line_slot = 'our_account_raw' if (sent or subj == 'local') else 'counterparty_account_raw'
+        fields = {line_slot: account, 'funding_direction': direction, 'amount_wan': amounts[0],
                   'tenor': next(iter(tenors))}
         if rates:
             fields['rate_pct'] = rates[0]
         fields_list.append(fields)
+        subjects_list.append(subj)
     unique = {tuple(sorted(f.items())) for f in fields_list}
     if uncertain or len(unique) != len(fields_list):
         return fb_fact(message, state, e, 'UNCONFIRMED_LIST', warning='清单含试探、数量限制或重复项，请确认后再处理')
     active = [i for i in state.get('inquiries', []) if i.get('status') != 'cancelled'
               and (sent or i.get('counterparty_sender_id') == message['sender_id'])]
-    keys = (slot, 'tenor', 'funding_direction')
-    if any(all(i['fields'].get(k) == f[k] for k in keys) for f in fields_list for i in active):
+    if any(
+        all(i['fields'].get(k) == f[k] for k in (('our_account_raw' if 'our_account_raw' in f else 'counterparty_account_raw'), 'tenor', 'funding_direction'))
+        for f in fields_list for i in active
+    ):
         rows = [{'intent': '询价', 'fields': f} for f in fields_list]
         return fb_fact(message, state, e, 'INQUIRY_RELIST', rows, '清单与在谈业务重合，请核对新增或修改范围')
-    events = [{'event_type': 'open', 'fields': f} for f in fields_list]
+    events = [
+        ({'event_type': 'open', 'fields': f, 'direction_subject': subj} if subj != 'sender' else {'event_type': 'open', 'fields': f})
+        for f, subj in zip(fields_list, subjects_list)
+    ]
     return e['apply_events'](message, state, events)
 
 
@@ -237,9 +271,10 @@ def fb_offers_with_conditions(message, state, e, lines, guard):
         return None
     events = []
     for line in lines[:-1]:
-        if not re.match(r'^(?:借|出|融入|融出)', line) or re.search(r'成交|确认|改|换|补|发给|发单|给我|给你', line):
+        subj = _fb_dir_subject(line, message, state)
+        if (subj == 'sender' and not re.match(r'^(?:借|出|融入|融出|正回购|逆回购)', line)) or re.search(r'成交|确认|改|换|补|发给|发单|给我|给你', line):
             return None
-        direction = e['_direction_from_source']({**message, 'raw_text': line}, 'sender')
+        direction = e['_direction_from_source']({**message, 'raw_text': line}, subj)
         periods = list(FB_TENOR.finditer(line))
         price_count = len(e['_rates'](line))
         if not direction or not periods or price_count not in (0, len(periods)):
@@ -255,7 +290,10 @@ def fb_offers_with_conditions(message, state, e, lines, guard):
                 fields['rate_pct'] = rates[0]
             if amounts and not e['_quote_limits'](segment)['min_ticket_wan']:
                 fields['amount_wan'] = amounts[0]
-            events.append({'event_type': 'quote', 'fields': fields})
+            ev = {'event_type': 'quote', 'fields': fields}
+            if subj != 'sender':
+                ev['direction_subject'] = subj
+            events.append(ev)
     if not 2 <= len(events) <= 40:
         return None
     result = e['apply_events'](message, state, events)
@@ -275,7 +313,8 @@ def fb_distinct_amounts(message, state, e, guard, raw):
     tenors = e['_source_tenors'](raw)
     if len(matches) != 2 or len(tenors) != 1 or e['_rates'](raw):
         return None
-    direction = e['_direction_from_source'](message, 'sender')
+    subj = _fb_dir_subject(raw, message, state)
+    direction = e['_direction_from_source'](message, subj)
     if not direction or re.search(r'或|大约|左右|以上|以下|起量|[?？]', raw):
         return None
     candidates = [e['_amounts'](m[0]) for m in matches]
@@ -284,7 +323,7 @@ def fb_distinct_amounts(message, state, e, guard, raw):
     values = [amounts[0] for amounts in candidates]
     account = fb_account(raw, state, guard)
     transfer = FB_PAYEE.search(raw[matches[1].end():])
-    sent = message['message_direction'] == 'sent'
+    sent = message['message_direction'] == 'sent' or subj == 'local'
     own, peer = ('our_account_raw', 'counterparty_account_raw') if sent else ('counterparty_account_raw', 'our_account_raw')
     fields = {'funding_direction': direction, 'tenor': next(iter(tenors))}
     if not all(math.isfinite(x) for x in values):
@@ -344,7 +383,7 @@ def fb_structured_turn(message, state, e, guard):
     # 只有数量的承接跨过了否定或流程性回复时，不能把更早的唯一反向报价当作目标。
     pending = state.get('pending_question') or {}
     asks_amount = pending.get('question_field') == 'amount_wan'
-    if ((state.get('quotes') or asks_amount) and not e['_direction_from_source'](message, 'sender')
+    if ((state.get('quotes') or asks_amount) and not e['_direction_from_source'](message, _fb_dir_subject(raw, message, state))
             and re.search(r'(?:来|拿|收|接)\s*[\d.]', raw)):
         last_id = state.get('last_message_id')
         latest = (state.get('sources') or {}).get(last_id) or {}
@@ -396,14 +435,22 @@ def fb_offer_events(message, state, e):
             continue
         grade = FB_GRADE.search(line)
         core = line[:grade.start()] if grade else line
-        periods, rates, amounts = e['_source_tenors'](core), e['_rates'](core), e['_amounts'](core)
-        direction = e['_direction_from_source']({**message, 'raw_text': core}, 'sender')
+        strip_fn = globals().get('cg_strip_broker')
+        if strip_fn is None:
+            from huaxia.context_guards import cg_strip_broker as strip_fn
+        core_clean = strip_fn(core)
+        periods, rates, amounts = e['_source_tenors'](core_clean), e['_rates'](core_clean), e['_amounts'](core_clean)
+        subj = _fb_dir_subject(core_clean, message, state)
+        direction = e['_direction_from_source']({**message, 'raw_text': core_clean}, subj)
         if not direction or len(periods) != 1 or len(rates) != 1 or len(amounts) > 1:
             return None
         fields = {'funding_direction': direction, 'tenor': next(iter(periods)), 'rate_pct': rates[0]}
-        if amounts and not e['_quote_limits'](core)['min_ticket_wan']:
+        if amounts and not e['_quote_limits'](core_clean)['min_ticket_wan']:
             fields['amount_wan'] = amounts[0]
-        events.append({'event_type': 'quote', 'fields': fields})
+        ev = {'event_type': 'quote', 'fields': fields}
+        if subj != 'sender':
+            ev['direction_subject'] = subj
+        events.append(ev)
     return events if 0 < len(events) <= 40 else None
 
 

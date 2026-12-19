@@ -418,7 +418,15 @@ def build(provider, text_model, vision_model, dsl_version):
     contract = json.loads((ROOT / 'schemas/contract.json').read_text())
     prompt = (ROOT / 'prompts/extract.txt').read_text().replace('{{CONTRACT}}', json.dumps(contract, ensure_ascii=False, separators=(',', ':')))
     # from __future__ 只能在最前；内联模块各自去掉后统一放在包头
-    guard = 'from __future__ import annotations\n\n' + (ROOT / 'huaxia/prompt_injection.py').read_text() + '\n' + (ROOT / 'huaxia/source_evidence.py').read_text() + '\n' + (ROOT / 'huaxia/entity_resolution.py').read_text() + '\nCONTRACT = ' + repr(contract) + '\n' + (ROOT / 'huaxia/guard.py').read_text()
+    guard = (
+        'from __future__ import annotations\n\n'
+        + strip_future((ROOT / 'huaxia/identity.py').read_text()) + '\n'
+        + strip_future((ROOT / 'huaxia/prompt_injection.py').read_text()) + '\n'
+        + strip_future((ROOT / 'huaxia/source_evidence.py').read_text()) + '\n'
+        + strip_future((ROOT / 'huaxia/entity_resolution.py').read_text()) + '\nCONTRACT = '
+        + repr(contract) + '\n'
+        + strip_future((ROOT / 'huaxia/guard.py').read_text())
+    )
     # OCR 同义词归一化（0fr→ofr、5OOO→5000…）：单条图片支路在沙箱内需要 ocr_normalization_trace
     guard += '\n' + strip_future((ROOT / 'huaxia/ocr_normalize.py').read_text())
     for module, function, binding in [('collateral_rules','parse_collateral','_COLLATERAL_RULE'),('repo_rules','parse_repo','_REPO_RULE')]:
@@ -595,7 +603,7 @@ def main():
     header = '# Dify 1.18.x App DSL 0.7.0（导入时选择 YAML 文件）\n'
     target.write_text(header + yaml.safe_dump(dsl, allow_unicode=True, sort_keys=False, width=120), encoding='utf-8')
     (ROOT/'schemas/model-output.schema.json').write_text(json.dumps(model_schema, ensure_ascii=False, indent=2), encoding='utf-8')
-    manifest = {path.relative_to(ROOT).as_posix(): hashlib.sha256(path.read_bytes()).hexdigest() for path in [target, ROOT/'schemas/contract.json', ROOT/'schemas/model-output.schema.json', ROOT/'prompts/extract.txt', ROOT/'huaxia/guard.py', ROOT/'huaxia/pipeline.py', ROOT/'huaxia/collateral_rules.py', ROOT/'huaxia/repo_rules.py',ROOT/'huaxia/entity_resolution.py',ROOT/'huaxia/source_evidence.py']}
+    manifest = {path.relative_to(ROOT).as_posix(): hashlib.sha256(path.read_bytes()).hexdigest() for path in [target, ROOT/'schemas/contract.json', ROOT/'schemas/model-output.schema.json', ROOT/'prompts/extract.txt', ROOT/'huaxia/identity.py', ROOT/'huaxia/guard.py', ROOT/'huaxia/pipeline.py', ROOT/'huaxia/collateral_rules.py', ROOT/'huaxia/repo_rules.py',ROOT/'huaxia/entity_resolution.py',ROOT/'huaxia/source_evidence.py']}
     manifest['huaxia/prompt_injection.py']=hashlib.sha256((ROOT/'huaxia/prompt_injection.py').read_bytes()).hexdigest()
     (ROOT/'dify/manifest.json').write_text(json.dumps(manifest, ensure_ascii=False, indent=2), encoding='utf-8')
     print(json.dumps({'dsl': str(target), 'sha256': manifest[target.relative_to(ROOT).as_posix()]}, ensure_ascii=False))

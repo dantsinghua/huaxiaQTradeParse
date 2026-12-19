@@ -5,6 +5,34 @@ import math
 import re
 from decimal import Decimal, InvalidOperation
 
+if 'has_explicit_own_institution_evidence' not in globals():
+    from huaxia.identity import (
+        classify_institution_tier,
+        extract_identity_profile,
+        has_explicit_own_institution_evidence,
+    )
+
+_AM_DIR_VERB_RE = re.compile(
+    r'(?<!不)(?<!没)(?<!未)(?:借出|出借|融入|融出|正回购|逆回购|借(?!出|期)|'
+    r'(?<!发)(?<!借)出(?=$|\s|给|隔夜|O/N|ON(?![A-Za-z])|资金|宽松|整量|存单|信用|利率|上清|中债|在账|在库|国股|地方|二级|社保|货币|早还|CD|\d))|'
+    r'(?<![固增应净丰创])(?<!不)(?<!没)(?<!未)收(?=$|\s|资金|隔夜|O/N|ON(?![A-Za-z])|国股|信用|大?整量|\d(?!\d*号))',
+    re.I,
+)
+
+
+def _am_dir_subject(raw, message, state=None):
+    if message.get('message_direction') != 'received':
+        return 'sender'
+    seg = _am_guard('cg_strip_broker')(raw or '')
+    m = _AM_DIR_VERB_RE.search(seg)
+    if not m:
+        return 'sender'
+    lead = seg[:m.start()].strip()
+    if not lead:
+        return 'sender'
+    profile = extract_identity_profile(message, state)
+    return 'local' if has_explicit_own_institution_evidence(lead, profile) else 'sender'
+
 AM_FIELDS = {'our_account_raw', 'counterparty_institution_raw', 'tenor', 'funding_direction', 'counterparty_trader_raw', 'amount_wan', 'rate_pct', 'collateral_conditions', 'our_trader_raw', 'counterparty_account_raw'}
 AM_NUM = r'\d+(?:\.\d+)?'
 AM_UNIT = r'kw|万元|亿元|万|亿|元|k|w|e'
@@ -364,17 +392,28 @@ def am_apply_candidate(state,record,fields,message):
 def am_account_role_supported(field, value, message, record):
     if field not in ("our_account_raw", "counterparty_account_raw"):
         return True
+    profile = extract_identity_profile(message)
     text = message["raw_text"]
     roles = set()
-    labels = r"(华夏(?:理财)?|本方|对方|对手方|对手|我方|我们|我|你方|你们|你|借入方|融资方|出资方|出借方)(?:的)?\s*(?:账户|帐户|户名|产品户|户)"
+    labels = r"(华夏理财(?:有限责任公司)?|华理|本方|对方|对手方|对手|我方|我们|我|你方|你们|你|借入方|融资方|出资方|出借方)(?:的)?\s*(?:账户|帐户|户名|产品户|户)"
     for clause in re.split(r"[，,；;。\n]", text):
         if str(value) not in clause:
             continue
         prefix = clause[:clause.find(str(value))]
+        matched_any = False
         for match in re.finditer(labels, prefix):
+            matched_any = True
             role = match[1]
-            if role in ("华夏", "华夏理财", "本方"):
+            if role in ("华夏理财", "华夏理财有限责任公司", "华理"):
                 local = True
+            elif role == "本方":
+                if message["message_direction"] == "sent":
+                    local = True
+                else:
+                    local = bool(
+                        has_explicit_own_institution_evidence(clause, profile)
+                        or classify_institution_tier(str(value), profile) >= 1
+                    )
             elif role in ("对方", "对手方", "对手"):
                 local = False
             elif role in ("我", "我方", "我们", "你", "你方", "你们"):
@@ -385,6 +424,10 @@ def am_account_role_supported(field, value, message, record):
                     return False
                 local = (direction == "借") == (role in ("借入方", "融资方"))
             roles.add("our_account_raw" if local else "counterparty_account_raw")
+        if not matched_any:
+            acct_mention = re.search(r"([^\s，,；;。\n]{2,32}?)(?:的)?\s*(?:账户|帐户|户名|产品户|户)", prefix)
+            if acct_mention and has_explicit_own_institution_evidence(acct_mention[1], profile):
+                roles.add("our_account_raw")
     if roles:
         return roles == {field}
     bound = [k for k in ("our_account_raw", "counterparty_account_raw") if record["fields"].get(k)]
@@ -481,14 +524,15 @@ def am_model_operations(events, record, message, e, existing, state=None):
     return (operations, errors)
 
 
-def am_new_inquiry_accounts(message, direction):
+def am_new_inquiry_accounts(message, direction, *, is_local=None):
     """M2/P4: accounts named in a complete "另起一笔" sentence ("X借隔夜…，发Y")."""
     raw = message['raw_text']
     name = r'([^\s，,：:；;。、]{2,30}?(?:号|户|计划|专户|产品))'
     fields = {}
-    sender = re.search(r'(?:^|[\s，,：:；;。])' + name + r'\s*(?:借|出|融入|融出)', raw)
+    local_flag = (message['message_direction'] == 'sent') if is_local is None else bool(is_local)
+    sender = re.search(r'(?:^|[\s，,：:；;。])' + name + r'\s*(?:借|出|融入|融出|正回购|逆回购)', raw)
     if sender:
-        fields['our_account_raw' if message['message_direction'] == 'sent' else 'counterparty_account_raw'] = sender[1]
+        fields['our_account_raw' if local_flag else 'counterparty_account_raw'] = sender[1]
     lender = re.search(r'发(?:到|给)?\s*' + name, raw)
     if lender and direction in ('借', '出'):
         slot = 'counterparty_account_raw' if direction == '借' else 'our_account_raw'
@@ -652,14 +696,18 @@ def am_special(message, state, e, model_events=None, *, ordinal_target=None):
             fields['rate_pct'] = rates[0]
         if len(tenors) == 1:
             fields['tenor'] = next(iter(tenors))
-        direction = e['_direction_from_source'](message, 'sender')
+        dir_subj = _am_dir_subject(message['raw_text'], message, state)
+        direction = e['_direction_from_source'](message, dir_subj)
         if direction:
             fields['funding_direction'] = direction
-        fields.update({k: v for k, v in am_new_inquiry_accounts(message, direction).items() if k not in fields})
+        fields.update({k: v for k, v in am_new_inquiry_accounts(message, direction, is_local=(message['message_direction'] == 'sent' or dir_subj == 'local')).items() if k not in fields})
         kind = 'quote' if re.search('(?:另开一笔|新开一笔|另一笔)\\s*出', message['raw_text']) else 'open'
         if kind == 'quote':
             fields = {k: v for k, v in fields.items() if not k.endswith('_raw')}
-        return e['apply_events'](message, state, [{'event_type': kind, 'fields': fields}])
+        ev = {'event_type': kind, 'fields': fields}
+        if dir_subj != 'sender':
+            ev['direction_subject'] = dir_subj
+        return e['apply_events'](message, state, [ev])
     if (intent == 'MODIFY' and not present and not message.get('target_quote_id')
             and re.fullmatch(r'\s*(?:全部|全都|都|所有|均|一起)(?:的)?(?:询价|成交)?(?:笔)?\s*(?:清算|结算|交收)?\s*(?:改[成为]?|调整为)\s*T\s*\+\s*[01][。！!\s]*',
                              message['raw_text'], re.I)):
@@ -961,6 +1009,12 @@ def am_ack_resolution(out, message, state, registry, engine):
     kind = context.get('kind') or 'none'
     resolution = {'kind': kind, 'context_message_id': context.get('message_id'), 'effect': 'none'}
     if kind == 'deal_intent':
+        src = (state.get('sources') or {}).get(context.get('message_id')) or {}
+        prop_dir = context.get('proposer_direction') or src.get('message_direction')
+        prop_id = context.get('proposer_id') or src.get('sender_id')
+        if (prop_dir and message.get('message_direction') == prop_dir) or (prop_id and message.get('sender_id') == prop_id):
+            resolution['effect'] = 'proposer_self_ack'
+            return resolution
         target = next((i for i in state.get('inquiries', []) if i.get('inquiry_id') == context.get('inquiry_id') and i.get('status') != 'cancelled'), None)
         if target is not None and am_response_allowed(message, state, context, target):
             resolution.update(effect='deal_confirmed', inquiry_id=target['inquiry_id'])
@@ -1094,7 +1148,8 @@ def am_accept_proposal(out, message, state, registry, engine, context, resolutio
         current[iid].update(copy.deepcopy(inq))
     else:
         out.setdefault('current_results', []).append(copy.deepcopy(inq))
-    resolution.update(effect='proposal_applied', inquiry_id=iid, quote_id=record['quote_id'], terms=changed)
+    effect = 'deal_confirmed' if resolution.get('accepted_by') == 'ack_deal' else 'proposal_applied'
+    resolution.update(effect=effect, inquiry_id=iid, quote_id=record['quote_id'], terms=changed)
     return resolution
 
 

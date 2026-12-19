@@ -2,6 +2,7 @@
 import hashlib
 import json
 import os
+import queue
 import socket
 import ssl
 import threading
@@ -109,10 +110,11 @@ class _RespSocket:
 
 
 class RedisClient:
-    """Thread-safe Redis helper with detailed logging and non-fatal degradation."""
+    """Thread-safe Redis helper with bounded connection pooling, circuit breaker, and non-fatal degradation."""
 
     def __init__(self, host, port=6379, db=0, username=None, password=None, tls=False,
-                 ca_file=None, timeout=3, key_prefix="huaxia", cache_ttl=60, display_url=None):
+                 ca_file=None, timeout=3, key_prefix="huaxia", cache_ttl=60, display_url=None,
+                 max_connections=None, cb_failure_threshold=None, cb_open_seconds=None):
         self.host = host
         self.port = port
         self.db = db
@@ -124,10 +126,80 @@ class RedisClient:
         self.key_prefix = key_prefix.strip(":") or "huaxia"
         self.cache_ttl = cache_ttl
         self.display_url = display_url or f"{'rediss' if tls else 'redis'}://{host}:{port}/{db}"
-        self._local = threading.local()
+        self.max_connections = max(
+            1,
+            int(max_connections) if max_connections is not None else integer("REDIS_MAX_CONNECTIONS", 16, 1, 128),
+        )
+        self.cb_failure_threshold = max(
+            1,
+            int(cb_failure_threshold)
+            if cb_failure_threshold is not None
+            else integer("REDIS_CB_FAILURE_THRESHOLD", 3, 1, 50),
+        )
+        self.cb_open_seconds = max(
+            0.1,
+            float(cb_open_seconds)
+            if cb_open_seconds is not None
+            else float(integer("REDIS_CB_OPEN_SECONDS", 15, 1, 300)),
+        )
+        self._pool = queue.LifoQueue(maxsize=self.max_connections)
+        self._pool_lock = threading.Lock()
+        self._pool_gen = 0
+        self._cb_lock = threading.Lock()
+        self._cb_failures = 0
+        self._cb_opened_until = 0.0
+        self._cb_half_open_probe = False
 
     def _key(self, *segments):
         return ":".join((self.key_prefix, *(str(s) for s in segments)))
+
+    def _cb_acquire(self):
+        with self._cb_lock:
+            if self._cb_opened_until <= 0.0:
+                return False
+            if time.monotonic() < self._cb_opened_until:
+                raise RedisError("REDIS_CIRCUIT_OPEN")
+            if self._cb_half_open_probe:
+                raise RedisError("REDIS_CIRCUIT_OPEN")
+            self._cb_half_open_probe = True
+            return True
+
+    def _cb_record_success(self, is_probe):
+        with self._cb_lock:
+            self._cb_failures = 0
+            self._cb_opened_until = 0.0
+            if is_probe:
+                self._cb_half_open_probe = False
+
+    def _cb_record_transport_failure(self, is_probe):
+        with self._cb_lock:
+            self._cb_failures += 1
+            if is_probe or self._cb_failures >= self.cb_failure_threshold:
+                self._cb_opened_until = time.monotonic() + self.cb_open_seconds
+                self._cb_half_open_probe = False
+
+    def _cb_release_probe(self, is_probe):
+        if not is_probe:
+            return
+        with self._cb_lock:
+            if self._cb_half_open_probe:
+                self._cb_half_open_probe = False
+
+    def circuit_state(self):
+        now = time.monotonic()
+        with self._cb_lock:
+            rem = max(0.0, self._cb_opened_until - now) if self._cb_opened_until > 0.0 else 0.0
+            if rem > 0.0:
+                state = "open"
+            elif self._cb_half_open_probe:
+                state = "half_open"
+            else:
+                state = "closed"
+            return {
+                "state": state,
+                "consecutive_failures": self._cb_failures,
+                "remaining_open_seconds": round(rem, 2),
+            }
 
     def _connect(self):
         started = time.monotonic()
@@ -155,60 +227,112 @@ class RedisClient:
             conn.close()
             raise
 
-    def _drop_conn(self):
-        conn = getattr(self._local, "conn", None)
-        if conn is not None:
-            self._local.conn = None
+    def _acquire_conn(self):
+        with self._pool_lock:
+            gen = self._pool_gen
+        try:
+            conn = self._pool.get_nowait()
+            return conn, True, gen
+        except queue.Empty:
+            return self._connect(), False, gen
+
+    def _release_conn(self, conn, gen):
+        if conn is None:
+            return
+        should_close = False
+        with self._pool_lock:
+            if gen != self._pool_gen:
+                should_close = True
+            else:
+                try:
+                    self._pool.put_nowait(conn)
+                except queue.Full:
+                    should_close = True
+        if should_close:
+            conn.close()
+
+    def _drain_pool(self):
+        conns = []
+        with self._pool_lock:
+            self._pool_gen += 1
+            while True:
+                try:
+                    conns.append(self._pool.get_nowait())
+                except queue.Empty:
+                    break
+        for conn in conns:
             conn.close()
 
     def command(self, *parts):
         started = time.monotonic()
         op = str(parts[0]).upper() if parts else "UNKNOWN"
-        for attempt in (1, 2):
-            conn = getattr(self._local, "conn", None)
-            try:
-                if conn is None:
-                    conn = self._connect()
-                    self._local.conn = conn
-                reply = conn.execute(*parts)
-                log_debug(
-                    "REDIS",
-                    "redis_cmd_ok",
-                    op=op,
-                    key=parts[1] if len(parts) > 1 else None,
-                    attempt=attempt,
-                    elapsed_ms=(time.monotonic() - started) * 1000,
-                )
-                return reply
-            except RedisError as exc:
-                self._drop_conn()
-                if attempt == 1 and exc.code == "REDIS_EOF":
-                    continue
-                log_warn(
-                    "REDIS",
-                    "redis_cmd_failed",
-                    op=op,
-                    key=parts[1] if len(parts) > 1 else None,
-                    reason=exc.code,
-                    elapsed_ms=(time.monotonic() - started) * 1000,
-                )
-                raise
-            except (OSError, ssl.SSLError, ValueError) as exc:
-                self._drop_conn()
-                if attempt == 1:
-                    continue
-                log_warn(
-                    "REDIS",
-                    "redis_transport_error",
-                    op=op,
-                    key=parts[1] if len(parts) > 1 else None,
-                    error_type=type(exc).__name__,
-                    elapsed_ms=(time.monotonic() - started) * 1000,
-                )
-                raise RedisError("REDIS_UNAVAILABLE") from None
+        is_probe = self._cb_acquire()
+        settled = False
+        try:
+            for attempt in (1, 2):
+                conn = None
+                reused = False
+                gen = self._pool_gen
+                try:
+                    conn, reused, gen = self._acquire_conn()
+                    reply = conn.execute(*parts)
+                    self._release_conn(conn, gen)
+                    conn = None
+                    self._cb_record_success(is_probe)
+                    settled = True
+                    log_debug(
+                        "REDIS",
+                        "redis_cmd_ok",
+                        op=op,
+                        key=parts[1] if len(parts) > 1 else None,
+                        attempt=attempt,
+                        reused=reused,
+                        elapsed_ms=(time.monotonic() - started) * 1000,
+                    )
+                    return reply
+                except RedisError as exc:
+                    if conn is not None:
+                        conn.close()
+                    if exc.code == "REDIS_EOF":
+                        if attempt == 1 and reused:
+                            continue
+                        self._cb_record_transport_failure(is_probe)
+                        settled = True
+                    else:
+                        # Server-level error (e.g. NOSCRIPT/ERR) proves Redis is reachable; do not trip circuit.
+                        self._cb_record_success(is_probe)
+                        settled = True
+                    log_warn(
+                        "REDIS",
+                        "redis_cmd_failed",
+                        op=op,
+                        key=parts[1] if len(parts) > 1 else None,
+                        reason=exc.code,
+                        elapsed_ms=(time.monotonic() - started) * 1000,
+                    )
+                    raise
+                except (OSError, ssl.SSLError, ValueError) as exc:
+                    if conn is not None:
+                        conn.close()
+                    if attempt == 1 and reused:
+                        continue
+                    self._cb_record_transport_failure(is_probe)
+                    settled = True
+                    log_warn(
+                        "REDIS",
+                        "redis_transport_error",
+                        op=op,
+                        key=parts[1] if len(parts) > 1 else None,
+                        error_type=type(exc).__name__,
+                        elapsed_ms=(time.monotonic() - started) * 1000,
+                    )
+                    raise RedisError("REDIS_UNAVAILABLE") from None
+        finally:
+            if is_probe and not settled:
+                self._cb_release_probe(is_probe)
 
     def close(self):
-        self._drop_conn()
+        self._drain_pool()
 
     def ping_info(self):
         started = time.monotonic()

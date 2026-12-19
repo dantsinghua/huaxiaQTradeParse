@@ -306,11 +306,25 @@ def _compact_money_state(state, *, current_mid=None, max_chars=74000):
     for key, window in (('issues', 40), ('ack_proposals', 10)):
         if isinstance(state.get(key), list):
             state[key] = state[key][-window:]
-    _truncate_money_sources(state, 240)
-    return pack_workflow_object(
-        state, 'state', max_chars, keep_ids=prot_inqs | prot_quotes | prot_bqs,
-        keep_sources=hard, active_sources=active,
+    raw_pruned = _compact_money_json(state)
+    if len(raw_pruned) <= max_chars:
+        return raw_pruned
+    pack_kw = dict(
+        keep_ids=prot_inqs | prot_quotes | prot_bqs,
+        keep_sources=hard,
+        active_sources=active,
     )
+    try:
+        return pack_workflow_object(state, 'state', max_chars, **pack_kw)
+    except ValueError:
+        pass
+    if _truncate_money_sources(state, 240, skip_mid=current_mid):
+        try:
+            return pack_workflow_object(state, 'state', max_chars, **pack_kw)
+        except ValueError:
+            pass
+    _truncate_money_sources(state, 240)
+    return pack_workflow_object(state, 'state', max_chars, **pack_kw)
 
 
 def _classify_money_entity_types(raw_name, *, default_types):

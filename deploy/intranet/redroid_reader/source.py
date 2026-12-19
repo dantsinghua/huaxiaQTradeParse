@@ -137,12 +137,34 @@ def current_row(db, cfg, epoch, message_id):
     return scoped_rows(db, cfg, epoch, ' AND m.id=?', (message_id,)).fetchone()
 
 
-def wire(db, cfg, uid, epoch, row):
+def _parse_own_trader_uins(cfg=None, own_trader_uins=None):
+    raw = own_trader_uins
+    if raw is None and cfg is not None:
+        raw = getattr(cfg, 'own_trader_uins', None)
+    if raw is None:
+        raw = os.environ.get('OWN_TRADER_UINS', '')
+    if isinstance(raw, str):
+        items = re.split(r'[,，;\s]+', raw)
+    elif isinstance(raw, (list, tuple, set, frozenset)):
+        items = raw
+    else:
+        return frozenset()
+    return frozenset(str(x or '').strip() for x in items if str(x or '').strip())
+
+
+def wire(db, cfg, uid, epoch, row, *, own_trader_uins=None):
     ns = (cfg.source, cfg.slot, uid, epoch)
     mid = stable('qtm-', *ns, row['id'])
     cid = stable('qtc-', *ns, row['session_id'])
     outbound = row['dir'] == 'out'
     sender = row['sender_id'] or (uid if outbound else row['native_id'] if row['kind'] == 'private' else None)
+    uid_str = str(uid or '').strip()
+    sender_str = str(sender or '').strip()
+    own_uins = _parse_own_trader_uins(cfg, own_trader_uins)
+    is_own_colleague = bool(sender_str and sender_str != uid_str and sender_str in own_uins)
+    is_own = outbound or (bool(sender_str) and sender_str == uid_str) or is_own_colleague
+    direction = 'sent' if is_own else 'received'
+    sender_party_role = 'own_colleague' if is_own_colleague else ('own_trader' if is_own else 'counterparty')
     text = row['text']
     complete = (isinstance(text, str) and bool(sender) and row['type'] in ('text', 'image'))
     if text is None and row['type'] == 'image' and sender:
@@ -155,7 +177,7 @@ def wire(db, cfg, uid, epoch, row):
         stamp_ms = row['revoked_ms'] or stamp_ms
     result = dict(message_id=mid, conversation_id=cid, source_account_id=uid,
                   sender_id=sender or stable('unknown-', mid), source_sequence=row['pos'],
-                  message_direction='sent' if outbound else 'received',
+                  message_direction=direction, sender_party_role=sender_party_role,
                   message_time=datetime.fromtimestamp(stamp_ms / 1000, timezone.utc).isoformat(timespec='milliseconds'),
                   raw_text=text if isinstance(text, str) else '', source_text_complete=complete,
                   content_type=('mixed' if text else 'image') if attachments else 'text',

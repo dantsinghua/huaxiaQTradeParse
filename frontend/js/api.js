@@ -240,6 +240,15 @@ export class BackendApiClient {
     return this.requestJson('POST', '/v1/workflows/probe', payload);
   }
 
+  // 本方机构与本方交易员 UIN 清单热配置
+  getIdentityConfig() {
+    return this.requestJson('GET', '/v1/identity/config');
+  }
+
+  updateIdentityConfig(payload) {
+    return this.requestJson('POST', '/v1/identity/config', payload);
+  }
+
   // ES 主数据模糊匹配与同步（支持文件定时 file_schedule / 数据库定时抽取 db_schedule / 数据库实时直查 db_direct）
   getEsStatus(preview = 20) {
     return this.requestJson('GET', `/v1/entities/es-status?preview=${encodeURIComponent(preview)}`);

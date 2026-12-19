@@ -4,6 +4,7 @@ import hashlib
 import json
 import math
 import os
+import re
 import time
 from contextlib import contextmanager
 from pathlib import Path
@@ -74,9 +75,53 @@ _TABLES = {
 }
 
 
+def _detect_skip_locked_support(connection, explicit=None):
+    """Detect whether the connected MySQL-compatible server supports `FOR UPDATE SKIP LOCKED`."""
+    if explicit is not None:
+        return bool(explicit)
+    env_raw = (os.environ.get("MYSQL_SKIP_LOCKED") or "").strip().lower()
+    if env_raw in ("1", "true", "yes", "on"):
+        return True
+    if env_raw in ("0", "false", "no", "off"):
+        return False
+    ver = getattr(connection, "server_version", None)
+    if ver is None and callable(getattr(connection, "get_server_info", None)):
+        try:
+            ver = connection.get_server_info()
+        except Exception:
+            ver = None
+    if not isinstance(ver, str) or not ver.strip():
+        return False
+    low = ver.lower()
+    if "oceanbase" in low:
+        return True
+    nums = [int(x) for x in re.findall(r"\d+", ver)[:2]]
+    if "mariadb" in low:
+        return len(nums) >= 2 and (nums[0], nums[1]) >= (10, 6)
+    if nums:
+        return nums[0] >= 8
+    return True
+
+
+def _is_mysql_syntax_error_1064(exc):
+    args = getattr(exc, "args", ())
+    return bool(args and args[0] == 1064)
+
+
 class MySQLStore:
-    def __init__(self, connection):
+    def __init__(self, connection, *, skip_locked=None):
         self.db = connection
+        self._supports_skip_locked = _detect_skip_locked_support(connection, explicit=skip_locked)
+
+    def ping(self, reconnect=True):
+        ping_fn = getattr(self.db, "ping", None)
+        if not callable(ping_fn):
+            return getattr(self.db, "open", True) is not False
+        try:
+            ping_fn(reconnect=reconnect)
+        except TypeError:
+            ping_fn()
+        return True
 
     @classmethod
     def from_env(cls):
@@ -319,7 +364,22 @@ class MySQLStore:
                 placeholders = ",".join(["%s"] * len(excluded))
                 sql += f"AND c.scope_key NOT IN ({placeholders}) "
                 args.extend(excluded)
-            cur.execute(sql + "ORDER BY c.updated_at,c.scope_key LIMIT 1 FOR UPDATE", tuple(args))
+            base_sql = sql + "ORDER BY c.updated_at,c.scope_key LIMIT 1 FOR UPDATE"
+            if self._supports_skip_locked:
+                try:
+                    cur.execute(base_sql + " SKIP LOCKED", tuple(args))
+                except Exception as exc:
+                    if not _is_mysql_syntax_error_1064(exc):
+                        raise
+                    self._supports_skip_locked = False
+                    log_warn(
+                        "DB",
+                        "mysql_skip_locked_fallback",
+                        detail="服务端不支持 FOR UPDATE SKIP LOCKED（errno=1064），当前连接已自动降级为 FOR UPDATE",
+                    )
+                    cur.execute(base_sql, tuple(args))
+            else:
+                cur.execute(base_sql, tuple(args))
             conv = cur.fetchone()
             if not conv:
                 return None

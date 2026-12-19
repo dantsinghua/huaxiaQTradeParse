@@ -15,7 +15,8 @@ _WIRE_SCOPE = ('schema_version', 'version', 'conversation_id', 'source_account_i
 _WIRE_IDS = ('inquiry_id', 'quote_id', 'business_quote_id', 'deal_id', 'record_id',
              'entity_id', 'fuzzy_inquiry_id', 'quote_snapshot_id')
 _WIRE_COLUMNS = frozenset((*_WIRE_IDS, 'status', 'entity_type', 'active', 'version',
-                          'source_message_id', 'created_message_id', 'updated_message_id'))
+                          'source_message_id', 'created_message_id', 'updated_message_id',
+                          'ref', 'role', 'raw_text', 'code', 'market', 'name', 'entity_types'))
 _WIRE_ROWS = frozenset(('inquiries', 'quotes', 'deals', 'fuzzy_inquiries', 'current_results',
                         'final_results', 'quote_results', 'business_records', 'message_items',
                         'fuzzy_inquiry_results', 'deal_results', 'collateral_results',
@@ -134,8 +135,87 @@ def _wire_visible_links(view):
         }
 
 
+def _wire_compact_lookup_list(items, limit):
+    dedup = []
+    seen = set()
+    for row in items:
+        if not isinstance(row, dict):
+            continue
+        compact = {k: v for k, v in row.items() if k in ('ref', 'role', 'raw_text', 'code', 'market', 'name', 'entity_types')}
+        for tk in ('raw_text', 'name'):
+            if isinstance(compact.get(tk), str) and len(compact[tk]) > 120:
+                compact[tk] = compact[tk][:120]
+        key = (compact.get('role'), compact.get('code'), compact.get('market'), compact.get('raw_text'))
+        if key in seen:
+            continue
+        seen.add(key)
+        dedup.append(compact)
+    brief = _wire_json(dedup)
+    if len(brief) <= limit:
+        return brief
+    lo, hi = 0, len(dedup)
+    while lo < hi:
+        mid = (lo + hi + 1) // 2
+        if len(_wire_json(dedup[:mid])) <= limit:
+            lo = mid
+        else:
+            hi = mid - 1
+    if lo > 0:
+        return _wire_json(dedup[:lo])
+    return None
+
+
+def _wire_compact_dict(value, limit):
+    slim = dict(value)
+    # 先移除 OCR 重复正文副本与明细，保留所有业务决策字段
+    if slim.get('ocr_text_normalized'):
+        slim.pop('ocr_text_raw', None)
+        slim.pop('ocr_replacements', None)
+        if slim.get('transcription') == slim.get('ocr_text_normalized'):
+            slim.pop('transcription', None)
+    else:
+        slim.pop('ocr_replacements', None)
+    candidate = _wire_json(slim)
+    if len(candidate) <= limit:
+        return candidate
+    for cap in (8000, 2000, 512, 128, 32):
+        capped = dict(slim)
+        truncated = False
+        for k, v in list(capped.items()):
+            if isinstance(v, str) and len(v) > cap:
+                capped[k] = v[:cap]
+                truncated = True
+        if truncated:
+            capped['_side_truncated'] = True
+        candidate = _wire_json(capped)
+        if len(candidate) <= limit:
+            return candidate
+    # 若仍有超长嵌套列表/字典（如 fact_rows），先降维再回退到无损归档
+    trimmed = {}
+    for k, v in slim.items():
+        if isinstance(v, str):
+            trimmed[k] = v[:128] if len(v) > 128 else v
+        elif isinstance(v, list):
+            if len(v) > 20 or len(_wire_json(v)) > limit // 4:
+                trimmed[k] = [_wire_record(r, 2) for r in v[:20]]
+            else:
+                trimmed[k] = v
+        elif isinstance(v, dict) and len(_wire_json(v)) > limit // 4:
+            continue
+        else:
+            trimmed[k] = v
+    trimmed['_side_truncated'] = True
+    candidate = _wire_json(trimmed)
+    if len(candidate) <= limit:
+        return candidate
+    try:
+        return pack_workflow_object(value, 'side', limit, field_only=True)
+    except ValueError:
+        return None
+
+
 def workflow_side_json(value, *, limit=74999):
-    """旁路列表保留条数和编号，优先保留实值。完整记录由 result_json 还原。"""
+    """旁路列表保留条数和编号，优先保留实值；超大字典优先瘦身或归档。完整记录由 result_json 还原。"""
     raw = _wire_json(value)
     if len(raw) <= limit:
         return raw
@@ -147,6 +227,14 @@ def workflow_side_json(value, *, limit=74999):
             brief = _wire_json(items)
             if len(brief) <= limit:
                 return brief
+        if value and all(isinstance(r, dict) and ('role' in r or 'entity_types' in r) for r in value):
+            compact = _wire_compact_lookup_list(value, limit)
+            if compact is not None:
+                return compact
+    elif isinstance(value, dict):
+        compact = _wire_compact_dict(value, limit)
+        if compact is not None:
+            return compact
     raise ValueError('WORKFLOW_SIDE_OUTPUT_TOO_LARGE')
 
 

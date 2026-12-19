@@ -147,7 +147,7 @@ def build():
     brokers_code=_strip_future((ROOT/'huaxia/money_brokers.py').read_text())
     matching_code='\n'.join(_strip_future((ROOT/('huaxia/'+name+'.py')).read_text()) for name in ('prompt_injection','source_evidence','entity_resolution','release_policy','context_matching'))
     core='\n'.join(_strip_future((ROOT/'huaxia'/name).read_text())
-                   for name in ('workflow_wire.py', 'context_engine.py'))
+                   for name in ('identity.py', 'workflow_wire.py', 'context_engine.py'))
     adapters=_strip_future((ROOT/'huaxia/context_workflow.py').read_text())
     guards=_strip_future((ROOT/'huaxia/context_guards.py').read_text())
     guards+='\n'+_strip_future((ROOT/'huaxia/funding_blocks.py').read_text())
@@ -280,7 +280,7 @@ def main():
     header='# Dify 1.18.x App DSL 0.7.0（导入时选择 YAML 文件，配置行内 OpenAI 兼容模型后发布）\n'
     data=header+yaml.safe_dump(build(),allow_unicode=True,sort_keys=False,width=120);p.write_text(data,encoding='utf-8')
     target_118=build_dify_118_main(quiet=True)
-    manifest={f.relative_to(ROOT).as_posix():hashlib.sha256(f.read_bytes()).hexdigest() for f in [p,target_118,ROOT/'huaxia/workflow_wire.py',ROOT/'huaxia/context_engine.py',ROOT/'huaxia/context_fast_rules.py',ROOT/'huaxia/repo_rules.py',ROOT/'huaxia/quote_conditions.py',ROOT/'huaxia/context_amendments.py',ROOT/'huaxia/context_guards.py',ROOT/'huaxia/ocr_normalize.py',ROOT/'huaxia/entity_resolution.py',ROOT/'huaxia/source_evidence.py',ROOT/'huaxia/release_policy.py',ROOT/'huaxia/context_matching.py',ROOT/'huaxia/collateral_rules.py',ROOT/'huaxia/context_collateral.py',ROOT/'huaxia/guard.py',ROOT/'schemas/contract.json',ROOT/'huaxia/context_workflow.py',ROOT/'prompts/context-events.txt',ROOT/'prompts/context-collateral-events.txt',ROOT/'schemas/context-contract.json',ROOT/'schemas/quote-conditions.json']}
+    manifest={f.relative_to(ROOT).as_posix():hashlib.sha256(f.read_bytes()).hexdigest() for f in [p,target_118,ROOT/'huaxia/identity.py',ROOT/'huaxia/workflow_wire.py',ROOT/'huaxia/context_engine.py',ROOT/'huaxia/context_fast_rules.py',ROOT/'huaxia/repo_rules.py',ROOT/'huaxia/quote_conditions.py',ROOT/'huaxia/context_amendments.py',ROOT/'huaxia/context_guards.py',ROOT/'huaxia/ocr_normalize.py',ROOT/'huaxia/entity_resolution.py',ROOT/'huaxia/source_evidence.py',ROOT/'huaxia/release_policy.py',ROOT/'huaxia/context_matching.py',ROOT/'huaxia/collateral_rules.py',ROOT/'huaxia/context_collateral.py',ROOT/'huaxia/guard.py',ROOT/'schemas/contract.json',ROOT/'huaxia/context_workflow.py',ROOT/'prompts/context-events.txt',ROOT/'prompts/context-collateral-events.txt',ROOT/'schemas/context-contract.json',ROOT/'schemas/quote-conditions.json']}
     manifest['huaxia/prompt_injection.py']=hashlib.sha256((ROOT/'huaxia/prompt_injection.py').read_bytes()).hexdigest()
     manifest['huaxia/funding_blocks.py']=hashlib.sha256((ROOT/'huaxia/funding_blocks.py').read_bytes()).hexdigest()
     for extra_rel in ('huaxia/money_brokers.py','huaxia/bond_identity.py','huaxia/repo_parser/targets.py','huaxia/repo_parser/collateral_binding.py','huaxia/repo_parser/rules.py'):

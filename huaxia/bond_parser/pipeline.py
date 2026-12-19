@@ -459,7 +459,11 @@ class BondPipeline(SpotPipeline):
         if ocr_norm and ocr_norm not in str(msg.get('raw_text') or ''):
             eff_msg = {
                 **msg,
-                'source_raw_text': msg.get('source_raw_text') or msg.get('raw_text', ''),
+                'source_raw_text': (
+                    msg['source_raw_text']
+                    if ('source_raw_text' in msg and msg['source_raw_text'] is not None)
+                    else str(msg.get('raw_text') or '')
+                ),
                 'raw_text': (str(msg.get('raw_text') or '') + '\n' + ocr_norm).strip(),
                 'ocr_text_normalized': ocr_norm,
                 'transcription': ocr_norm,

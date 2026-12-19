@@ -13,6 +13,8 @@ import hashlib
 import json
 import re
 
+from huaxia.identity import normalize_identity_profile, resolve_sender_party
+
 MESSAGE_POST_TYPES = ('message', 'message_sent')
 IGNORED_POST_TYPES = ('meta_event', 'notice', 'request')
 MESSAGE_TYPES = ('private', 'group')
@@ -185,7 +187,7 @@ def _digest_segments(segs: list[dict]) -> dict:
     return {'raw_text': raw_text, 'attachments': attachments, 'reply': reply, 'ignored_segment_types': ignored}
 
 
-def normalize_event(event: dict) -> dict:
+def normalize_event(event: dict, *, identity_profile=None) -> dict:
     """校验一条消息事件并规范化。非消息事件返回 {'ignored': True, 'post_type': ...}。"""
     if not isinstance(event, dict):
         raise ImEventError('EVENT_OBJECT_REQUIRED')
@@ -205,10 +207,36 @@ def normalize_event(event: dict) -> dict:
     user_id = _ident(event.get('user_id'), 'USER_ID')
     time_ms = parse_time_ms(event.get('time'))
     seq = _parse_seq(event.get('message_seq'))
-    sent = post_type == 'message_sent' or user_id == self_id
-    direction = 'sent' if sent else 'received'
     sender = event.get('sender') if isinstance(event.get('sender'), dict) else {}
     sender_name = str(sender.get('card') or sender.get('nickname') or '').strip()[:128]
+    sender_org = str(sender.get('org') or sender.get('institution') or event.get('sender_org') or '').strip()[:128]
+    transport_sent = post_type == 'message_sent' or user_id == self_id
+    eff_profile = identity_profile if identity_profile is not None else event.get('identity_profile')
+    raw_role = (
+        event.get('sender_party_role')
+        or sender.get('party_role')
+        or ('sent' if post_type == 'message_sent' else None)
+        or sender.get('role')
+        or event.get('message_direction')
+    )
+    resolved_dir, resolved_role = resolve_sender_party(
+        sender_id=user_id,
+        sender_name=sender_name,
+        sender_org=sender_org,
+        self_id=self_id,
+        raw_role=raw_role,
+        profile=eff_profile,
+    )
+    if resolved_dir in ('sent', 'received'):
+        direction = resolved_dir
+        sender_party_role = (
+            resolved_role
+            if resolved_role != 'unknown'
+            else ('own_trader' if direction == 'sent' else 'counterparty')
+        )
+    else:
+        direction = 'sent' if transport_sent else 'received'
+        sender_party_role = 'own_trader' if transport_sent else 'counterparty'
     group_id = None
     group_name = ''
     if message_type == 'group':
@@ -218,7 +246,7 @@ def normalize_event(event: dict) -> dict:
         session_id = f'{self_id}:group:{group_id}'
         peer_name = group_name or group_id
     else:
-        if sent:
+        if transport_sent:
             peer_id = _ident(event.get('target_id'), 'TARGET_ID')
             if peer_id == self_id:
                 raise ImEventError('TARGET_ID_INVALID')
@@ -287,6 +315,8 @@ def normalize_event(event: dict) -> dict:
         'peer_id': peer_id,
         'peer_name': peer_name,
         'direction': direction,
+        'message_direction': direction,
+        'sender_party_role': sender_party_role,
         'session_id': session_id,
         'time_ms': time_ms,
         'message_time': datetime.fromtimestamp(time_ms / 1000, _CST).isoformat(timespec='milliseconds'),
@@ -326,9 +356,11 @@ def repair_digest(ev, missing, sequence):
     return event_digest({**ev, 'attachments': items}, sequence=sequence)
 
 
-def legacy_event(body: dict, now_ms: int) -> dict:
+def legacy_event(body: dict, now_ms: int, *, identity_profile=None) -> dict:
     """只为无序号的旧上报补默认值。文本、引用、文件和时间仍走协议解析。"""
     event = dict(body)
+    if identity_profile is not None and event.get('identity_profile') is None:
+        event['identity_profile'] = normalize_identity_profile(identity_profile)
     event.setdefault('post_type', 'message')
     if event.get('message_direction') == 'sent':
         event['post_type'] = 'message_sent'
@@ -389,15 +421,40 @@ def build_repo_raw_event(event: dict, ev: dict) -> dict:
     return {**raw, 'time': ev['time_ms'], 'message': parts}
 
 
-def build_dispatch_payload(ev: dict, domain: str, *, route_decision: dict | None = None) -> dict:
+def build_dispatch_payload(
+    ev: dict,
+    domain: str,
+    *,
+    route_decision: dict | None = None,
+    identity_profile=None,
+) -> dict:
     """规范化事件 → 会话引擎入站消息（parse_message 的 payload）。附件只带 file_id，消费时再取字节。"""
+    direction = ev.get('message_direction') or ev['direction']
+    sender_party_role = ev.get('sender_party_role') or ('own_trader' if direction == 'sent' else 'counterparty')
+    if identity_profile is not None:
+        r_dir, r_role = resolve_sender_party(
+            sender_id=ev.get('user_id'),
+            sender_name=ev.get('sender_name'),
+            self_id=ev.get('self_id'),
+            raw_role=ev.get('sender_party_role') if ev.get('sender_party_role') == 'broker' else (
+                'sent' if ev.get('post_type') == 'message_sent' else None
+            ),
+            profile=identity_profile,
+        )
+        if r_dir in ('sent', 'received'):
+            direction = r_dir
+            sender_party_role = r_role if r_role != 'unknown' else (
+                'own_trader' if direction == 'sent' else 'counterparty'
+            )
     payload = {
         'domain': domain,
         'session_id': ev['session_id'],
         'conversation_id': ev['session_id'],
         'conversation_type': 'group' if ev['message_type'] == 'group' else 'single',
         'message_id': ev['internal_message_id'],
-        'role': ev['direction'],
+        'role': direction,
+        'message_direction': direction,
+        'sender_party_role': sender_party_role,
         'our_party': ev['self_name'] or ev['self_id'],
         'counterparty': ev['peer_name'],
         'sender_id': ev['user_id'],
@@ -411,9 +468,11 @@ def build_dispatch_payload(ev: dict, domain: str, *, route_decision: dict | None
             'self_id': ev['self_id'], 'message_type': ev['message_type'], 'message_id': ev['message_id'],
             'user_id': ev['user_id'], 'group_id': ev['group_id'], 'peer_id': ev['peer_id'],
             'time_ms': ev['time_ms'], 'message_seq': ev['message_seq'], 'sender_name': ev['sender_name'],
-            'collector_id': ev.get('collector_id'),
+            'collector_id': ev.get('collector_id'), 'sender_party_role': sender_party_role,
         },
     }
+    if identity_profile is not None:
+        payload['identity_profile'] = normalize_identity_profile(identity_profile)
     if ev.get('collector_id'):
         payload['collector_id'] = ev['collector_id']
     if route_decision is not None:
@@ -426,7 +485,14 @@ def build_dispatch_payload(ev: dict, domain: str, *, route_decision: dict | None
         if 'text' in reply:
             snap = {'message_id': reply['internal_id'], 'raw_text': reply['text'], 'content_type': 'text'}
             if reply.get('user_id'):
-                snap['message_direction'] = 'sent' if reply['user_id'] == ev['self_id'] else 'received'
+                rep_dir, rep_role = resolve_sender_party(
+                    sender_id=reply['user_id'],
+                    self_id=ev['self_id'],
+                    profile=identity_profile,
+                )
+                snap['message_direction'] = 'sent' if rep_dir == 'sent' else 'received'
+                if rep_role != 'unknown':
+                    snap['sender_party_role'] = rep_role
             if reply.get('time_ms'):
                 snap['message_time'] = datetime.fromtimestamp(reply['time_ms'] / 1000, _CST).isoformat(timespec='milliseconds')
             payload['reply_snapshot'] = snap

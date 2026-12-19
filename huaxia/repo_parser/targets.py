@@ -27,6 +27,28 @@ else:
     _selector = cg_target_selector  # type: ignore[name-defined]
 if 'FB_ACCOUNT' not in globals():
     from huaxia.funding_blocks import FB_ACCOUNT
+if 'has_explicit_own_institution_evidence' not in globals():
+    from huaxia.identity import extract_identity_profile, has_explicit_own_institution_evidence
+
+_TGT_DIR_VERB_RE = re.compile(
+    r'(?<!不)(?<!没)(?<!未)(?:借出|出借|融入|融出|正回购|逆回购|借(?!出|期)|'
+    r'(?<!发)(?<!借)出(?=$|\s|给|隔夜|O/N|ON(?![A-Za-z])|资金|宽松|整量|存单|信用|利率|上清|中债|在账|在库|国股|地方|二级|社保|货币|早还|CD|\d))|'
+    r'(?<![固增应净丰创])(?<!不)(?<!没)(?<!未)收(?=$|\s|资金|隔夜|O/N|ON(?![A-Za-z])|国股|信用|大?整量|\d(?!\d*号))',
+    re.I,
+)
+
+
+def _target_dir_subject(seg, message, state=None):
+    if message.get('message_direction') != 'received':
+        return 'sender'
+    m = _TGT_DIR_VERB_RE.search(seg or '')
+    if not m:
+        return 'sender'
+    lead = (seg or '')[:m.start()].strip()
+    if not lead:
+        return 'sender'
+    profile = extract_identity_profile(message, state)
+    return 'local' if has_explicit_own_institution_evidence(lead, profile) else 'sender'
 
 _TENOR = re.compile(r'隔夜|O/N|(?<![A-Z])ON(?![A-Z])|[1-9]\d*\s*(?:个月|[DM天日月])', re.I)
 _TAKE = re.compile(r'(?:我(?:方|们)?)?(?:要|来|借|拿|给我|收|接|融入|融出|出)\s*\d+(?:\.\d+)?\s*(?:kw|k|w|e|亿元|万元|亿|万|元)', re.I)
@@ -201,7 +223,8 @@ def _target_select(message, before, text, *, modifying, taking):
         by_tenor = bool(tenors)
         candidates = list(quotes) if by_tenor else multi[-1]
         if taking:
-            direction = engine._direction_from_source(message, 'sender')
+            subj = _target_dir_subject(cg_strip_broker(message.get('raw_text') or ''), message, before)
+            direction = engine._direction_from_source(message, subj)
             candidates = [qid for qid in candidates
                           if quotes[qid].get('message_direction') != message.get('message_direction')
                           and (not direction or quotes[qid]['fields'].get('funding_direction') == direction)]
@@ -348,16 +371,18 @@ def _take_quote(message, before, target):
         return None
     raw = cg_strip_broker(message['raw_text'])
     terms = quote.get('fields') or {}
-    explicit = engine._direction_from_source(message, 'sender')
+    subj = _target_dir_subject(raw, message, before)
+    explicit = engine._direction_from_source(message, subj)
     if explicit and explicit != terms.get('funding_direction'):
         return _held(message, before, 'REFERENCE_TARGET_CONFLICT')
     accounts = {}
+    is_local = (message['message_direction'] == 'sent') or (subj == 'local')
     if explicit:
-        accounts = {k: v for k, v in am_new_inquiry_accounts(message, explicit).items()
+        accounts = {k: v for k, v in am_new_inquiry_accounts(message, explicit, is_local=is_local).items()
                     if cg_account_shape_ok(v, before)}
         sender = FB_ACCOUNT.match(raw)
         if sender and cg_account_shape_ok(sender[1], before):
-            slot = 'our_account_raw' if message['message_direction'] == 'sent' else 'counterparty_account_raw'
+            slot = 'our_account_raw' if is_local else 'counterparty_account_raw'
             accounts[slot] = sender[1]
     body = raw
     for name in accounts.values():
@@ -384,6 +409,8 @@ def _take_quote(message, before, target):
         fields['rate_pct'] = prices[0] if prices else terms['rate_pct']
         evidence['rate_pct'] = [message['message_id'] if prices else quote['source_message_id']]
     event = {'event_type': 'open', 'fields': fields, 'field_sources': evidence}
+    if subj != 'sender':
+        event['direction_subject'] = subj
     out = engine.apply_events(message, before, [event])
     if out.get('processing_status') != 'ok' or not out.get('changes'):
         return _held(message, before, 'TARGET_NOT_FOUND')
@@ -443,7 +470,10 @@ def _bind_content(result, message, before, target):
     state = result['state']
     if state.get('last_message_id') != mid:
         return _held(message, before, 'TARGET_NOT_FOUND')
-    entry = {'kind': 'deal_intent', 'message_id': mid, 'inquiry_id': iid}
+    entry = {
+        'kind': 'deal_intent', 'message_id': mid, 'inquiry_id': iid,
+        'proposer_id': message.get('sender_id'), 'proposer_direction': message.get('message_direction'),
+    }
     state['last_content'] = entry
     prior = [p for p in before.get('ack_proposals') or [] if p.get('kind') != 'proposal']
     state['ack_proposals'] = [*prior, dict(entry)][-20:]
@@ -533,7 +563,7 @@ def reconcile_money_target(message, before, result, *, force=False):
             and analysis.get('intent') == 'OTHER' and not result.get('changes')
             and not result.get('message_items') and not analysis.get('pending_proposal')
             and not re.search(r'[\n；;]|[验对兑]券|另起|成交|改|撤|提醒|通知', raw)
-            and engine._direction_from_source(message, 'sender') and len(engine._source_tenors(raw)) <= 1):
+            and engine._direction_from_source(message, _target_dir_subject(raw, message, before)) and len(engine._source_tenors(raw)) <= 1):
         # 明确引用行情后带产品、方向或期限的回复也属于承接。先选中原档，再核验账户与量价。
         taking = bool(engine._amounts(raw) or engine._source_tenors(raw) or FB_ACCOUNT.match(raw))
     deal = not (modifying or taking) and cg_deal_intent(action)

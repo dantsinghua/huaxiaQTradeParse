@@ -10,6 +10,8 @@ import unicodedata
 
 if 'restore_workflow_object' not in globals():
     from huaxia.workflow_wire import restore_workflow_object
+if 'has_explicit_own_institution_evidence' not in globals():
+    from huaxia.identity import extract_identity_profile, has_explicit_own_institution_evidence
 
 CONTEXT_FIELDS = ('our_account_raw','funding_direction','huaxia_repo_direction','tenor','amount_wan','rate_pct',
                   'counterparty_account_raw','counterparty_institution_raw','our_trader_raw','counterparty_trader_raw')
@@ -230,11 +232,23 @@ def _quote_amount_eligible(quote,amount):
     return minimum is None or (amount is not None and not isinstance(amount,bool) and amount>=minimum)
 
 
+def _quote_side_eligible(quote, inquiry, state, message=None):
+    f_dir = inquiry['fields'].get('funding_direction')
+    q_dir = quote.get('message_direction')
+    if q_dir != ('sent' if f_dir == '借' else 'received'):
+        return True
+    creator_mid = inquiry.get('created_message_id')
+    creator_src = (state.get('sources') or {}).get(creator_mid) if creator_mid else None
+    creator_dir = (creator_src.get('message_direction') if isinstance(creator_src, dict)
+                   else (message.get('message_direction') if isinstance(message, dict) else None))
+    return bool(creator_dir and q_dir != creator_dir)
+
+
 def _quote_price_eligible(quote,inquiry,state):
     fields=inquiry['fields']
     return (quote.get('source_text_complete') is not False and all(_proof_complete(quote['field_sources'].get(k,{}),state) for k in ('funding_direction','tenor','rate_pct')) and _quote_amount_eligible(quote,fields.get('amount_wan')) and
             quote['fields'].get('tenor')==fields.get('tenor') and quote['fields'].get('funding_direction')==fields.get('funding_direction') and
-            quote['message_direction']!=('sent' if fields.get('funding_direction')=='借' else 'received') and
+            _quote_side_eligible(quote,inquiry,state) and
             (not inquiry.get('counterparty_sender_id') or quote['message_direction']=='sent' or quote['sender_id']==inquiry['counterparty_sender_id']))
 
 
@@ -306,23 +320,38 @@ def _explicit_quote_reprice(raw):
 
 def _direction_from_source(source,subject):
     s=_norm(source['raw_text'])
-    # A direct "出不/借吗" question addresses the receiver, not its sender.
-    asked=re.search(r'(?:^|[，,\s]|[\d万亿])(?:你)?(出|借)(?:吗|不)[?？]?$',s)
-    if asked and subject in (None,'sender'):
-        value=asked[1]
-        return value if source['message_direction']=='received' else ('出' if value=='借' else '借')
+    # A direct receiver-directed question ("出不/借吗/出不出/借不借/有老板出.../你们出...吗/能出吗") addresses the receiver, not its sender.
+    if subject in (None,'sender'):
+        asked_lender=re.search(r'(?<!不)(?<!没)(?<!未)(?:有老板|谁|求)(?:能|可(?:以)?)?出出?',s)
+        if asked_lender:
+            return '出' if source['message_direction']=='received' else '借'
+        asked=(
+            re.search(r'(?:你们?|贵司|贵行)\s*(?:还)?(?:能|可(?:以)?)?(?<!不)(?<!没)(?<!未)(借出|出借|出|借)(?:不\1|吗|么|不(?=$|[\s，,。；;！？?!？]|今|明|T\+)|[^，,。；;\n]{0,20}(?:吗|么|[?？]))',s,re.I)
+            or re.search(r'(?:^|[，,；;\s]|[\d万亿dDmM天日夜])(?:还)?(?:能|可(?:以)?)?(?<!不)(?<!没)(?<!未)(借出|出借|出|借)(?:不\1|吗|么|不(?=$|[\s，,。；;！？?!？]|今|明|T\+))',s,re.I)
+            or re.search(r'(?:^|[，,；;\s]|[\d万亿dDmM天日夜])(?:还(?:能|可(?:以)?)?|能|可(?:以)?)(借出|出借|出|借)[^，,。；;\n]{0,20}(?:吗|么|[?？])',s,re.I)
+        )
+        if asked and not re.search(r'(?:我方|本方|我们|我)\s*$',s[:asked.start()]):
+            tok=asked[1]
+            value='出' if tok in ('出','借出','出借') else '借'
+            return value if source['message_direction']=='received' else ('出' if value=='借' else '借')
     directions=[]
-    if re.search(r'(?<!不)(?<!没)(?<!未)(?<!出)借(?!出|期)|融入|(?:^|[\s，,])收(?=$|\s|资金|隔夜|O/N|ON(?![A-Za-z])|国股|大?整量)',s,re.I):directions.append('借')
-    if re.search(r'(?<!不)(?<!没)(?<!未)借出|(?<!不)(?<!没)(?<!未)出借|(?<!不)(?<!没)(?<!未)(?<!发)(?<!借)出(?=$|\s|给|隔夜|O/N|ON(?![A-Za-z])|资金|宽松|整量|存单|信用|利率|上清|中债|在账|在库|国股|地方|二级|社保|货币|早还|CD|\d)|融出',s,re.I):directions.append('出')
+    if re.search(r'(?<!不)(?<!没)(?<!未)(?<!非)正回购|(?<!不)(?<!没)(?<!未)(?<!出)借(?!出|期)|融入|(?:^|[\s，,；;])收(?=$|\s|资金|隔夜|O/N|ON(?![A-Za-z])|国股|信用|大?整量|\d)',s,re.I):directions.append('借')
+    if re.search(r'(?<!不)(?<!没)(?<!未)(?<!非)逆回购|(?<!不)(?<!没)(?<!未)借出|(?<!不)(?<!没)(?<!未)出借|(?<!不)(?<!没)(?<!未)(?<!发)(?<!借)出(?=$|\s|给|隔夜|O/N|ON(?![A-Za-z])|资金|宽松|整量|存单|信用|利率|上清|中债|在账|在库|国股|地方|二级|社保|货币|早还|CD|\d)|融出',s,re.I):directions.append('出')
     if (not directions and re.search(r'(?<![不没未发卖支输退])出(?:一点|点|一些|些|部分|少量|大额|小额|短|长|几|大|小)', s)
             and _source_tenors(s) and _rates(s) and not re.search(r'[?？]|吗|能否|假如|如果|不出|没出|取消|撤', s)):
         directions.append('出')
     if not directions:return None
     if len(set(directions))!=1:return None
     value=directions[0]
+    profile=extract_identity_profile(source)
     local=source['message_direction']=='sent'
     if subject=='local':
-        if not re.search(r'华夏|本方|我方',s):raise ContextError('LOCAL_SUBJECT_WITHOUT_EVIDENCE')
+        if local:
+            if not (re.search(r'本方|我方',s) or has_explicit_own_institution_evidence(s,profile)):
+                raise ContextError('LOCAL_SUBJECT_WITHOUT_EVIDENCE')
+        else:
+            if not has_explicit_own_institution_evidence(s,profile):
+                raise ContextError('LOCAL_SUBJECT_WITHOUT_EVIDENCE')
         local=True
     elif subject=='counterparty':
         if not re.search(r'对方|对手|你|贵司|贵行|出吗|出不',s):raise ContextError('COUNTERPARTY_SUBJECT_WITHOUT_EVIDENCE')
@@ -404,7 +433,7 @@ def _quote_inheritance(state,inquiry,message):
     if inquiry.get('price_under_negotiation') or f.get('rate_pct') is not None or not f.get('tenor') or not f.get('funding_direction'):return
     quotes=[q for q in state['quotes'] if q.get('review_status') != 'needs_clarification' and q.get('source_text_complete') is not False and all(_proof_complete(q['field_sources'].get(k,{}),state) for k in ('funding_direction','tenor','rate_pct')) and q['fields'].get('tenor')==f['tenor'] and
             q['fields'].get('funding_direction')==f['funding_direction'] and q['fields'].get('rate_pct') is not None and
-            _instant(q)<=_instant(message) and q['message_direction']!=('sent' if f['funding_direction']=='借' else 'received') and
+            _instant(q)<=_instant(message) and _quote_side_eligible(q,inquiry,state,message) and
             (not inquiry.get('counterparty_sender_id') or q['message_direction']=='sent' or q['sender_id']==inquiry['counterparty_sender_id'])]
     # 引用一档后，后续报量、调整量也只能沿用该档。不能转去最近一张同期限行情取价。
     quote_id = inquiry.get('source_quote_id')
@@ -562,7 +591,7 @@ def _patch(state,inquiry,fields,sources,event,message):
     changed={}
     fields=dict(fields)
     row_source = _multi_row_source(message, fields, event)
-    if inquiry['fields'].get('funding_direction') is not None and not re.search(r'借|出|融入|融出|收',message['raw_text']):
+    if inquiry['fields'].get('funding_direction') is not None and not re.search(r'借|出|融入|融出|收|正回购|逆回购',message['raw_text']):
         fields.pop('funding_direction',None)
     split=state.get('explicit_split') or state.get('explicit_follow_on') or {}
     if split.get('message_id')==message['message_id'] and fields.get('amount_wan') in _amounts(message['raw_text']) and inquiry.get('inquiry_id')!='quote':
@@ -820,7 +849,7 @@ def apply_events(message,state,events):
             raw=message['raw_text']
             present_entity=any(isinstance(v,str) and v and v not in ('我','我们','你','本方','对方','整量','散量') and v in raw for k,v in values.items() if k.endswith('_raw'))
             current_fact=bool(_amounts(raw) or _source_tenors(raw) or _rates(raw) or present_entity)
-            requests_trade=bool(re.search(r'借|出|收|融入|融出|融资|询价|新单|来|拿|要|给我|接',raw))
+            requests_trade=bool(re.search(r'借|出|收|融入|融出|融资|正回购|逆回购|询价|新单|来|拿|要|给我|接',raw))
             if not current_fact and not requests_trade:
                 event.clear()
                 event.update({'event_type':'question','question_field':'rate_pct'} if re.search(r'便宜|优惠|降|利率|价格|价',raw) else {'event_type':'noop'})
@@ -1155,8 +1184,33 @@ def model_prompt_payload(message, state, history=None):
     message = validate_message(copy.deepcopy(message))
     state = load_state(state, message)
     history = history or []
+    reply_ref = message.get('reply_reference')
+    reply_mid = message.get('reply_to_message_id') or (reply_ref.get('message_id') if isinstance(reply_ref, dict) else None)
+    pinned_refs = {
+        state.get('focus_id'), state.get('focus_inquiry_id'), state.get('focus_quote_id'),
+        (state.get('pending_question') or {}).get('target_id'), message.get('target_quote_id'),
+    }
+    if reply_mid:
+        pinned_refs.update((state.get('message_quote_links') or {}).get(reply_mid) or ())
+    bqs = state.get('business_quotes') if isinstance(state.get('business_quotes'), dict) else {}
+    for ref_id in list(pinned_refs):
+        rec = bqs.get(ref_id)
+        if isinstance(rec, dict) and rec.get('entity_id'):
+            pinned_refs.add(rec['entity_id'])
+    if reply_mid:
+        for bq_id, rec in bqs.items():
+            if isinstance(rec, dict) and reply_mid in (rec.get('message_ids') or ()):
+                pinned_refs.add(bq_id)
+                if rec.get('entity_id'):
+                    pinned_refs.add(rec['entity_id'])
+    pinned_refs.discard(None)
+    pinned_refs.discard('')
+
     valid_history = []
-    for old in history[-16:]:
+    tail_hist_start = max(0, len(history) - 16)
+    for idx, old in enumerate(history):
+        if idx < tail_hist_start and (not reply_mid or old.get('message_id') != reply_mid):
+            continue
         if _privacy_filtered(old):
             continue
         if old.get('conversation_id') == message['conversation_id'] and old.get('source_account_id') == message['source_account_id'] and (_date(old) in (state['business_date'], _date(message))) and (_instant(old) <= _instant(message)):
@@ -1165,16 +1219,45 @@ def model_prompt_payload(message, state, history=None):
                 item['raw_text'] = item['raw_text'][:2500]
                 item['history_text_truncated'] = True
             valid_history.append(item)
+
+    all_current = _state_output(state, [], message)['current_results']
+    tail_inq_start = max(0, len(all_current) - 16)
     current_view = []
-    for inquiry in _state_output(state, [], message)['current_results'][-16:]:
+    for idx, inquiry in enumerate(all_current):
+        is_pinned_inq = (
+            inquiry.get('inquiry_id') in pinned_refs
+            or inquiry.get('business_quote_id') in pinned_refs
+            or bool(reply_mid and reply_mid in (inquiry.get('created_message_id'), inquiry.get('updated_message_id')))
+        )
+        if idx < tail_inq_start and not is_pinned_inq:
+            continue
+        if is_pinned_inq:
+            if inquiry.get('source_quote_id'):
+                pinned_refs.add(inquiry['source_quote_id'])
+            rate_proof = (inquiry.get('field_sources') or {}).get('rate_pct')
+            if isinstance(rate_proof, dict) and rate_proof.get('quote_id'):
+                pinned_refs.add(rate_proof['quote_id'])
         current_view.append({k: inquiry.get(k) for k in ('inquiry_id', 'version', 'fields', 'status', 'missing_fields', 'issues', 'field_sources', 'counterparty_sender_id')})
+
+    active_quotes = [q for q in state['quotes'] if q.get('status') not in ('cancelled','withdrawn') and not q.get('superseded_by_quote_id')]
+    tail_quote_start = max(0, len(active_quotes) - 20)
     quotes = []
-    for q in [q for q in state['quotes'] if q.get('status') not in ('cancelled','withdrawn') and not q.get('superseded_by_quote_id')][-20:]:
+    for idx, q in enumerate(active_quotes):
+        is_pinned_q = (
+            q.get('quote_id') in pinned_refs
+            or q.get('business_quote_id') in pinned_refs
+            or bool(reply_mid and q.get('source_message_id') == reply_mid)
+        )
+        if idx < tail_quote_start and not is_pinned_q:
+            continue
         item = {k: q.get(k) for k in ('quote_id', 'source_message_id', 'message_time', 'message_direction', 'sender_id', 'source_text_complete', 'min_ticket_wan', 'unresolved_quote_conditions')}
         item['fields'] = {k: v for k, v in q['fields'].items() if k in CONTEXT_FIELDS and v is not None}
         item['field_sources'] = {k: p.get('message_ids', []) for k, p in q.get('field_sources', {}).items() if k in CONTEXT_FIELDS}
         quotes.append(item)
-    return _model_projection({'current_message': _message_model_view(message), 'state_version': state['version'], 'inquiries': current_view, 'focus_id': state.get('focus_id'), 'pending_question': state.get('pending_question'), 'quotes': quotes, 'recent_messages': valid_history, 'local_institution': '华夏理财', 'confirmation_policy': 'complete_evidence_backed_terms'})
+
+    profile = extract_identity_profile(message, state)
+    local_inst = str(profile.get('canonical_name') or '华夏理财').strip() or '华夏理财'
+    return _model_projection({'current_message': _message_model_view(message), 'state_version': state['version'], 'inquiries': current_view, 'focus_id': state.get('focus_id'), 'pending_question': state.get('pending_question'), 'quotes': quotes, 'recent_messages': valid_history, 'local_institution': local_inst, 'confirmation_policy': 'complete_evidence_backed_terms'})
 
 
 def finish_context(model_output,message_json,state_json):

@@ -4,6 +4,7 @@ import hashlib
 import http.server
 import json
 import os
+import queue
 import re
 import ssl
 import socketserver
@@ -184,6 +185,109 @@ def receive_batch(body, store, source_id):
     return {'protocol': 'huaxia.qidian.v1', 'source_id': source_id, 'batch_id': batch_id, 'accepted': True}
 
 
+class StorePool:
+    """Lightweight bounded LIFO connection pool for reusing MySQLStore instances across polls and HTTP POSTs."""
+
+    def __init__(self, factory, max_idle=16):
+        self._factory = factory
+        self._max_idle = max(1, int(max_idle))
+        self._idle = queue.LifoQueue(maxsize=self._max_idle)
+        self._lock = threading.Lock()
+        self._closed = False
+
+    @staticmethod
+    def _is_healthy(store):
+        ping_store = getattr(store, 'ping', None)
+        if callable(ping_store):
+            try:
+                return bool(ping_store(reconnect=True))
+            except TypeError:
+                try:
+                    return bool(ping_store())
+                except Exception:
+                    return False
+            except Exception:
+                return False
+        db = getattr(store, 'db', None)
+        if db is None:
+            return True
+        if getattr(db, 'open', True) is False:
+            return False
+        ping_db = getattr(db, 'ping', None)
+        if callable(ping_db):
+            try:
+                ping_db(reconnect=True)
+            except TypeError:
+                try:
+                    ping_db()
+                except Exception:
+                    return False
+            except Exception:
+                return False
+        return True
+
+    @staticmethod
+    def _close_quietly(store):
+        try:
+            store.close()
+        except Exception:
+            pass
+
+    def acquire(self):
+        """Return (store, reused_from_pool)."""
+        while True:
+            try:
+                store = self._idle.get_nowait()
+            except queue.Empty:
+                return self._factory(), False
+            if self._is_healthy(store):
+                return store, True
+            self._close_quietly(store)
+
+    def release(self, store, *, healthy=True):
+        if store is None:
+            return
+        should_close = not healthy
+        if not should_close:
+            db = getattr(store, 'db', None)
+            if db is not None and getattr(db, 'open', True) is False:
+                should_close = True
+        if not should_close:
+            with self._lock:
+                if self._closed:
+                    should_close = True
+                else:
+                    try:
+                        self._idle.put_nowait(store)
+                    except queue.Full:
+                        should_close = True
+        if should_close:
+            self._close_quietly(store)
+
+    def close(self):
+        stores = []
+        with self._lock:
+            self._closed = True
+            while True:
+                try:
+                    stores.append(self._idle.get_nowait())
+                except queue.Empty:
+                    break
+        for store in stores:
+            self._close_quietly(store)
+
+
+def _is_transient_db_drop(exc):
+    if isinstance(exc, (BrokenPipeError, ConnectionResetError, ConnectionAbortedError, TimeoutError)):
+        return True
+    mod = type(exc).__module__.split('.', 1)[0]
+    if mod == 'pymysql':
+        name = type(exc).__name__
+        if name in ('OperationalError', 'InterfaceError'):
+            return True
+    return False
+
+
 class BatchHandler(http.server.BaseHTTPRequestHandler):
     server_version = 'HuaxiaIngress/1'
     sys_version = ''
@@ -254,11 +358,30 @@ class BatchHandler(http.server.BaseHTTPRequestHandler):
             online=status_meta.get('online'),
         )
         try:
-            store = self.server.store_factory()
-            try:
-                ack = receive_batch(body, store, source_id)
-            finally:
-                store.close()
+            pool = getattr(self.server, 'store_pool', None)
+            use_pool = pool is not None and getattr(pool, '_factory', None) is self.server.store_factory
+            if use_pool:
+                for attempt in (1, 2):
+                    store, reused = pool.acquire()
+                    healthy = True
+                    try:
+                        ack = receive_batch(body, store, source_id)
+                        break
+                    except (ContractError, KeyError, TypeError, ValueError, RecursionError):
+                        raise
+                    except Exception as exc:
+                        healthy = False
+                        if attempt == 1 and reused and _is_transient_db_drop(exc):
+                            continue
+                        raise
+                    finally:
+                        pool.release(store, healthy=healthy)
+            else:
+                store = self.server.store_factory()
+                try:
+                    ack = receive_batch(body, store, source_id)
+                finally:
+                    store.close()
         except ContractError as exc:
             http_code = 409 if str(exc) == 'BATCH_ID_CONFLICT' else 422
             log_warn(
@@ -410,11 +533,27 @@ class BatchHandler(http.server.BaseHTTPRequestHandler):
 
 
 class BatchServer(socketserver.ThreadingMixIn, http.server.HTTPServer):
-    def __init__(self, address, handler):
+    daemon_threads = True
+    request_queue_size = 256
+
+    def __init__(self, address, handler, *, search_max_concurrency=None):
         # Limit memory-intensive bodies and keep capacity for concurrent session batch receipts while ES is slow.
-        self.work_slots = threading.BoundedSemaphore(16)
-        self.search_slots = threading.BoundedSemaphore(2)
+        search_limit = (
+            max(1, int(search_max_concurrency))
+            if search_max_concurrency is not None
+            else integer('SEARCH_MAX_CONCURRENCY', 8, 1, 128)
+        )
+        work_limit = max(integer('INGRESS_MAX_CONCURRENCY', 16, 1, 256), search_limit)
+        self.work_slots = threading.BoundedSemaphore(work_limit)
+        self.search_slots = threading.BoundedSemaphore(search_limit)
+        self.store_pool = None
         super().__init__(address, handler)
+
+    def server_close(self):
+        pool = getattr(self, 'store_pool', None)
+        if pool is not None:
+            pool.close()
+        super().server_close()
 
     def process_request(self, request, client_address):
         if not self.work_slots.acquire(blocking=False):
@@ -447,6 +586,7 @@ def make_server(config, store_factory):
     server = BatchServer((config.host, config.port), BatchHandler)
     server.config = config
     server.store_factory = store_factory
+    server.store_pool = StorePool(store_factory, max_idle=integer('MYSQL_POOL_MAX_IDLE', 16, 1, 128))
     if config.tls:
         server.socket = config.tls.wrap_socket(server.socket, server_side=True, do_handshake_on_connect=False)
     server.timeout = 0.5

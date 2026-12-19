@@ -16,6 +16,7 @@ from contextvars import ContextVar
 import csv
 import http.client
 import http.server
+import inspect
 import io
 import json
 import logging
@@ -62,7 +63,7 @@ from huaxia.msg_receiver_service import load_env_file
 from huaxia.bond_identity import bond_lookup_key
 from huaxia.money_fields import MONEY_DOMAIN, money_view_rows
 from huaxia.repo_parser.money_rows import project_money_rows
-from huaxia.tester_batch import BatchError, BatchRowBudget, BatchService, configured_parser
+from huaxia.tester_batch import BatchError, BatchJob, BatchRowBudget, BatchService, configured_parser
 from huaxia.tester_batch_export import export_batch
 from huaxia.tester_batch_io import MAX_BYTES as BATCH_MAX_BYTES
 from huaxia.tester_batch_io import _MAX_RECORD_TEXT_CHARS as BATCH_MAX_RECORD_TEXT_CHARS
@@ -197,7 +198,7 @@ class ReceiverGatewayClient:
             urllib.request.ProxyHandler({}), SearchHandler(self.ssl_context), SearchRedirectHandler()
         )
 
-    def call(self, method: str, path: str, body: dict | None = None) -> tuple[int, dict]:
+    def call(self, method: str, path: str, body: dict | None = None, *, timeout: float | None = None) -> tuple[int, dict]:
         headers = {'Accept': 'application/json'}
         if _REQUEST_ID.get():
             headers['X-Request-ID'] = _REQUEST_ID.get()
@@ -209,13 +210,14 @@ class ReceiverGatewayClient:
             headers['Content-Type'] = 'application/json; charset=utf-8'
         req = urllib.request.Request(self.base_url + path, data=data, headers=headers, method=method)
         if path not in ('/v1/entities/fuzzy-match', '/v1/es/fuzzy-match'):
-            return self._call_json(req)
+            return self._call_json(req, timeout=timeout)
         rid = uuid.uuid4().hex
         req.add_header('X-Request-ID', rid)
-        budget = SearchBudget(self.timeout, pool='gateway')
+        eff_timeout = self.timeout if timeout is None else timeout
+        budget = SearchBudget(eff_timeout, pool='gateway')
         req.search_budget = budget
         try:
-            code, result = self._call_json(req)
+            code, result = self._call_json(req, timeout=eff_timeout)
             budget.remaining()
             return receiver_fuzzy_response(code, result, rid)
         except Exception as exc:
@@ -226,9 +228,10 @@ class ReceiverGatewayClient:
         finally:
             budget.close()
 
-    def _call_json(self, req):
+    def _call_json(self, req, timeout: float | None = None):
+        eff_timeout = self.timeout if timeout is None else timeout
         try:
-            with self._opener.open(req, timeout=self.timeout) as resp:
+            with self._opener.open(req, timeout=eff_timeout) as resp:
                 return resp.status, json.loads(resp.read().decode('utf-8'))
         except urllib.error.HTTPError as he:
             try:
@@ -273,10 +276,17 @@ class ReceiverGatewayClient:
         return f'{ws_scheme}://{parsed.netloc}{path_and_query}'
 
 
+_OVERLOAD_503_BODY = (
+    b'HTTP/1.1 503 Service Unavailable\r\nContent-Type: application/json\r\n'
+    b'Connection: close\r\nContent-Length: 31\r\n\r\n{"error":"SERVER_OVERLOADED"}\r\n'
+)
+
+
 class TesterWebHTTPServer(socketserver.ThreadingMixIn, http.server.HTTPServer):
     daemon_threads = True
     allow_reuse_address = True
     request_timeout = 60
+    overload_timeout = 0.15
     max_concurrent = 64
     max_ws = 32
 
@@ -285,16 +295,34 @@ class TesterWebHTTPServer(socketserver.ThreadingMixIn, http.server.HTTPServer):
         self._conn_sem = threading.Semaphore(max(8, int(os.environ.get('MSG_TESTER_MAX_CONCURRENT') or self.max_concurrent)))
         # 升级后的 /api/mq/ws 长连接单独计数，不占用普通 API 的并发名额。
         self._ws_sem = threading.Semaphore(max(1, int(os.environ.get('MSG_TESTER_MAX_WS') or self.max_ws)))
+        # 过载快速拒绝辅助线程配额，避免慢客户端阻塞 accept 主循环或触发无限建线程。
+        self._reject_sem = threading.Semaphore(8)
         self._slot_tls = threading.local()
+
+    def _reject_overloaded(self, request) -> None:
+        try:
+            request.settimeout(self.overload_timeout)
+            request.sendall(_OVERLOAD_503_BODY)
+        except OSError:
+            pass
+        finally:
+            try:
+                self.shutdown_request(request)
+            finally:
+                self._reject_sem.release()
 
     def process_request(self, request, client_address):
         if not self._conn_sem.acquire(blocking=False):
+            if self._reject_sem.acquire(blocking=False):
+                try:
+                    t = threading.Thread(target=self._reject_overloaded, args=(request,), daemon=True)
+                    t.start()
+                    return
+                except Exception:
+                    self._reject_sem.release()
             try:
-                request.settimeout(2.0)
-                request.sendall(
-                    b'HTTP/1.1 503 Service Unavailable\r\nContent-Type: application/json\r\n'
-                    b'Connection: close\r\nContent-Length: 31\r\n\r\n{"error":"SERVER_OVERLOADED"}\r\n'
-                )
+                request.settimeout(0.05)
+                request.sendall(_OVERLOAD_503_BODY)
             except OSError:
                 pass
             self.shutdown_request(request)
@@ -393,6 +421,33 @@ def make_tester_handler(
     viewer_ips = frozenset(v.strip() for v in os.getenv(
         'MSG_TESTER_LIVE_VIEW_IPS', '').split(',') if v.strip())
     trace_polling = os.getenv('MSG_TESTER_TRACE_POLLING') == '1'
+
+    def _fetch_own_identity() -> dict | None:
+        """向独立后台拉取当前本方机构与交易员 UIN 配置（失败或不可用时静默回退 None）。"""
+        base_url = getattr(gateway, 'base_url', None)
+        if not isinstance(base_url, str) or not base_url.strip():
+            return None
+        try:
+            call_fn = gateway.call
+            try:
+                has_timeout = 'timeout' in inspect.signature(call_fn).parameters
+            except (TypeError, ValueError):
+                has_timeout = False
+            if has_timeout:
+                short_timeout = min(3.0, float(getattr(gateway, 'timeout', 3.0) or 3.0))
+                code, res = call_fn('GET', '/v1/identity/config', timeout=short_timeout)
+            else:
+                code, res = call_fn('GET', '/v1/identity/config')
+        except Exception:
+            return None
+        if code != 200 or not isinstance(res, dict):
+            return None
+        prof = res.get('identity_profile') or res.get('profile') or res.get('own_identity') or res
+        if not isinstance(prof, dict):
+            return None
+        if not any(k in prof for k in ('canonical_name', 'org_aliases', 'own_traders', 'own_trader_uins', 'schema_version')):
+            return None
+        return prof
 
     class Handler(http.server.BaseHTTPRequestHandler):
         server_version = 'HuaxiaMsgTesterWeb/1.18'
@@ -511,6 +566,8 @@ def make_tester_handler(
             prefix = 'money' if money else 'spot'
             if money:
                 path = '/api/batch/' + path[len('/api/batch/money/'):]
+            elif path.startswith('/api/batch/spot/'):
+                path = '/api/batch/' + path[len('/api/batch/spot/'):]
 
             def param(name, default=''):
                 values = qs.get(name, [default])
@@ -560,14 +617,61 @@ def make_tester_handler(
                     name = param('filename')
                     raw = self._read_bytes()
                     try:
+                        own_identity = _fetch_own_identity()
+                        try:
+                            iw_params = inspect.signature(import_workbook).parameters.values()
+                            iw_accepts_id = any(
+                                p.name == 'identity_profile' or p.kind == inspect.Parameter.VAR_KEYWORD
+                                for p in iw_params
+                            )
+                        except (TypeError, ValueError):
+                            iw_accepts_id = False
                         if path == '/api/batch/import':
-                            obj = batches.load(name, raw, param('mode', 'auto'), param('trader'))
+                            mode_arg = param('mode', 'auto')
+                            trader_arg = param('trader')
+                            load_fn = batches.load
+                            try:
+                                load_accepts_id = 'identity_profile' in inspect.signature(load_fn).parameters
+                            except (TypeError, ValueError):
+                                load_accepts_id = False
+                            if load_accepts_id:
+                                obj = load_fn(name, raw, mode_arg, trader_arg, identity_profile=own_identity)
+                            elif (
+                                own_identity is not None
+                                and iw_accepts_id
+                                and isinstance(batches, BatchService)
+                                and getattr(type(batches), 'load', None) is BatchService.load
+                            ):
+                                parsed_mode, parsed_items = import_workbook(
+                                    name,
+                                    raw,
+                                    mode=mode_arg,
+                                    trader=trader_arg,
+                                    domain=batches.domain,
+                                    identity_profile=own_identity,
+                                )
+                                job = BatchJob(
+                                    parsed_mode,
+                                    parsed_items,
+                                    domain=batches.domain,
+                                    halt_session_on_error=batches.halt_session_on_error,
+                                )
+                                job._row_budget = batches._row_budget
+                                with batches.lock:
+                                    batches._evict_for_capacity_locked(len(job.rows))
+                                    batches.jobs[job.id] = job
+                                obj = job.snapshot()
+                            else:
+                                obj = load_fn(name, raw, mode_arg, trader_arg)
                         else:
                             match = re.fullmatch(r'/api/batch/([0-9a-f]{32})/labels', path)
                             if not match:
                                 raise BatchError(404, '找不到批次，请重新上传。')
                             job = batches.get(match[1])
-                            _, labels = import_workbook(name, raw, 'gold', domain=domain)
+                            iw_kwargs = {'domain': domain}
+                            if iw_accepts_id and own_identity is not None:
+                                iw_kwargs['identity_profile'] = own_identity
+                            _, labels = import_workbook(name, raw, 'gold', **iw_kwargs)
                             obj = job.attach(labels)
                     except ValueError as exc:
                         raise BatchError(400, str(exc)) from None
@@ -776,6 +880,12 @@ def make_tester_handler(
             if path == '/api/router/config':
                 code, res = gateway.call('GET', '/v1/router/config')
                 return self._send_json(code, res)
+            if path in ('/api/identity/config', '/api/config/own-identity'):
+                try:
+                    code, res = gateway.call('GET', '/v1/identity/config')
+                except (OSError, ValueError, http.client.HTTPException):
+                    code, res = 503, {'error': 'RECEIVER_UNAVAILABLE'}
+                return self._send_json(code, res, {'Cache-Control': 'no-store'})
             if path.startswith('/api/sessions/'):
                 suffix = path[len('/api'):]
                 try:
@@ -802,6 +912,7 @@ def make_tester_handler(
                 return self._live(path, qs, raw)
             if self.client_address[0] not in control_ips and path in (
                 '/api/workflows/config', '/api/workflows/probe', '/api/router/config',
+                '/api/identity/config', '/api/config/own-identity',
                 '/api/es/sync', '/api/es/sync-upload', '/api/es/config', '/api/es/db-probe',
                 '/api/entities/db-probe',
             ):
@@ -854,6 +965,13 @@ def make_tester_handler(
 
                 if path == '/api/router/config':
                     code, res = gateway.call('POST', '/v1/router/config', body)
+                    return self._send_json(code, res)
+
+                if path in ('/api/identity/config', '/api/config/own-identity'):
+                    try:
+                        code, res = gateway.call('POST', '/v1/identity/config', body)
+                    except (OSError, ValueError, http.client.HTTPException):
+                        code, res = 503, {'error': 'RECEIVER_UNAVAILABLE'}
                     return self._send_json(code, res)
 
                 if path == '/api/router/decide':

@@ -196,16 +196,29 @@ def _bond(raw):
     return b
 
 
+def _guard_own_evidence(text, profile=None):
+    fn = globals().get('has_explicit_own_institution_evidence')
+    if fn is None:
+        from huaxia.identity import has_explicit_own_institution_evidence as fn
+    return fn(text, profile)
+
+
 def _detect_directions(text):
     # Do not treat 发出/出错/看不出 or a request for somebody else's offer as own lending.
-    borrow = bool(re.search(r'(?<!不)(?<!没)(?<!未)(?<!出)(?:借(?!出|期)|融入)|(?:^|[\s，,；;])收(?=$|\s|资金|隔夜|整量|国股|信用|\d)', text))
-    lend = bool(re.search(r'(?<!不)(?<!没)(?<!未)(?:出借|借出)|(?<!不)(?<!没)(?<!未)融出|(?<!发)(?<!看不)(?<!不)(?<!没)(?<!未)出(?=$|[\s，,；;:：0-9]|资金|隔夜|宽松|整量|信用|存单|利率|上清|中债|在账|国股|地方|二级|社保|货币|早还|[一二三四五六七八九十百千万亿])', text))
+    borrow = bool(re.search(
+        r'(?<!不)(?<!没)(?<!未)(?<!非)正回购|'
+        r'(?<!不)(?<!没)(?<!未)(?<!出)(?:借(?!出|期)|融入)|'
+        r'(?:^|[\s，,；;])收(?=$|\s|资金|隔夜|整量|国股|信用|\d)', text))
+    lend = bool(re.search(
+        r'(?<!不)(?<!没)(?<!未)(?<!非)逆回购|'
+        r'(?<!不)(?<!没)(?<!未)(?:出借|借出)|(?<!不)(?<!没)(?<!未)融出|'
+        r'(?<!发)(?<!看不)(?<!不)(?<!没)(?<!未)出(?=$|[\s，,；;:：0-9]|资金|隔夜|宽松|整量|信用|存单|利率|上清|中债|在账|国股|地方|二级|社保|货币|早还|[一二三四五六七八九十百千万亿])', text))
     if borrow and re.search(r'有老板出|谁出|求出', text):
         lend = False
     return ({'借'} if borrow else set()) | ({'出'} if lend else set())
 
 
-def _repo(raw, source_text, message_direction):
+def _repo(raw, source_text, message_direction, identity_profile=None):
     c = load_contract()
     r = copy.deepcopy(c['repo_defaults']); r.update(raw)
     _field_shapes(r, c['repo_defaults'])
@@ -216,7 +229,7 @@ def _repo(raw, source_text, message_direction):
     explicit = _detect_directions(evidence)
     # Shared direction may appear in another line of this same message, never history.
     if not explicit and direction is None:
-        header = re.match(r'^\s*(出|借|融入|融出)\s*[:：]?\s*\n', source_text)
+        header = re.match(r'^\s*(出|借|融入|融出|正回购|逆回购)\s*[:：]?\s*\n', source_text)
         common = _detect_directions(source_text)
         if header and len(common) == 1:
             explicit = common
@@ -242,10 +255,15 @@ def _repo(raw, source_text, message_direction):
             raise ValueError('DIRECTION_WITHOUT_EVIDENCE')
         r['direction_evidence'] = de
         subject = r['direction_subject']
+        _dir_verb_pat = r'(?:借出|出借|融入|融出|正回购|逆回购|借|出|收)'
         def subjects(text):
             found = set()
-            if re.search(r'华夏(?:理财)?\s*(?:借|出|融入|融出|收)', text): found.add('huaxia')
-            if re.search(r'(?:对手(?:方)?(?:机构)?|对方(?:机构)?)\s*(?:借|出|融入|融出|收)', text): found.add('counterparty')
+            for m in re.finditer(r'([^\s，,；;：:。！？?!？]{1,36}?)\s*' + _dir_verb_pat, text):
+                if _guard_own_evidence(m.group(1), identity_profile):
+                    found.add('huaxia')
+                    break
+            if re.search(r'(?:对手(?:方)?(?:机构)?|对方(?:机构)?)\s*' + _dir_verb_pat, text):
+                found.add('counterparty')
             return found
         # A short direction token cannot hide the subject in its complete item/clause.
         grounded = subjects(evidence)
@@ -381,7 +399,7 @@ def _bond_source_consistency(bonds, source):
             raise ValueError('BOND_ELIGIBILITY_AMBIGUOUS')
 
 
-def validate(model_output, message_id='', raw_text='', message_direction='received', content_type='text', master_data_json='[]'):
+def validate(model_output, message_id='', raw_text='', message_direction='received', content_type='text', master_data_json='[]', identity_profile=None):
     try:
         c = load_contract()
         if message_direction not in ('sent', 'received'):
@@ -419,7 +437,7 @@ def validate(model_output, message_id='', raw_text='', message_direction='receiv
             if set(raw) - (set(c[key]) | {'kind', 'evidence_text'}):
                 raise ValueError('UNKNOWN_ITEM_FIELDS')
             if kind.startswith('REPO_'):
-                item = _repo(raw, source_text, message_direction)
+                item = _repo(raw, source_text, message_direction, identity_profile=identity_profile)
                 missing |= item['funding_direction'] is None
             else:
                 item = copy.deepcopy(c[key]); item.update(raw)

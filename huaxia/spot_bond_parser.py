@@ -17,6 +17,9 @@ from decimal import Decimal, InvalidOperation, ROUND_HALF_UP
 import re
 import unicodedata
 
+if 'classify_institution_tier' not in globals():
+    from huaxia.identity import classify_institution_tier
+
 FULLWIDTH_MAP = str.maketrans('０１２３４５６７８９．％＋－−：，；（）～', '0123456789.%+--:,;()~')
 
 BOND_CODE_FULL_RE = re.compile(
@@ -85,10 +88,13 @@ def strip_broker_decor(text: str, *, drop_leg_no: bool = True) -> str:
     if not text:
         return text
     out_lines = []
+    seen_broker = False
     for line in str(text).split('\n'):
         had_broker = bool(BROKER_DECOR_RE.search(line))
+        if had_broker:
+            seen_broker = True
         line2 = BROKER_DECOR_RE.sub(lambda m: ' ' * len(m.group(0)), line)
-        if drop_leg_no and had_broker:
+        if drop_leg_no and (had_broker or seen_broker):
             line2 = _LEADING_LEG_NO_RE.sub(lambda m: m.group(1) + ' ' * (len(m.group(0)) - len(m.group(1))), line2)
         out_lines.append(line2)
     return '\n'.join(out_lines)
@@ -758,60 +764,32 @@ def _clean_party_institution(raw: str | None) -> str | None:
     return s or None
 
 
-def _our_institution_tier(name: str | None) -> int:
-    """分级判定买/卖方本方归属优先级：
-    - 0：明确外部机构（含同业银行理财、证券/基金/期货/银行/保险/租赁等）
-    - 2：强本方标识（华夏理财 / 中国理财 / XX理财 / 【】 / 独立『华夏』『中国』）
-    - 1：未命中外部排除的本方受托信托/专户弱标识
+def _our_institution_tier(name: str | None, profile: dict | None = None) -> int:
+    """分级判定买/卖方本方归属优先级（统一委托 huaxia.identity.classify_institution_tier）：
+    - 0：明确外部机构（同业理财、外部同名近邻、券商/银行/基金/保险/资管、裸外部信托或独立『华夏』）
+    - 2：强本方标识（本方机构别名、本方产品前缀、配置户名；仅开启脱敏兼容时含测试占位词）
+    - 1：未命中外部排除的本方受托系列产品（如『中诚信托汇鑫69号』）
     """
-    s = (_clean_party_institution(name) or '').strip()
-    if not s:
-        return 0
-    if any(
-        ex in s
-        for ex in (
-            '中国人寿', '中国银行', '中国建设', '中国工商', '中国农业', '中国民生',
-            '中国光大', '中国平安', '中国信达', '中国华融', '中国东方', '中国长城',
-            '中国银河', '中国国际金融', '中国外贸金融',
-        )
-    ):
-        return 0
-    if any(
-        peer in s
-        for peer in (
-            '招银', '兴银', '信银', '建信理财', '工银', '中银', '农银', '交银理财',
-            '邮银', '中邮理财', '光大理财', '平安理财', '民生理财', '浦银', '苏银',
-            '南银', '宁银', '杭银', '徽银', '上银', '北银', '渤银', '恒丰理财',
-        )
-    ):
-        return 0
-    has_strong_our_brand = any(k in s for k in ('华夏理财', '中国理财'))
-    if not has_strong_our_brand and any(ext in s for ext in ('证券', '基金', '期货', '银行', '保险', '租赁')):
-        return 0
-    if has_strong_our_brand or any(k in s for k in ('XX理财', '【】')) or re.search(r'(?:^|[,，\s/])(?:华夏|中国|中国理)(?:$|[,，\s/])', s):
-        return 2
-    if any(
-        k in s
-        for k in (
-            '中诚信托', '外贸信托', '西藏信托', '中信信托', '华润信托', '百瑞信托',
-            '粤财信托', '建信信托', '交银国信', '耀世', '汇鑫', '信诺', '瑞诚',
-            '班公', '如意宝', '聚鑫', '丰兴', '中诚', '外贸', '西藏', '诺德', '东兴',
-        )
-    ):
-        return 1
-    return 0
+    return classify_institution_tier(name, profile=profile, clean_fn=_clean_party_institution)
 
 
-def _is_our_institution_name(name: str | None) -> bool:
-    """判定成交单买/卖方是否为本方（华夏理财 / 中国理财 / 本方受托信托资管户），排除外部银行理财/券商/基金等外部机构。"""
-    return _our_institution_tier(name) > 0
+def _is_our_institution_name(name: str | None, profile: dict | None = None) -> bool:
+    """判定成交单买/卖方是否为本方（委托统一本方身份配置，排除外部同名机构/同业理财/券商/基金/裸信托）。"""
+    return _our_institution_tier(name, profile=profile) > 0
 
 
-def _resolve_deal_counterparty(seller_raw: str | None, buyer_raw: str | None, our_dir: str | None, broker_raw: str | None = None) -> str | None:
+def _resolve_deal_counterparty(
+    seller_raw: str | None,
+    buyer_raw: str | None,
+    our_dir: str | None,
+    broker_raw: str | None = None,
+    *,
+    profile: dict | None = None,
+) -> str | None:
     seller = _clean_party_institution(seller_raw)
     buyer = _clean_party_institution(buyer_raw)
-    s_tier = _our_institution_tier(seller)
-    b_tier = _our_institution_tier(buyer)
+    s_tier = _our_institution_tier(seller, profile=profile)
+    b_tier = _our_institution_tier(buyer, profile=profile)
     if our_dir == 'bid' and seller and (s_tier == 0 or s_tier < b_tier):
         return seller
     if our_dir == 'ofr' and buyer and (b_tier == 0 or b_tier < s_tier):
@@ -823,7 +801,40 @@ def _resolve_deal_counterparty(seller_raw: str | None, buyer_raw: str | None, ou
     return broker_raw
 
 
-def parse_deal_tickets(text: str) -> tuple[list[dict], str]:
+_DEAL_TKN_GVN_RE = re.compile(
+    r'(?<![0-9A-Za-z\u4e00-\u9fff])([^\s,，:：;；/]+)\s+(tkn|taken|gvn|given)\s+([^\s,，:：;；/]+)(?![A-Za-z])',
+    re.I,
+)
+_DEAL_TKN_GVN_STOP_RE = re.compile(
+    r'^(?:\d|有人|别人|市场|外面|外围|同业|可以|直接|准备|想|别|不|没|未|非|不要|不能|无法|如果|要是|行权|到期|净价|全价|估值|中债|中证|票面|久期|发行|余额|清算|交割|单券汇总)'
+)
+
+
+def _is_valid_deal_party_token(tok: str) -> bool:
+    s = str(tok or '').strip()
+    if not s:
+        return False
+    if s == '【】':
+        return True
+    if len(s) < 2 or _DEAL_TKN_GVN_STOP_RE.search(s):
+        return False
+    return bool(re.search(r'[\u4e00-\u9fff]{2,}', s))
+
+
+def _match_tkn_gvn_parties(line: str):
+    for m in _DEAL_TKN_GVN_RE.finditer(line or ''):
+        p1, verb, p2 = m.group(1).strip(), m.group(2).lower(), m.group(3).strip()
+        if _is_valid_deal_party_token(p1) and _is_valid_deal_party_token(p2):
+            return m, p1, verb, p2
+    return None
+
+
+def parse_deal_tickets(
+    text: str,
+    *,
+    message_direction: str | None = None,
+    identity_profile: dict | None = None,
+) -> tuple[list[dict], str]:
     """解析正式成交明细、单券汇总成交单及机器人首次/二次确认单，返回 (deals, 剩余未消费文本)。"""
     s = strip_placeholder_noise(norm_spot_text(text))
     deals = []
@@ -854,9 +865,13 @@ def parse_deal_tickets(text: str) -> tuple[list[dict], str]:
             bare_st = re.search(r'(?<![\d.])(\d{1,2}\.\d{1,2}\s*\+\s*\d)(?!\d)', tail)
             robot_settle = re.sub(r'\s+', '', bare_st.group(1)) if bare_st else None
         if robot_cp is None:
-            party_m = re.search(r'([^\s,，;；:：]+)\s*出给\s*([^\s,，;；]+)', tail)
+            party_m = re.search(r'([^\s,，;；:：]+)\s*(?:出给|卖给)\s*([^\s,，;；]+)', tail)
             if party_m:
-                robot_cp = _resolve_deal_counterparty(party_m.group(1), party_m.group(2), side.lower())
+                robot_cp = _resolve_deal_counterparty(party_m.group(1), party_m.group(2), side_low, profile=identity_profile)
+            else:
+                buy_m = re.search(r'([^\s,，;；:：]+)\s*买自\s*([^\s,，;；]+)', tail)
+                if buy_m:
+                    robot_cp = _resolve_deal_counterparty(buy_m.group(2), buy_m.group(1), side_low, profile=identity_profile)
         deals.append({
             'confirmation_stage': stage,
             'broker_raw': None,
@@ -917,7 +932,7 @@ def parse_deal_tickets(text: str) -> tuple[list[dict], str]:
             })
             consumed_spans.append((m.start(), m.end()))
 
-    # 3. 经纪商 / 自谈正式成交明细（含 "出给" 或 "【经纪商】...行权/体积/交割"）
+    # 3. 经纪商 / 自谈正式成交明细（含 "出给"/"卖给"/"买自"、双方 "tkn"/"gvn" 成交行，或前导 "买入/卖出" 成交行）
     # 注意若同一行后半段拼接了 "暗盘 4.47Y+N ..."（如 G626），先在 "暗盘" 处截断
     for line_match in re.finditer(r'[^\n]+', s):
         line_start, line_end = line_match.span()
@@ -930,15 +945,19 @@ def parse_deal_tickets(text: str) -> tuple[list[dict], str]:
         effective_line = line[:dark_split.start()] if dark_split else line
         eff_end = line_start + len(effective_line)
 
-        has_chugei = '出给' in effective_line
         # 编号只能区分明细，不能成为成交证据。保留原行供展示及取腿号。
         decision_line = _LEADING_LEG_NO_RE.sub('', strip_broker_decor(effective_line))
+        tkn_gvn_hit = _match_tkn_gvn_parties(decision_line)
+        has_party_transfer = bool(
+            re.search(r'出给|卖给|买自', decision_line)
+            or tkn_gvn_hit is not None
+        )
         broker_disp_m = re.match(r'^\s*(?:【(国利|平安|上田|信唐|利顺|国际)】|(信唐|国利|平安|上田|利顺)\s+\d+\))', effective_line)
         directional_ticket = re.match(r'^\s*(?:买入|卖出)', decision_line)
-        if not (has_chugei or directional_ticket):
+        if not (has_party_transfer or directional_ticket):
             continue
-        # 任何贴格式化行情报价的行（无『出给』且带中债/中证/估值/票面/久期/双边斜杠盘口）绝不可能是正式成交单
-        if not has_chugei and re.search(r'中债|中证|估值|票面|久期|发行量|发行规模|债券余额|--\s*/|/\s*--', effective_line):
+        # 任何贴格式化行情报价的行（无买卖双方划转词且带中债/中证/估值/票面/久期/双边斜杠盘口）绝不可能是正式成交单
+        if not has_party_transfer and re.search(r'中债|中证|估值|票面|久期|发行量|发行规模|债券余额|--\s*/|/\s*--', effective_line):
             continue
         # 必须包含券码与价格，避免误伤普通闲聊
         code_m = re.search(r'(?<![0-9])(\d{6,9})(?:\.(IB|SH|SZ|BJ))?(?![0-9])', effective_line, re.I)
@@ -959,10 +978,20 @@ def parse_deal_tickets(text: str) -> tuple[list[dict], str]:
         tenor_raw = tenor_m.group(0).strip() if tenor_m else None
 
         after_code = effective_line[code_m.end():].strip()
-        # 券名在 code 之后（紧邻第一个非空 token，排除私募债标签）
+        # 券名在 code 之后（紧邻第一个非空 token，排除私募债标签以及纯数值收益率/净全价/日期）
         name_m = re.match(r'^([^\s,，]+)', after_code)
-        bond_name = name_m.group(1) if name_m else None
-        rest = after_code[name_m.end():].strip() if name_m else after_code
+        cand_bname = name_m.group(1) if name_m else None
+        if (
+            cand_bname
+            and not re.fullmatch(r'\d+(?:\.\d+)?%?(?:行权|到期)?', cand_bname)
+            and not re.match(r'^(?:净价|全价)\s*[:：]?\s*\d', cand_bname)
+            and not SETTLEMENT_DATE_TOKEN_RE.fullmatch(cand_bname)
+        ):
+            bond_name = cand_bname
+            rest = after_code[name_m.end():].strip()
+        else:
+            bond_name = None
+            rest = after_code
         rest = re.sub(r'^(?:私募债|公募债|小公募|公募|私募)\s+', '', rest)
 
         net_m = re.search(r'净价\s*[:：]?\s*(\d+\.\d+)|(?<![0-9.])(\d+\.\d+)\s*净价', rest)
@@ -998,9 +1027,12 @@ def parse_deal_tickets(text: str) -> tuple[list[dict], str]:
                 + rest_for_pv[settle_m.end():]
             )
         rest_for_pv = re.sub(r'净价\s*[:：]?\s*\d+\.\d+|\d+\.\d+\s*净价|全价\s*[:：]?\s*\d+\.\d+|\d+\.\d+\s*全价', ' ', rest_for_pv)
-        chugei_cut = re.search(r'[^\s,，]+(?:\s+[A-Z0-9]{4,10})?\s+出给\s+', rest_for_pv)
-        if chugei_cut:
-            rest_for_pv = rest_for_pv[:chugei_cut.start()]
+        transfer_cut = re.search(r'[^\s,，]+(?:\s+[A-Z0-9]{4,10})?\s+(?:出给|卖给|买自)\s+', rest_for_pv)
+        if transfer_cut:
+            rest_for_pv = rest_for_pv[:transfer_cut.start()]
+        tkn_cut = _match_tkn_gvn_parties(rest_for_pv)
+        if tkn_cut is not None:
+            rest_for_pv = rest_for_pv[:tkn_cut[0].start()]
 
         price_m = re.search(
             r'(?<![0-9.])(\d+\.\d+|\d{1,2}(?=\s*(?:%|行权|到期)))%?\s*(行权|到期)?',
@@ -1045,30 +1077,44 @@ def parse_deal_tickets(text: str) -> tuple[list[dict], str]:
                 settlement_raw = pure_md_m.group(1)
 
         seller_raw, buyer_raw = None, None
-        chugei_m = re.search(r'([^\s,，]+(?:\s+[A-Z0-9]{4,10})?)\s+出给\s+([^\n,，]+)', effective_line)
-        if chugei_m:
-            seller_raw = chugei_m.group(1).strip()
-            buyer_raw = chugei_m.group(2).strip()
+        sell_m = re.search(r'([^\s,，]+(?:\s+[A-Z0-9]{4,10})?)\s+(?:出给|卖给)\s+([^\n,，]+)', decision_line)
+        if sell_m:
+            seller_raw = sell_m.group(1).strip()
+            buyer_raw = sell_m.group(2).strip()
             buyer_raw = re.sub(r'\s+(?:净价|全价).*$', '', buyer_raw).strip()
+        else:
+            buy_m = re.search(r'([^\s,，]+(?:\s+[A-Z0-9]{4,10})?)\s+买自\s+([^\n,，]+)', decision_line)
+            if buy_m:
+                buyer_raw = buy_m.group(1).strip()
+                seller_raw = buy_m.group(2).strip()
+                seller_raw = re.sub(r'\s+(?:净价|全价).*$', '', seller_raw).strip()
+            elif tkn_gvn_hit is not None:
+                _, p1, verb, p2 = tkn_gvn_hit
+                if verb in ('tkn', 'taken'):
+                    buyer_raw, seller_raw = p1, p2
+                else:
+                    seller_raw, buyer_raw = p1, p2
 
-        buyer_tier = _our_institution_tier(buyer_raw)
-        seller_tier = _our_institution_tier(seller_raw)
+        buyer_tier = _our_institution_tier(buyer_raw, profile=identity_profile)
+        seller_tier = _our_institution_tier(seller_raw, profile=identity_profile)
         our_dir = None
-        if re.search(r'(?<!不)买入', effective_line):
-            our_dir = 'bid'
-        elif re.search(r'(?<!不)卖出', effective_line):
-            our_dir = 'ofr'
-        elif buyer_tier > seller_tier:
+        if buyer_tier > seller_tier:
             our_dir = 'bid'
         elif seller_tier > buyer_tier:
             our_dir = 'ofr'
+        elif re.search(r'(?<!不)买入', effective_line):
+            our_dir = 'ofr' if (message_direction == 'received' and not has_party_transfer) else 'bid'
+        elif re.search(r'(?<!不)卖出', effective_line):
+            our_dir = 'bid' if (message_direction == 'received' and not has_party_transfer) else 'ofr'
         elif re.search(r'(?<!不)出\s*$', effective_line):
-            our_dir = 'ofr'
+            our_dir = 'bid' if message_direction == 'received' else 'ofr'
 
         if (yield_pct is not None or net_price is not None or full_price is not None) and vol_wan is not None and (
-            has_chugei or (directional_ticket and settlement_raw is not None)
+            has_party_transfer or (directional_ticket and settlement_raw is not None)
         ):
-            cp_name = _resolve_deal_counterparty(seller_raw, buyer_raw, our_dir, broker_raw=None)
+            cp_name = _resolve_deal_counterparty(
+                seller_raw, buyer_raw, our_dir, broker_raw=None, profile=identity_profile
+            )
             p_form, _p_val, p_disp = format_deal_price_display(yield_pct, net_price=net_price, full_price=full_price)
             deals.append({
                 'confirmation_stage': 'broker_ticket',
@@ -2169,9 +2215,14 @@ def parse_market_quotes(text: str, *, segment_log: list[dict] | None = None) -> 
                 segment_log.append({'line_no': idx_q + 1, 'text': tq.get('evidence_text') or '', 'span': None, 'status': 'PARSED', 'quote_index': idx_q})
         return tabular, '\n'.join(extra_utterances)
 
-    # 检测全局方向前缀（如 "ofr:", "请示ofr*~", "今日二级OFR:", "OFR", "bid"）
+    # 中介名/编号前缀不参与切分与方向头判断：先做等长剥离，再在剥离后的文本上匹配锚点，按同一下标切原文
+    s_dec = strip_broker_decor(s_clean)
+    if len(s_dec) != len(s_clean):
+        s_dec = s_clean
+
+    # 检测全局方向前缀（如 "ofr:", "请示ofr*~", "今日二级OFR:", "【国利】ofr", "OFR", "bid"）
     inherited_side = None
-    head_m = re.match(r'^\s*(?:今日(?:二级)?\s*)?(?:请示\s*)?(ofr|offer|bid)\s*[*~:：]*\s*', s_clean, re.I)
+    head_m = re.match(r'^\s*(?:今日(?:二级)?\s*)?(?:请示\s*)?(ofr|offer|bid)\s*[*~:：]*\s*', s_dec, re.I)
     if head_m:
         inherited_side = 'ofr' if head_m.group(1).lower() in ('ofr', 'offer') else 'bid'
 
@@ -2180,11 +2231,8 @@ def parse_market_quotes(text: str, *, segment_log: list[dict] | None = None) -> 
     # 2) 期限 token 开头（如 "1.65Y + 2Y 032400991.IB...", "348D 112611015...", "行权2.29Y 25华建02..."）
     # 3) "2.17%行权 ofr 258388..." 价格前置多券列表
     # 4) 按行独立无期限简短 offer 行（如批量语料 #27 "26国安实业MTN001，2.36 offer\n4k 281972.SH..."）
-    # 中介名/编号前缀不参与切分判断：在等长剥离后的文本上找锚点，再按同一下标切原文
-    s_dec = strip_broker_decor(s_clean)
-    if len(s_dec) != len(s_clean):
-        s_dec = s_clean
     independent = _independent_market_lines(s_clean)
+    qs_m = re.match(r'^\s*请示ofr\*~\s*', s_dec, re.I)
     if independent:
         row_segments, inherited_side = independent
     elif inherited_side and '\n' in s_clean and not TENOR_TOKEN_RE.search(s_clean):
@@ -2193,8 +2241,8 @@ def parse_market_quotes(text: str, *, segment_log: list[dict] | None = None) -> 
         starts = [m.start() for m in re.finditer(r'\d+\.\d+%?(?:行权)?\s+ofr\s+\d{6,9}\s+', s_dec, re.I)]
         row_segments = [s_clean[a:b].strip() for a, b in zip(starts, starts[1:] + [len(s_clean)])]
         inherited_side = 'ofr'
-    elif re.match(r'^\s*请示ofr\*~', s_clean, re.I):
-        body = re.sub(r'^\s*请示ofr\*~\s*', '', s_clean, flags=re.I)
+    elif qs_m:
+        body = s_clean[qs_m.end():]
         # 逐个券名/期限切分：期限+券码+券名 或 2位年份开头券名 + 价格 + 量
         anchor_re = re.compile(
             r'(?:' + TENOR_TOKEN_RE.pattern + r'\s+\d{6,9}(?:\.[A-Za-z]{2})?\s+\S+|(?<![0-9A-Za-z.])2[3-6][\u4e00-\u9fff]{2,12}(?:MTN|PPN|SCP|Y|K|G)?\d{0,4}[A-Z]?(?=\s+\d+\.\d+))'
@@ -2216,7 +2264,8 @@ def parse_market_quotes(text: str, *, segment_log: list[dict] | None = None) -> 
             row_segments = [s_clean[a:b].strip() for a, b in zip(starts, starts[1:] + [len(s_clean)])]
         elif len(matches) == 1:
             prefix = s_clean[:matches[0].start()].strip()
-            if prefix and not re.fullmatch(r'(?:今日(?:二级)?\s*)?(?:请示\s*)?(?:ofr|offer|bid|MTN|暗盘|双边)\s*[*~:：]*', prefix, re.I):
+            prefix_dec = strip_broker_decor(prefix).strip()
+            if prefix_dec and not re.fullmatch(r'(?:今日(?:二级)?\s*)?(?:请示\s*)?(?:ofr|offer|bid|MTN|暗盘|双边)\s*[*~:：]*', prefix_dec, re.I):
                 extra_utterances.insert(0, prefix)
             row_segments = [s_clean[matches[0].start():].strip()]
         else:
@@ -2232,7 +2281,8 @@ def parse_market_quotes(text: str, *, segment_log: list[dict] | None = None) -> 
     row_segments, split_siblings = _split_same_line_multi_code_segments(row_segments)
     for seg_idx, seg in enumerate(row_segments, 1):
         seg_side = inherited_side
-        local_head = re.match(r'^(双边|ofr|bid)\s+', seg, re.I)
+        seg_dec = strip_broker_decor(seg).strip()
+        local_head = re.match(r'^(双边|ofr|bid)\s+', seg_dec, re.I)
         if local_head:
             tok = local_head.group(1).lower()
             seg_side = 'bilateral' if tok == '双边' else ('ofr' if tok == 'ofr' else 'bid')

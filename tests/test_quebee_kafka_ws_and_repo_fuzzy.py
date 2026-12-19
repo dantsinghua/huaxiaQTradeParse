@@ -233,7 +233,7 @@ class QuebeeKafkaWsAndRepoFuzzyTests(unittest.TestCase):
         self.assertEqual(p_inq['data']['eventSource'], 'std_dealer_market')
 
         # (a2) 图 2 (quebee.quote_new)：我方已有收券方向后，对手回复双边带分侧星标与 P 拆分 + 暗盘 + OCO 的格式化行情
-        #      -> 拆分为 msgId 10 (买盘价量) 与 11 (卖盘价量)，且 side 严格保持我方方向 '1'（买盘价/卖盘价不改变 side）
+        #      -> 拆分为 msgId 10 (买盘价量 side='1') 与 11 (卖盘价量 side='2')，双边独立映射各自方向（Quebee P1-3）
         q_send_ts = 1765332000123
         q_msg = {
             'message_id': 'MSG_QB_QUOTE_01',

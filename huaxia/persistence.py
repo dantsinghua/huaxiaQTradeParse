@@ -127,6 +127,7 @@ CREATE TABLE IF NOT EXISTS hx_sessions (
     histories_by_date_json TEXT NOT NULL,
     lease_id TEXT NULL,
     lease_until_ms INTEGER NOT NULL DEFAULT 0,
+    im_last_order_json TEXT NULL,
     created_at TEXT NOT NULL,
     updated_at TEXT NOT NULL,
     PRIMARY KEY (domain, session_id)
@@ -247,6 +248,8 @@ CREATE TABLE IF NOT EXISTS hx_qidian_messages (
 );
 CREATE INDEX IF NOT EXISTS ix_hx_qidian_msg_queue ON hx_qidian_messages(status, available_at_ms, occurred_at_ms, source_sequence);
 CREATE INDEX IF NOT EXISTS ix_hx_qidian_msg_session ON hx_qidian_messages(domain, session_id, status, occurred_at_ms, source_sequence);
+CREATE INDEX IF NOT EXISTS ix_hx_qidian_msg_batch ON hx_qidian_messages (source_id, batch_id, status);
+CREATE INDEX IF NOT EXISTS ix_hx_qidian_msg_sid ON hx_qidian_messages (session_id, status, occurred_at_ms);
 
 CREATE TABLE IF NOT EXISTS hx_collector_sources (
     source_id TEXT PRIMARY KEY,
@@ -529,6 +532,29 @@ SCHEMA_COLUMN_MIGRATIONS: tuple[tuple[str, str, str, str], ...] = (
         'ALTER TABLE hx_mq_outbox ADD COLUMN claim_token TEXT NULL',
         'ALTER TABLE hx_mq_outbox ADD COLUMN claim_token VARCHAR(64) CHARACTER SET ascii COLLATE ascii_bin NULL',
     ),
+    (
+        'hx_sessions',
+        'im_last_order_json',
+        'ALTER TABLE hx_sessions ADD COLUMN im_last_order_json TEXT NULL',
+        'ALTER TABLE hx_sessions ADD COLUMN im_last_order_json TEXT NULL',
+    ),
+)
+
+# 增量索引补齐（SQLite 用 IF NOT EXISTS，MySQL 兼容 5.6/5.7/8.0 无 CREATE INDEX IF NOT EXISTS 语法，初始化前通过 SHOW INDEX 探测）
+SCHEMA_INDEX_MIGRATIONS: tuple[tuple[str, str, str, str], ...] = (
+    # (table, index_name, sqlite_ddl, mysql_ddl)
+    (
+        'hx_qidian_messages',
+        'ix_hx_qidian_msg_batch',
+        'CREATE INDEX IF NOT EXISTS ix_hx_qidian_msg_batch ON hx_qidian_messages (source_id, batch_id, status)',
+        'CREATE INDEX ix_hx_qidian_msg_batch ON hx_qidian_messages (source_id, batch_id, status)',
+    ),
+    (
+        'hx_qidian_messages',
+        'ix_hx_qidian_msg_sid',
+        'CREATE INDEX IF NOT EXISTS ix_hx_qidian_msg_sid ON hx_qidian_messages (session_id, status, occurred_at_ms)',
+        'CREATE INDEX ix_hx_qidian_msg_sid ON hx_qidian_messages (session_id, status, occurred_at_ms)',
+    ),
 )
 
 
@@ -591,25 +617,45 @@ class _SQLiteCursorAdapter:
         return self._cur.rowcount
 
 
+class _TracedSQLiteConnection(sqlite3.Connection):
+    """跟踪是否挂载了 SQLite trace 回调；诊断/测试对写连接挂载 trace 时自动回退到该连接执行读查询。"""
+
+    def __init__(self, *args, **kwargs):
+        super().__init__(*args, **kwargs)
+        self._has_trace_callback = False
+
+    def set_trace_callback(self, trace_callback):
+        self._has_trace_callback = trace_callback is not None
+        return super().set_trace_callback(trace_callback)
+
+
 class _SQLiteDriver:
     dialect = 'sqlite'
 
-    def __init__(self, db_path: str | Path) -> None:
+    def __init__(self, db_path: str | Path, *, read_pool_size: int = 16) -> None:
         raw_p = str(db_path).strip()
         self.is_memory = raw_p == ':memory:' or raw_p.startswith('file::memory:')
         if not self.is_memory:
             p = Path(raw_p)
             p.parent.mkdir(parents=True, exist_ok=True)
             self.target = str(p.resolve())
+            self._reader_uri: str | None = Path(self.target).as_uri() + '?mode=ro'
         else:
             self.target = ':memory:'
+            self._reader_uri = None
         self._lock = threading.RLock()
         self._in_tx = False
+        self._local = threading.local()
+        self._closed = False
+        self._readers_lock = threading.Lock()
+        self._reader_pool: queue.LifoQueue = queue.LifoQueue(maxsize=max(2, int(read_pool_size)))
+        self._reader_conns: set[sqlite3.Connection] = set()
         self._conn = sqlite3.connect(
             self.target,
             timeout=30.0,
             check_same_thread=False,
             isolation_level=None,
+            factory=_TracedSQLiteConnection,
         )
         self._conn.row_factory = sqlite3.Row
         if not self.is_memory:
@@ -617,6 +663,54 @@ class _SQLiteDriver:
             self._conn.execute('PRAGMA synchronous=NORMAL')
         self._conn.execute('PRAGMA foreign_keys=ON')
         self._conn.execute('PRAGMA busy_timeout=30000')
+
+    def _open_reader_conn(self) -> sqlite3.Connection:
+        assert self._reader_uri is not None
+        conn = sqlite3.connect(
+            self._reader_uri,
+            uri=True,
+            timeout=30.0,
+            check_same_thread=False,
+            isolation_level=None,
+        )
+        conn.row_factory = sqlite3.Row
+        conn.execute('PRAGMA query_only=ON')
+        conn.execute('PRAGMA busy_timeout=30000')
+        return conn
+
+    def _discard_reader(self, conn: sqlite3.Connection) -> None:
+        with self._readers_lock:
+            self._reader_conns.discard(conn)
+        try:
+            conn.close()
+        except Exception:
+            pass
+
+    def _checkout_reader(self) -> sqlite3.Connection:
+        if self._closed:
+            raise sqlite3.ProgrammingError('Cannot operate on a closed database.')
+        try:
+            return self._reader_pool.get_nowait()
+        except queue.Empty:
+            conn = self._open_reader_conn()
+            with self._readers_lock:
+                if self._closed:
+                    try:
+                        conn.close()
+                    except Exception:
+                        pass
+                    raise sqlite3.ProgrammingError('Cannot operate on a closed database.')
+                self._reader_conns.add(conn)
+            return conn
+
+    def _checkin_reader(self, conn: sqlite3.Connection) -> None:
+        if self._closed:
+            self._discard_reader(conn)
+            return
+        try:
+            self._reader_pool.put_nowait(conn)
+        except queue.Full:
+            self._discard_reader(conn)
 
     def init_schema(self) -> None:
         with self._lock:
@@ -630,14 +724,62 @@ class _SQLiteDriver:
                 cols = {str(r['name']) for r in self._conn.execute(f'PRAGMA table_info({table})').fetchall()}
                 if column not in cols:
                     self._conn.execute(sqlite_ddl)
+            for _table, _idx, sqlite_ddl, _mysql_ddl in SCHEMA_INDEX_MIGRATIONS:
+                self._conn.execute(sqlite_ddl)
 
     @contextmanager
     def transaction(self, *, write: bool = True):
+        # 文件型 SQLite WAL 模式下，只读事务走独立并发只读连接池，不阻塞于全局写锁；
+        # 若当前线程已处于外层写事务中，仍复用写连接以保持读己所写语义。
+        if (
+            not write
+            and not self.is_memory
+            and getattr(self._local, 'write_depth', 0) == 0
+            and not getattr(self._conn, '_has_trace_callback', False)
+        ):
+            active_ro = getattr(self._local, 'reader_conn', None)
+            outer = active_ro is None
+            conn = self._checkout_reader() if outer else active_ro
+            broken = False
+            if outer:
+                self._local.reader_conn = conn
+            try:
+                if outer:
+                    try:
+                        conn.execute('BEGIN')
+                    except BaseException:
+                        broken = True
+                        raise
+                cur = conn.cursor()
+                try:
+                    yield _SQLiteCursorAdapter(cur)
+                    if outer:
+                        conn.execute('COMMIT')
+                except BaseException:
+                    if outer:
+                        try:
+                            conn.execute('ROLLBACK')
+                        except Exception:
+                            broken = True
+                    raise
+                finally:
+                    cur.close()
+            finally:
+                if outer:
+                    self._local.reader_conn = None
+                    if broken:
+                        self._discard_reader(conn)
+                    else:
+                        self._checkin_reader(conn)
+            return
+
         with self._lock:
             outer = not self._in_tx
             if outer:
                 self._conn.execute('BEGIN IMMEDIATE' if write else 'BEGIN')
                 self._in_tx = True
+            if write:
+                self._local.write_depth = getattr(self._local, 'write_depth', 0) + 1
             cur = self._conn.cursor()
             try:
                 yield _SQLiteCursorAdapter(cur)
@@ -652,6 +794,8 @@ class _SQLiteDriver:
                 raise
             finally:
                 cur.close()
+                if write:
+                    self._local.write_depth = max(0, getattr(self._local, 'write_depth', 1) - 1)
                 if outer:
                     self._in_tx = False
 
@@ -684,6 +828,24 @@ class _SQLiteDriver:
         return f'sqlite:///{self.target}'
 
     def close(self) -> None:
+        self._closed = True
+        if not self.is_memory:
+            while True:
+                try:
+                    c = self._reader_pool.get_nowait()
+                    try:
+                        c.close()
+                    except Exception:
+                        pass
+                except queue.Empty:
+                    break
+            with self._readers_lock:
+                for c in list(self._reader_conns):
+                    try:
+                        c.close()
+                    except Exception:
+                        pass
+                self._reader_conns.clear()
         with self._lock:
             try:
                 self._conn.close()
@@ -798,6 +960,7 @@ class _MySQLDriver:
         pool_size: int = 12,
         legacy_odku_values: bool | None = None,
         compat_mode: str | None = None,
+        ping_idle_seconds: float | None = None,
     ) -> None:
         self._opts = dict(mysql_options or {})
         eff_mode = (
@@ -806,6 +969,14 @@ class _MySQLDriver:
             else (os.environ.get('MYSQL_COMPAT_MODE') or 'auto')
         ).strip().lower()
         self.compat_mode = eff_mode
+        if ping_idle_seconds is not None:
+            self._ping_idle_seconds = max(0.0, float(ping_idle_seconds))
+        else:
+            raw_idle = (os.environ.get('MYSQL_PING_IDLE_SECONDS') or '30.0').strip()
+            try:
+                self._ping_idle_seconds = max(0.0, float(raw_idle))
+            except ValueError:
+                self._ping_idle_seconds = 30.0
         if legacy_odku_values is not None:
             self._force_legacy_odku: bool | None = bool(legacy_odku_values)
         elif eff_mode in ('legacy', 'conservative', '5.5', '5.6', '5.7', 'mariadb', 'oceanbase', 'tidb'):
@@ -821,6 +992,7 @@ class _MySQLDriver:
         self._version_probed = False
         self._pool: queue.LifoQueue = queue.LifoQueue(maxsize=max(2, int(pool_size)))
         self._all_conns: list = []
+        self._conn_last_used: dict[int, float] = {}
         self._lock = threading.Lock()
         self._closed = False
         if connection_factory is not None:
@@ -869,45 +1041,56 @@ class _MySQLDriver:
             else:
                 self._use_row_alias = supports_mysql_odku_row_alias(ver_str)
 
+    def _discard_conn(self, conn) -> None:
+        with self._lock:
+            self._conn_last_used.pop(id(conn), None)
+            try:
+                self._all_conns.remove(conn)
+            except ValueError:
+                pass
+        try:
+            conn.close()
+        except Exception:
+            pass
+
     def _checkout(self):
         while True:
             try:
                 conn = self._pool.get_nowait()
             except queue.Empty:
                 conn = self._factory()
+                now = time.monotonic()
                 with self._lock:
                     self._all_conns.append(conn)
+                    self._conn_last_used[id(conn)] = now
                 self._probe_version_once(conn)
                 return conn
-            ping_fn = getattr(conn, 'ping', None)
-            if callable(ping_fn):
-                try:
-                    ping_fn(False)
-                except Exception:
-                    with self._lock:
-                        if conn in self._all_conns:
-                            self._all_conns.remove(conn)
+            if getattr(conn, 'open', True) is False or bool(getattr(conn, 'closed', False)):
+                self._discard_conn(conn)
+                continue
+            with self._lock:
+                last_used = self._conn_last_used.get(id(conn), 0.0)
+            idle_s = time.monotonic() - last_used
+            if idle_s >= self._ping_idle_seconds:
+                ping_fn = getattr(conn, 'ping', None)
+                if callable(ping_fn):
                     try:
-                        conn.close()
+                        ping_fn(False)
                     except Exception:
-                        pass
-                    continue
+                        self._discard_conn(conn)
+                        continue
             return conn
 
     def _checkin(self, conn) -> None:
         if self._closed:
-            try:
-                conn.close()
-            except Exception:
-                pass
+            self._discard_conn(conn)
             return
+        with self._lock:
+            self._conn_last_used[id(conn)] = time.monotonic()
         try:
             self._pool.put_nowait(conn)
         except queue.Full:
-            try:
-                conn.close()
-            except Exception:
-                pass
+            self._discard_conn(conn)
 
     def init_schema(self) -> None:
         ddl_text = MYSQL_SCHEMA_PATH.read_text(encoding='utf-8')
@@ -961,6 +1144,45 @@ class _MySQLDriver:
                         cur.execute(mysql_ddl)
                     if callable(commit_fn):
                         commit_fn()
+            # 增量索引补齐（兼容 MySQL 5.6/5.7/8.0 无 CREATE INDEX IF NOT EXISTS 语法，以及离线 SQLite 模拟驱动）
+            for table, index_name, _sqlite_ddl, mysql_ddl in SCHEMA_INDEX_MIGRATIONS:
+                idx_exists = False
+                try:
+                    with conn.cursor() as cur:
+                        cur.execute(f'SHOW INDEX FROM {table}')
+                        idx_rows = cur.fetchall() or ()
+                        existing_idx = {
+                            str(r.get('Key_name') if isinstance(r, dict) else (r[2] if len(r) > 2 else ''))
+                            for r in idx_rows
+                            if r
+                        }
+                        idx_exists = index_name in existing_idx
+                except Exception:
+                    rollback_fn = getattr(conn, 'rollback', None)
+                    if callable(rollback_fn):
+                        try:
+                            rollback_fn()
+                        except Exception:
+                            pass
+                    idx_exists = False
+                if not idx_exists:
+                    try:
+                        with conn.cursor() as cur:
+                            cur.execute(mysql_ddl)
+                        if callable(commit_fn):
+                            commit_fn()
+                    except Exception as exc:
+                        code = exc.args[0] if exc.args else None
+                        msg = str(exc).lower()
+                        if code == 1061 or 'duplicate key name' in msg or 'already exists' in msg:
+                            rollback_fn = getattr(conn, 'rollback', None)
+                            if callable(rollback_fn):
+                                try:
+                                    rollback_fn()
+                                except Exception:
+                                    pass
+                        else:
+                            raise
         finally:
             self._checkin(conn)
 
@@ -1052,6 +1274,7 @@ class _MySQLDriver:
                 except Exception:
                     pass
             self._all_conns.clear()
+            self._conn_last_used.clear()
 
 
 def merge_inquiry_results(*groups) -> dict[str, dict]:
@@ -1329,9 +1552,18 @@ class UnifiedRelationalStore:
         connection_factory=None,
         pool_size: int = 12,
         auto_init: bool = True,
+        ping_idle_seconds: float | None = None,
     ) -> UnifiedRelationalStore:
         opts = mysql_options if mysql_options is not None else parse_mysql_options_from_env()
-        return cls(_MySQLDriver(opts, connection_factory=connection_factory, pool_size=pool_size), auto_init=auto_init)
+        return cls(
+            _MySQLDriver(
+                opts,
+                connection_factory=connection_factory,
+                pool_size=pool_size,
+                ping_idle_seconds=ping_idle_seconds,
+            ),
+            auto_init=auto_init,
+        )
 
     @property
     def dialect(self) -> str:
@@ -1407,6 +1639,7 @@ class UnifiedRelationalStore:
         queue_claim: dict | None = None,
         sync_claim: tuple[str, str] | None = None,
         check_head: bool = False,
+        im_last_order: tuple[int, int] | list[int] | None = None,
     ) -> set[str]:
         """同一事务提交会话、业务数据、HTTP / MQ Outbox 和异步消费结果。"""
         scope = make_scope_key(domain, session_id)
@@ -1420,10 +1653,42 @@ class UnifiedRelationalStore:
         proc_status = str(engine_result.get('processing_status') or ui_view.get('processing_status') or 'ok')
         elapsed_ms = float(ui_view.get('elapsed_ms') or 0.0)
 
+        # 在获取写事务锁之前完成所有重 JSON 序列化与参数预处理，最大限度缩短写锁持有时间
+        state_json = _json_dumps(state) if state is not None else None
+        history_json = _json_dumps(history)
+        states_by_date_json = _json_dumps(dict(states_by_date))
+        histories_by_date_json = _json_dumps(dict(histories_by_date))
+        msg_for_db = {k: v for k, v in message.items() if k not in ('original_images', 'verified_files')}
+        message_json = _json_dumps(msg_for_db)
+        ui_view_json = _json_dumps(ui_view)
+        engine_result_json = _json_dumps(engine_result)
+        rr = message.get('reply_reference') if isinstance(message.get('reply_reference'), dict) else {}
+        snap = message.get('reply_snapshot') if isinstance(message.get('reply_snapshot'), dict) else None
+        reply_mid = str(message.get('reply_to_message_id') or rr.get('message_id') or (snap or {}).get('message_id') or '').strip()[:191]
+        snap_json = _json_dumps(snap) if snap else None
+        trace_json = _json_dumps(parser_trace) if isinstance(parser_trace, dict) else None
+        sync_flags = [f for f in (review_flags or []) if isinstance(f, dict)]
+        flags_json = _json_dumps(sync_flags) if sync_flags else None
+        rev_status = str(review_status or '')[:16]
+
+        turn_im_order: tuple[int, int] | None = None
+        if im_last_order is not None and len(im_last_order) == 2:
+            turn_im_order = (int(im_last_order[0]), int(im_last_order[1]))
+        elif isinstance(message.get('im'), dict):
+            im_meta = message['im']
+            t_ms = im_meta.get('time_ms')
+            s_seq = im_meta.get('message_seq')
+            turn_im_order = (
+                int(t_ms if t_ms is not None else occurred_at_ms),
+                int(s_seq if s_seq is not None else seq_int),
+            )
+        turn_im_order_json = _json_dumps([turn_im_order[0], turn_im_order[1]]) if turn_im_order is not None else None
+
         session_cols = [
             'domain', 'session_id', 'scope_key', 'our_party', 'counterparty',
             'session_epoch', 'version', 'total_turns', 'state_json', 'history_json',
-            'states_by_date_json', 'histories_by_date_json', 'created_at', 'updated_at',
+            'states_by_date_json', 'histories_by_date_json', 'im_last_order_json',
+            'created_at', 'updated_at',
         ]
         sess_sql = self._driver.upsert_sql(
             'hx_sessions', session_cols,
@@ -1432,6 +1697,12 @@ class UnifiedRelationalStore:
                 'our_party', 'counterparty', 'session_epoch', 'version', 'total_turns',
                 'state_json', 'history_json', 'states_by_date_json', 'histories_by_date_json', 'updated_at',
             ],
+            coalesce_cols=('im_last_order_json',),
+        )
+        sess_insert_ignore_sql = (
+            self._driver.upsert_sql('hx_sessions', session_cols, ['domain', 'session_id'], [])
+            if (check_head or queue_claim is not None) and turn_no == 1 and not session_epoch
+            else None
         )
         msg_sql = self._driver.upsert_sql(
             'hx_messages',
@@ -1491,6 +1762,80 @@ class UnifiedRelationalStore:
             ['delivery_id'],
             [],
         )
+        prepared_outbox: list[tuple] = []
+        if outbox_drafts:
+            now_ms = epoch_ms_now()
+            for item in outbox_drafts:
+                prepared_outbox.append((
+                    item['delivery_id'],
+                    item['route'],
+                    item.get('route_cn') or item['route'],
+                    domain,
+                    session_id,
+                    session_epoch,
+                    turn_no,
+                    mid,
+                    item.get('target_url') or '',
+                    _json_dumps(item['payload']),
+                    item.get('status') or 'pending',
+                    int(item.get('attempts') or 0),
+                    int(item.get('max_attempts') or 8),
+                    int(item.get('next_retry_at_ms') or now_ms),
+                    item.get('pushed_at') or updated_at,
+                    updated_at,
+                    updated_at,
+                ))
+        prepared_mq = [
+            (draft, self._mq_outbox_param_tuple(draft))
+            for draft in (mq_drafts or ())
+        ]
+        prepared_flags = (
+            self._prepare_review_flag_rows(
+                message_key=mkey,
+                domain=domain,
+                session_id=session_id,
+                session_epoch=session_epoch,
+                message_id=mid,
+                flags=sync_flags,
+                review_run_id='',
+                rule_version=str((parser_trace or {}).get('rule_version') or ''),
+                now_s=updated_at,
+            )
+            if sync_flags
+            else []
+        )
+        msg_params = (
+            mkey,
+            domain,
+            session_id,
+            session_epoch,
+            turn_no,
+            mid,
+            str(message.get('conversation_id') or session_id),
+            str(message.get('conversation_type') or 'single'),
+            str(message.get('source_account_id') or our_party),
+            str(message.get('sender_id') or ''),
+            str(message.get('message_direction') or 'sent'),
+            str(message.get('message_time') or updated_at),
+            int(occurred_at_ms),
+            int(seq_int),
+            str(message.get('content_type') or 'text'),
+            str(message.get('raw_text') or ''),
+            imm_sha,
+            complete_int,
+            proc_status,
+            execution_engine,
+            elapsed_ms,
+            message_json,
+            ui_view_json,
+            engine_result_json,
+            updated_at,
+            reply_mid,
+            snap_json,
+            trace_json,
+            flags_json,
+            rev_status,
+        )
 
         inserted_mq = set()
         with self._driver.transaction(write=True) as cur:
@@ -1501,14 +1846,18 @@ class UnifiedRelationalStore:
                     raise StorageConflictError('QUEUE_CLAIM_SCOPE_MISMATCH')
                 if not self.finish_queued_qidian_message(queue_claim, cursor=cur):
                     raise StorageConflictError('QUEUE_LEASE_LOST')
+            existing_im_raw: str | None = None
+            existing_im_checked = False
             if check_head or queue_claim is not None:
-                if turn_no == 1 and not session_epoch:
+                if sess_insert_ignore_sql is not None:
                     # 两台服务可同时创建首轮。先争用唯一键，避免对不存在的行加锁后同时写入。
-                    cur.execute(self._driver.upsert_sql('hx_sessions', session_cols, ['domain', 'session_id'], []),
-                                (domain, session_id, scope, our_party, counterparty, '', 0, 0, None,
-                                 '[]', '{}', '{}', created_at, updated_at))
+                    cur.execute(
+                        sess_insert_ignore_sql,
+                        (domain, session_id, scope, our_party, counterparty, '', 0, 0, None,
+                         '[]', '{}', '{}', None, created_at, updated_at),
+                    )
                 cur.execute(
-                    'SELECT session_epoch, total_turns FROM hx_sessions WHERE domain=? AND session_id=?'
+                    'SELECT session_epoch, total_turns, im_last_order_json FROM hx_sessions WHERE domain=? AND session_id=?'
                     + self._driver.for_update_suffix(), (domain, session_id),
                 )
                 head = cur.fetchone() or {}
@@ -1516,6 +1865,21 @@ class UnifiedRelationalStore:
                     raise StorageConflictError('SESSION_RESET_DURING_PARSE')
                 if int(head.get('total_turns') or 0) != turn_no - 1:
                     raise StorageConflictError('QUEUE_SESSION_CHANGED' if queue_claim else 'SESSION_TURN_CHANGED')
+                existing_im_raw = head.get('im_last_order_json')
+                existing_im_checked = True
+            eff_im_order_json = turn_im_order_json
+            if turn_im_order is not None:
+                if not existing_im_checked:
+                    cur.execute(
+                        'SELECT session_epoch, im_last_order_json FROM hx_sessions WHERE domain=? AND session_id=?',
+                        (domain, session_id),
+                    )
+                    s_im = cur.fetchone()
+                    if s_im and (s_im.get('session_epoch') or '') == session_epoch:
+                        existing_im_raw = s_im.get('im_last_order_json')
+                prev_ord = self._parse_im_order_json(existing_im_raw)
+                if prev_ord is not None and prev_ord > turn_im_order:
+                    eff_im_order_json = existing_im_raw
             cur.execute(
                 sess_sql,
                 (
@@ -1527,71 +1891,18 @@ class UnifiedRelationalStore:
                     session_epoch,
                     version,
                     total_turns,
-                    _json_dumps(state) if state is not None else None,
-                    _json_dumps(history),
-                    _json_dumps(dict(states_by_date)),
-                    _json_dumps(dict(histories_by_date)),
+                    state_json,
+                    history_json,
+                    states_by_date_json,
+                    histories_by_date_json,
+                    eff_im_order_json,
                     created_at,
                     updated_at,
                 ),
             )
-            msg_for_db = {k: v for k, v in message.items() if k not in ('original_images', 'verified_files')}
-            rr = message.get('reply_reference') if isinstance(message.get('reply_reference'), dict) else {}
-            snap = message.get('reply_snapshot') if isinstance(message.get('reply_snapshot'), dict) else None
-            reply_mid = str(message.get('reply_to_message_id') or rr.get('message_id') or (snap or {}).get('message_id') or '').strip()[:191]
-            snap_json = _json_dumps(snap) if snap else None
-            trace_json = _json_dumps(parser_trace) if isinstance(parser_trace, dict) else None
-            sync_flags = [f for f in (review_flags or []) if isinstance(f, dict)]
-            flags_json = _json_dumps(sync_flags) if sync_flags else None
-            rev_status = str(review_status or '')[:16]
-            cur.execute(
-                msg_sql,
-                (
-                    mkey,
-                    domain,
-                    session_id,
-                    session_epoch,
-                    turn_no,
-                    mid,
-                    str(message.get('conversation_id') or session_id),
-                    str(message.get('conversation_type') or 'single'),
-                    str(message.get('source_account_id') or our_party),
-                    str(message.get('sender_id') or ''),
-                    str(message.get('message_direction') or 'sent'),
-                    str(message.get('message_time') or updated_at),
-                    int(occurred_at_ms),
-                    int(seq_int),
-                    str(message.get('content_type') or 'text'),
-                    str(message.get('raw_text') or ''),
-                    imm_sha,
-                    complete_int,
-                    proc_status,
-                    execution_engine,
-                    elapsed_ms,
-                    _json_dumps(msg_for_db),
-                    _json_dumps(ui_view),
-                    _json_dumps(engine_result),
-                    updated_at,
-                    reply_mid,
-                    snap_json,
-                    trace_json,
-                    flags_json,
-                    rev_status,
-                ),
-            )
-            if sync_flags:
-                self._upsert_review_flag_rows(
-                    cur,
-                    message_key=mkey,
-                    domain=domain,
-                    session_id=session_id,
-                    session_epoch=session_epoch,
-                    message_id=mid,
-                    flags=sync_flags,
-                    review_run_id='',
-                    rule_version=str((parser_trace or {}).get('rule_version') or ''),
-                    now_s=updated_at,
-                )
+            cur.execute(msg_sql, msg_params)
+            if prepared_flags:
+                self._execute_prepared_review_flags(cur, prepared_flags)
             self._record_message_images(
                 cur,
                 domain=domain,
@@ -1614,42 +1925,19 @@ class UnifiedRelationalStore:
                         ir['now_s'], ir['now_s'],
                     ),
                 )
-            for rr in rev_rows:
+            for rr_row in rev_rows:
                 cur.execute(
                     rev_sql,
                     (
-                        rr['revision_key'], rr['domain'], rr['session_id'], rr['inquiry_id'],
-                        rr['session_epoch'], rr['version'], rr['turn_no'], rr['message_id'],
-                        rr['summary'], rr['operations_json'], rr['created_at'],
+                        rr_row['revision_key'], rr_row['domain'], rr_row['session_id'], rr_row['inquiry_id'],
+                        rr_row['session_epoch'], rr_row['version'], rr_row['turn_no'], rr_row['message_id'],
+                        rr_row['summary'], rr_row['operations_json'], rr_row['created_at'],
                     ),
                 )
-            if outbox_drafts:
-                now_ms = epoch_ms_now()
-                for item in outbox_drafts:
-                    cur.execute(
-                        outbox_sql,
-                        (
-                            item['delivery_id'],
-                            item['route'],
-                            item.get('route_cn') or item['route'],
-                            domain,
-                            session_id,
-                            session_epoch,
-                            turn_no,
-                            mid,
-                            item.get('target_url') or '',
-                            _json_dumps(item['payload']),
-                            item.get('status') or 'pending',
-                            int(item.get('attempts') or 0),
-                            int(item.get('max_attempts') or 8),
-                            int(item.get('next_retry_at_ms') or now_ms),
-                            item.get('pushed_at') or updated_at,
-                            updated_at,
-                            updated_at,
-                        ),
-                    )
-            for draft in mq_drafts or ():
-                if self.insert_mq_outbox_record_if_absent(draft, cursor=cur):
+            for ob_params in prepared_outbox:
+                cur.execute(outbox_sql, ob_params)
+            for draft, mq_pre in prepared_mq:
+                if self.insert_mq_outbox_record_if_absent(draft, cursor=cur, _prepared=mq_pre):
                     inserted_mq.add(draft['mq_message_id'])
         return inserted_mq
 
@@ -1822,7 +2110,62 @@ class UnifiedRelationalStore:
             row = cur.fetchone() or {}
             return row.get('session_epoch') or '', int(row.get('total_turns') or 0)
 
-    def load_session(self, domain: str, session_id: str, *, max_turns: int = 200) -> dict | None:
+    @staticmethod
+    def _parse_im_order_json(raw: str | None) -> tuple[int, int] | None:
+        if not raw:
+            return None
+        val = _json_loads(raw, None)
+        if isinstance(val, (list, tuple)) and len(val) == 2:
+            try:
+                return (int(val[0]), int(val[1]))
+            except (TypeError, ValueError):
+                return None
+        return None
+
+    @staticmethod
+    def _has_open_inquiries(state_obj) -> bool:
+        if not isinstance(state_obj, dict):
+            return False
+        for item in state_obj.get('inquiries') or ():
+            if isinstance(item, dict) and item.get('status') not in ('cancelled', 'filled', 'expired'):
+                return True
+        return False
+
+    def peek_session_sticky_meta(self, domain: str, session_id: str) -> dict | None:
+        """轻量探测会话活跃度：仅查 hx_sessions 主键，不加载 turns / outbox / business_rows。"""
+        with self._driver.transaction(write=False) as cur:
+            cur.execute(
+                'SELECT total_turns, state_json, states_by_date_json, updated_at '
+                'FROM hx_sessions WHERE domain=? AND session_id=?',
+                (domain, session_id),
+            )
+            row = cur.fetchone()
+        if row is None or int(row.get('total_turns') or 0) <= 0:
+            return None
+        has_open = self._has_open_inquiries(_json_loads(row.get('state_json'), None))
+        if not has_open:
+            sbd = _json_loads(row.get('states_by_date_json'), {})
+            if isinstance(sbd, dict):
+                has_open = any(self._has_open_inquiries(v) for v in sbd.values())
+        return {
+            'has_open': has_open,
+            'updated_at': str(row.get('updated_at') or ''),
+            'total_turns': int(row.get('total_turns') or 0),
+        }
+
+    def peek_session_sticky_active(self, domain: str, session_id: str) -> bool | None:
+        """快速判断会话是否已有未结案询价：不存在或 0 轮返回 None，有未结案询价返回 True，否则 False。"""
+        meta = self.peek_session_sticky_meta(domain, session_id)
+        return None if meta is None else bool(meta['has_open'])
+
+    def load_session(
+        self,
+        domain: str,
+        session_id: str,
+        *,
+        max_turns: int = 200,
+        max_outbox: int = 500,
+    ) -> dict | None:
         with self._driver.transaction(write=False) as cur:
             cur.execute(
                 'SELECT * FROM hx_sessions WHERE domain=? AND session_id=?',
@@ -1838,24 +2181,47 @@ class UnifiedRelationalStore:
                 (domain, session_id, epoch, max(1, int(max_turns))),
             )
             mrows = list(reversed(cur.fetchall()))
-            cur.execute(
-                'SELECT * FROM hx_downstream_outbox WHERE domain=? AND session_id=? AND session_epoch=? '
-                'ORDER BY turn_no ASC, created_at ASC',
-                (domain, session_id, epoch),
-            )
-            orows = cur.fetchall()
+            if mrows:
+                min_turn = int(mrows[0]['turn_no'] or 0)
+                cur.execute(
+                    'SELECT * FROM hx_downstream_outbox WHERE domain=? AND session_id=? AND session_epoch=? '
+                    'AND turn_no>=? ORDER BY turn_no DESC, created_at DESC LIMIT ?',
+                    (domain, session_id, epoch, min_turn, max(1, int(max_outbox))),
+                )
+                orows = list(reversed(cur.fetchall()))
+            else:
+                orows = []
 
-            # 迟到消息不能降低水位，且历史窗口可能已经不包含最晚发送的消息。
-            cur.execute(
-                "SELECT occurred_at_ms, source_sequence FROM hx_messages WHERE domain=? AND session_id=? "
-                "AND session_epoch=? AND message_json LIKE ? ORDER BY occurred_at_ms DESC, source_sequence DESC LIMIT 1",
-                (domain, session_id, epoch, '%"im":{%'),
-            )
-            watermark = cur.fetchone()
+            # 优先直读 hx_sessions.im_last_order_json；旧库未落盘时仅做有界回扫，避免全表 LIKE 扫描。
+            im_order = self._parse_im_order_json(srow.get('im_last_order_json'))
+            fallback_scan_rows = None
+            if im_order is None:
+                total_turns = int(srow.get('total_turns') or 0)
+                if total_turns > len(mrows):
+                    cur.execute(
+                        'SELECT occurred_at_ms, source_sequence, message_json FROM hx_messages '
+                        'WHERE domain=? AND session_id=? AND session_epoch=? '
+                        'ORDER BY turn_no DESC LIMIT 500',
+                        (domain, session_id, epoch),
+                    )
+                    fallback_scan_rows = cur.fetchall()
         turns = self._restore_turns(domain, session_id, mrows, orows)
         session = self._restore_session(epoch, srow, turns)
-        if watermark:
-            session['im_last_order'] = (int(watermark['occurred_at_ms']), int(watermark['source_sequence']))
+        if im_order is None:
+            scan_src = fallback_scan_rows if fallback_scan_rows is not None else mrows
+            best: tuple[int, int] | None = None
+            for mr in scan_src:
+                raw_mj = mr.get('message_json') or ''
+                if '"im":' not in raw_mj:
+                    continue
+                mj = _json_loads(raw_mj, {})
+                if isinstance(mj, dict) and isinstance(mj.get('im'), dict):
+                    cand = (int(mr.get('occurred_at_ms') or 0), int(mr.get('source_sequence') or 0))
+                    if best is None or cand > best:
+                        best = cand
+            im_order = best
+        if im_order is not None:
+            session['im_last_order'] = im_order
         return session
 
     def save_tester_reply(self, turn: dict, digest: str) -> None:
@@ -2072,7 +2438,7 @@ class UnifiedRelationalStore:
                 return True
             cur.execute(
                 'UPDATE hx_sessions SET session_epoch=?, version=0, total_turns=0, state_json=NULL, '
-                'history_json=?, states_by_date_json=?, histories_by_date_json=?, updated_at=? '
+                'history_json=?, states_by_date_json=?, histories_by_date_json=?, im_last_order_json=NULL, updated_at=? '
                 'WHERE domain=? AND session_id=?',
                 (new_epoch, '[]', '{}', '{}', now_s, domain, session_id),
             )
@@ -2455,6 +2821,68 @@ class UnifiedRelationalStore:
             ),
         )
 
+    @staticmethod
+    def _prepare_review_flag_rows(
+        *,
+        message_key: str,
+        domain: str,
+        session_id: str,
+        session_epoch: str,
+        message_id: str,
+        flags: list[dict],
+        review_run_id: str,
+        rule_version: str,
+        now_s: str,
+    ) -> list[tuple]:
+        prepared: list[tuple] = []
+        for fl in flags:
+            if not isinstance(fl, dict):
+                continue
+            src = str(fl.get('source') or 'F-D')[:16]
+            code = str(fl.get('code') or 'UNKNOWN')[:64]
+            fld = str(fl.get('field') or '')[:64]
+            tref = str(fl.get('target_ref') or '')[:128]
+            fkey = hashlib.sha256(f'{message_key}|{src}|{code}|{fld}|{tref}'.encode('utf-8')).hexdigest()
+            prepared.append((
+                fkey,
+                message_key,
+                domain,
+                session_id,
+                session_epoch,
+                message_id,
+                src,
+                code,
+                fld,
+                tref,
+                _json_dumps(fl['rule_value']) if 'rule_value' in fl and fl['rule_value'] is not None else None,
+                _json_dumps(fl['suspected_value']) if 'suspected_value' in fl and fl['suspected_value'] is not None else None,
+                str(fl.get('reason') or '')[:1024],
+                str(review_run_id or fl.get('review_run_id') or '')[:128],
+                str(rule_version or fl.get('rule_version') or '')[:64],
+                str(fl.get('status') or 'open')[:16],
+                str(fl.get('handled_by') or '')[:128],
+                now_s,
+                now_s,
+            ))
+        return prepared
+
+    def _execute_prepared_review_flags(self, cur, prepared_rows: list[tuple]) -> None:
+        flag_sql = self._driver.upsert_sql(
+            'hx_review_flags',
+            [
+                'flag_key', 'message_key', 'domain', 'session_id', 'session_epoch', 'message_id',
+                'source', 'code', 'field', 'target_ref', 'rule_value_json', 'suspected_value_json',
+                'reason', 'review_run_id', 'rule_version', 'status', 'handled_by', 'created_at', 'updated_at',
+            ],
+            ['flag_key'],
+            [
+                'rule_value_json', 'suspected_value_json', 'reason',
+                'review_run_id', 'rule_version', 'updated_at',
+            ],
+        )
+        for params in prepared_rows:
+            cur.execute(flag_sql, params)
+
     def _upsert_review_flag_rows(
         self,
         cur,
@@ -2469,51 +2897,19 @@ class UnifiedRelationalStore:
         rule_version: str,
         now_s: str,
     ) -> None:
-        flag_sql = self._driver.upsert_sql(
-            'hx_review_flags',
-            [
-                'flag_key', 'message_key', 'domain', 'session_id', 'session_epoch', 'message_id',
-                'source', 'code', 'field', 'target_ref', 'rule_value_json', 'suspected_value_json',
-                'reason', 'review_run_id', 'rule_version', 'status', 'handled_by', 'created_at', 'updated_at',
-            ],
-            ['flag_key'],
-            [
-                'rule_value_json', 'suspected_value_json', 'reason',
-                'review_run_id', 'rule_version', 'updated_at',
-            ],
+        prepared = self._prepare_review_flag_rows(
+            message_key=message_key,
+            domain=domain,
+            session_id=session_id,
+            session_epoch=session_epoch,
+            message_id=message_id,
+            flags=flags,
+            review_run_id=review_run_id,
+            rule_version=rule_version,
+            now_s=now_s,
         )
-        for fl in flags:
-            if not isinstance(fl, dict):
-                continue
-            src = str(fl.get('source') or 'F-D')[:16]
-            code = str(fl.get('code') or 'UNKNOWN')[:64]
-            fld = str(fl.get('field') or '')[:64]
-            tref = str(fl.get('target_ref') or '')[:128]
-            fkey = hashlib.sha256(f'{message_key}|{src}|{code}|{fld}|{tref}'.encode('utf-8')).hexdigest()
-            cur.execute(
-                flag_sql,
-                (
-                    fkey,
-                    message_key,
-                    domain,
-                    session_id,
-                    session_epoch,
-                    message_id,
-                    src,
-                    code,
-                    fld,
-                    tref,
-                    _json_dumps(fl['rule_value']) if 'rule_value' in fl and fl['rule_value'] is not None else None,
-                    _json_dumps(fl['suspected_value']) if 'suspected_value' in fl and fl['suspected_value'] is not None else None,
-                    str(fl.get('reason') or '')[:1024],
-                    str(review_run_id or fl.get('review_run_id') or '')[:128],
-                    str(rule_version or fl.get('rule_version') or '')[:64],
-                    str(fl.get('status') or 'open')[:16],
-                    str(fl.get('handled_by') or '')[:128],
-                    now_s,
-                    now_s,
-                ),
-            )
+        if prepared:
+            self._execute_prepared_review_flags(cur, prepared)
 
     def update_review_flags(
         self,
@@ -3472,12 +3868,18 @@ class UnifiedRelationalStore:
         with self._driver.transaction(write=True) as cur:
             cur.execute(sql, params)
 
-    def insert_mq_outbox_record_if_absent(self, rec: dict, *, cursor=None) -> bool:
+    def insert_mq_outbox_record_if_absent(
+        self,
+        rec: dict,
+        *,
+        cursor=None,
+        _prepared: tuple[list[str], tuple] | None = None,
+    ) -> bool:
         """仅当 mq_message_id 尚不存在时插入（主线程先落库 pending + 租约）；已存在返回 False 且不改动任何列。
 
         用普通 INSERT + 捕获主键冲突实现，不依赖驱动 rowcount 语义（PyMySQL CLIENT.FOUND_ROWS 等）。
         """
-        cols, params = self._mq_outbox_param_tuple(rec)
+        cols, params = _prepared if _prepared is not None else self._mq_outbox_param_tuple(rec)
         sql = f"INSERT INTO hx_mq_outbox ({', '.join(cols)}) VALUES ({', '.join(['?'] * len(cols))})"
         try:
             with (nullcontext(cursor) if cursor is not None else self._driver.transaction(write=True)) as cur:

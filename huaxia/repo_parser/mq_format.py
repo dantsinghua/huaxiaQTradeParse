@@ -773,9 +773,10 @@ def build_repo_mq_messages(
             t_now = str(inf.get('tenor') or '').strip()
             choices = [meta for meta in quotes_ledger.values()
                        if meta.get('source_message_id') != msg_id
+                       and (meta.get('last_snapshot') or {}).get('status') != 'cancelled'
                        and (not reply_to_id or reply_to_id == meta.get('source_message_id') or reply_to_id in (meta.get('message_ids') or []))
                        and (not meta.get('tenor') or not t_now or meta['tenor'] == t_now)
-                       and (not meta.get('direction') or not f_dir_now or meta['direction'] in (f_dir_now, '出' if f_dir_now == '借' else '借'))]
+                       and (not meta.get('direction') or not f_dir_now or meta['direction'] == f_dir_now)]
             if len(choices) == 1:
                 src_quote_id = str(choices[0]['quote_id'])
 

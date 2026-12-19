@@ -16,7 +16,7 @@ from huaxia.bond_identity import bond_code_parts, bond_name_key, bond_span_match
 from huaxia.collateral_rules import _request_kind, collateral_conclusion, collateral_uncertain
 from huaxia.context_amendments import am_reference
 from huaxia.context_collateral import cc_inquiry_anchor, cc_same_peer
-from huaxia.context_engine import CORE_FIELDS
+from huaxia.context_engine import CORE_FIELDS, _direction_from_source
 from huaxia.es_sync_fuzzy import EsFuzzyService, is_generic_boilerplate_span
 from huaxia.fuzzy_errors import EsResponseError, MasterRefreshError, MatchDeadline
 from huaxia.guard import discount_to_ratio
@@ -29,11 +29,41 @@ from huaxia.repo_parser.rules import sync_repo_deals
 from huaxia.repo_parser.targets import money_effect_blocked, pending_amendment
 
 _NEGATED_PREFIX_RE = re.compile(r'(?:不给|不出给|不借给|不发给|不发|不用|不是|取消|撤回)\s*(?:[\u4e00-\u9fffA-Za-z0-9\-]{0,12}的)?\s*$')
-_RECEIVER_PREFIX_RE = re.compile(
-    r'(?:(?<!不)发给|(?<!不)发|(?<!不)出给|(?<!不)借给|(?<!不)融给|(?<!不)给|对手户\s*[:：]?|对方户\s*[:：]?|收款户\s*[:：]?)'
+_FA_LENDER_PREFIX_RE = re.compile(
+    r'(?:(?<!不)发给|(?<!不)发到|(?<!不)发(?!行|票|布|单号))'
     r'\s*(?:[\u4e00-\u9fffA-Za-z0-9\-]{1,16}的)?\s*$'
 )
-_OUR_EXPLICIT_PREFIX_RE = re.compile(r'(?:本方户|我方户|本方账户|我方账户|借入户|借出户|账户)\s*[:：]?\s*(?:[\u4e00-\u9fffA-Za-z0-9\-]{1,16}的)?\s*$')
+_BORROWER_PREFIX_RE = re.compile(
+    r'(?:借入户|借入账户|融资户|融资方户|正回购户)\s*[:：]?\s*(?:[\u4e00-\u9fffA-Za-z0-9\-]{1,16}的)?\s*$'
+)
+_LENDER_PREFIX_RE = re.compile(
+    r'(?:借出户|借出账户|出借户|出资户|出资方户|逆回购户)\s*[:：]?\s*(?:[\u4e00-\u9fffA-Za-z0-9\-]{1,16}的)?\s*$'
+)
+_RECEIVER_PREFIX_RE = re.compile(
+    r'(?:(?<!不)出给|(?<!不)借给|(?<!不)融给|(?<!不)给|对手户\s*[:：]?|对方户\s*[:：]?|收款户\s*[:：]?)'
+    r'\s*(?:[\u4e00-\u9fffA-Za-z0-9\-]{1,16}的)?\s*$'
+)
+_OUR_EXPLICIT_PREFIX_RE = re.compile(r'(?:本方户|我方户|本方账户|我方账户|账户)\s*[:：]?\s*(?:[\u4e00-\u9fffA-Za-z0-9\-]{1,16}的)?\s*$')
+_BOND_CACHE_SUPPORT: dict[type, bool] = {}
+
+
+def _supports_bond_cache(service: Any) -> bool:
+    if isinstance(service, EsFuzzyService):
+        return True
+    cls = type(service)
+    supported = _BOND_CACHE_SUPPORT.get(cls)
+    if supported is None:
+        fn = getattr(cls, 'resolve_corpus_entities', None)
+        code = getattr(fn, '__code__', None)
+        if code is not None:
+            supported = (
+                'bond_cache' in code.co_varnames[: code.co_argcount + code.co_kwonlyargcount]
+                or bool(code.co_flags & 0x08)
+            )
+        else:
+            supported = False
+        _BOND_CACHE_SUPPORT[cls] = supported
+    return supported
 _ACTION_FOLLOW_RE = re.compile(r'^\s*[，,]?\s*(?:借|出|融入|融出|正回购|逆回购|押|质押)')
 _COLLATERAL_PREFIX_RE = re.compile(r'(?:押券|质押券|券清单|债券清单|押|质押|担保券|[对兑验]券)\s*[:：]?\s*[^，,。；;\n]{0,24}$')
 _COLLATERAL_DOC_HEADER_RE = re.compile(r'(?:押券|质押券|券清单|债券清单|[对兑验]券|质押|担保券)')
@@ -87,7 +117,13 @@ def _bond_discount(after_bond: str) -> tuple[str, float] | None:
     return None
 
 
-def _classify_repo_entity_role(raw_text: str, match: dict[str, Any], *, message_direction: str) -> str:
+def _classify_repo_entity_role(
+    raw_text: str,
+    match: dict[str, Any],
+    *,
+    message_direction: str,
+    funding_direction: str | None = None,
+) -> str:
     start = int(match.get('start') or 0)
     end = int(match.get('end') or 0)
     etype = str(match.get('entity_type') or '')
@@ -107,8 +143,28 @@ def _classify_repo_entity_role(raw_text: str, match: dict[str, Any], *, message_
         return 'mentioned_bond'
 
     is_sent = (str(message_direction or 'sent').strip().lower() == 'sent')
+    fdir = funding_direction if funding_direction in ('借', '出') else None
 
     if etype in ('product', 'plan'):
+        if _BORROWER_PREFIX_RE.search(before_clause):
+            if fdir == '借':
+                return 'our_account'
+            if fdir == '出':
+                return 'counterparty_account'
+            return 'our_account' if is_sent else 'counterparty_account'
+        if _LENDER_PREFIX_RE.search(before_clause):
+            if fdir == '出':
+                return 'our_account'
+            if fdir == '借':
+                return 'counterparty_account'
+            return 'our_account' if is_sent else 'counterparty_account'
+        if _FA_LENDER_PREFIX_RE.search(before_clause):
+            # cg_lender_slot 语义：“发XX户”指向资金出借方账户（本方出→我方户，本方借→对手户），方向未知时回退收发角色
+            if fdir == '出':
+                return 'our_account'
+            if fdir == '借':
+                return 'counterparty_account'
+            return 'counterparty_account' if is_sent else 'our_account'
         if _OUR_EXPLICIT_PREFIX_RE.search(before_clause):
             return 'our_account' if is_sent else 'counterparty_account'
         if _RECEIVER_PREFIX_RE.search(before_clause):
@@ -118,13 +174,35 @@ def _classify_repo_entity_role(raw_text: str, match: dict[str, Any], *, message_
         return 'account_candidate'
 
     if etype == 'institution':
+        def _lender_inst_role() -> str:
+            if fdir == '出':
+                return 'our_institution'
+            if fdir == '借':
+                return 'counterparty_institution'
+            return 'counterparty_institution' if is_sent else 'our_institution'
+
+        def _borrower_inst_role() -> str:
+            if fdir == '借':
+                return 'our_institution'
+            if fdir == '出':
+                return 'counterparty_institution'
+            return 'our_institution' if is_sent else 'counterparty_institution'
+
         # 检查紧跟 `的<产品>` 结构：该机构是后方产品/资管计划的管理人或所属机构
         if after_slice.startswith('的'):
+            if _FA_LENDER_PREFIX_RE.search(before_clause) or _LENDER_PREFIX_RE.search(before_clause):
+                return _lender_inst_role()
+            if _BORROWER_PREFIX_RE.search(before_clause):
+                return _borrower_inst_role()
             if _RECEIVER_PREFIX_RE.search(before_clause):
                 return 'counterparty_institution' if is_sent else 'our_institution'
             if _OUR_EXPLICIT_PREFIX_RE.search(before_clause):
                 return 'our_institution' if is_sent else 'counterparty_institution'
             return 'account_manager_institution'
+        if _FA_LENDER_PREFIX_RE.search(before_clause) or _LENDER_PREFIX_RE.search(before_clause):
+            return _lender_inst_role()
+        if _BORROWER_PREFIX_RE.search(before_clause):
+            return _borrower_inst_role()
         if _RECEIVER_PREFIX_RE.search(before_clause):
             return 'counterparty_institution' if is_sent else 'our_institution'
         return 'mentioned_institution'
@@ -322,6 +400,31 @@ def enrich_repo_result_with_fuzzy_entities(
         elif abs(sc - prev_sc) <= 1e-9:
             span_top_entities.setdefault(s_key, set()).add(str(m.get('entity_id') or ''))
 
+    state = res.get('state') if isinstance(res.get('state'), dict) else {}
+    mid = str(message.get('message_id') or '')
+    inferred_fdir: str | None = None
+    state_inqs = [i for i in (state.get('inquiries') or []) if isinstance(i, dict) and i.get('status') != 'cancelled']
+    touched_fdirs = {
+        (i.get('fields') or {}).get('funding_direction')
+        for i in state_inqs
+        if str(i.get('created_message_id') or '') == mid or str(i.get('updated_message_id') or '') == mid
+    }
+    touched_fdirs.discard(None)
+    touched_fdirs.discard('')
+    if len(touched_fdirs) == 1:
+        inferred_fdir = next(iter(touched_fdirs))
+    elif state.get('focus_id'):
+        focus_inq = next((i for i in state_inqs if i.get('inquiry_id') == state.get('focus_id')), None)
+        if focus_inq and (focus_inq.get('fields') or {}).get('funding_direction') in ('借', '出'):
+            inferred_fdir = focus_inq['fields']['funding_direction']
+    elif len(state_inqs) == 1 and (state_inqs[0].get('fields') or {}).get('funding_direction') in ('借', '出'):
+        inferred_fdir = state_inqs[0]['fields']['funding_direction']
+    if inferred_fdir is None and raw_text:
+        try:
+            inferred_fdir = _direction_from_source(message, 'sender')
+        except Exception:  # noqa: BLE001
+            inferred_fdir = None
+
     for m in raw_matches:
         item = copy.deepcopy(m)
         s_key = (int(item.get('start') or 0), int(item.get('end') or 0), str(item.get('entity_type') or ''))
@@ -333,7 +436,7 @@ def enrich_repo_result_with_fuzzy_entities(
         if is_tied_span:
             item['match_status'] = 'ambiguous'
             item['review_required'] = True
-        role = _classify_repo_entity_role(raw_text, item, message_direction=msg_dir)
+        role = _classify_repo_entity_role(raw_text, item, message_direction=msg_dir, funding_direction=inferred_fdir)
         item['repo_role'] = role
         annotated_matches.append(item)
         et = item.get('entity_type')
@@ -347,8 +450,6 @@ def enrich_repo_result_with_fuzzy_entities(
             bonds.append(item)
 
     # 2. 对当前活跃询价中规则未捕获的空账户/对手机构/押券槽位，利用非否定且非平局歧义模糊匹配角色安全回填（绝不覆盖已有非空规则值）
-    state = res.get('state') if isinstance(res.get('state'), dict) else {}
-    mid = str(message.get('message_id') or '')
     slot_backfilled = False
     collateral_enriched = False
 
@@ -393,8 +494,21 @@ def enrich_repo_result_with_fuzzy_entities(
         if not touched:
             return False
         inf = inq.setdefault('fields', {})
-        explicit_our_acct_change = bool(re.search(r'本方户|我方户|本方账户|换户|改户', raw_text))
-        explicit_cp_acct_change = bool(re.search(r'发(?:给)?|对手户|对方户', raw_text) and re.search(r'这笔|上面|刚才', raw_text))
+        inq_fdir = inf.get('funding_direction')
+        has_ref_cue = bool(re.search(r'这笔|上面|刚才', raw_text))
+        has_fa_cue = bool(re.search(r'(?<!不)发(?:给|到)?(?!行|票|布|单号)', raw_text))
+        explicit_our_acct_change = bool(
+            re.search(r'本方户|我方户|本方账户|换户|改户', raw_text)
+            or (inq_fdir == '出' and has_fa_cue and has_ref_cue)
+            or (inq_fdir == '借' and re.search(r'借入户|融资户', raw_text) and has_ref_cue)
+            or (inq_fdir == '出' and re.search(r'借出户|出借户|出资户', raw_text) and has_ref_cue)
+        )
+        explicit_cp_acct_change = bool(
+            (re.search(r'对手户|对方户', raw_text) and has_ref_cue)
+            or (inq_fdir != '出' and has_fa_cue and has_ref_cue)
+            or (inq_fdir == '出' and re.search(r'借入户|融资户', raw_text) and has_ref_cue)
+            or (inq_fdir == '借' and re.search(r'借出户|出借户|出资户', raw_text) and has_ref_cue)
+        )
         if (not inf.get('our_account_raw') or explicit_our_acct_change) and our_acc_cand is not None:
             val = _display_entity_name(our_acc_cand)
             if val and val not in (inf.get('our_account_raw'), inf.get('counterparty_account_raw')):
@@ -561,10 +675,8 @@ def enrich_repo_result_with_fuzzy_entities(
 
     # 3. 运行语料槽位与全文融合实体绑定（复用本轮已计算的 fuzzy_resp 与 turn_bond_cache，杜绝重复检索）
     resolve_kwargs: dict[str, Any] = {'precomputed_fuzzy': fuzzy_resp}
-    if callable(getattr(type(fuzzy_service), 'resolve_corpus_entities', None)):
-        import inspect
-        if 'bond_cache' in inspect.signature(fuzzy_service.resolve_corpus_entities).parameters:
-            resolve_kwargs['bond_cache'] = turn_bond_cache
+    if _supports_bond_cache(fuzzy_service):
+        resolve_kwargs['bond_cache'] = turn_bond_cache
     es_resolved = fuzzy_service.resolve_corpus_entities(
         'money_market',
         message,

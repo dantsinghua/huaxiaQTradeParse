@@ -115,6 +115,7 @@ def verify_spot_context_sandbox(document: dict) -> None:
 def build_015() -> dict:
     security_path = ROOT / 'huaxia/prompt_injection.py'
     brokers_path = ROOT / 'huaxia/money_brokers.py'
+    identity_path = ROOT / 'huaxia/identity.py'
     parser_path = ROOT / 'huaxia/spot_bond_parser.py'
     extractors_path = ROOT / 'huaxia/bond_parser/extractors.py'
     context_path = ROOT / 'huaxia/spot_bond_context.py'
@@ -124,6 +125,7 @@ def build_015() -> dict:
     pre_code = _assemble_code(
         security_path,
         brokers_path,
+        identity_path,
         parser_path,
         extractors_path,
         context_path,
@@ -137,6 +139,7 @@ def build_015() -> dict:
     prompt_code = _assemble_code(
         security_path,
         brokers_path,
+        identity_path,
         ocr_norm_path,
         parser_path,
         extractors_path,
@@ -150,6 +153,7 @@ def build_015() -> dict:
     finish_code = _assemble_code(
         security_path,
         brokers_path,
+        identity_path,
         parser_path,
         extractors_path,
         context_path,
@@ -650,6 +654,7 @@ def main() -> None:
         ROOT / 'huaxia/workflow_wire.py',
         ROOT / 'huaxia/prompt_injection.py',
         ROOT / 'huaxia/money_brokers.py',
+        ROOT / 'huaxia/identity.py',
         ROOT / 'huaxia/spot_bond_parser.py',
         ROOT / 'huaxia/bond_parser/extractors.py',
         ROOT / 'huaxia/spot_bond_context.py',

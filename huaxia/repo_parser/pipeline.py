@@ -11,8 +11,11 @@ import urllib.error
 from typing import Any, Mapping
 
 from huaxia.context_client import workflow_used_model
-from huaxia.context_engine import CORE_FIELDS, _amounts, _exact_money_terms, _missing, _rates, _source_tenors
-from huaxia.context_guards import cg_is_single_term_ack, cg_nonassertive_instruction
+from huaxia.context_engine import (
+    CORE_FIELDS, _amounts, _direction_from_source, _exact_money_terms, _missing, _rates, _source_tenors,
+)
+from huaxia.context_guards import cg_account_shape_ok, cg_is_single_term_ack, cg_nonassertive_instruction, cg_strip_broker
+from huaxia.identity import extract_identity_profile, has_explicit_own_institution_evidence
 from huaxia.es_sync_fuzzy import EsFuzzyService
 from huaxia.master_db_source import MasterDataDbSource
 from huaxia.repo_parser.business_view import build_repo_business_rows
@@ -234,6 +237,7 @@ class RepoPipeline:
                     if ef:
                         llm_inqs.append({
                             'inquiry_id': ev.get('target_inquiry_id') or ev.get('target_id') or '',
+                            'direction_subject': ev.get('direction_subject'),
                             'fields': ef,
                         })
 
@@ -320,9 +324,25 @@ class RepoPipeline:
                 elif field == 'funding_direction':
                     if l_val not in ('借', '出'):
                         grounded_ok, reject_reason = False, 'G4_INVALID_DIRECTION'
+                    else:
+                        llm_subj = l_inq.get('direction_subject')
+                        eff_subj = llm_subj or 'sender'
+                        if llm_subj is None and message.get('message_direction') == 'received':
+                            stripped_raw = cg_strip_broker(raw_txt)
+                            profile = extract_identity_profile(message, base_state)
+                            if has_explicit_own_institution_evidence(stripped_raw, profile):
+                                eff_subj = 'local'
+                        try:
+                            grounded_dir = _direction_from_source(message, eff_subj)
+                        except Exception:  # noqa: BLE001
+                            grounded_dir = None
+                        if grounded_dir != l_val:
+                            grounded_ok, reject_reason = False, 'G3_DIRECTION_NOT_GROUNDED'
                 elif isinstance(l_val, str):
                     if len(l_val.strip()) < 2 or l_val.strip() not in raw_txt:
                         grounded_ok, reject_reason = False, 'G3_ENTITY_NOT_IN_SOURCE_TEXT'
+                    elif field in ('our_account_raw', 'counterparty_account_raw') and not cg_account_shape_ok(l_val, base_state):
+                        grounded_ok, reject_reason = False, 'G4_INVALID_ACCOUNT_SHAPE'
 
                 if not grounded_ok:
                     decisions.append({
@@ -378,12 +398,14 @@ class RepoPipeline:
                 if not missing and not r_inq.get('issues') and r_inq.get('status') in ('draft', 'pending_confirmation'):
                     r_inq['status'] = 'confirmed'
             base_res['current_results'] = copy.deepcopy(rule_inqs)
+            base_res['final_results'] = [copy.deepcopy(i) for i in rule_inqs if i.get('status') == 'confirmed']
             sync_repo_deals(
                 base_state,
                 base_res,
                 message,
                 prev_deals=copy.deepcopy((rule_out.state_before or {}).get('deals') or []),
                 prev_deal_seq=int((rule_out.state_before or {}).get('deal_seq') or 0),
+                force=True,
             )
             base_res['state'] = base_state
 

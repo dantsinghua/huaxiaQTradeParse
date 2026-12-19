@@ -12,7 +12,13 @@ import urllib.parse
 import urllib.request
 from pathlib import Path
 
-from huaxia.context_client import DifyContextClient, DifyRunError
+from huaxia.context_client import (
+    DifyCircuitBreaker,
+    DifyCircuitOpenError,
+    DifyContextClient,
+    DifyRunError,
+    _extract_dify_http_error,
+)
 from huaxia.entity_resolution import prepare_master
 from runtime import feed
 from runtime.es_search import EsLookupError, load_es
@@ -24,13 +30,22 @@ from runtime.redis_client import RedisError, load_redis
 class BankClient(DifyContextClient):
     """Reuse the production workflow payload, original-image upload and output decoder."""
 
-    def __init__(self, opener=None):
-        self.base_url = endpoint('DIFY_BASE_URL').rstrip('/')
-        if urllib.parse.urlsplit(self.base_url).query:
+    def __init__(self, opener=None, *, circuit_breaker=True):
+        base_url = endpoint('DIFY_BASE_URL').rstrip('/')
+        if urllib.parse.urlsplit(base_url).query:
             raise ContractError('DIFY_BASE_URL_INVALID')
-        self.key = feed.api_token('DIFY_API_KEY')
+        api_key = feed.api_token('DIFY_API_KEY')
+        timeout = integer('HTTP_TIMEOUT_SECONDS', 60, 1, 600)
+        ca_file = (os.environ.get('HTTP_CA_FILE') or '').strip() or None
+        super().__init__(
+            base_url=base_url,
+            timeout=timeout,
+            api_key=api_key,
+            ca_file=ca_file,
+            require_run_id=True,
+            circuit_breaker=circuit_breaker,
+        )
         self.name = required('DIFY_WORKFLOW_NAME')
-        self.timeout = integer('HTTP_TIMEOUT_SECONDS', 60, 1, 600)
         self.info_cache_ttl = integer('DIFY_INFO_CACHE_SECONDS', 60, 0, 3600)
         self._info_verified_at = None
         self.opener = opener if opener is not None else make_opener()
@@ -38,8 +53,16 @@ class BankClient(DifyContextClient):
     def _request(self, route, data, content_type='application/json'):
         request = urllib.request.Request(self.base_url + route, data=data,
                                          headers={'Authorization': 'Bearer ' + self.key,
+                                                  'Accept': 'application/json',
                                                   'Content-Type': content_type})
-        return fetch_json(self.opener, request, self.timeout)
+        try:
+            return fetch_json(self.opener, request, self.timeout)
+        except urllib.error.HTTPError as exc:
+            dify_code, dify_msg = _extract_dify_http_error(exc, secrets=(getattr(self, 'key', ''),))
+            exc.http_status = int(getattr(exc, 'code', 0) or 0)
+            exc.dify_code = dify_code
+            exc.dify_message = dify_msg
+            raise
 
     def check_name(self, force=False):
         ttl = integer('DIFY_INFO_CACHE_SECONDS', 60, 0, 3600)
@@ -143,6 +166,8 @@ RESULT_ERRORS = {
 def error_detail(error):
     if isinstance(error, (ContractError, EsLookupError, RedisError)):
         return str(error)
+    if isinstance(error, DifyCircuitOpenError):
+        return 'DIFY_CIRCUIT_OPEN'
     if isinstance(error, urllib.error.HTTPError):
         return 'HTTP_' + str(error.code)
     if type(error) is ValueError and str(error) in RESULT_ERRORS | {
@@ -203,23 +228,38 @@ class ScopeCoordinator:
 
     def claim_parse(self, store, lease_seconds):
         with self._parse_lock:
-            try:
-                claim = store.claim(lease_seconds=lease_seconds, exclude_scopes=tuple(self._active_parse))
-            except TypeError:
-                claim = store.claim(lease_seconds=lease_seconds)
-            if not claim:
-                return None
-            scope = claim.get('scope_key')
-            token = claim.get('lease_id') or 'local'
-            if scope:
-                if scope in self._active_parse:
-                    store.release(claim)
-                    return None
-                if self.redis is not None and not self.redis.acquire_session_lock('parse', scope, token, lease_seconds):
-                    store.release(claim)
-                    return None
-                self._active_parse[scope] = token
+            excluded = tuple(self._active_parse)
+        try:
+            claim = store.claim(lease_seconds=lease_seconds, exclude_scopes=excluded)
+        except TypeError:
+            claim = store.claim(lease_seconds=lease_seconds)
+        if not claim:
+            return None
+        scope = claim.get('scope_key')
+        if not scope:
             return claim
+        token = claim.get('lease_id') or 'local'
+        with self._parse_lock:
+            if scope in self._active_parse:
+                reserved = False
+            else:
+                self._active_parse[scope] = token
+                reserved = True
+        if not reserved:
+            store.release(claim)
+            return None
+        committed = False
+        try:
+            if self.redis is not None and not self.redis.acquire_session_lock('parse', scope, token, lease_seconds):
+                return None
+            committed = True
+            return claim
+        finally:
+            if not committed:
+                with self._parse_lock:
+                    if self._active_parse.get(scope) == token:
+                        self._active_parse.pop(scope, None)
+                store.release(claim)
 
     def finish_parse(self, scope_key):
         if not scope_key:
@@ -231,27 +271,42 @@ class ScopeCoordinator:
 
     def claim_deliver(self, outbox_mod, store, lease_seconds):
         with self._deliver_lock:
-            try:
-                row = outbox_mod.claim_delivery(store, lease_seconds, exclude_scopes=tuple(self._active_deliver))
-            except TypeError:
-                row = outbox_mod.claim_delivery(store, lease_seconds)
-            if not row:
-                return None
-            scope = row.get('scope_key')
-            token = row.get('lease_id') or 'local'
-            if scope:
-                if scope in self._active_deliver:
-                    release_fn = getattr(outbox_mod, 'release_delivery', None)
-                    if callable(release_fn):
-                        release_fn(store, row)
-                    return None
-                if self.redis is not None and not self.redis.acquire_session_lock('deliver', scope, token, lease_seconds):
-                    release_fn = getattr(outbox_mod, 'release_delivery', None)
-                    if callable(release_fn):
-                        release_fn(store, row)
-                    return None
-                self._active_deliver[scope] = token
+            excluded = tuple(self._active_deliver)
+        try:
+            row = outbox_mod.claim_delivery(store, lease_seconds, exclude_scopes=excluded)
+        except TypeError:
+            row = outbox_mod.claim_delivery(store, lease_seconds)
+        if not row:
+            return None
+        scope = row.get('scope_key')
+        if not scope:
             return row
+        token = row.get('lease_id') or 'local'
+        with self._deliver_lock:
+            if scope in self._active_deliver:
+                reserved = False
+            else:
+                self._active_deliver[scope] = token
+                reserved = True
+        if not reserved:
+            release_fn = getattr(outbox_mod, 'release_delivery', None)
+            if callable(release_fn):
+                release_fn(store, row)
+            return None
+        committed = False
+        try:
+            if self.redis is not None and not self.redis.acquire_session_lock('deliver', scope, token, lease_seconds):
+                return None
+            committed = True
+            return row
+        finally:
+            if not committed:
+                with self._deliver_lock:
+                    if self._active_deliver.get(scope) == token:
+                        self._active_deliver.pop(scope, None)
+                release_fn = getattr(outbox_mod, 'release_delivery', None)
+                if callable(release_fn):
+                    release_fn(store, row)
 
     def finish_deliver(self, scope_key):
         if not scope_key:
@@ -370,6 +425,13 @@ def drain(store, client, master_data, limit, stopping, coordinator=None):
                     error_detail(error),
                     "message_parse_network_retry",
                     error_type=type(error).__name__,
+                ):
+                    raise
+            except DifyCircuitOpenError:
+                if _handle_transient(
+                    claim, session, message, msg_started,
+                    'DIFY_CIRCUIT_OPEN',
+                    "message_parse_dify_circuit_open",
                 ):
                     raise
             except DifyRunError as error:
@@ -510,20 +572,40 @@ def deliver(store, destination, limit, stopping, coordinator=None):
     return sent, failed
 
 
-def work_once(lane, store_factory, client, master, destination, limit, stopping, coordinator=None):
+def work_once(lane, store_factory, client, master, destination, limit, stopping, coordinator=None, store_pool=None):
     try:
-        store = store_factory()
-        try:
-            if lane == 'parse':
-                has_pending = getattr(store, 'has_pending', None)
-                if callable(has_pending) and not has_pending():
-                    return True
-                client.check_name()
-                count, failed = drain(store, client, master, limit, stopping, coordinator=coordinator)
+        for attempt in (1, 2):
+            if store_pool is not None:
+                store, reused = store_pool.acquire()
             else:
-                count, failed = deliver(store, destination, limit, stopping, coordinator=coordinator)
-        finally:
-            store.close()
+                store, reused = store_factory(), False
+            healthy = True
+            try:
+                if lane == 'parse':
+                    has_pending = getattr(store, 'has_pending', None)
+                    if callable(has_pending):
+                        try:
+                            pending_now = has_pending()
+                        except Exception as exc:
+                            healthy = False
+                            if store_pool is not None and attempt == 1 and reused and feed._is_transient_db_drop(exc):
+                                continue
+                            raise
+                        if not pending_now:
+                            return True
+                    client.check_name()
+                    count, failed = drain(store, client, master, limit, stopping, coordinator=coordinator)
+                else:
+                    count, failed = deliver(store, destination, limit, stopping, coordinator=coordinator)
+                break
+            except Exception:
+                healthy = False
+                raise
+            finally:
+                if store_pool is not None:
+                    store_pool.release(store, healthy=healthy)
+                else:
+                    store.close()
         if count or failed:
             emit(lane, handled=count, failed=failed)
         return not failed
@@ -532,15 +614,32 @@ def work_once(lane, store_factory, client, master, destination, limit, stopping,
         return False
 
 
+def _run_telemetry_loop(stopping, coordinator, redis_client, interval_seconds=60.0):
+    """Run periodic heartbeat & Redis ping_info telemetry off the main HTTP accept thread."""
+    while not stopping.wait(interval_seconds):
+        active_p, active_d = coordinator.active_counts()
+        log_info(
+            "LIFECYCLE",
+            "receiver_runtime_heartbeat",
+            active_parse_sessions=active_p,
+            active_deliver_sessions=active_d,
+        )
+        if redis_client is not None:
+            try:
+                redis_client.ping_info()
+            except RedisError:
+                pass
+
+
 def run_lane_parallel(lane, worker_count, store_factory, client_factory, master, destination_factory, limit, stopping,
-                      coordinator):
+                      coordinator, store_pool=None):
     results = [True] * worker_count
 
     def _target(index):
         thread_client = client_factory() if lane == 'parse' else None
         thread_dest = destination_factory() if lane == 'deliver' else None
         results[index] = work_once(lane, store_factory, thread_client, master, thread_dest, limit, stopping,
-                                   coordinator=coordinator)
+                                   coordinator=coordinator, store_pool=store_pool)
 
     if worker_count <= 1:
         _target(0)
@@ -657,18 +756,34 @@ def main(argv=None):
 
         for sig in (signal.SIGINT, signal.SIGTERM):
             signal.signal(sig, _stop)
+        shared_dify_cb = DifyCircuitBreaker()
         if action == 'once':
             log_info("LIFECYCLE", "receiver_once_started", parse_workers=parse_workers, deliver_workers=deliver_workers)
-            parsed = run_lane_parallel(
-                'parse', parse_workers, MySQLStore.from_env, lambda: BankClient(make_opener()),
-                master, lambda: Downstream(make_opener()), limit, stopping, coordinator,
-            )
-            delivered = run_lane_parallel(
-                'deliver', deliver_workers, MySQLStore.from_env, lambda: BankClient(make_opener()),
-                master, lambda: Downstream(make_opener()), limit, stopping, coordinator,
-            )
+            once_pool = feed.StorePool(MySQLStore.from_env, max_idle=max(8, parse_workers + deliver_workers))
+            try:
+                parsed = run_lane_parallel(
+                    'parse', parse_workers, MySQLStore.from_env,
+                    lambda: BankClient(make_opener(), circuit_breaker=shared_dify_cb),
+                    master, lambda: Downstream(make_opener()), limit, stopping, coordinator,
+                    store_pool=once_pool,
+                )
+                delivered = run_lane_parallel(
+                    'deliver', deliver_workers, MySQLStore.from_env,
+                    lambda: BankClient(make_opener(), circuit_breaker=shared_dify_cb),
+                    master, lambda: Downstream(make_opener()), limit, stopping, coordinator,
+                    store_pool=once_pool,
+                )
+            finally:
+                once_pool.close()
+                if redis_client is not None:
+                    redis_client.close()
             log_info("LIFECYCLE", "receiver_once_finished", parsed_ok=parsed, delivered_ok=delivered)
             return 0 if parsed and delivered else 1
+
+        worker_store_pool = feed.StorePool(
+            MySQLStore.from_env,
+            max_idle=max(8, parse_workers + deliver_workers + 4),
+        )
 
         def worker(lane, thread_client=None, thread_destination=None):
             active_client = thread_client or client
@@ -678,7 +793,7 @@ def main(argv=None):
             while not stopping.is_set():
                 seen = wakeup.snapshot()
                 work_once(lane, MySQLStore.from_env, active_client, master, active_dest, limit, stopping,
-                          coordinator=coordinator)
+                          coordinator=coordinator, store_pool=worker_store_pool)
                 wakeup.wait(seen, interval, stopping)
             log_info("LIFECYCLE", "worker_thread_stopped", lane=lane)
 
@@ -691,7 +806,7 @@ def main(argv=None):
             workers = [
                 threading.Thread(
                     target=worker,
-                    args=('parse', BankClient(make_opener()), None),
+                    args=('parse', BankClient(make_opener(), circuit_breaker=shared_dify_cb), None),
                     name=f'parse-{idx + 1}',
                 )
                 for idx in range(parse_workers)
@@ -704,8 +819,15 @@ def main(argv=None):
                 )
                 for idx in range(deliver_workers)
             )
+            telemetry_thread = threading.Thread(
+                target=_run_telemetry_loop,
+                args=(stopping, coordinator, redis_client, 60.0),
+                name='telemetry-health',
+                daemon=True,
+            )
             for thread in workers:
                 thread.start()
+            telemetry_thread.start()
             try:
                 log_info(
                     "LIFECYCLE",
@@ -715,29 +837,17 @@ def main(argv=None):
                     deliver_workers=deliver_workers,
                 )
                 emit('receiver_ready', status='ok', parse_workers=parse_workers, deliver_workers=deliver_workers)
-                last_telemetry = time.monotonic()
                 while not stopping.is_set():
                     server.handle_request()
-                    now_mono = time.monotonic()
-                    if now_mono - last_telemetry >= 60.0:
-                        last_telemetry = now_mono
-                        active_p, active_d = coordinator.active_counts()
-                        log_info(
-                            "LIFECYCLE",
-                            "receiver_runtime_heartbeat",
-                            active_parse_sessions=active_p,
-                            active_deliver_sessions=active_d,
-                        )
-                        if redis_client is not None:
-                            try:
-                                redis_client.ping_info()
-                            except RedisError:
-                                pass
             finally:
                 stopping.set()
                 coordinator.wake_all()
                 for thread in workers:
                     thread.join()
+                telemetry_thread.join(timeout=2.0)
+                worker_store_pool.close()
+                if redis_client is not None:
+                    redis_client.close()
                 log_info("LIFECYCLE", "receiver_shutdown_complete")
         return 0
     except Exception as error:

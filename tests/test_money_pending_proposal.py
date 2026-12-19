@@ -140,7 +140,7 @@ class PendingProposalTests(unittest.TestCase):
                 st = opened()
                 _, st = step(m('p', '1.52行吗', 'received', 2), st)
                 res, _ = step(m('d', text, 'sent', 3), st)
-                self.assertEqual(ack_of(res).get('effect'), 'proposal_applied')
+                self.assertEqual(ack_of(res).get('effect'), 'deal_confirmed')
                 self.assertEqual(row(res)['fields']['rate_pct'], 1.52)
                 self.assertTrue(any(a.get('source') == 'ack_confirmation' for a in res['amendment_results']))
 

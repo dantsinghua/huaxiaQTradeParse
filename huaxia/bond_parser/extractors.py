@@ -62,6 +62,18 @@ _PRIVATE_NEG_RE = re.compile(r'(?:非|不是|不发|取消)\s*暗盘')
 
 _TKN_EXPLICIT_RE = re.compile(r'(?<![A-Za-z])(?:tkn|taken|tk)(?![A-Za-z])|点价|我点|点了', re.I)
 _GVN_EXPLICIT_RE = re.compile(r'(?<![A-Za-z])(?:gvn|given|gv)(?![A-Za-z])|给价', re.I)
+_TKN_NEG_OR_3P_RE = re.compile(
+    r'(?:不|没|未|别|不要|不用|不想|不能|先不|暂不)\s*(?:点(?:价|了)?|tkn|taken|tk|要了|收了)'
+    r'|(?:点|要|收)不了'
+    r'|(?:有人|别人|市场|外面|外围|同业|人家|刚有人|已经被)\s*(?:tkn|taken|点|拿走|点走|点掉)',
+    re.I,
+)
+_GVN_NEG_OR_3P_RE = re.compile(
+    r'(?:不|没|未|别|不要|不用|不想|不能|先不|暂不)\s*(?:给(?:价|你)?|gvn|given|gv|出给)'
+    r'|(?:给|出)不了'
+    r'|(?:有人|别人|市场|外面|外围|同业|人家|刚有人|已经被)\s*(?:gvn|given|给掉|砸)',
+    re.I,
+)
 _SENT_TAKE_PHRASE_RE = re.compile(r'我要(?:了|这只|这个)?(?=$|[\s,，。!！~～0-9])|这(?:只|个|笔)?要了|收了')
 _SENT_GIVE_PHRASE_RE = re.compile(r'(?:出)?给你[吧了呀~～!]*(?=$|[\s,，。!！~～0-9])')
 
@@ -390,20 +402,22 @@ def extract_quebee_side(
         return '1' if od == 'bid' else '2'
 
     if od == 'bid':
-        if _TKN_EXPLICIT_RE.search(s):
+        s_tkn = _TKN_NEG_OR_3P_RE.sub(' ', s)
+        if _TKN_EXPLICIT_RE.search(s_tkn):
             return '3'
         if not is_deal and is_sent:
-            if 'MATCH_CONFIRM' in intent_set and (_SENT_TAKE_PHRASE_RE.search(s) or '我要' in s):
+            if 'MATCH_CONFIRM' in intent_set and (_SENT_TAKE_PHRASE_RE.search(s_tkn) or '我要' in s_tkn):
                 return '3'
-            if _SENT_TAKE_PHRASE_RE.search(s) and not re.search(r'(?<![A-Za-z])bid(?![A-Za-z])|收券', s, re.I):
+            if _SENT_TAKE_PHRASE_RE.search(s_tkn) and not re.search(r'(?<![A-Za-z])bid(?![A-Za-z])|收券', s_tkn, re.I):
                 return '3'
         return '1'
 
     # od == 'ofr'
-    if _GVN_EXPLICIT_RE.search(s):
+    s_gvn = _GVN_NEG_OR_3P_RE.sub(' ', s)
+    if _GVN_EXPLICIT_RE.search(s_gvn):
         return '4'
     if not is_deal and is_sent:
-        if 'MATCH_CONFIRM' in intent_set and (_SENT_GIVE_PHRASE_RE.search(s) or '给你' in s):
+        if 'MATCH_CONFIRM' in intent_set and (_SENT_GIVE_PHRASE_RE.search(s_gvn) or '给你' in s_gvn):
             return '4'
     return '2'
 

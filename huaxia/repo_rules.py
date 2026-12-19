@@ -19,9 +19,14 @@ _AMOUNT = re.compile(_A, re.I)
 _PARTS = re.compile(r'(' + _N + r'\s*(?:' + _U + r')?)(?:\s*\+\s*' + _N + r'\s*(?:' + _U + r')?)+', re.I)
 _NUMBER = re.compile(_N + r'\s*%?')
 _DIRECTION = re.compile(
+    r'(?<!不)(?<!没)(?<!未)(?<!非)(?:正回购|逆回购)|'
     r'(?<!不)(?<!没)(?<!未)(?:融入|融出|借)|'
     r'(?<!发)(?<!不)(?<!没)(?<!未)出(?=$|[\s，,；;:：\d]|给|资金|隔夜|宽松|整量|信用|存单|利率|上清|中债|在账|国股|地方|二级|社保|货币|早还)|'
     r'(?:^|(?<=\s))收(?=$|\s|资金|隔夜|整量|国股|信用|\d)')
+_OWN_SUBJECT_FALLBACK_RE = re.compile(
+    r'(华夏理财(?:有限责任公司)?|华理|华夏(?:合盈|固收|龙盈|悦享|稳健|现金|添益|惠盈|增盈|纯债)[^\s，,；;：:]{0,16}?)'
+    r'\s*(?:借出|出借|融入|融出|正回购|逆回购|借|出|(?<![固增应净丰创])收(?!\d+号))')
+_SUBJECT_CAND_RE = re.compile(r'([^\s，,；;：:]{2,32}?)\s*(?:借出|出借|融入|融出|正回购|逆回购|借|出|(?<![固增应净丰创])收(?!\d+号))')
 _FIELDS = {
     '本方户': 'our_account_raw', '本方账户': 'our_account_raw',
     '对手方户': 'counterparty_account_raw', '对手方账户': 'counterparty_account_raw',
@@ -86,7 +91,7 @@ def _tenor_fields(raw):
 def _direction(text):
     text = re.sub(r'(?:有老板|谁|求)出出?(?:吗)?', '', text)
     matches = list(_DIRECTION.finditer(text))
-    values = {'借' if m[0].strip() in ('借', '融入', '收') else '出' for m in matches}
+    values = {'借' if m[0].strip() in ('借', '融入', '收', '正回购') else '出' for m in matches}
     if len(values) > 1:
         raise ValueError('mixed directions in one clause')
     return next(iter(values)) if values else None
@@ -197,12 +202,22 @@ def _atom(text, evidence, inherited_direction=None, direction_evidence=None, for
     item['funding_direction'] = direction
     if direction:
         item['direction_evidence'] = direction_evidence or evidence
-    for pattern, subject in ((r'华夏(?:理财)?\s*(?:借|出|融入|融出|收)', 'huaxia'),
-                             (r'(?:对手(?:方)?(?:机构)?|对方(?:机构)?)\s*(?:借|出|融入|融出|收)', 'counterparty')):
-        m = re.search(pattern, work)
-        if m:
-            item['direction_subject'] = subject
-            work = _blank(work, m.start(), m.end())
+    own_evidence_fn = globals().get('has_explicit_own_institution_evidence')
+    own_match = None
+    if callable(own_evidence_fn):
+        for cand in _SUBJECT_CAND_RE.finditer(work):
+            if own_evidence_fn(cand[1]):
+                own_match = cand
+                break
+    else:
+        own_match = _OWN_SUBJECT_FALLBACK_RE.search(work)
+    if own_match:
+        item['direction_subject'] = 'huaxia'
+        work = _blank(work, own_match.start(), own_match.end())
+    cp_match = re.search(r'(?:对手(?:方)?(?:机构)?|对方(?:机构)?)\s*(?:借|出|融入|融出|收|正回购|逆回购)', work)
+    if cp_match:
+        item['direction_subject'] = 'counterparty'
+        work = _blank(work, cp_match.start(), cp_match.end())
     conditions, work = _conditions(work)
     if conditions:
         item['pricing_conditions'] = conditions
@@ -278,7 +293,7 @@ def _atom(text, evidence, inherited_direction=None, direction_evidence=None, for
         raise ValueError('multiple amount representations')
     # The remaining vocabulary is structural or conversational, not silently
     # discarded business qualifiers. Unrecognised clauses must reach the model.
-    fillers = r'有老板出出吗|有老板出吗|谁出|求出|快来救救我|也能|继续|新增|再出出|开始|或者|只有|最后|还剩|一共|我要|老板|有吗|定价|方向|期限|单笔|在出|融入|融出|压券|押券|对券|出|借|收|早|好|我|的|吗|起|可|只押|押|给|到|done'
+    fillers = r'有老板出出吗|有老板出吗|谁出|求出|快来救救我|也能|继续|新增|再出出|开始|或者|只有|最后|还剩|一共|我要|老板|有吗|定价|方向|期限|单笔|在出|正回购|逆回购|融入|融出|压券|押券|对券|出|借|收|早|好|我|的|吗|起|可|只押|押|给|到|done'
     work = re.sub(fillers, '', work, flags=re.I)
     if re.sub(r'[\s，,；;:：。！!？?~～+%()（）/\\]', '', work):
         raise ValueError('unrecognised financial syntax')
@@ -365,7 +380,7 @@ def parse_repo(text: str) -> dict | None:
         return None
     try:
         formal = bool(re.search(r'(?:本方户|本方账户|对手方户|本方交易员|方向|期限)\s*[:：]', text)
-                      or re.search(r'方向\s+(?:借|出)', text))
+                      or re.search(r'方向\s+(?:借|出|正回购|逆回购)', text))
         if formal:
             return {'intents': ['REPO_ELEMENTS'], 'items': [_atom(text, text, force_kind='REPO_ELEMENTS')]}
         global_direction = None
@@ -383,7 +398,7 @@ def parse_repo(text: str) -> dict | None:
         for line in re.split(r'[\n；;]', '\n'.join(lines)):
             if not line.strip():
                 continue
-            if re.fullmatch(r'\s*(?:出|借|融入|融出|散量|整量)\s*[:：]?\s*', line):
+            if re.fullmatch(r'\s*(?:出|借|融入|融出|正回购|逆回购|散量|整量)\s*[:：]?\s*', line):
                 header = line
                 continue
             if not _TENOR.search(line) and blocks and not _direction(line):

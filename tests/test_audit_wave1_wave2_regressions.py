@@ -608,11 +608,15 @@ class AuditWave1Wave2RegressionTests(unittest.TestCase):
             self.assertLessEqual(len(state_json), 74000, f'state_json exceeded 74KB at turn {i}: {len(state_json)}')
             recorded += f'long-m-{i}' in json.loads(state_json).get('sources', {})
         self.assertEqual(recorded, 150, '每轮都必须走快路并进入 sources，否则下面的幂等断言是空跑')
-        st_obj = json.loads(state_json)
+        from huaxia.workflow_wire import loads_workflow_object
+        st_obj = loads_workflow_object(state_json, 'state')
         src = st_obj['sources'].get(f'long-m-{long_turn}')
         self.assertIsNotNone(src, '长正文消息应仍保留在最近 sources 内')
-        self.assertTrue(src.get('_raw_text_sha256'), '阶段 4 应已截断该条正文并记录原文摘要')
-        self.assertLess(len(src['raw_text']), len(long_text))
+        # RULE-P2-3：预算内优先无损压缩保留完整正文；仅当压缩后仍超限时才截断并记录原文 SHA-256 摘要。
+        if len(src['raw_text']) < len(long_text):
+            self.assertTrue(src.get('_raw_text_sha256'), '发生截断时必须记录原文摘要')
+        else:
+            self.assertEqual(src['raw_text'], long_text)
         # 被截断的消息、已移出 sources 的早期消息、保留的最近消息，原样重放都是 duplicate（不误报内容冲突）。
         for i in (long_turn, 2, 150):
             with self.subTest(replay=i):
