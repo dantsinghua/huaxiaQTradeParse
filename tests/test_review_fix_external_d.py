@@ -297,13 +297,35 @@ class SpotBatchResumeSafetyTests(unittest.TestCase):
 
             # G) Change explicit dify_workflow_id -> MUST re-run cleanly
             calls_before_wfid = len(box['calls'])
-            s_wfid = spot_cli.run_batch(
-                od, max_workers=1, mode='dify', dify_base_url=url, dify_api_key='app-k',
-                dify_workflow_id='wf-explicit-override',
-                messages_file=mf_reord, run_multi_quote_eval=False, batch_corpus_file=None,
-                resume=True,
-            )
+            next_workflow_id = 'wf-explicit-override'
+
+            def resume_pinned():
+                return spot_cli.run_batch(
+                    od, max_workers=1, mode='dify', dify_base_url=url, dify_api_key='app-k',
+                    dify_workflow_id=next_workflow_id,
+                    messages_file=mf_reord, run_multi_quote_eval=False, batch_corpus_file=None,
+                    resume=True,
+                )
+
+            # 指定版本与已发布版本冲突时，读取检查点和请求解析之前就应拒绝。
+            with self.assertRaisesRegex(ValueError, '^DIFY_WORKFLOW_ID_MISMATCH$'):
+                resume_pinned()
+            self.assertEqual(len(box['calls']), calls_before_wfid)
+
+            # 同时更新发布与运行证明。旧版完整会话也必须整组重跑。
+            box['workflow_id'] = next_workflow_id
+            s_wfid = resume_pinned()
+            self.assertEqual(s_wfid['workflow_id'], next_workflow_id)
+            self.assertEqual(s_wfid['succeeded_messages'], 2)
+            self.assertEqual(s_wfid['failed_messages'], 0)
             self.assertEqual(s_wfid['resumed_messages'], 0, '显式 workflow_id 变更必须重跑')
+            self.assertEqual(len(box['calls']), calls_before_wfid + 2)
+
+            # 完整的新版本检查点可以直接续跑，不再发起解析。
+            same_version = resume_pinned()
+            self.assertEqual(same_version['resumed_messages'], 2)
+            self.assertEqual(same_version['succeeded_messages'], 2)
+            self.assertEqual(same_version['failed_messages'], 0)
             self.assertEqual(len(box['calls']), calls_before_wfid + 2)
 
 

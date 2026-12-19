@@ -4,6 +4,12 @@ import hashlib
 import json
 import re
 
+if 'pack_workflow_object' not in globals():
+    from huaxia.workflow_wire import (
+        loads_workflow_field, loads_workflow_object, pack_workflow_field, pack_workflow_object,
+        restore_workflow_object, workflow_side_json,
+    )
+
 
 def _unwrap_model_json_text(raw):
     """Strip Dify 1.x / 0.15 reasoning wrappers (<details...Thinking...</details>, <think>...</think>) and markdown fences."""
@@ -97,27 +103,8 @@ def _compact_money_json(obj):
     return json.dumps(obj, ensure_ascii=False, allow_nan=False, separators=(',', ':'))
 
 
-def _money_inquiry_evict_rank(inq):
-    """淘汰优先级：已撤单(0) → 已确认(1) → 活跃询价(2，最后才动)。"""
-    if not isinstance(inq, dict):
-        return 0
-    status = inq.get('status')
-    if status == 'cancelled':
-        return 0
-    if status == 'confirmed':
-        return 1
-    return 2
-
-
-def _money_quote_evict_rank(q, referenced_quote_ids=None):
-    """淘汰优先级：已撤/已被替代的行情(0) → 仍有效的未引用行情(1) → 被活跃询价引用的行情(2)。"""
-    if not isinstance(q, dict):
-        return 0
-    if q.get('status') in ('cancelled', 'withdrawn') or q.get('superseded_by_quote_id'):
-        return 0
-    if referenced_quote_ids and str(q.get('quote_id') or '') in referenced_quote_ids:
-        return 2
-    return 1
+def _money_quote_active(quote):
+    return quote.get('status') not in ('cancelled', 'withdrawn') and not quote.get('superseded_by_quote_id')
 
 
 def _money_protected_entity_ids(state, current_mid):
@@ -182,19 +169,6 @@ def _money_protected_entity_ids(state, current_mid):
     return prot_inqs, prot_quotes, prot_bqs
 
 
-def _evict_by_rank(items, target_len, rank_fn, protected_fn=None):
-    """按优先级从低到高、同级内从旧到新淘汰，直到不超过 target_len；受保护项永不淘汰，剩余元素保持原顺序。"""
-    if not isinstance(items, list) or len(items) <= target_len:
-        return items
-    evictable = [idx for idx, item in enumerate(items) if not (protected_fn and protected_fn(item))]
-    if not evictable:
-        return items
-    order = sorted(evictable, key=lambda idx: (rank_fn(items[idx]), idx))
-    drop_n = min(len(order), len(items) - max(0, target_len))
-    drop = set(order[:drop_n])
-    return [item for idx, item in enumerate(items) if idx not in drop]
-
-
 def _money_protected_source_ids(state, current_mid, prot_inqs=None, prot_quotes=None):
     """返回 (hard_keep, soft_keep)：hard_keep 为本轮与保留集实体的来源（永不优先淘汰），soft_keep 为其余活跃询价/行情来源。"""
     if prot_inqs is None or prot_quotes is None:
@@ -221,7 +195,7 @@ def _money_protected_source_ids(state, current_mid, prot_inqs=None, prot_quotes=
             continue
         qid = str(q.get('quote_id') or '')
         is_hard = bool(qid and qid in prot_quotes)
-        is_active = bool(_money_quote_evict_rank(q))
+        is_active = _money_quote_active(q)
         if not is_hard and not is_active:
             continue
         bucket = hard_keep if is_hard else soft_keep
@@ -232,28 +206,6 @@ def _money_protected_source_ids(state, current_mid, prot_inqs=None, prot_quotes=
             if isinstance(fs, dict):
                 bucket.update(str(mid) for mid in (fs.get('message_ids') or []))
     return hard_keep, soft_keep
-
-
-def _trim_money_sources(state, current_mid, target_len, *, allow_soft_drop=True):
-    """先按旧到新淘汰未被引用的来源，再不得已时淘汰非核心活跃来源；当前消息与保留集来源始终保留。"""
-    sources = state.get('sources')
-    if not isinstance(sources, dict) or len(sources) <= target_len:
-        return False
-    hard_keep, soft_keep = _money_protected_source_ids(state, current_mid)
-    keys = list(sources.keys())
-    candidates = [
-        idx for idx, k in enumerate(keys)
-        if k not in hard_keep and (allow_soft_drop or k not in soft_keep)
-    ]
-    if not candidates:
-        return False
-    order = sorted(candidates, key=lambda idx: (keys[idx] in soft_keep, idx))
-    drop_n = min(len(order), len(keys) - max(1, target_len))
-    if drop_n <= 0:
-        return False
-    drop = {keys[idx] for idx in order[:drop_n]}
-    state['sources'] = {k: v for k, v in sources.items() if k not in drop}
-    return bool(drop)
 
 
 def _truncate_money_sources(state, cap, *, skip_mid=None):
@@ -281,330 +233,84 @@ def _truncate_money_sources(state, cap, *, skip_mid=None):
 
 
 def _compact_money_state(state, *, current_mid=None, max_chars=74000):
-    """确保资金工作流 state_json 严守 Dify 80KB 单字符串上限，并自动剥离宿主专用 _repo_mq_ledger。
-
-    保留集原则：焦点目标、待答复目标、本轮新建/更新或本轮链接指向的询价/行情及其来源永不淘汰；
-    优先剥离冗余 history / 可选空值 / 非活跃历史项，只有在极端超限时才按优先级淘汰最老的非保留项，
-    且写回前强制校验 business_quotes / message_quote_links / blocked_inquiries / focus_id 引用完整性。
-    """
+    """只清理不再需要的历史。活跃记录、来源和关联表超长时使用可还原快照。"""
     if not isinstance(state, dict):
         return '{}'
-    state.pop('_repo_mq_ledger', None)
-    s_json = _compact_money_json(state)
-    if len(s_json) <= max_chars:
-        return s_json
+    state = restore_workflow_object(state, 'state')
+    state = {k: v for k, v in state.items() if k != '_repo_mq_ledger'}
+    raw = _compact_money_json(state)
+    if len(raw) <= max_chars:
+        return raw
 
-    cur_k = str(current_mid) if current_mid else ''
-    prot_inqs, prot_quotes, _ = _money_protected_entity_ids(state, current_mid)
+    # 调用方可能继续用当前状态生成结果或在失败后重试，不能原地改写。
+    state = copy.deepcopy(state)
+    prot_inqs, prot_quotes, prot_bqs = _money_protected_entity_ids(state, current_mid)
+    inqs = state.get('inquiries') or []
+    for i in inqs:
+        if i.get('status') not in ('cancelled', 'confirmed') or i.get('inquiry_id') in prot_inqs:
+            refs = [i.get('source_quote_id'), ((i.get('field_sources') or {}).get('rate_pct') or {}).get('quote_id')]
+            prot_quotes.update(str(q) for q in refs if q)
+        history = i.get('history')
+        if isinstance(history, list) and len(history) > 6:
+            i['history'] = history[-6:]
 
-    def _active_referenced_quotes():
-        refs = set(prot_quotes)
-        for inq in (state.get('inquiries') or []):
-            if not isinstance(inq, dict) or inq.get('status') in ('cancelled', 'confirmed'):
-                continue
-            if inq.get('source_quote_id'):
-                refs.add(str(inq['source_quote_id']))
-            rp = (inq.get('field_sources') or {}).get('rate_pct')
-            if isinstance(rp, dict) and rp.get('quote_id'):
-                refs.add(str(rp['quote_id']))
-        return refs
+    def keep_recent(items, key, active, protected, window):
+        keep = {row.get(key) for row in items if active(row)} | protected
+        older = [row for row in items if row.get(key) not in keep]
+        keep.update(row.get(key) for row in older[-window:])
+        return [row for row in items if row.get(key) in keep]
 
-    def _is_prot_inq(inq):
-        return isinstance(inq, dict) and str(inq.get('inquiry_id') or '') in prot_inqs
-
-    def _is_prot_quote(q):
-        return isinstance(q, dict) and str(q.get('quote_id') or '') in prot_quotes
-
-    def _prune_orphans():
-        live_inq_ids = {
-            i.get('inquiry_id') for i in (state.get('inquiries') or [])
-            if isinstance(i, dict) and i.get('inquiry_id')
+    state['inquiries'] = keep_recent(
+        inqs, 'inquiry_id', lambda i: i.get('status') not in ('cancelled', 'confirmed'), prot_inqs, 15,
+    )
+    state['quotes'] = keep_recent(
+        state.get('quotes') or [], 'quote_id', _money_quote_active, prot_quotes, 10,
+    )
+    live_inqs = {i['inquiry_id'] for i in state['inquiries'] if i.get('inquiry_id')}
+    live = live_inqs | {q['quote_id'] for q in state['quotes'] if q.get('quote_id')}
+    for item in state['inquiries'] + state['quotes']:
+        if item.get('business_quote_id'):
+            live.add(item['business_quote_id'])
+    registry = state.get('business_quotes')
+    if isinstance(registry, dict):
+        state['business_quotes'] = {
+            k: v for k, v in registry.items()
+            if k in live or (isinstance(v, dict) and v.get('entity_id') in live)
         }
-        live_quote_ids = {
-            q.get('quote_id') for q in (state.get('quotes') or [])
-            if isinstance(q, dict) and q.get('quote_id')
+        live.update(state['business_quotes'])
+    links = state.get('message_quote_links')
+    if isinstance(links, dict):
+        state['message_quote_links'] = {
+            mid: [target for target in ids if target in live]
+            for mid, ids in links.items() if ids and any(target in live for target in ids)
         }
-        valid_eids = (
-            live_inq_ids
-            | {i.get('business_quote_id') for i in (state.get('inquiries') or []) if isinstance(i, dict) and i.get('business_quote_id')}
-            | live_quote_ids
-            | {q.get('business_quote_id') for q in (state.get('quotes') or []) if isinstance(q, dict) and q.get('business_quote_id')}
-        )
-        if isinstance(state.get('business_quotes'), dict):
-            state['business_quotes'] = {
-                k: v for k, v in state['business_quotes'].items()
-                if k in valid_eids or (isinstance(v, dict) and v.get('entity_id') in valid_eids)
-            }
-        if isinstance(state.get('message_quote_links'), dict):
-            items_l = list(state['message_quote_links'].items())
-            if len(items_l) > 60:
-                kept_pairs = items_l[-60:]
-                if cur_k and cur_k in state['message_quote_links'] and all(mk != cur_k for mk, _ in kept_pairs):
-                    kept_pairs.append((cur_k, state['message_quote_links'][cur_k]))
-            else:
-                kept_pairs = items_l
-            cleaned_links = {}
-            for mk, eids in kept_pairs:
-                kept_e = [eid for eid in (eids or []) if eid in valid_eids]
-                if kept_e:
-                    cleaned_links[mk] = kept_e
-            state['message_quote_links'] = cleaned_links
-        if isinstance(state.get('blocked_inquiries'), dict):
-            state['blocked_inquiries'] = {
-                k: v for k, v in state['blocked_inquiries'].items() if k in live_inq_ids
-            }
-        for fk in ('focus_id', 'focus_inquiry_id'):
-            if state.get(fk) and state[fk] not in live_inq_ids:
-                state[fk] = next(
-                    (i['inquiry_id'] for i in reversed(state.get('inquiries') or [])
-                     if isinstance(i, dict) and i.get('inquiry_id') and i.get('status') != 'cancelled'),
-                    None,
-                )
-        if state.get('focus_quote_id') and state['focus_quote_id'] not in valid_eids:
-            state['focus_quote_id'] = None
-        pq = state.get('pending_question')
-        if isinstance(pq, dict) and pq.get('target_id') and pq['target_id'] not in live_inq_ids:
-            state['pending_question'] = None
+    if isinstance(state.get('blocked_inquiries'), dict):
+        state['blocked_inquiries'] = {k: v for k, v in state['blocked_inquiries'].items() if k in live_inqs}
+    for key in ('focus_id', 'focus_inquiry_id', 'focus_quote_id'):
+        if state.get(key) and state[key] not in live:
+            state[key] = None
+    if (state.get('pending_question') or {}).get('target_id') not in live_inqs | {None}:
+        state['pending_question'] = None
 
-    def _trim_amendment_messages(cap):
-        am = state.get('amendment_messages')
-        if isinstance(am, dict) and len(am) > cap:
-            am_items = list(am.items())[-cap:]
-            if cur_k and cur_k in am and all(k != cur_k for k, _ in am_items):
-                am_items.append((cur_k, am[cur_k]))
-            state['amendment_messages'] = dict(am_items)
-
-    # 阶段 1：收敛已取消询价的历史版本列表与过长 history
-    inqs = state.get('inquiries')
-    if isinstance(inqs, list):
-        for inq in inqs:
-            if isinstance(inq, dict) and isinstance(inq.get('history'), list):
-                if inq.get('status') == 'cancelled':
-                    inq['history'] = inq['history'][-2:]
-                elif len(inq['history']) > 6:
-                    inq['history'] = inq['history'][-6:]
-    s_json = _compact_money_json(state)
-    if len(s_json) <= max_chars:
-        return s_json
-
-    # 阶段 2：保留所有保留集、活跃询价、活跃行情与最近 40 条消息引用的 sources，清理更早已完成消息正文
-    sources = state.get('sources')
-    if isinstance(sources, dict) and len(sources) > 40:
-        hard_keep, soft_keep = _money_protected_source_ids(state, current_mid, prot_inqs, prot_quotes)
-        keep_ids = hard_keep | soft_keep
-        for inq in (state.get('inquiries') or []):
-            if isinstance(inq, dict) and inq.get('status') != 'cancelled':
-                for k in ('created_message_id', 'updated_message_id'):
-                    if inq.get(k):
-                        keep_ids.add(str(inq[k]))
-                for fs in (inq.get('field_sources') or {}).values():
-                    if isinstance(fs, dict):
-                        for mid in (fs.get('message_ids') or []):
-                            keep_ids.add(str(mid))
-        seen_order = list(state.get('seen_message_ids') or [])
-        for mid in seen_order[-40:]:
-            keep_ids.add(str(mid))
-        state['sources'] = {k: v for k, v in sources.items() if k in keep_ids}
-        if isinstance(state.get('seen_message_ids'), list) and len(state['seen_message_ids']) > 120:
-            state['seen_message_ids'] = state['seen_message_ids'][-120:]
-    s_json = _compact_money_json(state)
-    if len(s_json) <= max_chars:
-        return s_json
-
-    # 阶段 3：裁剪过长的历史 quotes / collateral_records / issues / ack_proposals / deals（保护保留集）
-    if isinstance(state.get('quotes'), list) and len(state['quotes']) > 40:
-        ref_q = _active_referenced_quotes()
-        state['quotes'] = _evict_by_rank(
-            state['quotes'], 40,
-            lambda q: _money_quote_evict_rank(q, ref_q),
-            protected_fn=_is_prot_quote,
-        )
-        _prune_orphans()
-    if isinstance(state.get('collateral_records'), list) and len(state['collateral_records']) > 25:
-        state['collateral_records'] = state['collateral_records'][-25:]
-    if isinstance(state.get('issues'), list) and len(state['issues']) > 40:
-        state['issues'] = state['issues'][-40:]
-    if isinstance(state.get('ack_proposals'), list) and len(state['ack_proposals']) > 10:
-        state['ack_proposals'] = state['ack_proposals'][-10:]
-    if isinstance(state.get('deals'), list) and len(state['deals']) > 30:
-        state['deals'] = state['deals'][-30:]
-    s_json = _compact_money_json(state)
-    if len(s_json) <= max_chars:
-        return s_json
-
-    # 阶段 3b：长会话兜底——淘汰非保留集的已撤单与陈旧已确认询价，保持全部活跃询价与保留集完好
-    inqs = state.get('inquiries')
-    if isinstance(inqs, list) and len(inqs) > 20:
-        active_or_prot = [
-            i for i in inqs
-            if isinstance(i, dict) and (i.get('status') not in ('cancelled', 'confirmed') or _is_prot_inq(i))
-        ]
-        confirmed_inqs = [
-            i for i in inqs
-            if isinstance(i, dict) and i.get('status') == 'confirmed' and not _is_prot_inq(i)
-        ]
-        cancelled_inqs = [
-            i for i in inqs
-            if isinstance(i, dict) and i.get('status') == 'cancelled' and not _is_prot_inq(i)
-        ]
-        keep_confirmed = confirmed_inqs[-15:]
-        keep_cancelled = cancelled_inqs[-5:] if len(active_or_prot) + len(keep_confirmed) < 20 else []
-        kept_ids = {i.get('inquiry_id') for i in [*active_or_prot, *keep_confirmed, *keep_cancelled]}
-        state['inquiries'] = [i for i in inqs if isinstance(i, dict) and i.get('inquiry_id') in kept_ids]
-        _trim_amendment_messages(20)
-        _prune_orphans()
-    s_json = _compact_money_json(state)
-    if len(s_json) <= max_chars:
-        return s_json
-
-    # 阶段 4：压缩 sources 内超长正文（截断前记录原文 SHA-256 摘要，保证幂等/篡改校验不断裂）
+    hard, active = _money_protected_source_ids(state, current_mid, prot_inqs, prot_quotes)
+    keep_sources = hard | active | set(state.get('message_quote_links') or {})
+    seen = state.get('seen_message_ids') or []
+    # 引擎维护自己的消息幂等窗口，不能在传输时把尚在窗口内的早期消息误作新消息。
+    keep_sources.update(seen)
+    if isinstance(state.get('sources'), dict):
+        state['sources'] = {k: v for k, v in state['sources'].items() if k in keep_sources}
+    if isinstance(state.get('amendment_messages'), dict):
+        amendments = state['amendment_messages']
+        keep_am = set(list(amendments)[-20:]) | hard
+        state['amendment_messages'] = {k: v for k, v in amendments.items() if k in keep_am}
+    for key, window in (('issues', 40), ('ack_proposals', 10)):
+        if isinstance(state.get(key), list):
+            state[key] = state[key][-window:]
     _truncate_money_sources(state, 240)
-    s_json = _compact_money_json(state)
-    if len(s_json) <= max_chars:
-        return s_json
-
-    # 阶段 4b：在淘汰任何活跃询价之前，先彻底剥离冗余 history / 可选空值 / 非活跃记录与未引用来源
-    if isinstance(state.get('inquiries'), list):
-        for inq in state['inquiries']:
-            if not isinstance(inq, dict):
-                continue
-            hist = inq.get('history')
-            if isinstance(hist, list) and hist:
-                if not inq.get('source_quote_id'):
-                    for rev in reversed(hist):
-                        if not isinstance(rev, dict):
-                            continue
-                        rp = (rev.get('field_sources') or {}).get('rate_pct')
-                        if isinstance(rp, dict) and rp.get('kind') == 'matched_quote' and rp.get('quote_id'):
-                            inq['source_quote_id'] = rp['quote_id']
-                            break
-                compact_hist = []
-                for rev in hist:
-                    if isinstance(rev, dict) and isinstance(rev.get('changed_fields'), dict) and 'issues' in rev['changed_fields']:
-                        compact_hist.append({
-                            'version': rev.get('version'),
-                            'message_id': rev.get('message_id'),
-                            'status': rev.get('status'),
-                            'changed_fields': rev['changed_fields'],
-                        })
-                inq['history'] = compact_hist
-    s_json = _compact_money_json(state)
-    if len(s_json) <= max_chars:
-        return s_json
-
-    core_keep = frozenset({
-        'our_account_raw', 'funding_direction', 'huaxia_repo_direction', 'tenor',
-        'amount_wan', 'rate_pct', 'counterparty_account_raw',
-        'counterparty_institution_raw', 'our_trader_raw', 'counterparty_trader_raw',
-    })
-    for q in (state.get('quotes') or []):
-        if isinstance(q, dict) and isinstance(q.get('fields'), dict):
-            q['fields'] = {
-                k: v for k, v in q['fields'].items()
-                if k in core_keep or (v is not None and v != [] and k != 'additional_conditions')
-            }
-    if isinstance(state.get('business_quotes'), dict):
-        for bq in state['business_quotes'].values():
-            if isinstance(bq, dict) and isinstance(bq.get('fields'), dict):
-                if bq.get('review_status') != 'needs_clarification':
-                    bq['fields'] = {
-                        k: v for k, v in bq['fields'].items()
-                        if v is not None and v != [] and k != 'additional_conditions'
-                    }
-                else:
-                    bq['fields'] = {
-                        k: v for k, v in bq['fields'].items()
-                        if k in core_keep or (v is not None and v != [] and k != 'additional_conditions')
-                    }
-    s_json = _compact_money_json(state)
-    if len(s_json) <= max_chars:
-        return s_json
-
-    # 先清理全部非保留集的已撤/已确认询价、失效行情、陈旧辅表和未引用来源，仍然不碰任何活跃询价
-    if isinstance(state.get('inquiries'), list):
-        state['inquiries'] = [
-            i for i in state['inquiries']
-            if not isinstance(i, dict) or i.get('status') not in ('cancelled', 'confirmed') or _is_prot_inq(i)
-        ]
-    if isinstance(state.get('quotes'), list):
-        state['quotes'] = [
-            q for q in state['quotes']
-            if not isinstance(q, dict) or _money_quote_evict_rank(q) > 0 or _is_prot_quote(q)
-        ]
-    _trim_money_sources(state, current_mid, 10, allow_soft_drop=False)
-    if isinstance(state.get('collateral_records'), list) and len(state['collateral_records']) > 10:
-        state['collateral_records'] = state['collateral_records'][-10:]
-    if isinstance(state.get('deals'), list) and len(state['deals']) > 15:
-        state['deals'] = state['deals'][-15:]
-    if isinstance(state.get('issues'), list) and len(state['issues']) > 15:
-        state['issues'] = state['issues'][-15:]
-    if isinstance(state.get('ack_proposals'), list) and len(state['ack_proposals']) > 5:
-        state['ack_proposals'] = state['ack_proposals'][-5:]
-    _trim_amendment_messages(10)
-    _prune_orphans()
-    s_json = _compact_money_json(state)
-    if len(s_json) <= max_chars:
-        return s_json
-
-    _truncate_money_sources(state, 100, skip_mid=current_mid)
-    s_json = _compact_money_json(state)
-    if len(s_json) <= max_chars:
-        return s_json
-
-    # 阶段 5：极端超限最终保底——按优先级渐进淘汰最老的非保留集行情/询价/来源，绝不淘汰保留集，每次淘汰后同步清理孤儿引用
-    while len(s_json) > max_chars:
-        progressed = False
-        quotes_list = state.get('quotes')
-        inqs_list = state.get('inquiries')
-        non_prot_quotes = [q for q in (quotes_list or []) if not _is_prot_quote(q)]
-        non_prot_inqs = [i for i in (inqs_list or []) if not _is_prot_inq(i)]
-        if isinstance(quotes_list, list) and non_prot_quotes:
-            drop_n = max(1, len(non_prot_quotes) // 2)
-            ref_q = _active_referenced_quotes()
-            new_q = _evict_by_rank(
-                quotes_list,
-                len(quotes_list) - drop_n,
-                lambda q: _money_quote_evict_rank(q, ref_q),
-                protected_fn=_is_prot_quote,
-            )
-            if len(new_q) < len(quotes_list):
-                state['quotes'] = new_q
-                _prune_orphans()
-                progressed = True
-        elif isinstance(inqs_list, list) and non_prot_inqs:
-            drop_n = max(1, len(non_prot_inqs) // 2)
-            new_i = _evict_by_rank(
-                inqs_list,
-                len(inqs_list) - drop_n,
-                _money_inquiry_evict_rank,
-                protected_fn=_is_prot_inq,
-            )
-            if len(new_i) < len(inqs_list):
-                state['inquiries'] = new_i
-                _prune_orphans()
-                progressed = True
-        elif isinstance(state.get('sources'), dict) and len(state['sources']) > 1:
-            n_src = len(state['sources'])
-            drop_n = max(1, n_src // 2)
-            progressed = _trim_money_sources(state, current_mid, max(1, n_src - drop_n), allow_soft_drop=True)
-        elif isinstance(state.get('collateral_records'), list) and len(state['collateral_records']) > 2:
-            state['collateral_records'] = state['collateral_records'][-2:]
-            progressed = True
-        elif isinstance(state.get('deals'), list) and len(state['deals']) > 2:
-            state['deals'] = state['deals'][-2:]
-            progressed = True
-        elif isinstance(state.get('issues'), list) and len(state['issues']) > 5:
-            state['issues'] = state['issues'][-5:]
-            progressed = True
-        elif isinstance(state.get('amendment_messages'), dict) and len(state['amendment_messages']) > 2:
-            before_am = len(state['amendment_messages'])
-            _trim_amendment_messages(2)
-            progressed = len(state['amendment_messages']) < before_am
-        if not progressed:
-            break
-        s_json = _compact_money_json(state)
-    _prune_orphans()
-    return _compact_money_json(state)
+    return pack_workflow_object(
+        state, 'state', max_chars, keep_ids=prot_inqs | prot_quotes | prot_bqs,
+        keep_sources=hard, active_sources=active,
+    )
 
 
 def _classify_money_entity_types(raw_name, *, default_types):
@@ -760,23 +466,18 @@ def _pack_money_output(result_with_state, *, extra=None):
     if 'entity_lookup_requests' not in res:
         res['entity_lookup_requests'] = _build_money_entity_lookup_requests(result_with_state)
     state_json_str = _compact_money_state(state, current_mid=mid_str, max_chars=74000)
-    result_json_str = _compact_money_json(res)
-    if len(result_json_str) >= 75000:
-        res = copy.deepcopy(res)
-        if isinstance(res.get('business_records'), list) and len(res['business_records']) > 20:
-            res['business_records'] = res['business_records'][-20:]
-        result_json_str = _compact_money_json(res)
+    result_json_str = pack_workflow_object(res, 'result', 74999)
     packed = {
         'result_json': result_json_str,
         'state_json': state_json_str,
         'processing_status': res.get('processing_status', ''),
-        'collateral_results_json': _compact_money_json(res.get('collateral_results', [])),
-        'quote_results_json': _compact_money_json(res.get('quote_results', [])),
-        'business_records_json': _compact_money_json(res.get('business_records', [])),
-        'amendment_results_json': _compact_money_json(res.get('amendment_results', [])),
-        'message_analysis_json': _compact_money_json(res.get('message_analysis', {})),
-        'deal_results_json': _compact_money_json(res.get('deal_results', [])),
-        'entity_lookup_requests_json': _compact_money_json(res.get('entity_lookup_requests', [])),
+        'collateral_results_json': workflow_side_json(res.get('collateral_results', [])),
+        'quote_results_json': workflow_side_json(res.get('quote_results', [])),
+        'business_records_json': workflow_side_json(res.get('business_records', [])),
+        'amendment_results_json': workflow_side_json(res.get('amendment_results', [])),
+        'message_analysis_json': workflow_side_json(res.get('message_analysis', {})),
+        'deal_results_json': workflow_side_json(res.get('deal_results', [])),
+        'entity_lookup_requests_json': workflow_side_json(res.get('entity_lookup_requests', [])),
     }
     if extra:
         packed.update(extra)
@@ -958,7 +659,8 @@ def prepare_context(message_json, state_json='{}', history_json='[]', images_pre
     security = _context_security_scan({'message': message, 'history': history})
     if security['verdict'] == 'block':
         output = _security_context_output(message, state, security)
-        return dict(output, fast='yes', image_mode='no', message_json='{}', security_base_state_json=json.dumps(security_base_state, ensure_ascii=False), history_json='[]', master_data_json='[]')
+        return dict(output, fast='yes', image_mode='no', message_json='{}',
+                    security_base_state_json=output['state_json'], history_json='[]', master_data_json='[]')
     for old in history:
         e['validate_message'](old)
         if old['conversation_id'] != message['conversation_id'] or old['source_account_id'] != message['source_account_id']:
@@ -1126,9 +828,9 @@ def prepare_context(message_json, state_json='{}', history_json='[]', images_pre
                     current_mid=security_base_state.get('last_message_id'),
                     max_chars=70000,
                 ),
-                'message_json': _compact_money_json(message),
-                'history_json': _compact_money_json(history),
-                'master_data_json': master_data_json if isinstance(master_data_json, str) else _compact_money_json(master_data_json),
+                'message_json': pack_workflow_field(message, 'message'),
+                'history_json': pack_workflow_field(history, 'history'),
+                'master_data_json': pack_workflow_field(master_data_json, 'master'),
             },
         )
     return {
@@ -1142,9 +844,9 @@ def prepare_context(message_json, state_json='{}', history_json='[]', images_pre
         'result_json': '{}',
         'state_json': _compact_money_state(state, current_mid=message.get('message_id'), max_chars=70000),
         'processing_status': '',
-        'message_json': _compact_money_json(message),
-        'history_json': _compact_money_json(history),
-        'master_data_json': master_data_json if isinstance(master_data_json, str) else _compact_money_json(master_data_json),
+        'message_json': pack_workflow_field(message, 'message'),
+        'history_json': pack_workflow_field(history, 'history'),
+        'master_data_json': pack_workflow_field(master_data_json, 'master'),
         'collateral_results_json': '[]',
         'quote_results_json': '[]',
         'business_records_json': '[]',
@@ -1155,12 +857,47 @@ def prepare_context(message_json, state_json='{}', history_json='[]', images_pre
     }
 
 
+def _money_prompt_json(payload, state, message, limit=74999):
+    """仅缩小模型可见的历史，显式引用、待答目标和焦点不得被近期对象挤出。"""
+    raw = _compact_money_json(payload)
+    if len(raw) <= limit:
+        return raw
+    ref = message.get('reply_reference')
+    reply = message.get('reply_to_message_id') or (ref.get('message_id') if isinstance(ref, dict) else None)
+    pins = {message.get('target_quote_id'), state.get('focus_id'), state.get('focus_quote_id'),
+            state.get('focus_inquiry_id'), (state.get('pending_question') or {}).get('target_id')}
+    if reply:
+        pins.update((state.get('message_quote_links') or {}).get(reply) or ())
+    pins.discard(None)
+    pins.discard('')
+    for row in payload.get('business_records') or ():
+        if row.get('quote_id') in pins or (reply and reply in (row.get('message_ids') or ())):
+            if row.get('entity_id'):
+                pins.add(row['entity_id'])
+
+    def pinned(row):
+        return (any(row.get(k) in pins for k in ('quote_id', 'entity_id', 'inquiry_id', 'business_quote_id'))
+                or bool(reply and (row.get('message_id') == reply or row.get('source_message_id') == reply
+                                   or reply in (row.get('message_ids') or ()))))
+
+    view = dict(payload, context_truncated=True)
+    for recent in (48, 24, 12, 6, 3, 1, 0):
+        for key in ('business_records', 'recent_messages', 'quotes', 'inquiries', 'collateral_context'):
+            rows = payload.get(key)
+            if isinstance(rows, list):
+                view[key] = [row for i, row in enumerate(rows) if i >= len(rows) - recent or pinned(row)]
+        raw = _compact_money_json(view)
+        if len(raw) <= limit:
+            return raw
+    raise ValueError('WORKFLOW_PROMPT_TOO_LARGE')
+
+
 def prepare_prompt(message_json, state_json, history_json='[]', ocr_output='', security_base_state_json=''):
     e = _engine()
-    message = json.loads(message_json)
-    state = json.loads(state_json)
-    original_state = json.loads(security_base_state_json) if security_base_state_json else copy.deepcopy(state)
-    history = json.loads(history_json or '[]')
+    message = loads_workflow_field(message_json, 'message')
+    state = loads_workflow_object(state_json, 'state')
+    original_state = loads_workflow_object(security_base_state_json, 'state') if security_base_state_json else copy.deepcopy(state)
+    history = loads_workflow_field(history_json or '[]', 'history')
     security = _context_security_scan({'message': message, 'history': history, 'ocr_output': ocr_output})
     if security['verdict'] == 'block':
         return _security_prompt_output(message, original_state, security)
@@ -1210,7 +947,7 @@ def prepare_prompt(message_json, state_json, history_json='[]', ocr_output='', s
                     out_fail,
                     extra={
                         'payload_json': '',
-                        'message_json': _compact_money_json(message),
+                        'message_json': pack_workflow_field(message, 'message'),
                         'collateral_mode': 'no',
                         'security_blocked': 'yes',
                     },
@@ -1235,14 +972,19 @@ def prepare_prompt(message_json, state_json, history_json='[]', ocr_output='', s
     if collateral:
         payload['collateral_context'] = state.get('collateral_records', [])[-5:]
     payload = e['_model_projection'](payload)
-    return {'payload_json': json.dumps(payload, ensure_ascii=False), 'message_json': json.dumps(message, ensure_ascii=False), 'collateral_mode': 'yes' if collateral else 'no', 'security_blocked': 'no', **{key: '' for key in _MONEY_END_KEYS}}
+    return {'payload_json': _money_prompt_json(payload, state, message),
+            'message_json': pack_workflow_field(message, 'message'),
+            'collateral_mode': 'yes' if collateral else 'no', 'security_blocked': 'no',
+            **{key: '' for key in _MONEY_END_KEYS}}
 
 
 def contextual_result(model_output, message_json, state_json, master_data_json='[]', security_base_state_json=''):
-    message = json.loads(message_json)
+    message = loads_workflow_field(message_json, 'message')
+    if isinstance(master_data_json, str) and '_hx_archive_v1' in master_data_json:
+        master_data_json = loads_workflow_field(master_data_json, 'master')
     e = _engine()
     state = e['load_state'](state_json, message)
-    security_base_state = json.loads(security_base_state_json) if security_base_state_json else copy.deepcopy(state)
+    security_base_state = loads_workflow_object(security_base_state_json, 'state') if security_base_state_json else copy.deepcopy(state)
     try:
         parsed_for_scan, repeated = _decode_event_output(model_output)
     except (ValueError, TypeError):
@@ -1273,8 +1015,8 @@ def contextual_result(model_output, message_json, state_json, master_data_json='
     parsed_input = {'events': structured} if structured is not None else parsed_for_scan
     output = e['finish_context'](parsed_input, message, state)
     items = parsed_for_scan.get('collateral_items') if isinstance(parsed_for_scan, dict) else None
-    result = json.loads(output['result_json'])
-    result['state'] = json.loads(output['state_json'])
+    result = loads_workflow_object(output['result_json'], 'result')
+    result['state'] = loads_workflow_object(output['state_json'], 'state')
     result = _attach_collateral(result, message, model_items=items, candidate=detail)
     _funding_handler('fb_annotate_quotes')(result, message, state, e)
     result = _amendment_handler('am_finalize')(result, message)

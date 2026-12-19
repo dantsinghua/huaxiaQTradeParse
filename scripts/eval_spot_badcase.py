@@ -38,6 +38,8 @@ ROOT = Path(__file__).resolve().parents[1]
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
+from huaxia.workflow_wire import restore_workflow_object
+
 BENCHMARK_PATH = ROOT / 'datasets' / 'spot_bond' / 'badcase_benchmark_v2.json'
 LEDGER_PATH = ROOT / '现券BadCase调研与修复文档' / '04-工作簿2全量BadCase与18段格式化行情对照台账.md'
 MESSAGES_PATH = ROOT / 'datasets' / 'spot_bond' / 'messages.jsonl'
@@ -184,7 +186,8 @@ def project_result(result: dict, state: dict | None = None) -> dict:
     多张询价单时券码/简称用 ``', '`` 拼接、其余字段取第一张；都没有时退回到本轮行情（对手价=ofr 侧）。
     额外给出 intents / multi_inquiry_count / multi_deal_count / deals / inquiries_created / quote_count。
     """
-    st = state if state is not None else (result.get('state') or {})
+    result = restore_workflow_object(result, 'result')
+    st = restore_workflow_object(state if state is not None else (result.get('state') or {}), 'state')
     an = result.get('message_analysis') or {}
     inqs = {i.get('inquiry_id'): i for i in (st.get('inquiries') or []) if isinstance(i, dict)}
     tids = [x for x in (an.get('target_inquiry_ids') or []) if x in inqs]
@@ -1238,7 +1241,8 @@ def _run_single(driver: Driver, text: str, direction: str, conv: str, mid: str) 
         'message_time': BASE_TIME.isoformat(), 'raw_text': text,
     }
     res, st = driver.process(msg, None, [])
-    return res, (st or res.get('state') or {})
+    res = restore_workflow_object(res, 'result')
+    return res, restore_workflow_object(st or res.get('state') or {}, 'state')
 
 
 _YIELD_KEYS = ('yield_pct', 'bid_yield_pct', 'ofr_yield_pct')
@@ -1398,7 +1402,8 @@ def replay_turns(driver: Driver, benchmark: dict, *, progress: bool = False) -> 
             t0 = time.perf_counter()
             try:
                 res, new_state = driver.process(msg, state, list(history))
-                st = new_state if new_state is not None else res.get('state')
+                res = restore_workflow_object(res, 'result')
+                st = restore_workflow_object(new_state if new_state is not None else res.get('state'), 'state')
                 proj_state = res.pop('_projection_state', None) or st
                 rec['projection'] = project_result(res, proj_state)
                 state = st

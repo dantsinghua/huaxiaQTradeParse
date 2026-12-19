@@ -45,7 +45,8 @@ def _strip_future(code: str) -> str:
 
 
 def _assemble_code(*paths: Path, tail: str) -> str:
-    body = '\n\n'.join(_strip_future(p.read_text(encoding='utf-8')) for p in paths)
+    sources = (ROOT / 'huaxia/workflow_wire.py', *paths)
+    body = '\n\n'.join(_strip_future(p.read_text(encoding='utf-8')) for p in sources)
     compiled_src = 'from __future__ import annotations\n\n' + body + '\n\n' + tail.strip() + '\n'
     # Dify 沙箱约定：from __future__ 之后注入 _DIFY_SANDBOX = True（inject 内部会再做一次编译检查）
     compiled_src = inject_sandbox_marker(compiled_src)
@@ -646,6 +647,7 @@ def main() -> None:
     tracked = [
         dsl_015_path,
         dsl_118_path,
+        ROOT / 'huaxia/workflow_wire.py',
         ROOT / 'huaxia/prompt_injection.py',
         ROOT / 'huaxia/money_brokers.py',
         ROOT / 'huaxia/spot_bond_parser.py',

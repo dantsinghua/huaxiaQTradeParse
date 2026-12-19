@@ -325,7 +325,7 @@ class BridgeAcceptance(unittest.TestCase):
         self.assertEqual(store.stats()["message_status"], {"needs_review": 1})
 
     def test_transient_retries_keep_claim_include_attempts_latency_and_commit_once(self):
-        for failure in (502, 503, 504, "upstream"):
+        for failure in (408, 429, 500, 502, 503, 504, "upstream"):
             with self.subTest(failure=failure):
                 store = self.store(f"retry-{failure}.sqlite")
                 store.ingest([message()])
@@ -371,7 +371,7 @@ class BridgeAcceptance(unittest.TestCase):
                 self.assertAlmostEqual(proof["elapsed_seconds"], .75)
 
     def test_business_clarification_and_nontransient_errors_are_not_retried(self):
-        for failure in ("needs_clarification", "business_error", 400, 401, 429, 500):
+        for failure in ("needs_clarification", "business_error", 400, 401):
             with self.subTest(failure=failure):
                 store = self.store(f"nonretry-{failure}.sqlite")
                 store.ingest([message()])
@@ -409,6 +409,32 @@ class BridgeAcceptance(unittest.TestCase):
                 self.assertEqual(counts["failed"], int(not clarification))
                 if clarification:
                     self.assertEqual(len(json.loads(log.read_text())["evidence"]["attempts"]), 1)
+
+    def test_http_failure_evidence_and_backoff_stop_at_request_budget(self):
+        for code in (408, 429, 500, 502, 503, 504, 400, 401):
+            with self.subTest(code=code):
+                retryable = code not in (400, 401)
+                client = DifyContextClient('https://dify.invalid', api_key='synthetic')
+                self.addCleanup(client.close)
+                errors = [HTTPError(client.base_url, code, 'synthetic', {}, io.BytesIO()) for _ in range(2)]
+                for error in errors:
+                    self.addCleanup(error.close)
+                with patch('huaxia.context_client.DIFY_MAX_ATTEMPTS', 2), \
+                     patch('huaxia.context_client.DIFY_RETRY_BASE_SECONDS', 0.25), \
+                     patch('huaxia.context_client.time.sleep') as sleep, \
+                     patch.object(client, '_request', side_effect=errors) as request, \
+                     self.assertRaises(HTTPError) as caught:
+                    client.parse({'message_id': 'synthetic'})
+                self.assertEqual(request.call_count, 2 if retryable else 1)
+                if retryable:
+                    sleep.assert_called_once_with(0.25)
+                else:
+                    sleep.assert_not_called()
+                self.assertEqual(caught.exception.code, code)
+                self.assertEqual(
+                    [(a['attempt'], a['http_status'], a['transient']) for a in caught.exception.attempts],
+                    [(1, code, True), (2, code, True)] if retryable else [(1, code, False)],
+                )
 
 
 if __name__ == "__main__":

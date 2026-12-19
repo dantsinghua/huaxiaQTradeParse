@@ -429,13 +429,14 @@ def _fast_label(result: dict[str, Any], parser_trace: dict | None) -> str:
 class SpotBusinessSheetBuilder:
     """按会话顺序累积现券逐消息结果，产出批量报价 / 询价 / 成交 / 覆盖核对四组行。"""
 
-    def __init__(self, *, fuzzy_service: Any | None = None) -> None:
+    def __init__(self, *, fuzzy_service: Any | None = None, row_factory=list) -> None:
         self.fuzzy_service = fuzzy_service
-        self.quote_rows: list[dict[str, Any]] = []
-        self.inquiry_rows: list[dict[str, Any]] = []
-        self.deal_rows: list[dict[str, Any]] = []
-        self.coverage_rows: list[dict[str, Any]] = []
-        self.legacy_rows: list[dict[str, Any]] = []
+        self._row_factory = row_factory
+        self.quote_rows = row_factory()
+        self.inquiry_rows = row_factory()
+        self.deal_rows = row_factory()
+        self.coverage_rows = row_factory()
+        self.legacy_rows = row_factory()
         self.mismatches: list[dict[str, Any]] = []
         self._quote_hist: dict[str, OrderedDict[str, deque[dict[str, Any]]]] = defaultdict(OrderedDict)
         self._quote_hist_per_bond_maxlen = 200
@@ -448,6 +449,10 @@ class SpotBusinessSheetBuilder:
         self._latest_deal_obj: dict[tuple[str, str], dict[str, Any]] = {}
         self._supplement_count = 0
         self._counter_origin = Counter()
+
+    def finish_session(self, session_key: str) -> None:
+        """末条输出已投影，后续不会再查此会话盘口。成交户名仍在出表时回填。"""
+        self._quote_hist.pop(session_key, None)
 
     # ------------------------------------------------------------------
     def add_message(
@@ -509,7 +514,11 @@ class SpotBusinessSheetBuilder:
             if isinstance(it, dict) and it.get('inquiry_id'):
                 inq_pool[str(it['inquiry_id'])] = it
         for iid, it in inq_pool.items():
-            self._latest_inq[(skey, iid)] = {**it, '_seen_message_id': mid}
+            fields = it.get('fields') or {}
+            self._latest_inq[(skey, iid)] = {
+                'fields': {k: fields.get(k) for k in ('our_account_raw', 'account_allocations')},
+                'updated_message_id': it.get('updated_message_id'), '_seen_message_id': mid,
+            }
 
         quotes = [q for q in (res.get('quote_results') or []) if isinstance(q, dict)]
         deals = [d for d in (res.get('deal_results') or []) if isinstance(d, dict)]
@@ -595,18 +604,19 @@ class SpotBusinessSheetBuilder:
             if (r.get('intent_category') == '成交' and r.get('counts_as_deal') is not False)
             or (r.get('intent_category') == '询价' and r.get('inquiry_id'))
         ]
-        market_cnt = 0
+        market_cnt = routed_q_inq = 0
         for idx, q in enumerate(quotes, 1):
             qrow = self._quote_row(base, q, idx, raw_text=raw_text, msg_time=msg_time, state=st, is_sent=is_sent,
                                    mid=mid, step12_keys=step12_keys, inq_pool=inq_pool, fast_lbl=fast_lbl,
                                    risk_txt=risk_txt, source_kind=source_kind)
             if qrow['intent_category'] == '行情':
                 market_cnt += 1
+            if qrow['business_route'] == '对方补方向转询价':
+                routed_q_inq += 1
             self.quote_rows.append(qrow)
         legacy_market = sum(1 for r in legacy if r.get('intent_category') == '行情'
                             or (sale_id and r.get('quote_id') == sale_id and not r.get('inquiry_id')))
         legacy_q_inq = sum(1 for r in legacy_inqs if not r.get('inquiry_id'))
-        routed_q_inq = sum(1 for r in self.quote_rows[len(self.quote_rows) - len(quotes):] if r['business_route'] == '对方补方向转询价')
         if legacy and (legacy_market != market_cnt or legacy_q_inq != routed_q_inq):
             self.mismatches.append({'message_id': mid, 'issue': f'quote_route legacy_market={legacy_market} new={market_cnt} legacy_side_inq={legacy_q_inq} new={routed_q_inq}'})
 
@@ -1081,17 +1091,19 @@ class SpotBusinessSheetBuilder:
         }
 
     # ------------------------------------------------------------------
-    def finalize(self) -> dict[str, Any]:
+    def _fill_deal_accounts(self):
         # S7：成交行当时没有户名时，用同会话后续同一成交 / 关联询价的最新户名回填
         for row in self.deal_rows:
             skey = row.pop('_session_key', '')
             if row.get('our_account_raw') or row.get('account_allocations_text'):
+                yield row
                 continue
             did, iid = row.get('deal_id') or '', row.get('inquiry_id') or ''
             hit = self._latest_deal_account.get((skey, did))
             if hit and (hit[0] or hit[1]):
                 row['our_account_raw'], row['account_allocations_text'] = hit[0], hit[1]
                 row['account_source'] = f'后续成交补充({hit[2]})'
+                yield row
                 continue
             inq = self._latest_inq.get((skey, iid)) if iid else None
             if inq:
@@ -1100,6 +1112,14 @@ class SpotBusinessSheetBuilder:
                 if acct or allocs:
                     row['our_account_raw'], row['account_allocations_text'] = acct, allocs
                     row['account_source'] = f"后续询价补充({inq.get('updated_message_id') or inq.get('_seen_message_id')})"
+            yield row
+
+    def finalize(self) -> dict[str, Any]:
+        # 磁盘行每次读取都是新对象，回填后必须顺序写入最终表。
+        if self.deal_rows:
+            completed = self._row_factory()
+            completed.extend(self._fill_deal_accounts())
+            self.deal_rows = completed
         return {
             'quote_rows': self.quote_rows,
             'inquiry_rows': self.inquiry_rows,
@@ -1114,7 +1134,7 @@ class SpotBusinessSheetBuilder:
         routes = Counter(r['business_route'] for r in self.quote_rows)
         events = Counter(r['deal_event'] for r in self.deal_rows)
         legacy_cat = Counter(r.get('intent_category') for r in self.legacy_rows)
-        no_rows = [r for r in self.coverage_rows if r['coverage_note']]
+        no_rows = Counter(r['coverage_note'].split('：')[0] for r in self.coverage_rows if r['coverage_note'])
         return {
             'messages': len(self.coverage_rows),
             'legacy_rows': len(self.legacy_rows),
@@ -1130,8 +1150,8 @@ class SpotBusinessSheetBuilder:
             'deal_events': dict(events),
             'withdrawn_rows': events.get('撤回', 0),
             'deal_supplements': self._supplement_count,
-            'messages_without_rows': len(no_rows),
-            'messages_without_rows_by_note': dict(Counter(r['coverage_note'].split('：')[0] for r in no_rows)),
+            'messages_without_rows': sum(no_rows.values()),
+            'messages_without_rows_by_note': dict(no_rows),
             'mismatches': len(self.mismatches),
         }
 
@@ -1200,7 +1220,8 @@ def build_three_sheet_summary_rows(stats: dict[str, Any], batch_stats: dict[str,
             'count': batch_stats.get('corpus_rows', 0),
             'detail': (
                 f"解析出报价 {batch_stats.get('parsed_rows', 0)} 条，未解析出报价 {batch_stats.get('unparsed_rows', 0)} 条，"
-                f"逐券 {batch_stats.get('quote_rows', 0)} 行；引擎={batch_stats.get('engine', '')}"
+                f"执行失败 {batch_stats.get('failed_rows', 0)} 条，逐券 {batch_stats.get('quote_rows', 0)} 行，"
+                f"引擎={batch_stats.get('engine', '')}"
             ),
         })
     return rows

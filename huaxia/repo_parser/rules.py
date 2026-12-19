@@ -688,6 +688,8 @@ def sync_repo_deals(
 import dataclasses
 from pathlib import Path
 
+from huaxia.workflow_wire import loads_workflow_object, workflow_state_input
+
 ROOT = Path(__file__).resolve().parents[2] if '__file__' in globals() else Path('.')
 
 
@@ -746,7 +748,7 @@ class RepoRuleEngine:
         hist = list(history or [])[-16:]
 
         msg_json = json.dumps(msg, ensure_ascii=False)
-        st_json = json.dumps(pre_state, ensure_ascii=False)
+        st_json = workflow_state_input(pre_state)
         hist_json = json.dumps(hist, ensure_ascii=False)
         raw_img = bool(msg.get('images_present', False))
         eff_ocr = str(ocr_output or msg.get('ocr_output') or '').strip()
@@ -768,8 +770,8 @@ class RepoRuleEngine:
 
         if is_fast_pre and prep.get('result_json'):
             # 与 execute_money_market 的 #pre 快路保持一致：恢复打包的侧路输出，再做共用的目标归属核验。
-            res = _restore_pre_side_outputs(json.loads(prep['result_json']), prep)
-            st_after = json.loads(prep['state_json'])
+            res = _restore_pre_side_outputs(loads_workflow_object(prep['result_json'], 'result'), prep)
+            st_after = loads_workflow_object(prep['state_json'], 'state')
             res['state'] = st_after
             from huaxia.repo_parser.targets import reconcile_money_target  # noqa: PLC0415
             res = reconcile_money_target(msg, pre_state or None, res)

@@ -21,6 +21,7 @@ from urllib.parse import urlparse
 
 from huaxia.context_client import _model_output_invalid
 from huaxia.spot_reference import add_reference_risk, prepare_reference
+from huaxia.workflow_wire import loads_workflow_object, validate_workflow_identity, workflow_state_input
 
 from . import report_failure
 from .continuation import standard_references
@@ -156,7 +157,7 @@ class RunStore:
                 if i != seq or ms[i]['message_id'] != mid or digest != compact_id(ms[i]):
                     raise ValueError('resume_order')
             state = self.db.execute('select state from ok where sid=? order by seq desc limit 1', (sid,)).fetchone()
-            return len(results), json.loads(state[0]) if state else {}
+            return len(results), loads_workflow_object(state[0], 'state') if state else {}
 
     def record(self, mid, workflow, run, model, why, seconds, tokens, info='', success=None):
         with self.mu:
@@ -249,7 +250,7 @@ def _run_with_store(args, store, groups, seen, references, securities, key):
             payload = {
                 'inputs': {
                     'message_json': encode(msg),
-                    'state_json': encode(before),
+                    'state_json': workflow_state_input(before),
                     'history_json': encode(ms[max(0, seq - 16) : seq]),
                     'images': [],
                 },
@@ -283,14 +284,15 @@ def _run_with_store(args, store, groups, seen, references, securities, key):
                         info = data.get('error', '')
                         why = category(info)
                     else:
-                        result = json.loads(data['outputs']['result_json'])
+                        result = loads_workflow_object(data['outputs']['result_json'], 'result')
                         add_reference_risk(result, risk)
                         if result.get('message_id') != mid or not re.fullmatch(r'[a-z0-9-]{36}', rid):
                             why = 'identity'
                         elif attempt == 0 and _model_output_invalid(data['outputs']):
                             why = 'model_format'
                         else:
-                            after = json.loads(data['outputs']['state_json'])
+                            after = loads_workflow_object(data['outputs']['state_json'], 'state')
+                            validate_workflow_identity(msg, result, after)
                             if result.get('processing_status') == 'security_blocked':
                                 after = state
                             if (

@@ -15,6 +15,10 @@ import urllib.parse
 import urllib.request
 import uuid
 
+from huaxia.circuit_permit import CircuitPermit, CircuitPermits
+from huaxia.fuzzy_http import ThreadResourceCache
+from huaxia.workflow_wire import restore_workflow_object, validate_workflow_identity, workflow_state_input
+
 # M5: Dify sandbox start-up failures ("operation not permitted") and runs that end with
 # data.status=failed are retried with bounded exponential backoff.
 DIFY_MAX_ATTEMPTS = max(1, min(8, int(os.environ.get('HUAXIA_DIFY_MAX_ATTEMPTS') or 3)))
@@ -22,7 +26,8 @@ DIFY_RETRY_BASE_SECONDS = max(0.0, min(10.0, float(os.environ.get('HUAXIA_DIFY_R
 DIFY_RETRY_MAX_SECONDS = 8.0
 DIFY_CB_FAILURES = max(2, int(os.environ.get('HUAXIA_DIFY_CB_FAILURES') or 5))
 DIFY_CB_OPEN_SECONDS = max(1.0, float(os.environ.get('HUAXIA_DIFY_CB_OPEN_SECONDS') or 15.0))
-_TRANSIENT_HTTP_CODES = (408, 502, 503, 504)
+# Dify 限流和内部错误也走同一套有限退避。其余 HTTP 拒绝不重试。
+_TRANSIENT_HTTP_CODES = (408, 429, 500, 502, 503, 504)
 _TRANSIENT_RUN_MARKERS = (
     'upstream connection failed',
     '500 internal server error',
@@ -75,9 +80,13 @@ _MODEL_OUTPUT_INVALID_CODES = ('JSONDecodeError', 'INVALID_JSON', 'MODEL_EVENT_O
 
 def _model_output_invalid(outputs):
     try:
-        result = json.loads(outputs.get('result_json') or '{}')
+        result = restore_workflow_object(json.loads(outputs.get('result_json') or '{}'), 'result')
     except (TypeError, ValueError):
         return False
+    return _model_issues_invalid(result)
+
+
+def _model_issues_invalid(result):
     issues = result.get('issues') if isinstance(result, dict) else None
     return any(isinstance(i, dict) and i.get('code') in _MODEL_OUTPUT_INVALID_CODES for i in (issues or []))
 
@@ -110,30 +119,42 @@ class DifyCircuitBreaker:
         self.failure_threshold = max(2, int(failure_threshold))
         self.open_seconds = max(1.0, float(open_seconds))
         self._lock = threading.Lock()
+        self._permits = CircuitPermits()
         self._failures = 0
         self._opened_until = 0.0
         self._half_open_probe = False
 
     def before_call(self) -> bool:
         """允许放行时返回是否处于半开探针态；熔断中直接抛 DifyCircuitOpenError。"""
-        now = time.monotonic()
+        return self._permits.remember(self.acquire_permit())
+
+    def acquire_permit(self) -> CircuitPermit:
         with self._lock:
             if self._opened_until <= 0.0:
-                return False
-            if now < self._opened_until:
+                return self._permits.issue()
+            if time.monotonic() < self._opened_until:
                 raise DifyCircuitOpenError('DIFY_CIRCUIT_OPEN')
             if self._half_open_probe:
                 raise DifyCircuitOpenError('DIFY_CIRCUIT_HALF_OPEN_BUSY')
             self._half_open_probe = True
-            return True
+            return self._permits.issue(probe=True)
 
-    def record_success(self) -> None:
+    def _reset_locked(self) -> None:
+        self._permits.invalidate()
+        self._failures = 0
+        self._opened_until = 0.0
+        self._half_open_probe = False
+
+    def record_success(self, *, permit: CircuitPermit | None = None) -> None:
         with self._lock:
-            self._failures = 0
-            self._opened_until = 0.0
-            self._half_open_probe = False
+            if not self._permits.settle(permit, closed=self._opened_until <= 0.0):
+                return
+            if self._half_open_probe:
+                self._reset_locked()
+            else:
+                self._failures = 0
 
-    def release_probe(self, owned: bool = True) -> None:
+    def release_probe(self, owned: bool = True, *, permit: CircuitPermit | None = None) -> None:
         """探针归属方异常早退、未记成功/失败时归还半开探针名额，防止熔断器永久锁死。
 
         ``owned=False`` 为空操作：非探针请求绝不能清掉其他线程正在进行的半开探针。
@@ -141,34 +162,28 @@ class DifyCircuitBreaker:
         if not owned:
             return
         with self._lock:
-            self._half_open_probe = False
-
-    def record_failure(self, *, is_transport_failure: bool, probe_owned: bool | None = None) -> None:
-        """记录一次失败。
-
-        - ``probe_owned=True``：本次调用持有半开探针；传输类失败立即重开熔断窗口，其余失败只归还探针；
-        - ``probe_owned=False``：非探针请求；熔断器已开路/半开（opened_until>0）时视为开路前发出的陈旧请求，
-          不动探针、不延长窗口；闭合态下传输类失败正常累计；
-        - ``probe_owned=None``：旧调用方，保持历史语义。
-        """
-        now = time.monotonic()
-        with self._lock:
-            if not is_transport_failure:
-                if probe_owned is not False and self._half_open_probe:
-                    self._half_open_probe = False
-                return
-            if probe_owned is True or (probe_owned is None and self._half_open_probe):
+            if self._half_open_probe and self._permits.settle(permit, closed=False, owned=True):
                 self._half_open_probe = False
-                self._opened_until = now + self.open_seconds
+
+    def record_failure(self, *, is_transport_failure: bool, probe_owned: bool | None = None,
+                       permit: CircuitPermit | None = None) -> None:
+        """探针传输失败立即重开窗口，非传输失败仅释放本次探针。"""
+        with self._lock:
+            if not self._permits.settle(permit, closed=self._opened_until <= 0.0, owned=probe_owned):
                 return
-            if probe_owned is False and self._opened_until > 0.0:
+            if not is_transport_failure:
+                self._half_open_probe = False
                 return
-            self._failures += 1
-            if self._failures >= self.failure_threshold:
-                self._opened_until = now + self.open_seconds
+            if not self._half_open_probe:
+                self._failures += 1
+            if self._half_open_probe or self._failures >= self.failure_threshold:
+                self._permits.invalidate()
+                self._opened_until = time.monotonic() + self.open_seconds
+                self._half_open_probe = False
 
     def reset(self) -> None:
-        self.record_success()
+        with self._lock:
+            self._reset_locked()
 
     def snapshot(self) -> dict:
         now = time.monotonic()
@@ -382,7 +397,11 @@ class DifyContextClient:
         if live is None:
             live = set()
             self._live_conns = live
-        return local, lock, live
+        cache = getattr(local, 'connections', None)
+        if cache is None:
+            cache = ThreadResourceCache(lock, live, 1)
+            local.connections = cache
+        return cache, lock, live
 
     def _discard_keepalive_conn(self, conn) -> None:
         if conn is None:
@@ -406,19 +425,10 @@ class DifyContextClient:
             with lock:
                 conns.extend(live)
                 live.clear()
-        local = getattr(self, '_local', None)
-        if local is not None:
-            cur = getattr(local, 'ka_conn', None)
-            if cur is not None:
-                conns.append(cur)
-            local.ka_conn = None
-            local.ka_key = None
-        seen = set()
+        cache = getattr(getattr(self, '_local', None), 'connections', None)
+        if cache is not None:
+            cache.clear()
         for c in conns:
-            cid = id(c)
-            if cid in seen:
-                continue
-            seen.add(cid)
             try:
                 c.close()
             except Exception:  # noqa: BLE001
@@ -444,7 +454,8 @@ class DifyContextClient:
         host = parsed.hostname
         port = parsed.port or (443 if secure else 80)
         target = (parsed.path or '/') + (f'?{parsed.query}' if parsed.query else '')
-        key = (scheme, host, port)
+        context = self._get_ssl_context() if secure else None
+        key = (scheme, host, port, context)
         method = 'POST' if data is not None else 'GET'
         headers = {
             'Authorization': 'Bearer ' + self.key,
@@ -454,23 +465,17 @@ class DifyContextClient:
         if data is not None:
             headers['Content-Type'] = content_type
 
-        local, lock, live = self._ensure_conn_tracking()
+        cache, lock, live = self._ensure_conn_tracking()
         for attempt in range(2):
-            conn = None
-            reused = False
-            cached_conn = getattr(local, 'ka_conn', None)
-            cached_key = getattr(local, 'ka_key', None)
-            local.ka_conn = None
-            local.ka_key = None
-            if cached_conn is not None:
-                if cached_key == key and cached_conn.sock is not None:
-                    conn = cached_conn
-                    reused = True
-                else:
-                    self._discard_keepalive_conn(cached_conn)
+            conn = cache.get(key, take=True)
+            if conn is not None and conn.sock is None:
+                self._discard_keepalive_conn(conn)
+                conn = None
+            reused = conn is not None
             if conn is None:
+                cache.clear()
                 if secure:
-                    conn = http.client.HTTPSConnection(host, port, timeout=self.timeout, context=self._get_ssl_context())
+                    conn = http.client.HTTPSConnection(host, port, timeout=self.timeout, context=context)
                 else:
                     conn = http.client.HTTPConnection(host, port, timeout=self.timeout)
                 with lock:
@@ -511,8 +516,7 @@ class DifyContextClient:
                     if close_after or conn.sock is None:
                         self._discard_keepalive_conn(conn)
                     else:
-                        local.ka_key = key
-                        local.ka_conn = conn
+                        cache.put(key, conn)
                     raise urllib.error.HTTPError(
                         full_url,
                         status,
@@ -525,9 +529,7 @@ class DifyContextClient:
                 if resp.will_close or conn.sock is None:
                     self._discard_keepalive_conn(conn)
                 else:
-                    local.ka_key = key
-                    local.ka_conn = conn
-                return json.loads(raw.decode('utf-8'))
+                    cache.put(key, conn)
             except urllib.error.HTTPError:
                 raise
             except _STALE_KEEPALIVE_ERRORS:
@@ -541,6 +543,12 @@ class DifyContextClient:
             except OSError as exc:
                 self._discard_keepalive_conn(conn)
                 raise urllib.error.URLError(exc) from exc
+            except BaseException:
+                # 入池前的请求构造错误或调用取消也要注销，避免线程退出后只剩全局引用。
+                self._discard_keepalive_conn(conn)
+                raise
+            else:
+                return json.loads(raw.decode('utf-8'))
 
     def _request(self, route, data, content_type='application/json'):
         try:
@@ -590,10 +598,7 @@ class DifyContextClient:
         ).encode()
         body_bytes = header + raw + f'\r\n--{boundary}--\r\n'.encode()
         cb = None if _skip_cb else getattr(self, '_circuit_breaker', None)
-        probe_owned = False
-        settled = False
-        if cb is not None:
-            probe_owned = cb.before_call()
+        permit = cb.acquire_permit() if cb is not None else None
         response = None
         try:
             for attempt in range(DIFY_MAX_ATTEMPTS):
@@ -602,8 +607,7 @@ class DifyContextClient:
                     if not isinstance(response, dict) or not response.get('id'):
                         raise DifyRunError('DIFY_UPLOAD_ID_MISSING', status='failed')
                     if cb is not None:
-                        cb.record_success()
-                        settled = True
+                        cb.record_success(permit=permit)
                     break
                 except (
                     urllib.error.HTTPError,
@@ -618,8 +622,7 @@ class DifyContextClient:
                     transient = _is_transient_transport_error(exc)
                     if not transient or attempt >= DIFY_MAX_ATTEMPTS - 1:
                         if cb is not None:
-                            cb.record_failure(is_transport_failure=transient, probe_owned=probe_owned)
-                            settled = True
+                            cb.record_failure(is_transport_failure=transient, permit=permit)
                         try:
                             exc.upload_attempts = attempt + 1
                         except Exception:  # noqa: BLE001
@@ -627,8 +630,8 @@ class DifyContextClient:
                         raise
                     time.sleep(_retry_delay(attempt))
         finally:
-            if cb is not None and probe_owned and not settled:
-                cb.release_probe(owned=True)
+            if permit is not None and permit.probe and not permit.settled:
+                cb.release_probe(permit=permit)
         return (
             {'type': 'image', 'transfer_method': 'local_file', 'upload_file_id': response['id']},
             {'sha256': digest, 'bytes': len(raw), 'resized': False},
@@ -637,10 +640,7 @@ class DifyContextClient:
     def parse(self, message, state=None, history=None, image_paths=None, master_data=None):
         started = time.monotonic()
         cb = getattr(self, '_circuit_breaker', None)
-        probe_owned = False
-        settled = False
-        if cb is not None:
-            probe_owned = cb.before_call()
+        permit = cb.acquire_permit() if cb is not None else None
         try:
             files = []
             image_evidence = []
@@ -663,22 +663,16 @@ class DifyContextClient:
                         'transient': is_transport,
                     })
                     if cb is not None:
-                        cb.record_failure(is_transport_failure=is_transport, probe_owned=probe_owned)
-                        settled = True
+                        cb.record_failure(is_transport_failure=is_transport, permit=permit)
                     exc.attempts = list(attempts)
                     exc.elapsed_seconds = time.monotonic() - started
                     raise
                 files.append(file_item)
                 image_evidence.append(proof)
             # 宿主专用 _repo_mq_ledger 绝不送入 Dify 工作流输入，避免扩大 state_json 与泄露内部账本。
-            clean_state = (
-                {k: v for k, v in state.items() if k != '_repo_mq_ledger'}
-                if isinstance(state, dict)
-                else {}
-            )
             inputs = {
                 'message_json': json.dumps(message, ensure_ascii=False),
-                'state_json': json.dumps(clean_state, ensure_ascii=False),
+                'state_json': workflow_state_input(state),
                 'history_json': json.dumps(history or [], ensure_ascii=False),
                 'images': files,
             }
@@ -713,11 +707,20 @@ class DifyContextClient:
                         raise DifyRunError('DIFY_OUTPUTS_JSON_MISSING', run_id=run_id, status='failed')
                     parsed_result = json.loads(raw_result_json)
                     parsed_state = json.loads(raw_state_json)
+                    try:
+                        parsed_result = restore_workflow_object(parsed_result, 'result')
+                        parsed_state = restore_workflow_object(parsed_state, 'state')
+                    except ValueError as exc:
+                        raise DifyRunError('WORKFLOW_ARCHIVE_INVALID', run_id=run_id, status='failed') from exc
                     if not isinstance(parsed_result, dict) or not isinstance(parsed_state, dict):
                         raise DifyRunError('DIFY_OUTPUTS_OBJECT_REQUIRED', run_id=run_id, status='failed')
+                    try:
+                        validate_workflow_identity(message, parsed_result, parsed_state)
+                    except ValueError as exc:
+                        raise DifyRunError('WORKFLOW_IDENTITY_MISMATCH', run_id=run_id, status='failed') from exc
                     parsed_result['state'] = parsed_state
                     # A run that succeeded but whose model output could not be parsed is re-run once (stateless input).
-                    if model_retries > 0 and _model_output_invalid(out):
+                    if model_retries > 0 and _model_issues_invalid(parsed_result):
                         model_retries -= 1
                         attempts.append({
                             'attempt': len(attempts) + 1,
@@ -729,8 +732,7 @@ class DifyContextClient:
                     result = parsed_result
                     attempts.append({'attempt': len(attempts) + 1, 'status': 'succeeded', 'workflow_run_id': run_id})
                     if cb is not None:
-                        cb.record_success()
-                        settled = True
+                        cb.record_success(permit=permit)
                     break
                 except (
                     urllib.error.HTTPError,
@@ -761,16 +763,15 @@ class DifyContextClient:
                     })
                     if not transient or attempt >= DIFY_MAX_ATTEMPTS - 1:
                         if cb is not None:
-                            cb.record_failure(is_transport_failure=is_transport, probe_owned=probe_owned)
-                            settled = True
+                            cb.record_failure(is_transport_failure=is_transport, permit=permit)
                         exc.attempts = list(attempts)
                         exc.elapsed_seconds = time.monotonic() - started
                         raise
                     time.sleep(_retry_delay(attempt))
                     attempt += 1
         finally:
-            if cb is not None and probe_owned and not settled:
-                cb.release_probe(owned=True)
+            if permit is not None and permit.probe and not permit.settled:
+                cb.release_probe(permit=permit)
         # 透传工作流显式输出的裁剪 ES 请求与独立成交记录（若有），避免宿主再次正则推导
         if 'entity_lookup_requests' not in result and out.get('entity_lookup_requests_json'):
             try:

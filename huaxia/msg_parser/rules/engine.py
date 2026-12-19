@@ -6,6 +6,8 @@ import dataclasses
 import json
 from typing import Any
 
+from huaxia.workflow_wire import loads_workflow_object
+
 from huaxia.spot_bond_context import (
     RULE_HINTS,
     SEGMENT_SINK,
@@ -78,8 +80,8 @@ class RuleEngine:
         sec = _spot_security_scan({'message': msg, 'history': hist})
         if sec.get('verdict') == 'block':
             sec_pack = _security_spot_output(msg, pre_state, sec)
-            res = json.loads(sec_pack['result_json'])
-            st_after = json.loads(sec_pack['state_json'])
+            res = loads_workflow_object(sec_pack['result_json'], 'result')
+            st_after = loads_workflow_object(sec_pack['state_json'], 'state')
             res['state'] = st_after
             return RuleOutcome(
                 result=res,
@@ -113,8 +115,8 @@ class RuleEngine:
                 img_out = _image_issue_output(_spot_engine(), msg, copy.deepcopy(pre_state), code, desc)
                 img_out = _enrich_with_master_data(img_out, master_data_json)
                 packed = _spot_output_pack(img_out)
-                res = json.loads(packed['result_json'])
-                st_after = json.loads(packed['state_json'])
+                res = loads_workflow_object(packed['result_json'], 'result')
+                st_after = loads_workflow_object(packed['state_json'], 'state')
                 res['state'] = st_after
                 return RuleOutcome(
                     result=res,
@@ -146,7 +148,7 @@ class RuleEngine:
         enriched = _enrich_with_master_data(raw_out, master_data_json)
         enriched = _apply_spot_canonical_enrichment(enriched, msg)
         packed = _spot_output_pack(enriched)
-        res = json.loads(packed['result_json'])
+        res = loads_workflow_object(packed['result_json'], 'result')
         if 'entity_lookup_requests' not in res and packed.get('entity_lookup_requests_json'):
             try:
                 parsed_reqs = json.loads(packed['entity_lookup_requests_json'])
@@ -161,7 +163,7 @@ class RuleEngine:
                     res['deal_results'] = parsed_deals
             except (TypeError, ValueError):
                 pass
-        st_after = json.loads(packed['state_json'])
+        st_after = loads_workflow_object(packed['state_json'], 'state')
         res['state'] = st_after
 
         hint_results = [r for r in sink_records if isinstance(r, dict) and r.get('kind') == 'hint_result']

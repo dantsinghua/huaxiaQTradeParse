@@ -59,6 +59,7 @@ from huaxia.bond_parser.business_view import build_bond_business_rows
 from huaxia.bond_parser.extractors import parse_message_datetime
 from huaxia.bond_parser.quebee import build_quebee_mq_messages, enrich_spot_result_with_quebee_fields
 from huaxia.context_client import DifyContextClient, workflow_used_model
+from huaxia.workflow_wire import loads_workflow_field, loads_workflow_object, workflow_state_input
 from huaxia.context_engine import _instant, _scope_date
 from huaxia.corpus_io import (
     build_preset_catalog,
@@ -1338,7 +1339,7 @@ class DifyDslNodeExecutor:
         ocr_output: str = '',
     ) -> tuple[dict, str]:
         msg_json = json.dumps(message, ensure_ascii=False)
-        st_json = json.dumps(prev_state or {}, ensure_ascii=False)
+        st_json = workflow_state_input(prev_state)
         hist_json = json.dumps(history[-16:], ensure_ascii=False)
         raw_img_flag = bool(message.get('images_present', False)) if images_present is None else bool(images_present)
         eff_ocr = str(ocr_output or message.get('ocr_output') or '').strip()
@@ -1367,8 +1368,8 @@ class DifyDslNodeExecutor:
             return res_obj
 
         if prep.get('fast') == 'yes' or 'textprompt' not in self._mains:
-            res = _restore_side_outputs(json.loads(prep['result_json']), prep)
-            res['state'] = json.loads(prep['state_json'])
+            res = _restore_side_outputs(loads_workflow_object(prep['result_json'], 'result'), prep)
+            res['state'] = loads_workflow_object(prep['state_json'], 'state')
             return res, f'dify-dsl:{self.dsl_name}#pre@{self.sha256[:8]}'
 
         prompt_node = 'imageprompt' if (prep.get('image_mode') == 'yes' and 'imageprompt' in self._mains) else 'textprompt'
@@ -1381,8 +1382,8 @@ class DifyDslNodeExecutor:
             security_base_state_json=prep.get('security_base_state_json', ''),
         )
         if p_out.get('security_blocked') == 'yes':
-            res = _restore_side_outputs(json.loads(p_out['result_json']), p_out)
-            res['state'] = json.loads(p_out['state_json'])
+            res = _restore_side_outputs(loads_workflow_object(p_out['result_json'], 'result'), p_out)
+            res['state'] = loads_workflow_object(p_out['state_json'], 'state')
             return res, f'dify-dsl:{self.dsl_name}#{prompt_node}@{self.sha256[:8]}'
 
         merge_node = 'imagemerge' if (prompt_node == 'imageprompt' and 'imagemerge' in self._mains) else 'textmerge'
@@ -1394,8 +1395,8 @@ class DifyDslNodeExecutor:
             master_data_json=prep.get('master_data_json', master_data_json),
             security_base_state_json=prep.get('security_base_state_json', ''),
         )
-        res = _restore_side_outputs(json.loads(fin['result_json']), fin)
-        res['state'] = json.loads(fin['state_json'])
+        res = _restore_side_outputs(loads_workflow_object(fin['result_json'], 'result'), fin)
+        res['state'] = loads_workflow_object(fin['state_json'], 'state')
         return res, f'dify-dsl:{self.dsl_name}#{merge_node}@{self.sha256[:8]}'
 
     def execute_money_market(
@@ -1421,7 +1422,7 @@ class DifyDslNodeExecutor:
         if env_deal_rule and isinstance(message, dict) and not message.get('deal_condition_rule'):
             eff_msg = dict(message, deal_condition_rule=env_deal_rule)
         msg_json = json.dumps(eff_msg, ensure_ascii=False)
-        st_json = json.dumps(prev_state or {}, ensure_ascii=False)
+        st_json = workflow_state_input(prev_state)
         hist_json = json.dumps(history[-16:], ensure_ascii=False)
         raw_img_flag = bool(message.get('images_present', False)) if images_present is None else bool(images_present)
         eff_ocr = str(ocr_output or message.get('ocr_output') or '').strip()
@@ -1449,8 +1450,8 @@ class DifyDslNodeExecutor:
             return res_obj
 
         if prep.get('fast') == 'yes':
-            res = _restore_side_outputs(json.loads(prep['result_json']), prep)
-            res['state'] = json.loads(prep['state_json'])
+            res = _restore_side_outputs(loads_workflow_object(prep['result_json'], 'result'), prep)
+            res['state'] = loads_workflow_object(prep['state_json'], 'state')
             # 引用、档位和报户由本地与远端共用的 reconcile_money_target 核实，保留原消息引用。
             return res, f'dify-dsl:{self.dsl_name}#pre@{self.sha256[:8]}'
 
@@ -1465,8 +1466,8 @@ class DifyDslNodeExecutor:
             security_base_state_json=prep.get('security_base_state_json', ''),
         )
         if p_out.get('security_blocked') == 'yes':
-            res = _restore_side_outputs(json.loads(p_out['result_json']), p_out)
-            res['state'] = json.loads(p_out['state_json'])
+            res = _restore_side_outputs(loads_workflow_object(p_out['result_json'], 'result'), p_out)
+            res['state'] = loads_workflow_object(p_out['state_json'], 'state')
             return res, f'dify-dsl:{self.dsl_name}#{prompt_node}@{self.sha256[:8]}'
 
         col_mode = p_out.get('collateral_mode') == 'yes'
@@ -1474,9 +1475,9 @@ class DifyDslNodeExecutor:
             merge_node = 'imagecollateralmerge' if (col_mode and 'imagecollateralmerge' in self._mains) else ('imagemerge' if 'imagemerge' in self._mains else 'textmerge')
         else:
             merge_node = 'textcollateralmerge' if (col_mode and 'textcollateralmerge' in self._mains) else 'textmerge'
-        cur_state = json.loads(prep['state_json'])
+        cur_state = loads_workflow_object(prep['state_json'], 'state')
         grounded_payload = _build_grounded_money_dsl_events(
-            json.loads(p_out.get('message_json') or eff_msg_json),
+            loads_workflow_field(p_out.get('message_json') or eff_msg_json, 'message'),
             cur_state,
             collateral_mode=col_mode,
         )
@@ -1499,8 +1500,8 @@ class DifyDslNodeExecutor:
                 master_data_json=prep.get('master_data_json', master_data_json),
                 security_base_state_json=prep.get('security_base_state_json', ''),
             )
-        res = _restore_side_outputs(json.loads(fin['result_json']), fin)
-        res['state'] = json.loads(fin['state_json'])
+        res = _restore_side_outputs(loads_workflow_object(fin['result_json'], 'result'), fin)
+        res['state'] = loads_workflow_object(fin['state_json'], 'state')
         return res, f'dify-dsl:{self.dsl_name}#{merge_node}@{self.sha256[:8]}'
 
 

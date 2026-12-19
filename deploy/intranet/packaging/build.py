@@ -7,6 +7,7 @@ import hashlib
 import json
 import os
 import shutil
+import sys
 import tarfile
 import tempfile
 import zipfile
@@ -87,6 +88,7 @@ def sync_driver(d, site, deps, distribution, required=True):
 
 
 def _trace_huaxia_imports(source_bytes: bytes, project_root: Path = PROJECT) -> set[str]:
+    """保留供离线预检调用的单文件直接依赖查询。构建时使用完整递归闭包。"""
     found: set[str] = set()
     for node in ast.walk(ast.parse(source_bytes)):
         if isinstance(node, ast.Import):
@@ -106,6 +108,32 @@ def _trace_huaxia_imports(source_bytes: bytes, project_root: Path = PROJECT) -> 
                 if (project_root / f"huaxia/{mod_name}.py").is_file():
                     found.add(mod_name)
     return found
+
+
+def _copy_python_sources(d, pinned, spot_pinned):
+    """两个跑批入口和接收器共用跨包导入闭包，避免漏打新增模块。"""
+    if str(PROJECT) not in sys.path:
+        sys.path.insert(0, str(PROJECT))
+    from scripts.build_pure_offline_delivery import trace_ast_closure
+
+    entries = (
+        "huaxia/msg_receiver_service.py", "huaxia/context_store.py",
+        "huaxia/session_dispatcher.py", "huaxia/context_workflow.py",
+        "huaxia/spot_bond_workflow.py", "scripts/run_spot_bond_batch.py",
+        "scripts/run_money_batch.py", "scripts/test_context_dify.py",
+    )
+    modules, scripts = trace_ast_closure([PROJECT / rel for rel in entries])
+    for rel in sorted(set(entries) | set(modules) | set(scripts)):
+        src = PROJECT / rel
+        if rel == "scripts/__init__.py" and not src.is_file():
+            (d / "scripts").mkdir(parents=True, exist_ok=True)
+            (d / rel).write_bytes(b"")
+            continue
+        if rel in pinned and sha(src) != pinned[rel]:
+            raise RuntimeError("BASELINE_MISMATCH_" + rel)
+        if rel in spot_pinned and sha(src) != spot_pinned[rel]:
+            raise RuntimeError("SPOT_BASELINE_MISMATCH_" + rel)
+        copy(src, d / rel)
 
 
 def linux(d, prefix, deps, sync_deps=None, manifest_path=None, allow_missing_sync_drivers=False):
@@ -141,31 +169,9 @@ def linux(d, prefix, deps, sync_deps=None, manifest_path=None, allow_missing_syn
         sync_driver(d, d / "python" / std / "site-packages", vendor_dir, "psycopg_binary", required=False)
         if not has_psycopg and not allow_missing_sync_drivers:
             raise ValueError("MISSING_DRIVER_psycopg2_binary")
-    # Include business module import closure for both money-market receiver and spot-bond batch runner.
-    pending = {
-        n for n in (
-            "__init__", "context_client", "context_store", "entity_resolution",
-            "context_engine", "context_amendments", "msg_receiver_service",
-            "prompt_injection", "spot_bond_parser", "spot_bond_context",
-            "spot_bond_workflow", "session_dispatcher",
-        )
-    }
     pinned = json.loads((manifest_path or (PROJECT / "dify/context-manifest.json")).read_bytes())
     spot_pinned = json.loads((PROJECT / "dify/spot-bond-context-manifest.json").read_bytes())
-    seen = set()
-    while pending:
-        name = pending.pop()
-        if name in seen:
-            continue
-        seen.add(name)
-        rel = f"huaxia/{name}.py"
-        src = PROJECT / rel
-        if rel in pinned and sha(src) != pinned[rel]:
-            raise RuntimeError("BASELINE_MISMATCH_" + rel)
-        if rel in spot_pinned and sha(src) != spot_pinned[rel]:
-            raise RuntimeError("SPOT_BASELINE_MISMATCH_" + rel)
-        copy(src, d / rel)
-        pending.update(_trace_huaxia_imports(src.read_bytes(), PROJECT))
+    _copy_python_sources(d, pinned, spot_pinned)
     rel = "dify/huaxia-context.yml"
     if sha(PROJECT / rel) != pinned[rel]:
         raise RuntimeError("DSL_BASELINE_MISMATCH")
@@ -185,13 +191,6 @@ def linux(d, prefix, deps, sync_deps=None, manifest_path=None, allow_missing_syn
     for schema_rel in ("schemas/spot-bond-contract.json", "schemas/contract.json", "schemas/context-contract.json", "schemas/quote-conditions.json"):
         if (PROJECT / schema_rel).is_file():
             copy(PROJECT / schema_rel, d / schema_rel)
-    (d / "scripts").mkdir(parents=True, exist_ok=True)
-    if not (PROJECT / "scripts/__init__.py").is_file():
-        (d / "scripts/__init__.py").write_bytes(b"")
-    for script_name in ("__init__.py", "run_spot_bond_batch.py", "run_money_batch.py", "test_context_dify.py", "build_and_test_multi_quote_single_reply.py", "export_excel_results.py"):
-        src_script = PROJECT / "scripts" / script_name
-        if src_script.is_file():
-            copy(src_script, d / "scripts" / script_name)
     for path in (INTRANET / "runtime").iterdir():
         if path.suffix in {".py", ".sql", ".json"}:
             copy(path, d / "runtime" / path.name)

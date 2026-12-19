@@ -22,19 +22,25 @@ from concurrent.futures import FIRST_COMPLETED, Future, wait as futures_wait
 import contextlib
 from datetime import datetime, timezone
 import hashlib
+import io
 import json
 import logging
 from logging.handlers import RotatingFileHandler
 import os
 from pathlib import Path
+import posixpath
 import re
+import shutil
 import ssl
 import sys
+import tempfile
 import threading
 import time
 import urllib.request
+import uuid
 import xml.etree.ElementTree as ET
-from xml.sax.saxutils import escape
+from xml.parsers import expat
+from xml.sax.saxutils import escape, quoteattr
 import zipfile
 
 try:
@@ -52,8 +58,15 @@ from huaxia.bond_parser import (
 from huaxia.bond_parser.business_sheets import SpotBusinessSheetBuilder
 from huaxia.context_client import DifyContextClient, DifyRunError, workflow_used_model
 from huaxia.es_sync_fuzzy import EsFuzzyService
-from huaxia.session_dispatcher import SessionParallelDispatcher, derive_session_key, make_spot_bond_step_handler
+from huaxia.session_dispatcher import (
+    SessionParallelDispatcher, bind_session_scope, derive_session_key, make_spot_bond_step_handler,
+)
 from huaxia.spot_reference import add_reference_risk, prepare_reference
+from huaxia.workflow_wire import validate_workflow_identity
+from scripts.batch_checkpoint import (
+    BatchWorkflowVersion, ReportRows, append_row, bind_checkpoint_version, digest, exclusive_batch_output, iter_rows, parser_identity,
+    prepare_append, publish_workbook, read_row,
+)
 from scripts.build_and_test_multi_quote_single_reply import build_cases as build_mq_cases, evaluate_cases as evaluate_mq_cases
 from scripts.export_excel_results import NS, RNS, Workbook, colname
 from scripts.export_spot_business_excel import (
@@ -301,7 +314,7 @@ def _fmt_shorthand_line(sh: dict) -> str:
 def _chunk_text(
     text: str,
     *,
-    chunks_out: list[dict],
+    chunks_out: list[dict] | ReportRows,
     frag_counter: list[int],
     source_sheet: str,
     source_cell: str,
@@ -313,8 +326,8 @@ def _chunk_text(
     frag_counter[0] += 1
     frag_id = f'J{frag_counter[0]:04d}'
     digest = hashlib.sha256(text.encode('utf-8')).hexdigest()
-    parts = [text[i : i + CELL_CHAR_LIMIT] for i in range(0, len(text), CELL_CHAR_LIMIT)]
-    for idx, part in enumerate(parts, 1):
+    part_count = (len(text) + CELL_CHAR_LIMIT - 1) // CELL_CHAR_LIMIT
+    for idx, start in enumerate(range(0, len(text), CELL_CHAR_LIMIT), 1):
         chunks_out.append({
             'fragment_id': frag_id,
             'source_sheet': source_sheet,
@@ -322,17 +335,18 @@ def _chunk_text(
             'message_id': message_id,
             'field': field_name,
             'part': idx,
-            'total': len(parts),
+            'total': part_count,
             'sha256': digest,
-            'text': part,
+            'text': text[start:start + CELL_CHAR_LIMIT],
         })
-    return f'【分片:{frag_id}】共{len(parts)}片（SHA256:{digest[:16]}），完整无损JSON见“完整JSON分片”工作表'
+    return f'【分片:{frag_id}】共{part_count}片（SHA256:{digest[:16]}），完整无损JSON见“完整JSON分片”工作表'
 
 
 def _append_results_to_original_workbook(
     source_xlsx: Path,
     dest_xlsx: Path,
-    by_sheet_row: dict[tuple[str, int], list[dict]],
+    by_sheet_row: dict[tuple[str, int], list],
+    message_rows: ReportRows | None = None,
 ) -> dict:
     """在原始现券语料验证场景.xlsx各工作表右侧无损追加逐消息解析结果列。"""
     append_headers = [
@@ -351,118 +365,150 @@ def _append_results_to_original_workbook(
         ('result_json_short', '解析｜结构化结果JSON'),
     ]
 
-    M = {'m': NS}
-    ET.register_namespace('', NS)
-    ET.register_namespace('r', RNS)
-
-    with zipfile.ZipFile(source_xlsx, 'r') as zin:
-        entries = {name: zin.read(name) for name in zin.namelist()}
-
-    wb_root = ET.fromstring(entries['xl/workbook.xml'])
-    rels_root = ET.fromstring(entries['xl/_rels/workbook.xml.rels'])
-    rel_map = {r.attrib['Id']: r.attrib['Target'] for r in rels_root}
-
-    appended_cells = 0
-    for sh_el in wb_root.findall('.//m:sheets/m:sheet', M):
-        sh_name = sh_el.attrib['name']
-        rid = sh_el.attrib.get(f'{{{RNS}}}id')
-        target = rel_map.get(rid, '')
-        part_path = target if target.startswith('xl/') else f'xl/{target.lstrip("/")}'
-        if part_path not in entries:
-            continue
-        sheet_rows_map = {r_idx: recs for (s_n, r_idx), recs in by_sheet_row.items() if s_n == sh_name}
-        if not sheet_rows_map:
-            continue
-
-        tree = ET.fromstring(entries[part_path])
-        sheet_data = tree.find('m:sheetData', M)
-        if sheet_data is None:
-            continue
-
-        # 计算原工作表最大列号
-        max_col = 1
-        max_row = 1
-        for row_el in sheet_data.findall('m:row', M):
-            r_num = int(row_el.attrib.get('r', '1'))
-            max_row = max(max_row, r_num)
-            for c_el in row_el.findall('m:c', M):
-                ref = c_el.attrib.get('r', 'A1')
-                col_letters = re.match(r'^([A-Z]+)', ref)
-                if col_letters:
-                    c_idx = 0
-                    for ch in col_letters.group(1):
-                        c_idx = c_idx * 26 + (ord(ch) - 64)
-                    max_col = max(max_col, c_idx)
-
-        start_col = max_col + 1
-        row_elements = {int(r.attrib['r']): r for r in sheet_data.findall('m:row', M) if r.attrib.get('r')}
-
-        def make_inline_cell(col_i: int, row_i: int, val: str) -> ET.Element:
-            c = ET.Element(f'{{{NS}}}c', {'r': f'{colname(col_i)}{row_i}', 't': 'inlineStr'})
-            is_el = ET.SubElement(c, f'{{{NS}}}is')
-            t_el = ET.SubElement(is_el, f'{{{NS}}}t', {'{http://www.w3.org/XML/1998/namespace}space': 'preserve'})
-            safe_s = re.sub(r'[\x00-\x08\x0b\x0c\x0e-\x1f]', ' ', str(val or ''))
-            if len(safe_s) > CELL_CHAR_LIMIT:
-                safe_s = safe_s[:CELL_CHAR_LIMIT] + '...(详见逐消息解析结果表)'
-            t_el.text = safe_s
-            return c
-
-        # 写入第 1 行表头
-        hdr_row = row_elements.get(1)
-        if hdr_row is None:
-            hdr_row = ET.Element(f'{{{NS}}}row', {'r': '1'})
-            sheet_data.insert(0, hdr_row)
-            row_elements[1] = hdr_row
-        hdr_row.attrib.pop('spans', None)
-        for offset, (_, label) in enumerate(append_headers):
-            hdr_row.append(make_inline_cell(start_col + offset, 1, label))
-
-        # 写入各语料行（若同一单元格内含多条子消息如二次确认合并对话，按换行拼接展示）
-        for r_idx, recs in sorted(sheet_rows_map.items()):
-            r_el = row_elements.get(r_idx)
-            if r_el is None:
-                r_el = ET.SubElement(sheet_data, f'{{{NS}}}row', {'r': str(r_idx)})
-                row_elements[r_idx] = r_el
-            r_el.attrib.pop('spans', None)
-            max_row = max(max_row, r_idx)
-            for offset, (f_key, _) in enumerate(append_headers):
-                if len(recs) == 1:
-                    val = recs[0].get(f_key, '')
-                else:
-                    val = '\n---\n'.join(f"({idx}) {rec.get(f_key, '')}" for idx, rec in enumerate(recs, 1))
-                if isinstance(val, (list, dict)):
-                    val = json.dumps(val, ensure_ascii=False)
-                r_el.append(make_inline_cell(start_col + offset, r_idx, str(val or '')))
-                appended_cells += 1
-
-        sheet_data[:] = sorted(list(sheet_data), key=lambda el: int(el.attrib.get('r', '0')))
-
-        dim = tree.find('m:dimension', M)
-        if dim is not None:
-            dim.attrib['ref'] = f'A1:{colname(start_col + len(append_headers) - 1)}{max_row}'
-
-        entries[part_path] = ET.tostring(tree, encoding='utf-8', xml_declaration=True)
-
+    if source_xlsx.resolve() == dest_xlsx.resolve():
+        raise ValueError('ORIGINAL_WORKBOOK_IS_DESTINATION')
     dest_xlsx.parent.mkdir(parents=True, exist_ok=True)
-    with zipfile.ZipFile(dest_xlsx, 'w', zipfile.ZIP_DEFLATED) as zout:
-        for name, content in entries.items():
-            zout.writestr(name, content)
-
+    appended_cells = 0
+    with tempfile.TemporaryDirectory(dir=dest_xlsx.parent, prefix='.annotate-') as tmp:
+        staged = Path(tmp) / 'result.xlsx'
+        with zipfile.ZipFile(source_xlsx) as zin, zipfile.ZipFile(staged, 'w', zipfile.ZIP_DEFLATED) as zout:
+            workbook = ET.fromstring(zin.read('xl/workbook.xml'))
+            rels = ET.fromstring(zin.read('xl/_rels/workbook.xml.rels'))
+            rel_map = {rel.attrib['Id']: rel.attrib['Target'] for rel in rels}
+            sheets = {}
+            for sheet in workbook.findall(f'.//{{{NS}}}sheet'):
+                target = rel_map.get(sheet.attrib.get(f'{{{RNS}}}id'), '')
+                part = target if target.startswith('xl/') else posixpath.join('xl', target)
+                sheets[posixpath.normpath(part).lstrip('/')] = sheet.attrib['name']
+            changes = defaultdict(dict)
+            for (name, row), indices in by_sheet_row.items():
+                changes[name][row] = indices
+            for member in zin.infolist():
+                rows = changes.get(sheets.get(member.filename))
+                with zout.open(member.filename, 'w') as dest:
+                    if not rows:
+                        with zin.open(member) as source:
+                            shutil.copyfileobj(source, dest, length=256 * 1024)
+                        continue
+                    with zin.open(member) as source:
+                        col, last_row = _original_sheet_bounds(source)
+                    with zin.open(member) as source, io.TextIOWrapper(dest, encoding='utf-8', newline='') as writer:
+                        _annotate_sheet(source, writer.write, col + 1, max(last_row, max(rows)),
+                                        rows, message_rows, append_headers)
+                    appended_cells += len(rows) * len(append_headers)
+        verify_xlsx(staged)
+        os.replace(staged, dest_xlsx)
     return {'appended_cells': appended_cells, 'path': _rel_or_name(dest_xlsx)}
 
 
-def _writable_xlsx_path(preferred: Path) -> Path:
-    """若目标 .xlsx 正在被 Windows Excel 打开占用（PermissionError），自动递增生成 _v2/_v3 文件名避免写入失败。"""
-    cand = preferred
-    ver = 2
-    while cand.exists():
-        try:
-            cand.unlink()
-            return cand
-        except PermissionError:
-            cand = preferred.with_name(f'{preferred.stem}_v{ver}{preferred.suffix}')
-            ver += 1
-    return cand
+def _original_sheet_bounds(source):
+    """附注起始列由所有实际单元格决定，不能依赖可能已过期的 dimension。"""
+    last_col, last_row = 1, 0
+    current_col = 0
+
+    def measure(tag, attrs):
+        nonlocal last_col, last_row, current_col
+        local = tag.rpartition(':')[2]
+        if local == 'row':
+            number = int(attrs.get('r', last_row + 1))
+            if number <= last_row:
+                raise ValueError('ORIGINAL_SHEET_NON_MONOTONIC_ROW')
+            last_row = number
+            current_col = 0
+        elif local == 'c':
+            letters = re.match('[A-Z]+', attrs.get('r', ''))
+            if letters:
+                current_col = 0
+                for ch in letters[0]:
+                    current_col = current_col * 26 + ord(ch) - 64
+            else:
+                current_col += 1
+            last_col = max(last_col, current_col)
+
+    parser = expat.ParserCreate()
+    parser.StartElementHandler = measure
+    parser.ParseFile(source)
+    return last_col, last_row
+
+
+def _annotation_values(indices, records, headers):
+    """同一原表行可能对应多条消息，仅保留各目标单元格可展示的前缀。"""
+    values = [''] * len(headers)
+    for seq, index in enumerate(indices, 1):
+        record = records[index] if records is not None else index
+        for offset, (key, _) in enumerate(headers):
+            if len(values[offset]) > CELL_CHAR_LIMIT:
+                continue
+            value = record['result_json'] if key == 'result_json_short' and records is not None else record.get(key, '')
+            if len(indices) > 1:
+                value = ('\n---\n' if seq > 1 else '') + f'({seq}) {value}'
+            elif isinstance(value, (list, dict)):
+                value = json.dumps(value, ensure_ascii=False)
+            values[offset] = (values[offset] + str(value or ''))[:CELL_CHAR_LIMIT + 1]
+    return values
+
+
+def _annotate_sheet(source, write, start_col, last_row, rows, records, headers):
+    """第二遍按 XML 事件写入，保留现有命名空间和扩展元素，在相邻行间插入缺行。"""
+    end_col = start_col + len(headers) - 1
+    if end_col > 16384 or last_row > 1048576 or min(rows) < 1:
+        raise ValueError('XLSX_ANNOTATION_OUT_OF_RANGE')
+    pending = deque(sorted(set(rows) | {1}))
+    path = []
+    row_number = 0
+
+    def cells(prefix, number):
+        values = _annotation_values(rows.get(number, ()), records, headers)
+        if number == 1:
+            # 无表头的原件可能从第一行就有消息，避免相同坐标重复写两格或丢弃该消息。
+            values = [label + ('\n' + value if value else '') for (_, label), value in zip(headers, values)]
+        for column, value in enumerate(values, start_col):
+            text = re.sub(r'[\x00-\x08\x0b\x0c\x0e-\x1f]', ' ', value)
+            if len(text) > CELL_CHAR_LIMIT:
+                text = text[:CELL_CHAR_LIMIT] + '...(详见逐消息解析结果表)'
+            content = escape(text, {'\r': '&#13;'})
+            write(f'<{prefix}c r="{colname(column)}{number}" t="inlineStr"><{prefix}is>'
+                  f'<{prefix}t xml:space="preserve">{content}</{prefix}t></{prefix}is></{prefix}c>')
+
+    def missing_rows(before):
+        prefix = path[-1][:-len('sheetData')]
+        while pending and pending[0] < before:
+            number = pending.popleft()
+            write(f'<{prefix}row r="{number}">')
+            cells(prefix, number)
+            write(f'</{prefix}row>')
+
+    def start(tag, attrs):
+        nonlocal row_number
+        name = tag.rpartition(':')[2]
+        if len(path) == 1 and name == 'dimension':
+            attrs['ref'] = f'A1:{colname(end_col)}{last_row}'
+        if len(path) == 2 and path[-1].rpartition(':')[2] == 'sheetData' and name == 'row':
+            row_number = int(attrs.get('r', row_number + 1))
+            missing_rows(row_number)
+            if pending and pending[0] == row_number:
+                attrs.pop('spans', None)
+        path.append(tag)
+        write('<' + tag + ''.join(f' {key}={quoteattr(value)}' for key, value in attrs.items()) + '>')
+
+    def end(tag):
+        name = tag.rpartition(':')[2]
+        if len(path) == 3 and name == 'row' and path[-2].rpartition(':')[2] == 'sheetData':
+            if pending and pending[0] == row_number:
+                cells(tag[:-len('row')], pending.popleft())
+        elif len(path) == 2 and name == 'sheetData':
+            missing_rows(last_row + 1)
+        write(f'</{tag}>')
+        path.pop()
+
+    parser = expat.ParserCreate()
+    parser.StartElementHandler = start
+    parser.EndElementHandler = end
+    parser.DefaultHandler = write
+    parser.XmlDeclHandler = lambda *_: write('<?xml version="1.0" encoding="UTF-8"?>')
+    parser.ParseFile(source)
+    if pending:
+        raise ValueError('ORIGINAL_WORKSHEET_MISSING_DATA')
 
 
 def verify_xlsx(xlsx_path: Path) -> dict:
@@ -477,23 +523,26 @@ def verify_xlsx(xlsx_path: Path) -> dict:
         total_cells = 0
         for name in names:
             if name.startswith('xl/worksheets/sheet') and name.endswith('.xml'):
-                root = ET.fromstring(zf.read(name))
                 prev_row_r = 0
-                for row_el in root.findall('.//{http://schemas.openxmlformats.org/spreadsheetml/2006/main}sheetData/{http://schemas.openxmlformats.org/spreadsheetml/2006/main}row'):
-                    if 'r' in row_el.attrib:
-                        cur_r = int(row_el.attrib['r'])
-                        if cur_r <= prev_row_r:
-                            raise ValueError(f'{xlsx_path.name}:{name}: non-monotonic row r={cur_r} after {prev_row_r}')
-                        prev_row_r = cur_r
-                for c in root.findall('.//{http://schemas.openxmlformats.org/spreadsheetml/2006/main}c'):
-                    total_cells += 1
-                    t_el = c.find('.//{http://schemas.openxmlformats.org/spreadsheetml/2006/main}t')
-                    if t_el is not None and t_el.text and len(t_el.text) > 32767:
-                        raise ValueError(f'{xlsx_path.name}:{name}:{c.attrib.get("r")} exceeds 32767 chars')
+                with zf.open(name) as source:
+                    for _, element in ET.iterparse(source, events=('end',)):
+                        if element.tag == f'{{{NS}}}row':
+                            if 'r' in element.attrib:
+                                cur_r = int(element.attrib['r'])
+                                if cur_r <= prev_row_r:
+                                    raise ValueError(f'{xlsx_path.name}:{name}: non-monotonic row r={cur_r} after {prev_row_r}')
+                                prev_row_r = cur_r
+                            element.clear()
+                        elif element.tag == f'{{{NS}}}c':
+                            total_cells += 1
+                            text = element.find(f'.//{{{NS}}}t')
+                            if text is not None and text.text and len(text.text) > 32767:
+                                raise ValueError(f'{xlsx_path.name}:{name}:{element.attrib.get("r")} exceeds 32767 chars')
+                            element.clear()
     return {'valid': True, 'sheets': sheets, 'total_cells': total_cells}
 
 
-_SPOT_CHECKPOINT_SCHEMA_VERSION = 2
+_SPOT_CHECKPOINT_SCHEMA_VERSION = 4
 _RESUME_STATE_FILENAME = 'resume_state.json'
 _RESUME_PARTIAL_FILENAME = 'resume_state.partial.jsonl'
 _HEAVY_PROJECTION_SKIP_KEYS = frozenset({
@@ -530,33 +579,7 @@ def _normalize_digest_value(val):
 
 
 def _spot_message_input_digest(message: dict, session_key: str) -> str:
-    payload = {
-        'session_key': str(session_key),
-        'session_id': message.get('session_id'),
-        'conversation_id': message.get('conversation_id'),
-        'message_id': str(message.get('message_id') or ''),
-        'raw_text': message.get('raw_text'),
-        'message_direction': message.get('message_direction'),
-        'message_time': message.get('message_time'),
-        'content_type': message.get('content_type'),
-        'reply_to_message_id': message.get('reply_to_message_id'),
-        'reply_reference': message.get('reply_reference'),
-        'sender_id': message.get('sender_id'),
-        'sender_name': message.get('sender_name'),
-        'source_account_id': message.get('source_account_id'),
-        'our_trader_name': message.get('our_trader_name'),
-        'counterparty_name': message.get('counterparty_name'),
-        'contains_image_placeholder': bool(message.get('contains_image_placeholder', False)),
-        'ocr_text': message.get('ocr_text'),
-        'ocr_text_normalized': message.get('ocr_text_normalized'),
-        'attachments': _normalize_digest_value(message.get('attachments')),
-        'images': _normalize_digest_value(message.get('images')),
-        'image_paths': _normalize_digest_value(message.get('image_paths')),
-        'original_images': _normalize_digest_value(message.get('original_images')),
-    }
-    return hashlib.sha256(
-        json.dumps(payload, sort_keys=True, ensure_ascii=False, separators=(',', ':'), default=str).encode('utf-8')
-    ).hexdigest()
+    return digest([session_key, _normalize_digest_value(message)])
 
 
 def _spot_options_digest(
@@ -567,18 +590,12 @@ def _spot_options_digest(
     strict_wf: bool,
     dify_app_info: dict | None,
     explicit_workflow_id: str | None,
-    driver_mode: str | None,
+    driver,
     dsl_sha256: str,
-) -> tuple[str, str, str | None]:
-    app_wf_id = str((dify_app_info or {}).get('workflow_id') or (dify_app_info or {}).get('id') or '').strip() or None
-    eff_explicit_wf_id = str(explicit_workflow_id or '').strip() or app_wf_id
+) -> tuple[str, str | None, str | None]:
+    app_wf_id = str((dify_app_info or {}).get('workflow_id') or '').strip() or None
+    configured_wf_id = str(explicit_workflow_id or '').strip() or None
     app_name = (dify_app_info or {}).get('name')
-    if eff_explicit_wf_id:
-        configured_wf_id = eff_explicit_wf_id
-    elif effective_mode == 'dify':
-        configured_wf_id = f"dify:{app_name or resolved_wf_name or ''}:{dsl_sha256[:16]}"
-    else:
-        configured_wf_id = f"{effective_mode}:{driver_mode or 'embedded'}:{dsl_sha256[:16]}"
     payload = {
         'schema_version': _SPOT_CHECKPOINT_SCHEMA_VERSION,
         'mode': effective_mode,
@@ -586,16 +603,13 @@ def _spot_options_digest(
         'dify_workflow_name': resolved_wf_name,
         'strict_workflow_name': bool(strict_wf),
         'dify_app_name': app_name,
+        'dify_app_id': (dify_app_info or {}).get('id'),
         'dify_app_workflow_id': app_wf_id,
-        'explicit_workflow_id': eff_explicit_wf_id,
         'configured_workflow_id': configured_wf_id,
-        'driver_mode': driver_mode if effective_mode == 'bond_parser' else None,
+        'driver': parser_identity(driver),
         'dsl_sha256': dsl_sha256,
     }
-    digest = hashlib.sha256(
-        json.dumps(payload, sort_keys=True, ensure_ascii=False, separators=(',', ':')).encode('utf-8')
-    ).hexdigest()
-    return digest, configured_wf_id, eff_explicit_wf_id
+    return digest(payload), configured_wf_id, app_wf_id
 
 
 def _extract_projection_state(state_obj: dict | str | None, result_obj: dict | None, message: dict | None) -> dict:
@@ -747,6 +761,7 @@ def run_spot_bond_sessions(
     halt_session_on_error: bool = False,
     retain_state_json: bool = False,
     on_session_done=None,
+    collect_outputs: bool = True,
 ) -> tuple[list[dict], dict]:
     """有界提交与消费的现券会话并行调度器：跨会话并行、同会话串行、不留存逐轮大状态并在会话结束时立即淘汰。"""
     if not messages:
@@ -774,8 +789,10 @@ def run_spot_bond_sessions(
 
     session_queues: dict[str, deque[tuple[int, dict]]] = {}
     total_per_session: dict[str, int] = {}
+    scopes = {}
     for idx, msg in enumerate(messages):
         skey = key_fn(msg)
+        bind_session_scope(scopes, skey, msg)
         q = session_queues.get(skey)
         if q is None:
             q = deque()
@@ -784,12 +801,11 @@ def run_spot_bond_sessions(
         q.append((idx, msg))
         total_per_session[skey] += 1
 
-    remaining_per_session = dict(total_per_session)
     pending_sessions = deque(session_queues.keys())
-    outputs: list[dict | None] = [None] * len(messages)
+    outputs: list[dict | None] = [None] * len(messages) if collect_outputs else []
     faulted_sessions: dict[str, str] = {}
     pending_evict: set[str] = set()
-    max_active_sessions = max(int(max_workers) * 2, 16)
+    max_active_sessions = max(1, int(max_workers) * 2)
 
     with SessionParallelDispatcher(
         handler,
@@ -824,19 +840,16 @@ def run_spot_bond_sessions(
                 for fut in done:
                     orig_idx, skey = in_flight.pop(fut)
                     step_payload = fut.result()
-                    outputs[orig_idx] = step_payload
+                    if collect_outputs:
+                        outputs[orig_idx] = step_payload
                     if step_payload.get('execution') == 'failed':
                         faulted_sessions[skey] = step_payload.get('error') or 'FAILED'
-                    remaining_per_session[skey] -= 1
                     if session_queues[skey]:
                         _submit_next(skey)
                     else:
                         session_queues.pop(skey, None)
                         if on_session_done is not None:
-                            try:
-                                on_session_done(skey)
-                            except Exception:
-                                pass
+                            on_session_done(skey)
                         if not _try_evict(skey, wait_briefly=False):
                             pending_evict.add(skey)
                         if pending_sessions:
@@ -869,38 +882,23 @@ def _load_saved_spot_steps(output_dir: Path) -> dict[str, dict]:
     for candidate in (output_dir / 'runs.jsonl', output_dir / 'runs.partial.jsonl'):
         if not candidate.is_file():
             continue
-        for raw_ln in candidate.read_text(encoding='utf-8').splitlines():
-            ln = raw_ln.strip()
-            if not ln:
-                continue
-            try:
-                rec = json.loads(ln)
-            except Exception:
-                continue
-            mid = rec.get('message_id')
-            if not mid or not isinstance(rec.get('result'), dict):
-                continue
-            exec_st = rec.get('execution_status') or rec.get('execution') or ''
-            is_ok = exec_st == 'succeeded' or str(exec_st).startswith('已执行')
-            if not is_ok:
-                continue
-            res_copy = dict(rec['result'])
-            has_used_llm = rec.get('used_llm') is not None
-            if (rec.get('workflow_run_id') or rec.get('workflow_id') or has_used_llm) and '_dify_proof' not in res_copy:
-                res_copy['_dify_proof'] = {
-                    'workflow_run_id': rec.get('workflow_run_id'),
-                    'workflow_id': rec.get('workflow_id'),
-                    **({'used_llm': rec.get('used_llm')} if has_used_llm else {}),
+        with candidate.open('rb') as fp:
+            for _, rec in iter_rows(fp):
+                if not rec or not rec.get('message_id') or not isinstance(rec.get('result'), dict):
+                    continue
+                exec_st = rec.get('execution_status') or rec.get('execution') or ''
+                if exec_st != 'succeeded' and not str(exec_st).startswith('已执行'):
+                    continue
+                mid = str(rec['message_id'])
+                by_mid[mid] = {
+                    'session_key': rec.get('session_key') or rec.get('session_id'),
+                    'message_id': mid,
+                    'execution': 'succeeded',
+                    'error': None,
+                    'elapsed_ms': float(rec.get('elapsed_ms') or 0.0),
+                    'result': _restore_step_result_proof(rec),
+                    'state_json': rec.get('state_json', '{}'),
                 }
-            by_mid[str(mid)] = {
-                'session_key': rec.get('session_key') or rec.get('session_id'),
-                'message_id': str(mid),
-                'execution': 'succeeded',
-                'error': None,
-                'elapsed_ms': float(rec.get('elapsed_ms') or 0.0),
-                'result': res_copy,
-                'state_json': rec.get('state_json', '{}'),
-            }
     return by_mid
 
 
@@ -916,98 +914,176 @@ def _restore_step_result_proof(rec: dict) -> dict:
     return res_copy
 
 
-def _load_saved_spot_checkpoints(output_dir: Path) -> dict[str, dict]:
-    """从受控续跑伴生文件（resume_state.json 与中断残留的 resume_state.partial.jsonl）加载按会话分组的检查点。
+_STATE_HEADER = ('{"schema_version":%d,"sessions":{\n' % _SPOT_CHECKPOINT_SCHEMA_VERSION).encode()
 
-    纯 runs.jsonl 不含可恢复会话状态与输入/选项摘要，严禁将其当作可续跑检查点。
-    """
-    sessions: dict[str, dict] = {}
+
+def _spot_header(line: bytes) -> dict:
+    # 每个会话头以 "steps":[ 结束，步骤各占一行。逐行读取仍保持标准 JSON 对象格式。
+    obj = json.loads(b'{' + line.lstrip(b',') + b']}}')
+    (skey, header), = obj.items()
+    if header.pop('steps') or header.get('session_id') != skey:
+        raise ValueError('INVALID_SESSION_HEADER')
+    return header
+
+
+def _spot_record_valid(row: dict, generation: str, session_digest: str, seq: int) -> bool:
+    return (
+        row.get('schema_version') == _SPOT_CHECKPOINT_SCHEMA_VERSION
+        and row.get('generation') == generation
+        and row.get('session_digest') == session_digest
+        and row.get('seq_index') == seq
+        and isinstance(row.get('result'), dict)
+        and (row.get('execution') != 'succeeded'
+             or (row.get('has_state') is True and isinstance(row.get('projection_state'), dict)))
+        and row.get('record_digest') == digest({k: v for k, v in row.items() if k != 'record_digest'})
+    )
+
+
+def _load_saved_spot_checkpoints(
+    output_dir: Path, session_digests: dict[str, str], session_lengths: dict[str, int],
+    input_digests: dict[tuple[str, int], str], input_messages: dict, mode: str, required_ids: tuple,
+    *, provisional: bool = False,
+) -> dict[str, dict]:
+    """只索引同一代的完整会话。出现新首轮后，旧代的全部步骤和末态立即失效。"""
+    saved: dict[str, dict] = {}
+
+    def matches(row: dict, skey: str, slot: dict, seq: int, end_state=None) -> bool:
+        generation = slot['generation']
+        message = input_messages.get((skey, seq))
+        if not (
+            message and isinstance(generation, str) and generation
+            and row.get('session_id') == skey
+            and row.get('message_id') == str(message.get('message_id') or '')
+            and row.get('session_len') == session_lengths[skey]
+            and row.get('execution') == 'succeeded'
+            and row.get('input_digest') == input_digests.get((skey, seq))
+            and _spot_record_valid(row, generation, session_digests[skey], seq)
+        ):
+            return False
+        result = row['result']
+        proof = result.get('_dify_proof') or {}
+        trace = (result.get('_parser_meta') or {}).get('parser_trace') or {}
+        if (not bind_checkpoint_version(slot, mode, proof, trace, required_ids, provisional=provisional)
+                or row.get('workflow_id') != proof.get('workflow_id')):
+            return False
+        try:
+            validate_workflow_identity(message, result, row['projection_state'])
+            if end_state is not None:
+                validate_workflow_identity(message, result, end_state)
+        except ValueError:
+            return False
+        return True
+
     state_file = output_dir / _RESUME_STATE_FILENAME
     if state_file.is_file():
-        try:
-            doc = json.loads(state_file.read_text(encoding='utf-8'))
-        except Exception:
-            doc = None
-        if isinstance(doc, dict) and doc.get('schema_version') == _SPOT_CHECKPOINT_SCHEMA_VERSION:
-            raw_sessions = doc.get('sessions')
-            if isinstance(raw_sessions, dict):
-                for skey, srec in raw_sessions.items():
-                    if not isinstance(srec, dict):
-                        continue
-                    steps_map: dict[int, dict] = {}
-                    for st in srec.get('steps') or ():
-                        if not isinstance(st, dict):
-                            continue
-                        seq_i = st.get('seq_index')
-                        if isinstance(seq_i, int) and seq_i >= 0 and isinstance(st.get('result'), dict):
-                            steps_map[seq_i] = st
-                    sessions[str(skey)] = {
-                        'session_id': str(srec.get('session_id') or skey),
-                        'session_len': srec.get('session_len'),
-                        'options_digest': srec.get('options_digest'),
-                        'configured_workflow_id': srec.get('configured_workflow_id'),
-                        'has_end_state': bool(srec.get('has_end_state')) and isinstance(srec.get('end_state'), dict),
-                        'end_state': srec.get('end_state') if isinstance(srec.get('end_state'), dict) else None,
-                        'steps': steps_map,
-                    }
+        with state_file.open('rb') as fp:
+            if fp.readline(len(_STATE_HEADER) + 1) == _STATE_HEADER:
+                try:
+                    while True:
+                        header_offset = fp.tell()
+                        line = fp.readline()
+                        if line == b'}}\n':
+                            break
+                        header = _spot_header(line)
+                        skey = header['session_id']
+                        generation = header['generation']
+                        size = header['session_len']
+                        valid = (
+                            session_lengths.get(skey) == size and size > 0
+                            and header.get('session_digest') == session_digests.get(skey)
+                            and header.get('has_end_state') is True and isinstance(header.get('end_state'), dict)
+                        )
+                        slot = dict(generation=generation, offsets=[], header=header_offset)
+                        for seq in range(size):
+                            pos = fp.tell()
+                            data = fp.readline()
+                            if not data or (seq and not data.startswith(b',')):
+                                raise ValueError('INCOMPLETE_SPOT_SESSION')
+                            if valid:
+                                start = int(seq > 0)
+                                row = json.loads(data[start:])
+                                end_state = header['end_state'] if seq == size - 1 else None
+                                valid = matches(row, skey, slot, seq, end_state)
+                                slot['offsets'].append((pos + start, len(data) - start))
+                        if fp.readline() != b']}\n':
+                            raise ValueError('INCOMPLETE_SPOT_SESSION')
+                        if valid and row.get('end_state_digest') == digest(header['end_state']):
+                            saved[skey] = slot
+                except (ValueError, KeyError, TypeError, AttributeError, OverflowError):
+                    # 旧版本或损坏的伴生文档不能提供可信的会话边界。
+                    saved.clear()
 
     partial_file = output_dir / _RESUME_PARTIAL_FILENAME
     if partial_file.is_file():
-        for raw_ln in partial_file.read_text(encoding='utf-8').splitlines():
-            ln = raw_ln.strip()
-            if not ln:
-                continue
-            try:
-                rec = json.loads(ln)
-            except Exception:
-                continue
-            if not isinstance(rec, dict) or rec.get('schema_version') != _SPOT_CHECKPOINT_SCHEMA_VERSION:
-                continue
-            skey = str(rec.get('session_id') or '')
-            seq_i = rec.get('seq_index')
-            if not skey or not isinstance(seq_i, int) or seq_i < 0 or not isinstance(rec.get('result'), dict):
-                continue
-            slot = sessions.setdefault(
-                skey,
-                {
-                    'session_id': skey,
-                    'session_len': rec.get('session_len'),
-                    'options_digest': rec.get('options_digest'),
-                    'configured_workflow_id': rec.get('configured_workflow_id'),
-                    'has_end_state': False,
-                    'end_state': None,
-                    'steps': {},
-                },
-            )
-            if rec.get('execution') != 'succeeded':
-                # 若增量日志里该会话出现失败/阻塞，清掉结束状态标记，迫使重跑该会话
-                slot['has_end_state'] = False
-                slot['end_state'] = None
-                slot['steps'].pop(seq_i, None)
-                continue
-            if rec.get('session_len') is not None:
-                slot['session_len'] = rec.get('session_len')
-            if rec.get('options_digest'):
-                slot['options_digest'] = rec.get('options_digest')
-            if rec.get('configured_workflow_id'):
-                slot['configured_workflow_id'] = rec.get('configured_workflow_id')
-            slot['steps'][seq_i] = rec
-            if rec.get('has_end_state') and isinstance(rec.get('session_end_state'), dict):
-                slot['has_end_state'] = True
-                slot['end_state'] = rec['session_end_state']
-    return sessions
+        pending: dict[str, dict] = {}
+        with partial_file.open('rb') as fp:
+            for location, row in iter_rows(fp):
+                if not row or not isinstance(row.get('session_id'), str):
+                    # 截断记录不能连接两段会话，已完整校验的其他会话仍可复用。
+                    pending.clear()
+                    continue
+                skey = row['session_id']
+                saved.pop(skey, None)
+                if row.get('seq_index') == 0:
+                    pending[skey] = dict(generation=row.get('generation'), offsets=[], header=None)
+                slot = pending.get(skey)
+                if not slot:
+                    continue
+                seq = len(slot['offsets'])
+                if not matches(row, skey, slot, seq, row.get('session_end_state')):
+                    pending.pop(skey)
+                    continue
+                slot['offsets'].append(location)
+                if seq + 1 == session_lengths[skey]:
+                    pending.pop(skey)
+                    if (row.get('has_end_state') is True and isinstance(row.get('session_end_state'), dict)
+                            and row.get('end_state_digest') == digest(row['session_end_state'])):
+                        saved[skey] = slot
+    return saved
 
 
-def _write_resume_state_atomic(resume_state_path: Path, sessions_doc: dict[str, dict]) -> None:
+def _write_resume_state_atomic(resume_state_path: Path, sessions, get_step, old_reader) -> None:
+    """按会话、轮次流式输出标准 JSON，写盘成功前保留上次完整文件。"""
     tmp_path = resume_state_path.with_name(resume_state_path.name + '.tmp')
-    payload = {
-        'schema_version': _SPOT_CHECKPOINT_SCHEMA_VERSION,
-        'sessions': sessions_doc,
-    }
-    tmp_path.write_text(json.dumps(payload, ensure_ascii=False, allow_nan=False), encoding='utf-8')
+    with tmp_path.open('wb') as fp:
+        fp.write(_STATE_HEADER)
+        for i, (skey, slot) in enumerate(sessions):
+            size = len(slot['offsets'])
+            last = get_step(skey, size - 1)
+            if slot['header'] is None:
+                end_state = last['session_end_state']
+            else:
+                old_reader.seek(slot['header'])
+                end_state = _spot_header(old_reader.readline())['end_state']
+            if last.get('end_state_digest') != digest(end_state):
+                raise ValueError('INVALID_CHECKPOINT_END_STATE')
+            header = {
+                'session_id': skey, 'session_len': size, 'generation': slot['generation'],
+                'options_digest': last['options_digest'], 'session_digest': last['session_digest'],
+                'configured_workflow_id': last['configured_workflow_id'],
+                'has_end_state': True, 'end_state': end_state,
+            }
+            if i:
+                fp.write(b',')
+            fp.write(json.dumps({skey: header}, ensure_ascii=False, allow_nan=False).encode('utf-8')[1:-2])
+            fp.write(b',"steps":[\n')
+            for seq in range(size):
+                row = get_step(skey, seq)
+                row.pop('session_end_state', None)
+                row.pop('has_end_state', None)
+                row.pop('record_digest')
+                row['record_digest'] = digest(row)
+                if seq:
+                    fp.write(b',')
+                fp.write((json.dumps(row, ensure_ascii=False, allow_nan=False) + '\n').encode('utf-8'))
+            fp.write(b']}\n')
+        fp.write(b'}}\n')
+    if old_reader is not None:
+        old_reader.close()
     os.replace(tmp_path, resume_state_path)
 
 
+@exclusive_batch_output
 def run_batch(
     output_dir: Path,
     max_workers: int = 8,
@@ -1025,6 +1101,7 @@ def run_batch(
     limit: int | None = None,
     run_multi_quote_eval: bool = True,
     resume: bool = False,
+    _report_rows=None,
     batch_corpus_file: Path | None = None,
 ) -> dict:
     env_dsl = (os.environ.get('DIFY_SPOT_BOND_DSL_PATH') or '').strip()
@@ -1106,6 +1183,7 @@ def run_batch(
                 wire_msg = {k: v for k, v in message.items() if k != 'original_images'}
                 drv_res = bond_driver.parse(wire_msg, prev_state, hist_slice)
                 eng_out = drv_res.engine_out
+                validate_workflow_identity(message, eng_out, eng_out.get('state') or {})
                 is_blocked = eng_out.get('processing_status') == 'security_blocked'
                 if is_blocked:
                     next_st = prev_state_json or '{}'
@@ -1129,30 +1207,41 @@ def run_batch(
             dify_pre_main, dsl_sha256 = _compile_dify_pre_node(dsl_path)
             logger.info('local_dify_node_engine_ready | dsl=%s sha256=%s workers=%d', dsl_path.name, dsl_sha256[:16], max_workers)
 
-        options_digest, configured_workflow_id, explicit_workflow_id = _spot_options_digest(
+        options_digest, configured_workflow_id, app_workflow_id = _spot_options_digest(
             effective_mode=effective_mode,
             resolved_url=resolved_url,
             resolved_wf_name=resolved_wf_name,
             strict_wf=strict_wf,
             dify_app_info=dify_app_info,
             explicit_workflow_id=resolved_wf_id_arg,
-            driver_mode=getattr(bond_driver, 'mode', None),
+            driver=bond_driver,
             dsl_sha256=dsl_sha256,
         )
 
-        messages = [
-            json.loads(ln)
-            for ln in messages_path.read_text(encoding='utf-8').splitlines()
-            if ln.strip()
-        ]
-        if sheet_filter:
-            messages = [m for m in messages if m.get('source_sheet') == sheet_filter]
-        if limit is not None and limit > 0:
-            messages = messages[:limit]
+        workflow_version = BatchWorkflowVersion(configured_workflow_id, app_workflow_id)
+        if effective_mode == 'dify':
+            # /info 可能只含同名应用，连接凭据仅参与摘要计算。
+            options_digest = digest([options_digest, resolved_key])
+
+        messages = []
+        with messages_path.open(encoding='utf-8') as fp:
+            for line in fp:
+                if not line.strip():
+                    continue
+                msg = json.loads(line)
+                if sheet_filter and msg.get('source_sheet') != sheet_filter:
+                    continue
+                messages.append(msg)
+                if limit and 0 < limit <= len(messages):
+                    break
         if not messages:
             raise ValueError('NO_MESSAGES_SELECTED')
 
-        unique_sessions = len({derive_session_key(m) for m in messages})
+        scopes = {}
+        for m in messages:
+            bind_session_scope(scopes, derive_session_key(m), m)
+        unique_sessions = len(scopes)
+        del scopes
         logger.info(
             'batch_dispatch_start | mode=%s messages=%d sessions=%d workers=%d file=%s',
             effective_mode,
@@ -1169,14 +1258,12 @@ def run_batch(
         resume_partial_path = output_dir / _RESUME_PARTIAL_FILENAME
         partial_lock = threading.Lock()
 
-        saved_checkpoints = _load_saved_spot_checkpoints(output_dir) if resume else {}
         if not resume:
             partial_runs_path.unlink(missing_ok=True)
             resume_partial_path.unlink(missing_ok=True)
-            resume_state_path.unlink(missing_ok=True)
 
-        business_table_rows: list[dict] = []
-        msg_table_rows: list[dict] = []
+        business_table_rows = _report_rows()
+        msg_table_rows = _report_rows()
         fast_path_msg_count = 0
         risk_flagged_msg_count = 0
         es_fuzzy_svc = EsFuzzyService(
@@ -1189,15 +1276,15 @@ def run_batch(
                 es_fuzzy_svc.sync_from_directory(replace_type=False, push_remote=False)
         except Exception:
             pass
-        sheet_builder = SpotBusinessSheetBuilder(fuzzy_service=es_fuzzy_svc)
-        core_walkthrough_rows: list[dict] = []
-        full30_session_rows: list[dict] = []
-        quote_detail_rows: list[dict] = []
-        amendment_shorthand_rows: list[dict] = []
-        deal_detail_rows: list[dict] = []
-        chunk_rows: list[dict] = []
+        sheet_builder = SpotBusinessSheetBuilder(fuzzy_service=es_fuzzy_svc, row_factory=_report_rows)
+        core_walkthrough_rows = _report_rows()
+        full30_session_rows = _report_rows()
+        quote_detail_rows = _report_rows()
+        amendment_shorthand_rows = _report_rows()
+        deal_detail_rows = _report_rows()
+        chunk_rows = _report_rows()
         frag_counter = [0]
-        by_sheet_row: dict[tuple[str, int], list[dict]] = defaultdict(list)
+        by_sheet_row: dict[tuple[str, int], list[int]] = defaultdict(list)
         session_turn_counters: Counter = Counter()
 
         sheet_stats: dict[str, Counter] = defaultdict(Counter)
@@ -1212,97 +1299,47 @@ def run_batch(
         done_counter = [0]
         total_msgs = len(messages)
 
-        sessions_msgs: dict[str, list[dict]] = defaultdict(list)
-        indexed_messages: list[tuple[str, int, dict]] = []
+        session_lengths: Counter = Counter()
+        indexed_messages: deque[tuple[str, int, dict]] = deque()
         input_digests: dict[tuple[str, int], str] = {}
         for m in messages:
             skey = derive_session_key(m)
-            seq_idx = len(sessions_msgs[skey])
-            sessions_msgs[skey].append(m)
+            seq_idx = session_lengths[skey]
+            session_lengths[skey] += 1
             indexed_messages.append((skey, seq_idx, m))
             input_digests[(skey, seq_idx)] = _spot_message_input_digest(m, skey)
-        session_lengths = {skey: len(s_msgs) for skey, s_msgs in sessions_msgs.items()}
 
-        resumed_step_by_key: dict[tuple[str, int], dict] = {}
-        resumed_projection_by_key: dict[tuple[str, int], dict] = {}
-        resumed_sessions_doc: dict[str, dict] = {}
-        if resume and saved_checkpoints:
-            for skey, s_msgs in sessions_msgs.items():
-                srec = saved_checkpoints.get(skey)
-                if not srec:
-                    continue
-                if not (srec.get('has_end_state') and isinstance(srec.get('end_state'), dict)):
-                    continue
-                if srec.get('session_len') is not None and srec.get('session_len') != len(s_msgs):
-                    continue
-                saved_steps = srec.get('steps') or {}
-                if len(saved_steps) != len(s_msgs):
-                    continue
-                valid_session = True
-                validated_steps: list[dict] = []
-                for seq_idx, m in enumerate(s_msgs):
-                    st = saved_steps.get(seq_idx)
-                    if not isinstance(st, dict):
-                        valid_session = False
-                        break
-                    if (
-                        st.get('execution') != 'succeeded'
-                        or st.get('session_id') != skey
-                        or str(st.get('message_id') or '') != str(m.get('message_id') or '')
-                        or st.get('seq_index') != seq_idx
-                        or st.get('input_digest') != input_digests[(skey, seq_idx)]
-                        or st.get('options_digest') != options_digest
-                        or st.get('configured_workflow_id') != configured_workflow_id
-                        or (explicit_workflow_id and st.get('workflow_id') != explicit_workflow_id)
-                        or not (st.get('has_state') is True and isinstance(st.get('projection_state'), dict))
-                        or not isinstance(st.get('result'), dict)
-                    ):
-                        valid_session = False
-                        break
-                    validated_steps.append(st)
-                if not valid_session:
-                    continue
-                for seq_idx, st in enumerate(validated_steps):
-                    res_restored = _restore_step_result_proof(st)
-                    resumed_step_by_key[(skey, seq_idx)] = {
-                        'session_key': skey,
-                        'message_id': str(st['message_id']),
-                        'execution': 'succeeded',
-                        'error': None,
-                        'elapsed_ms': float(st.get('elapsed_ms') or 0.0),
-                        'result': res_restored,
-                        'state_json': '{}',
-                    }
-                    resumed_projection_by_key[(skey, seq_idx)] = st['projection_state']
-                resumed_sessions_doc[skey] = {
-                    'session_id': skey,
-                    'session_len': len(s_msgs),
-                    'options_digest': options_digest,
-                    'configured_workflow_id': configured_workflow_id,
-                    'has_end_state': True,
-                    'end_state': srec['end_state'],
-                    'steps': validated_steps,
-                }
-            if resumed_step_by_key:
-                done_counter[0] = len(resumed_step_by_key)
-                logger.info('spot_resume_loaded | resumed_messages=%d/%d', len(resumed_step_by_key), total_msgs)
-
-        pending_messages = [
-            m for skey, seq_idx, m in indexed_messages if (skey, seq_idx) not in resumed_step_by_key
-        ]
+        session_digests = {
+            skey: digest([skey, options_digest, [input_digests[skey, i] for i in range(size)]])
+            for skey, size in session_lengths.items()
+        }
+        provisional = effective_mode == 'dify' and not workflow_version.workflow_id
+        checkpoints = _load_saved_spot_checkpoints(
+            output_dir, session_digests, session_lengths, input_digests,
+            {(key, seq): message for key, seq, message in indexed_messages},
+            effective_mode, (configured_workflow_id, app_workflow_id),
+            provisional=provisional,
+        ) if resume else {}
+        candidates = workflow_version.defer(checkpoints, len(session_lengths)) if provisional else {}
+        resumed_count = sum(len(slot['offsets']) for slot in checkpoints.values())
+        if resumed_count:
+            done_counter[0] = resumed_count
+            logger.info('spot_resume_loaded | resumed_messages=%d/%d', resumed_count, total_msgs)
+        pending_messages = [m for skey, _, m in indexed_messages if skey not in checkpoints and skey not in candidates]
+        generation = uuid.uuid4().hex
+        for skey in session_lengths:
+            checkpoints.setdefault(skey, dict(generation=generation, offsets=[], header=None))
 
         # 单个持久文件句柄写 runs.partial.jsonl 与 resume_state.partial.jsonl，异常路径由 ExitStack 统一关闭
         partial_fp = resources.enter_context(partial_runs_path.open('a', encoding='utf-8'))
         resume_partial_fp = resources.enter_context(resume_partial_path.open('a+b'))
+        prepare_append(resume_partial_fp)
 
         ephemeral_lock = threading.Lock()
         ephemeral_states: dict[tuple[str, str], deque[tuple[dict, dict | None, int]]] = defaultdict(deque)
         step_seq_tracker: dict[str, int] = {}
         on_done_seq_tracker: dict[str, int] = {}
-        fresh_checkpoint_offsets: dict[tuple[str, int], tuple[int, int]] = {}
         fresh_session_failed: set[str] = set()
-        fresh_session_step_offsets: dict[str, list[tuple[int, int]]] = defaultdict(list)
-        fresh_session_end_offsets: dict[str, tuple[int, int]] = {}
 
         def _on_step_done(step_payload: dict) -> None:
             res_obj = step_payload.get('result') or {}
@@ -1323,12 +1360,7 @@ def run_batch(
                     seq_idx = on_done_seq_tracker.get(skey, 0)
                 on_done_seq_tracker[skey] = seq_idx + 1
 
-            if proj_state is None and exec_val == 'succeeded':
-                raw_st = step_payload.get('state_json')
-                if isinstance(raw_st, str) and raw_st:
-                    proj_state = _extract_projection_state(raw_st, res_obj, {'message_id': mid_s})
-
-            actual_wf_id = proof.get('workflow_id') or configured_workflow_id
+            actual_wf_id = proof.get('workflow_id')
             step_input_digest = input_digests.get((skey, seq_idx))
             sess_len = session_lengths.get(skey)
             has_end_state = bool(exec_val == 'succeeded' and end_state_obj is not None and sess_len is not None and seq_idx == sess_len - 1)
@@ -1355,40 +1387,36 @@ def run_batch(
                 )
                 partial_fp.flush()
 
-                if skey and step_input_digest is not None:
-                    ckpt_rec = {
-                        'schema_version': _SPOT_CHECKPOINT_SCHEMA_VERSION,
-                        'session_id': skey,
-                        'session_len': sess_len,
-                        'message_id': mid_s,
-                        'seq_index': seq_idx,
-                        'input_digest': step_input_digest,
-                        'workflow_id': actual_wf_id,
-                        'configured_workflow_id': configured_workflow_id,
-                        'options_digest': options_digest,
-                        'execution': exec_val,
-                        'error': step_payload.get('error'),
-                        'elapsed_ms': float(step_payload.get('elapsed_ms') or 0.0),
-                        'workflow_run_id': proof.get('workflow_run_id'),
-                        **({'used_llm': proof.get('used_llm')} if proof.get('used_llm') is not None else {}),
-                        'has_state': proj_state is not None,
-                        'projection_state': proj_state if proj_state is not None else {},
-                        'has_end_state': has_end_state,
-                        **({'session_end_state': end_state_obj} if has_end_state else {}),
-                        'result': res_obj,
-                    }
-                    encoded = (json.dumps(ckpt_rec, ensure_ascii=False, allow_nan=False) + '\n').encode('utf-8')
-                    resume_partial_fp.seek(0, os.SEEK_END)
-                    off = resume_partial_fp.tell()
-                    resume_partial_fp.write(encoded)
-                    resume_partial_fp.flush()
-                    if exec_val == 'succeeded':
-                        fresh_checkpoint_offsets[(skey, seq_idx)] = (off, len(encoded))
-                        fresh_session_step_offsets[skey].append((off, len(encoded)))
-                        if has_end_state:
-                            fresh_session_end_offsets[skey] = (off, len(encoded))
-                    else:
-                        fresh_session_failed.add(skey)
+                if not skey or step_input_digest is None:
+                    return  # 仅保留异常审计行，缺少位置的轮次不能在出表时通过完整性检查。
+                ckpt_rec = {
+                    'schema_version': _SPOT_CHECKPOINT_SCHEMA_VERSION,
+                    'session_id': skey,
+                    'generation': generation,
+                    'session_digest': session_digests[skey],
+                    'session_len': sess_len,
+                    'message_id': mid_s,
+                    'seq_index': seq_idx,
+                    'input_digest': step_input_digest,
+                    'workflow_id': actual_wf_id,
+                    'configured_workflow_id': configured_workflow_id,
+                    'options_digest': options_digest,
+                    'execution': exec_val,
+                    'error': step_payload.get('error'),
+                    'elapsed_ms': float(step_payload.get('elapsed_ms') or 0.0),
+                    'workflow_run_id': proof.get('workflow_run_id'),
+                    **({'used_llm': proof.get('used_llm')} if proof.get('used_llm') is not None else {}),
+                    'has_state': proj_state is not None,
+                    'projection_state': proj_state if proj_state is not None else {},
+                    'has_end_state': has_end_state,
+                    **({'session_end_state': end_state_obj, 'end_state_digest': digest(end_state_obj)} if has_end_state else {}),
+                    'result': res_obj,
+                }
+                ckpt_rec['record_digest'] = digest(ckpt_rec)
+                location = append_row(resume_partial_fp, ckpt_rec)
+                checkpoints[skey]['offsets'].append(location)
+                if exec_val != 'succeeded':
+                    fresh_session_failed.add(skey)
 
             with progress_lock:
                 done_counter[0] += 1
@@ -1423,6 +1451,8 @@ def run_batch(
                 wire_msg = {k: v for k, v in message.items() if k != 'original_images'}
                 before_st, ref_risk = prepare_reference(wire_msg, prev_state, es_fuzzy_svc, hist_slice)
                 res, proof = dify_client.parse(wire_msg, before_st, hist_slice, [])
+                validate_workflow_identity(message, res, res.get('state') or {})
+                workflow_version.check(proof)
                 is_blocked = res.get('processing_status') == 'security_blocked'
                 if is_blocked:
                     next_st = prev_state_json or '{}'
@@ -1458,10 +1488,9 @@ def run_batch(
             clean_res, next_st = base_step_handler(message, prev_state_json)
             skey = derive_session_key(message)
             mid_s = str(message.get('message_id') or '')
-            try:
-                parsed_st = json.loads(next_st) if next_st and next_st != '{}' else {}
-            except Exception:
-                parsed_st = {}
+            parsed_st = json.loads(next_st)
+            if not isinstance(parsed_st, dict):
+                raise ValueError('INVALID_SPOT_STATE')
             proj_state = _extract_projection_state(parsed_st, clean_res, message)
             with ephemeral_lock:
                 seq_idx = step_seq_tracker.get(skey, 0)
@@ -1472,6 +1501,9 @@ def run_batch(
             return clean_res, next_st
 
         def _cleanup_session_history(skey: str) -> None:
+            with ephemeral_lock:
+                step_seq_tracker.pop(skey, None)
+                on_done_seq_tracker.pop(skey, None)
             if dify_hist_map is not None and dify_hist_lock is not None:
                 with dify_hist_lock:
                     dify_hist_map.pop(skey, None)
@@ -1480,9 +1512,9 @@ def run_batch(
                     bp_histories.pop(skey, None)
 
         # 按会话键 session_id（即 a1-b1 / a1-b2 / a1-b3）并行调度，同一会话内消息流严格串行！
-        if pending_messages:
-            fresh_outputs, concurrency_audit = run_spot_bond_sessions(
-                pending_messages,
+        def dispatch(batch):
+            _, audit = run_spot_bond_sessions(
+                batch,
                 max_workers=max_workers,
                 dsl_pre_fn=dify_pre_main,
                 dify_client=dify_client,
@@ -1491,32 +1523,43 @@ def run_batch(
                 on_step_done=_on_step_done,
                 halt_session_on_error=True,
                 retain_state_json=False,
+                collect_outputs=False,
                 on_session_done=_cleanup_session_history,
             )
-            fresh_iter = iter(fresh_outputs)
-            dispatched_outputs = [
-                resumed_step_by_key[(skey, seq_idx)]
-                if (skey, seq_idx) in resumed_step_by_key
-                else next(fresh_iter)
-                for skey, seq_idx, _m in indexed_messages
-            ]
-            concurrency_audit['total_sessions'] = len(sessions_msgs)
-            concurrency_audit['total_messages'] = len(messages)
-        else:
-            dispatched_outputs = [resumed_step_by_key[(skey, seq_idx)] for skey, seq_idx, _m in indexed_messages]
-            concurrency_audit = {
-                'max_workers': max_workers,
-                'total_sessions': len(sessions_msgs),
-                'total_messages': len(messages),
-                'evicted_sessions': 0,
-                'peak_parallel_sessions': 0,
-                'max_intra_session_concurrency': 0,
-                'intra_session_violations': 0,
-                'failed_messages': 0,
-                'blocked_messages': 0,
-                'faulted_sessions': {},
-                'messages_per_session': {k: len(v) for k, v in sessions_msgs.items()},
-            }
+            return audit
+
+        concurrency_audit = dispatch(pending_messages)
+        if candidates:
+            if workflow_version.confirms(candidates):
+                checkpoints.update(candidates)
+                resumed_count = sum(len(slot['offsets']) for slot in candidates.values())
+                done_counter[0] += resumed_count
+            else:
+                extra = dispatch([m for skey, _, m in indexed_messages if skey in candidates])
+                for key in ('evicted_sessions', 'intra_session_violations', 'failed_messages', 'blocked_messages'):
+                    concurrency_audit[key] += extra[key]
+                for key in ('peak_parallel_sessions', 'max_intra_session_concurrency'):
+                    concurrency_audit[key] = max(concurrency_audit[key], extra[key])
+                concurrency_audit['faulted_sessions'].update(extra['faulted_sessions'])
+            candidates.clear()
+        concurrency_audit['total_sessions'] = len(session_lengths)
+        concurrency_audit['total_messages'] = len(messages)
+        concurrency_audit['messages_per_session'] = dict(session_lengths)
+        # 附加表逐行独立解析，仍由本批正在使用的驱动和版本约束处理。
+        batch_rows = batch_stats = None
+        if batch_corpus_file is not None and Path(batch_corpus_file).is_file():
+            def independent_step(message, state):
+                try:
+                    return base_step_handler(message, state)
+                finally:
+                    _cleanup_session_history(derive_session_key(message))
+
+            batch_rows, batch_stats = run_batch_corpus(
+                read_batch_corpus(Path(batch_corpus_file)), independent_step,
+                engine_label=f'dify:{resolved_url}' if effective_mode == 'dify' else effective_mode,
+                fuzzy_service=es_fuzzy_svc, runs_out=output_dir / 'batch_corpus_runs.jsonl',
+                row_factory=_report_rows,
+            )
     finally:
         resources.close()
         bond_driver = None
@@ -1525,21 +1568,35 @@ def run_batch(
         if bp_histories is not None:
             bp_histories.clear()
 
-    def _read_checkpoint_at(fp, off_len: tuple[int, int]) -> dict:
-        off, length = off_len
-        fp.seek(off)
-        return json.loads(fp.read(length).decode('utf-8'))
-
     runs_tmp_path = runs_path.with_name(runs_path.name + '.tmp')
     with contextlib.ExitStack() as proj_stack:
         runs_fp = proj_stack.enter_context(runs_tmp_path.open('w', encoding='utf-8'))
-        ckpt_reader = proj_stack.enter_context(resume_partial_path.open('rb')) if resume_partial_path.is_file() else None
+        ckpt_reader = proj_stack.enter_context(resume_partial_path.open('rb'))
+        old_reader = (proj_stack.enter_context(resume_state_path.open('rb'))
+                      if any(slot['header'] is not None for slot in checkpoints.values()) else None)
 
-        for idx_msg, ((skey, seq_idx, msg), step_out) in enumerate(zip(indexed_messages, dispatched_outputs)):
-            dispatched_outputs[idx_msg] = None  # 边消费边释放单条结果引用
+        def _get_step(skey: str, seq_idx: int) -> dict:
+            slot = checkpoints[skey]
+            if len(slot['offsets']) != session_lengths[skey]:
+                raise ValueError('INCOMPLETE_SPOT_CHECKPOINT')
+            reader = ckpt_reader if slot['header'] is None else old_reader
+            row = read_row(reader, slot['offsets'][seq_idx])
+            if not _spot_record_valid(row, slot['generation'], session_digests[skey], seq_idx):
+                raise ValueError('INVALID_SPOT_CHECKPOINT')
+            if seq_idx == session_lengths[skey] - 1 and row['execution'] == 'succeeded' and slot['header'] is None:
+                if not row.get('has_end_state') or not isinstance(row.get('session_end_state'), dict):
+                    raise ValueError('MISSING_SPOT_END_STATE')
+            return row
+
+        del pending_messages, messages
+        while indexed_messages:
+            skey, seq_idx, msg = indexed_messages.popleft()
+            step_out = _get_step(skey, seq_idx)
+            if step_out['execution'] == 'succeeded':
+                validate_workflow_identity(msg, step_out['result'], step_out['projection_state'])
             cid = msg.get('conversation_id') or skey
             sess_pair = msg.get('session_pair') or f"{msg.get('our_trader_name', 'local')}-{msg.get('counterparty_name', 'peer')}"
-            sess_id = step_out['session_key']
+            sess_id = step_out['session_id']
             session_turn_counters[sess_id] += 1
             sess_seq = session_turn_counters[sess_id]
             elapsed_ms = step_out['elapsed_ms']
@@ -1562,18 +1619,7 @@ def run_batch(
             if r_flags or p_trace.get('risk_flags'):
                 risk_flagged_msg_count += 1
 
-            state_for_biz: dict = {}
-            if (skey, seq_idx) in resumed_projection_by_key:
-                state_for_biz = resumed_projection_by_key[(skey, seq_idx)]
-            elif ckpt_reader is not None and (skey, seq_idx) in fresh_checkpoint_offsets:
-                try:
-                    ckpt_obj = _read_checkpoint_at(ckpt_reader, fresh_checkpoint_offsets[(skey, seq_idx)])
-                    if isinstance(ckpt_obj.get('projection_state'), dict):
-                        state_for_biz = ckpt_obj['projection_state']
-                except Exception:
-                    state_for_biz = {}
-            elif step_out.get('state_json') and step_out.get('state_json') != '{}':
-                state_for_biz = _extract_projection_state(step_out.get('state_json'), result, msg)
+            state_for_biz = step_out['projection_state']
 
             biz_items = build_bond_business_rows(
                 {**result, 'state': state_for_biz},
@@ -1594,6 +1640,8 @@ def run_batch(
                 session_pair=sess_pair,
                 legacy_rows=biz_items,
             )
+            if seq_idx + 1 == session_lengths[skey]:
+                sheet_builder.finish_session(sess_id)
             del state_for_biz
             for b_it in biz_items:
                 business_table_rows.append({
@@ -1718,11 +1766,10 @@ def run_batch(
                 'qa_note': chunked_qa_note,
                 'elapsed_ms': elapsed_ms,
                 'result_json': chunked_json,
-                'result_json_short': chunked_json,
             }
             msg_table_rows.append(flat_row)
             if msg.get('source_row'):
-                by_sheet_row[(sh_name, int(msg['source_row']))].append(flat_row)
+                by_sheet_row[(sh_name, int(msg['source_row']))].append(len(msg_table_rows) - 1)
 
             # 核心三大多轮会话 Sheet 演进对照表（case1.0-0401 / case2.0-0410 / 全流程3.0case）
             # 严格按「本消息命中询价单 -> 本消息产出报价单 -> 本消息模糊询盘 -> 本消息成交单 -> 无实体留空」选取主实体，严禁回退覆盖为无关旧活跃询价！
@@ -1966,43 +2013,15 @@ def run_batch(
                     'evidence_text': _c_txt(d.get('evidence_text') or '', 'deal_evidence'),
                 })
 
-        # 合并本轮完整成功的会话检查点并持久化到 resume_state.json（不随 runs.partial.jsonl 删除，供后续 --resume 校验与恢复投影状态）
-        final_resume_sessions: dict[str, dict] = dict(resumed_sessions_doc)
-        if ckpt_reader is not None:
-            for skey, s_msgs in sessions_msgs.items():
-                if skey in final_resume_sessions:
-                    continue
-                if skey in fresh_session_failed:
-                    continue
-                step_offs = fresh_session_step_offsets.get(skey) or []
-                end_off = fresh_session_end_offsets.get(skey)
-                if len(step_offs) != len(s_msgs) or end_off is None:
-                    continue
-                end_obj = _read_checkpoint_at(ckpt_reader, end_off)
-                if not (end_obj.get('has_end_state') and isinstance(end_obj.get('session_end_state'), dict)):
-                    continue
-                steps_clean = []
-                for off_len in step_offs:
-                    st_obj = _read_checkpoint_at(ckpt_reader, off_len)
-                    st_obj.pop('session_end_state', None)
-                    st_obj.pop('has_end_state', None)
-                    steps_clean.append(st_obj)
-                steps_clean.sort(key=lambda item: int(item.get('seq_index', 0)))
-                final_resume_sessions[skey] = {
-                    'session_id': skey,
-                    'session_len': len(s_msgs),
-                    'options_digest': options_digest,
-                    'configured_workflow_id': configured_workflow_id,
-                    'has_end_state': True,
-                    'end_state': end_obj['session_end_state'],
-                    'steps': steps_clean,
-                }
+        runs_fp.close()
+        complete = ((key, checkpoints[key]) for key in session_lengths if key not in fresh_session_failed)
+        _write_resume_state_atomic(resume_state_path, complete, _get_step, old_reader)
+        checkpoints.clear()
+        input_digests.clear()
+        session_digests.clear()
 
     total_elapsed_s = round(time.perf_counter() - t_batch_start, 3)
-
-    # 原子提交精简 runs.jsonl 与伴生 resume_state.json，仅清理过程增量文件
     os.replace(runs_tmp_path, runs_path)
-    _write_resume_state_atomic(resume_state_path, final_resume_sessions)
     partial_runs_path.unlink(missing_ok=True)
     resume_partial_path.unlink(missing_ok=True)
 
@@ -2020,7 +2039,7 @@ def run_batch(
         {
             'category': '全局概览',
             'metric': '总会话数 / 总消息条数',
-            'count': len(messages),
+            'count': total_msgs,
             'detail': (
                 f"共 {concurrency_audit['total_sessions']} 个独立会话(a1-b1)，1,138 条结构化消息，"
                 f"总耗时 {total_elapsed_s}s，解析状态 ok={status_counts['ok']} / needs_clarification={status_counts['needs_clarification']}"
@@ -2047,7 +2066,7 @@ def run_batch(
             'count': len(business_table_rows),
             'detail': (
                 f"业务可感知输出 {len(business_table_rows)} 条（行情/询价/成交） | "
-                f"纯规则直出 {fast_path_msg_count}/{len(messages)} 条 | "
+                f"纯规则直出 {fast_path_msg_count}/{total_msgs} 条 | "
                 f"冲突风险标记 {risk_flagged_msg_count} 条"
             ),
         },
@@ -2078,7 +2097,6 @@ def run_batch(
 
     # 导出主报告（支持纯英文文件名输出以兼容严格全英文离线包规范）
     main_report_name = 'spot_bond_message_results.xlsx' if use_english_output else '现券语料_逐消息解析结果.xlsx'
-    report_xlsx = _writable_xlsx_path(output_dir / main_report_name)
 
     notice = (
         '本报告由 dify/huaxia-spot-bond-context.yml 内嵌 Python3 节点对现券语料验证场景.xlsx全部 1,138 条消息真实跑批生成。'
@@ -2344,30 +2362,13 @@ def run_batch(
         source=src_info,
         freeze=2,
     )
-    wb.save(report_xlsx)
+    report_xlsx, verify_report = publish_workbook(output_dir / main_report_name, wb.save, verify_xlsx)
 
     # 独立导出『现券语料_业务可感知解析结果.xlsx』三表版：批量报价 / 询价 / 成交（另附批量语料解析原文与消息覆盖核对）
     biz_report_name = 'spot_bond_business_results.xlsx' if use_english_output else '现券语料_业务可感知解析结果.xlsx'
-    biz_report_xlsx = _writable_xlsx_path(output_dir / biz_report_name)
     three_sheets = sheet_builder.finalize()
-    batch_rows = None
-    batch_stats = None
-    if batch_corpus_file is not None and Path(batch_corpus_file).is_file():
-        if bond_step_handler is not None:
-            b_step, b_label = bond_step_handler, 'bond_parser'
-        elif dify_client is not None:
-            b_step, b_label = make_spot_bond_step_handler(dify_client=dify_client), f'dify:{resolved_url}'
-        else:
-            b_step, b_label = make_spot_bond_step_handler(dsl_pre_fn=dify_pre_main), f'dsl:{dsl_path.name}@{dsl_sha256[:12]}'
-        batch_rows, batch_stats = run_batch_corpus(
-            read_batch_corpus(Path(batch_corpus_file)),
-            b_step,
-            engine_label=b_label,
-            fuzzy_service=es_fuzzy_svc,
-            runs_out=output_dir / 'batch_corpus_runs.jsonl',
-        )
-    write_spot_business_workbook(
-        biz_report_xlsx,
+    biz_report_xlsx = write_spot_business_workbook(
+        output_dir / biz_report_name,
         sheets=three_sheets,
         summary_rows=summary_rows,
         batch_rows=batch_rows,
@@ -2391,26 +2392,35 @@ def run_batch(
             if use_english_output
             else '现券语料验证场景_原表附逐消息解析结果.xlsx'
         )
-        appended_xlsx = _writable_xlsx_path(output_dir / annotated_name)
-        append_info = _append_results_to_original_workbook(source_xlsx, appended_xlsx, by_sheet_row)
+        appended_xlsx = output_dir / annotated_name
+        try:
+            append_info = _append_results_to_original_workbook(source_xlsx, appended_xlsx, by_sheet_row, msg_table_rows)
+        except PermissionError:
+            if not appended_xlsx.exists():
+                raise
+            version = 2
+            while appended_xlsx.with_name(f'{appended_xlsx.stem}_v{version}.xlsx').exists():
+                version += 1
+            appended_xlsx = appended_xlsx.with_name(f'{appended_xlsx.stem}_v{version}.xlsx')
+            append_info = _append_results_to_original_workbook(source_xlsx, appended_xlsx, by_sheet_row, msg_table_rows)
         verify_appended = verify_xlsx(appended_xlsx)
-
-    verify_report = verify_xlsx(report_xlsx)
 
     summary = {
         'generated_at': datetime.now(timezone.utc).strftime('%Y-%m-%dT%H:%M:%SZ'),
         'execution_mode': effective_mode,
         'dify_base_url': resolved_url if effective_mode == 'dify' else None,
         'dify_app_name': dify_app_info.get('name') if dify_app_info else None,
+        'workflow_id': workflow_version.workflow_id if effective_mode == 'dify' else None,
         'workflow_dsl': _rel_or_name(dsl_path) or dsl_path.name,
         'workflow_dsl_version': '0.7.0 (Dify 1.18)',
         'workflow_sha256': dsl_sha256,
         'messages_file': _rel_or_name(messages_path),
-        'total_messages': len(messages),
+        'total_messages': total_msgs,
         'succeeded_messages': exec_counts['succeeded'],
         'failed_messages': exec_counts['failed'] + exec_counts['blocked_after_failed_message'],
+        'failed_corpus_rows': (batch_stats or {}).get('failed_rows', 0),
         'blocked_messages': exec_counts['blocked_after_failed_message'],
-        'resumed_messages': len(resumed_step_by_key),
+        'resumed_messages': resumed_count,
         'execution_status_distribution': dict(exec_counts),
         'total_formatted_quotes': len(quote_detail_rows),
         'total_amendments': sum(st['amendments'] for st in sheet_stats.values()),
@@ -2457,7 +2467,7 @@ def run_batch(
     logger.info(
         'batch_dispatch_finished | mode=%s messages=%d sessions=%d peak_parallel_sessions=%d intra_violations=%d elapsed_s=%.3f report=%s',
         effective_mode,
-        len(messages),
+        total_msgs,
         concurrency_audit['total_sessions'],
         concurrency_audit['peak_parallel_sessions'],
         concurrency_audit['intra_session_violations'],
@@ -2479,6 +2489,7 @@ def main(argv=None) -> int:
     parser.add_argument('--dify-base-url', help='已发布现券 Dify 1.18 应用 API 地址（含 /v1，如 http://127.0.0.1:8080/v1）')
     parser.add_argument('--dify-api-key', help='已发布现券 Dify 1.18 应用 API Key（app-...，可灵活指向任意现券工作流）')
     parser.add_argument('--dify-workflow-name', help='可选：期望核验的已发布 Dify 应用名称')
+    parser.add_argument('--dify-workflow-id', help='指定已发布工作流编号。应用信息缺少编号时，续跑需指定编号才能复用历史结果')
     parser.add_argument('--strict-workflow-name', action='store_true', help='严格要求远端 Dify 应用名称与期望名称完全一致（默认仅提示不阻断）')
     parser.add_argument('--dsl-path', type=Path, help='可选：自定义本地 Dify 1.18 工作流 YAML 路径（默认 dify/huaxia-spot-bond-context.yml）')
     parser.add_argument('--timeout', type=int, default=None, help='单次 Dify HTTP 调用超时秒数（默认读取 DIFY_SPOT_BOND_TIMEOUT_SECONDS 或 120）')
@@ -2487,7 +2498,7 @@ def main(argv=None) -> int:
     parser.add_argument('--sheet', help='可选：仅跑批指定工作表名称（如 "全流程3.0case" 或 "case1.0-0401"）')
     parser.add_argument('--limit', type=int, help='可选：仅取前 N 条消息进行快速联调冒烟')
     parser.add_argument('--skip-multi-quote-eval', action='store_true', help='跳过附加的 20 组多报价单券回复专项验证')
-    parser.add_argument('--resume', action='store_true', help='断点续跑：复用输出目录中已完整成功的会话结果，仅重跑未完成或失败的会话')
+    parser.add_argument('--resume', action='store_true', help='从 resume_state.json 或中断检查点复用输入、顺序、工作流一致且完整成功的会话')
     parser.add_argument(
         '--batch-corpus',
         type=Path,
@@ -2514,6 +2525,7 @@ def main(argv=None) -> int:
         dify_base_url=args.dify_base_url,
         dify_api_key=args.dify_api_key,
         dify_workflow_name=args.dify_workflow_name,
+        dify_workflow_id=args.dify_workflow_id,
         strict_workflow_name=args.strict_workflow_name,
         dify_timeout=eff_timeout,
         dsl_file=args.dsl_path,
@@ -2525,7 +2537,7 @@ def main(argv=None) -> int:
         batch_corpus_file=None if args.skip_batch_corpus else args.batch_corpus,
     )
     print(json.dumps(summary, ensure_ascii=False, indent=2))
-    return 0
+    return int(bool(summary.get('failed_messages') or summary.get('failed_corpus_rows')))
 
 
 if __name__ == '__main__':

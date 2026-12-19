@@ -26,6 +26,7 @@ from huaxia.spot_bond_parser import (
     split_code_market,
 )
 from huaxia.spot_bond_workflow import _spot_output_pack
+from huaxia.workflow_wire import loads_workflow_object
 
 from .policy import LlmPolicy
 from .review import ReviewFlag
@@ -1048,9 +1049,8 @@ class MergeArbiter:
 
         if mutated_inq_ids or hints_applied or ('quote_line' in applied_fields):
             packed = _spot_output_pack(base_result)
-            import json
-            res_packed = json.loads(packed['result_json'])
-            st_packed = json.loads(packed['state_json'])
+            res_packed = loads_workflow_object(packed['result_json'], 'result')
+            st_packed = loads_workflow_object(packed['state_json'], 'state')
             res_packed['state'] = st_packed
             return res_packed, st_packed, hints_applied, applied_fields
 

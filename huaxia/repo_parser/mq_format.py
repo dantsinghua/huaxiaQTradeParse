@@ -525,7 +525,7 @@ def build_repo_mq_messages(
     ledger = state.setdefault('_repo_mq_ledger', {
         'counters': {},
         'inquiries': {},   # internal_iid -> {inquiry_id, deal_id, trade_date, source_quote_id, last_snapshot}
-        'quotes': {},      # quote_slot_key -> {quote_id, source_message_id, direction, tenor, last_snapshot}
+        'quotes': {},      # QT 编号 -> 报价版本和当前档位；旧账的键仅作存储标识
         'collaterals': {}, # record_id -> {match_id, verify_id, inquiry_id, last_match_snap, last_verify_snap}
     })
 
@@ -586,51 +586,53 @@ def build_repo_mq_messages(
                 raw_inst, inst_slot or None, fuzzy_service, ('institution',), align_cache=align_cache
             )
 
-        # 同一方向+期限（或引用被改价的原行情消息 / base_quote_id）复用同一个 QT- 编号
-        # 一条原消息可有多个档位。先认内部编号，只有唯一匹配时才按消息号回退。
-        slot_key = ''
-        matched_explicit = False
-        for internal in (q.get('quote_snapshot_id'), q.get('quote_id'), q.get('base_quote_id')):
-            if internal:
-                keys = [key for key, meta in quotes_ledger.items() if str(internal) in (meta.get('internal_quote_ids') or [])]
-                if len(keys) == 1:
-                    slot_key = keys[0]
-                    matched_explicit = True
-                    break
-        if not slot_key and reply_to_id:
+        # QT 编号不随期限变化。只从最新快照查当前档位，旧账的期限键不参与匹配。
+        # 同一档可以有多笔活跃行情，内部编号或明确引用优先。
+        internal_ids = list(dict.fromkeys(str(q[k]) for k in ('quote_id', 'quote_snapshot_id', 'business_quote_id')
+                                          if q.get(k)))
+        refs = set(internal_ids)
+        if q.get('base_quote_id'):
+            refs.add(str(q['base_quote_id']))
+        keys = [key for key, meta in quotes_ledger.items()
+                if refs.intersection(meta.get('internal_quote_ids') or ())]
+        if not keys and reply_to_id:
             keys = [key for key, meta in quotes_ledger.items() if reply_to_id == meta.get('source_message_id')
                     or reply_to_id in (meta.get('message_ids') or [])]
-            if len(keys) == 1:
-                slot_key = keys[0]
-                matched_explicit = True
-        if not slot_key:
-            slot_key = f'{inst_std or raw_inst}|{q_dir}|{q_tenor}' if (q_dir or q_tenor) else str(q.get('quote_id') or f'q-{q_idx}')
-        # 若该槽位上一笔行情已撤单且本轮非显式引用/同一内部报价，按新行情开新 QT- 编号，避免复活已撤销行情。
-        # 已撤记录迁到归档键，由新活跃行情接管规范 slot_key：否则后续不带引用的改价会反复撞上已撤单新开 QT-，
-        # 后续撤单也只会命中早已撤销的旧单，新单永久挂在 active。
-        if not matched_explicit and q_status != 'cancelled':
-            prev_slot_meta = quotes_ledger.get(slot_key)
-            if isinstance(prev_slot_meta, dict) and ((prev_slot_meta.get('last_snapshot') or {}).get('status') == 'cancelled'):
-                prev_qid = str(prev_slot_meta.get('quote_id') or '')
-                archive_key = f'{slot_key}|cancelled#{prev_qid or msg_id or q_idx}'
-                while archive_key in quotes_ledger:
-                    archive_key += '+'
-                quotes_ledger[archive_key] = quotes_ledger.pop(slot_key)
-        # 同一条消息内的多行行情（如「出隔夜 2e AAA / 出隔夜 0.7e 押存单」）各自建 QT，后一行不得覆盖前一行
+        if len(keys) > 1:
+            # 一条引用覆盖多档，不能按字典顺序选一笔。
+            continue
+        if not keys and (q_dir or q_tenor):
+            candidates = []
+            for key, meta in quotes_ledger.items():
+                snap = meta.get('last_snapshot') or {}
+                if (snap.get('status') != 'cancelled'
+                        and (snap.get('institution') or '', meta.get('direction'), meta.get('tenor'))
+                        == (inst_std or raw_inst, q_dir, q_tenor)):
+                    candidates.append(key)
+            if len(candidates) == 1:
+                keys = candidates
+            elif len(candidates) > 1 and (q_status == 'cancelled' or not internal_ids or reply_to_id
+                                           or q.get('base_quote_id')):
+                # 多档无唯一目标时，不撤单、不覆盖；有独立新编号的新报单可另开。
+                continue
+        slot_key = keys[0] if keys else None
         if slot_key in slots_used_in_message:
-            slot_key = f'{slot_key}|{msg_id or "msg"}#{q_idx}'
-        slots_used_in_message.add(slot_key)
+            # 同条消息的多行行情各建一笔，重复的内部编号不能再绑定到另一笔。
+            if refs.intersection(quotes_ledger[slot_key].get('internal_quote_ids') or ()):
+                continue
+            slot_key = None
 
         existing_q = quotes_ledger.get(slot_key)
         is_new_q = existing_q is None
         prev_q_snap: dict[str, Any] = {}
         if is_new_q:
             qid = _alloc_prefixed_id(ledger, 'quote', 'QT', date_tag)
+            slot_key = qid
             existing_q = {
                 'quote_id': qid,
                 'source_message_id': msg_id,
                 'message_ids': [msg_id] if msg_id else [],
-                'internal_quote_ids': [str(q.get('quote_id'))] if q.get('quote_id') else [],
+                'internal_quote_ids': internal_ids,
                 'direction': q_dir,
                 'tenor': q_tenor,
                 'last_snapshot': None,
@@ -638,10 +640,14 @@ def build_repo_mq_messages(
             quotes_ledger[slot_key] = existing_q
         else:
             qid = str(existing_q['quote_id'])
+            if slot_key != qid and qid not in quotes_ledger:
+                # 旧版按期限保存的记录在首次命中时换成稳定键，不覆盖同档其他报价。
+                quotes_ledger[qid] = quotes_ledger.pop(slot_key)
+                slot_key = qid
             if msg_id and msg_id not in existing_q.setdefault('message_ids', []):
                 existing_q['message_ids'].append(msg_id)
-            if q.get('quote_id') and str(q['quote_id']) not in existing_q.setdefault('internal_quote_ids', []):
-                existing_q['internal_quote_ids'].append(str(q['quote_id']))
+            known_ids = existing_q.setdefault('internal_quote_ids', [])
+            known_ids.extend(ref for ref in internal_ids if ref not in known_ids)
             # 后一条消息未出现的字段保持此前已确定的值；期限改变或显式清空时禁止补回旧金额与旧利率
             prev_q_snap = existing_q.get('last_snapshot') or {}
             if not q_dir:
@@ -652,6 +658,7 @@ def build_repo_mq_messages(
                 inst_std = str(prev_q_snap.get('institution') or '')
                 inst_pk = str(prev_q_snap.get('institutionId') or '')
 
+        slots_used_in_message.add(slot_key)
         q_turn_cleared: set[str] = set()
         for q_ref in (q.get('quote_snapshot_id'), q.get('quote_id'), q.get('base_quote_id'), q.get('business_quote_id')):
             if q_ref:
@@ -679,16 +686,9 @@ def build_repo_mq_messages(
         compare_snap = {k: v for k, v in q_data.items() if k != 'quotedAt'}
         if not is_new_q and existing_q.get('last_snapshot') == compare_snap:
             continue
-        prev_q_tenor = str(prev_q_snap.get('tenor') or existing_q.get('tenor') or '').strip()
         existing_q['last_snapshot'] = compare_snap
         existing_q['direction'] = q_dir
         existing_q['tenor'] = q_tenor
-        if (not is_new_q and matched_explicit and prev_q_tenor and q_tenor and q_tenor != prev_q_tenor):
-            old_canon = f'{inst_std or raw_inst}|{q_dir}|{prev_q_tenor}'
-            new_canon = f'{inst_std or raw_inst}|{q_dir}|{q_tenor}'
-            if slot_key == old_canon and new_canon not in quotes_ledger and new_canon not in slots_used_in_message:
-                quotes_ledger[new_canon] = quotes_ledger.pop(slot_key)
-                slots_used_in_message.add(new_canon)
         q_version = int(existing_q.get('version') or 0) + 1
         existing_q['version'] = q_version
         q_data = {'quoteId': qid, 'version': q_version, **{k: v for k, v in q_data.items() if k != 'quoteId'}}
@@ -1144,21 +1144,32 @@ def build_repo_mq_messages(
                 id_scope=id_scope,
             ))
 
-    # 长会话账本有界收敛：行情总数不超过 200。优先保留状态里仍在的行情所引用的编号，其余按最近优先补足。
+    # 仍能被承价或修改的报价必须保留 QT。200 是历史缓存预算，不能淘汰活跃档位。
     if len(quotes_ledger) > 200:
         live_internal_ids: set[str] = set()
-        for sq in [*(state.get('quotes') or []), *(state.get('business_quotes') or [])]:
-            if isinstance(sq, dict):
-                for id_k in ('quote_id', 'quote_snapshot_id', 'base_quote_id'):
+        cards = state.get('business_quotes') or {}
+        if isinstance(cards, dict):
+            live_internal_ids.update(str(k) for k, card in cards.items()
+                                     if isinstance(card, dict) and card.get('active') is not False)
+            cards = cards.values()
+        for group in (state.get('quotes') or (), cards):
+            for sq in group:
+                if not isinstance(sq, dict) or sq.get('active') is False or sq.get('entity_type') == 'inquiry':
+                    continue
+                if sq.get('status') in ('cancelled', 'withdrawn') or sq.get('superseded_by_quote_id'):
+                    continue
+                for id_k in ('quote_id', 'quote_snapshot_id', 'base_quote_id', 'business_quote_id', 'entity_id'):
                     if sq.get(id_k):
                         live_internal_ids.add(str(sq[id_k]))
+        live_internal_ids.update(str(i['source_quote_id']) for i in state.get('inquiries') or ()
+                                 if isinstance(i, dict) and i.get('source_quote_id'))
         ordered_keys = list(quotes_ledger.keys())
         referenced = [
             k for k in ordered_keys
             if isinstance(quotes_ledger[k], dict)
             and live_internal_ids & set(str(x) for x in (quotes_ledger[k].get('internal_quote_ids') or []))
         ]
-        keep_q = set(referenced[-200:])
+        keep_q = set(referenced)
         # 其次是最近的未撤行情，最后才是最近的已撤行情。
         active_first = sorted(
             reversed(ordered_keys),

@@ -20,12 +20,15 @@ from __future__ import annotations
 
 import argparse
 from collections import Counter, OrderedDict
+from contextlib import ExitStack
 import copy
+from itertools import islice
 import json
 from pathlib import Path
 import re
 import sys
-from typing import Any, Iterable
+import tempfile
+from typing import Any, Iterable, NamedTuple
 
 ROOT = Path(__file__).resolve().parents[1]
 if str(ROOT) not in sys.path:
@@ -41,6 +44,7 @@ from huaxia.repo_parser.mq_format import (  # noqa: E402
     build_repo_raw_message_mq_item,
 )
 from huaxia.repo_parser.contracts import parse_repo_request  # noqa: E402
+from scripts.batch_checkpoint import ReportRows, publish_workbook  # noqa: E402
 from scripts.export_excel_results import Workbook, validate_file  # noqa: E402
 
 DEFAULT_FILE_NAME = '资金语料_Kafka主题解析结果.xlsx'
@@ -149,11 +153,18 @@ SOURCE_RAW = '输入消息构造(mq_format.build_repo_raw_message_mq_item)'
 # ---------------------------------------------------------------------------
 # 读取与分类
 # ---------------------------------------------------------------------------
-def load_runs(runs_dir: Path) -> list[dict]:
+def _iter_runs(runs_dir: Path) -> Iterable[dict]:
     path = runs_dir / 'runs.jsonl'
     if not path.is_file():
         raise FileNotFoundError(f'RUNS_JSONL_NOT_FOUND: {path}')
-    return [json.loads(ln) for ln in path.read_text(encoding='utf-8').splitlines() if ln.strip()]
+    with path.open(encoding='utf-8') as fp:
+        for line in fp:
+            if line.strip():
+                yield json.loads(line)
+
+
+def load_runs(runs_dir: Path) -> list[dict]:
+    return list(_iter_runs(runs_dir))
 
 
 def sheet_key_for_event(event_type: str) -> str | None:
@@ -190,10 +201,18 @@ def _is_business_payload_current(payload: dict) -> bool:
 
 def decide_mq_source(turns: list[dict], requested: str = 'auto') -> tuple[str, str]:
     """返回 (实际来源 stored|rebuild, 说明)。"""
-    ok_turns = [t for t in turns if t.get('execution') == 'succeeded']
-    has_stored = bool(ok_turns) and all(isinstance((t.get('result') or {}).get('repo_mq_messages'), list) for t in ok_turns)
-    stored_payloads = [p for t in ok_turns for p in ((t.get('result') or {}).get('repo_mq_messages') or [])] if has_stored else []
-    stored_current = has_stored and all(_is_business_payload_current(p) for p in stored_payloads)
+    has_stored = False
+    stored_current = True
+    for turn in turns:
+        if turn.get('execution') != 'succeeded':
+            continue
+        payloads = (turn.get('result') or {}).get('repo_mq_messages')
+        has_stored = isinstance(payloads, list)
+        if not has_stored:
+            break
+        if stored_current:
+            stored_current = all(_is_business_payload_current(item) for item in payloads)
+    stored_current = has_stored and stored_current
     if requested == 'stored':
         if not has_stored:
             raise ValueError('MQ_SOURCE_STORED_UNAVAILABLE: 跑批结果里没有 result.repo_mq_messages，请用 --mq-source rebuild')
@@ -283,15 +302,20 @@ def attach_runtime_repo_mq(result: dict, message: dict, prev_state: dict | None,
     return len(items)
 
 
-def collect_records(turns: list[dict], *, mq_source: str = 'auto', fuzzy: str = 'local') -> dict:
+def collect_records(turns: list[dict], *, mq_source: str = 'auto', fuzzy: str = 'local', _compact: bool = False) -> dict:
     """把每轮的 Kafka 报文展开成记录（每条报文一条记录）。"""
+    return _collect_into([], turns, mq_source, fuzzy, _compact)
+
+
+def _collect_into(records, turns, mq_source, fuzzy, _compact):
     actual_source, source_note = decide_mq_source(turns, mq_source)
     fuzzy_service = build_local_fuzzy_service() if (actual_source == 'rebuild' and fuzzy == 'local') else None
     if actual_source == 'rebuild':
         source_note += '；模糊匹配：' + ('本地主数据样本(datasets/es_sync_samples)' if fuzzy_service is not None else '未启用（主键类字段可能为空）')
     sessions: dict[tuple[str, str, str], dict] = {}
+    remaining = (Counter(_scope_key(t) for t in turns if t.get('execution') == 'succeeded')
+                 if _compact and actual_source == 'rebuild' else None)
     case_order: dict[str, int] = {}
-    records: list[dict] = []
     errors: list[dict] = []
     for g_idx, turn in enumerate(turns):
         cid = str(turn.get('case_id') or '')
@@ -318,9 +342,19 @@ def collect_records(turns: list[dict], *, mq_source: str = 'auto', fuzzy: str = 
                         payloads.append((SOURCE_REBUILT, p))
                 except Exception as exc:  # noqa: BLE001
                     errors.append({'case_id': cid, 'turn_index': turn.get('turn_index'), 'error': f'{type(exc).__name__}: {exc}'[:300]})
+                if remaining is not None:
+                    remaining[sk] -= 1
+                    if not remaining[sk]:
+                        sessions.pop(sk, None)
+                        del remaining[sk]
+        # 仅导出时精简，保留定位列与报文关联核验需要的字段。公开收集接口仍返回完整轮次。
+        locator_turn = turn
+        if _compact:
+            locator_turn = {k: turn.get(k) for k in ('suite', 'case_id', 'session_key', 'scope', 'turn_index')}
+            locator_turn['message'] = {k: msg.get(k) for k in ('conversation_id', 'message_id', 'message_direction', 'raw_text')}
         for seq, (src, payload) in enumerate(payloads, 1):
             records.append({
-                'turn': turn,
+                'turn': locator_turn,
                 'turn_order': g_idx,
                 'case_order': case_order[f"{turn.get('suite')}|{cid}"],
                 'scope': _scope_key(turn),
@@ -379,12 +413,52 @@ def _sort_key(rec: dict, entity_field: str) -> tuple:
     return (rec['case_order'], rec['scope'], str(data.get(entity_field) or ''), ver, rec['turn_order'], rec['seq_in_turn'])
 
 
+def _detail_row(rec: dict) -> dict:
+    payload = rec['payload']
+    row = _locator(rec)
+    for ek, _ in ENVELOPE_FIELDS:
+        row[ek] = _cell_value(payload.get(ek))
+    row.update(_flatten_data(rec['sheet_key'], payload.get('data') or {}))
+    row['payload_json'] = _cell_value(json.dumps(payload, ensure_ascii=False, separators=(',', ':')))
+    return row
+
+
+class _SheetView:
+    """原报文和 Excel 行共享同一顺序索引。写工作簿和逐格回读时均按需展开一行。"""
+
+    def __init__(self, records: ReportRows, positions: list[int], *, detail=False):
+        self.records = records
+        self.positions = positions
+        self.detail = detail
+
+    def __len__(self):
+        return len(self.positions)
+
+    def __getitem__(self, index: int) -> dict:
+        rec = self.records[self.positions[index]]
+        if self.detail:
+            return _detail_row(rec)
+        rec['scope'] = tuple(rec['scope'])  # JSON 会把可作分组键的元组转成数组。
+        return rec
+
+
 def build_sheet_rows(records: list[dict]) -> dict[str, dict]:
     """返回 {sheet_key: {'columns': [...], 'rows': [...], 'records': [...], 'extra_fields': [...]}}。"""
     out: dict[str, dict] = {}
+    by_sheet = {s['key']: [] for s in SHEET_SPECS}
+    for index, rec in enumerate(records):
+        if rec['sheet_key'] in by_sheet:
+            by_sheet[rec['sheet_key']].append(index)
     for spec in SHEET_SPECS:
         key = spec['key']
-        recs = sorted((r for r in records if r['sheet_key'] == key), key=lambda r: _sort_key(r, spec['entity']))
+        positions = by_sheet.pop(key)
+        positions.sort(key=lambda i: _sort_key(records[i], spec['entity']))
+        if isinstance(records, ReportRows):
+            recs = _SheetView(records, positions)
+            rows = _SheetView(records, positions, detail=True)
+        else:
+            recs = [records[i] for i in positions]
+            rows = [_detail_row(r) for r in recs]
         observed: list[str] = []
         sender_sub: list[str] = []
         for r in recs:
@@ -406,21 +480,15 @@ def build_sheet_rows(records: list[dict]) -> dict[str, dict]:
                 continue
             data_cols.append((f'data.{k}', label))
         columns = [*LOCATOR_COLUMNS, *ENVELOPE_FIELDS, *data_cols, ('payload_json', '完整报文JSON')]
-        rows = []
-        for r in recs:
-            p = r['payload']
-            row = _locator(r)
-            for ek, _ in ENVELOPE_FIELDS:
-                row[ek] = _cell_value(p.get(ek))
-            row.update(_flatten_data(key, p.get('data') or {}))
-            row['payload_json'] = _cell_value(json.dumps(p, ensure_ascii=False, separators=(',', ':')))
-            rows.append(row)
         out[key] = {'spec': spec, 'columns': columns, 'rows': rows, 'records': recs, 'extra_fields': extra}
     return out
 
 
 def build_bond_rows(sheets: dict[str, dict]) -> list[dict]:
-    rows: list[dict] = []
+    return _bonds_into([], sheets)
+
+
+def _bonds_into(rows, sheets):
     for key in ('match', 'verify'):
         for r in sheets[key]['records']:
             p = r['payload']
@@ -513,26 +581,43 @@ def _strip_prefix(mid: str, session_id: str) -> str:
     return mid[len(pref):] if session_id and mid.startswith(pref) else mid
 
 
+class _VersionEntry(NamedTuple):
+    order: tuple[int, int]
+    sheet: str
+    index: int
+    version: Any
+    deal_id: Any
+
+
 def validate_records(sheets: dict[str, dict]) -> list[dict]:
     """报文级校验：eventId 唯一与格式、version 连续、dealId 出现时机、编号格式、状态码值、messageId 关联。"""
-    issues: list[dict] = []
+    return _validate_into([], sheets)
+
+
+def _validate_into(issues, sheets):
 
     def add(rec: dict, rule: str, detail: str) -> None:
         t = rec['turn']
         issues.append({'case_id': t.get('case_id'), 'turn_index': t.get('turn_index'), 'sheet': SHEET_BY_KEY[rec['sheet_key']]['name'],
                        'eventId': rec['payload'].get('eventId'), 'eventType': rec['payload'].get('eventType'), 'rule': rule, 'detail': detail})
 
-    seen_event: dict[tuple, dict] = {}
+    seen_event = set()
+    groups: dict[tuple, list[_VersionEntry]] = {}
     for spec in SHEET_SPECS:
         key = spec['key']
-        for r in sheets[key]['records']:
+        for index, r in enumerate(sheets[key]['records']):
             p = r['payload']
             data = p.get('data') or {}
             eid = str(p.get('eventId') or '')
             ek = (r['scope'], eid)
             if ek in seen_event:
                 add(r, 'eventId 重复', f'同一会话内 eventId 重复：{eid}')
-            seen_event[ek] = r
+            seen_event.add(ek)
+            if key != 'message':
+                group = (spec['topic'], r['scope'], data.get(spec['entity']))
+                groups.setdefault(group, []).append(_VersionEntry(
+                    (r['turn_order'], r['seq_in_turn']), key, index, data.get('version'), data.get('dealId'),
+                ))
             if key != 'message' and not _EVENT_ID_RE.match(eid):
                 add(r, 'eventId 格式', eid)
             sid = str(p.get('sessionId') or '')
@@ -557,28 +642,26 @@ def validate_records(sheets: dict[str, dict]) -> list[dict]:
                 for nk in ('amountWan', 'ratePct'):
                     if data.get(nk) == 0:
                         add(r, '未知值写 0', f'{nk}=0（文档要求未知写 null）')
-    # version 连续：按实体（deal 询价/成交合并看）
-    groups: dict[tuple, list[dict]] = {}
-    for key, ent in (('quote', 'quoteId'), ('deal_inquiry', 'inquiryId'), ('deal_deal', 'inquiryId'), ('match', 'matchId'), ('verify', 'verifyId')):
-        topic = SHEET_BY_KEY[key]['topic']
-        for r in sheets[key]['records']:
-            eid = (r['payload'].get('data') or {}).get(ent)
-            groups.setdefault((topic, r['scope'], eid), []).append(r)
-    for (topic, _scope, eid), recs in groups.items():
-        recs_sorted = sorted(recs, key=lambda x: (x['turn_order'], x['seq_in_turn']))
-        vers = [(x['payload'].get('data') or {}).get('version') for x in recs_sorted]
-        if all(isinstance(v, int) for v in vers) and vers != list(range(1, len(vers) + 1)):
-            add(recs_sorted[0], 'version 连续', f'{topic} {eid} 按发送顺序的版本序列为 {vers}')
+
+    # 只留版本与行号。询价、成交仍合并按发送顺序检查，有问题才回读所属报文。
+    def source(entry):
+        return sheets[entry.sheet]['records'][entry.index]
+
+    for (topic, _scope, eid), entries in groups.items():
+        entries.sort(key=lambda entry: entry.order)
+        vers = [x.version for x in entries]
+        if all(isinstance(v, int) for v in vers) and any(v != i for i, v in enumerate(vers, 1)):
+            add(source(entries[0]), 'version 连续', f'{topic} {eid} 按发送顺序的版本序列为 {vers}')
         if topic == REPO_TOPIC_DEAL_DEFAULT:
-            deal_ids = {(x['payload'].get('data') or {}).get('dealId') for x in recs_sorted if (x['payload'].get('data') or {}).get('dealId')}
+            deal_ids = {x.deal_id for x in entries if x.deal_id}
             if len(deal_ids) > 1:
-                add(recs_sorted[0], 'dealId 不变', f'{eid} 出现多个 dealId：{sorted(deal_ids)}')
+                add(source(entries[0]), 'dealId 不变', f'{eid} 出现多个 dealId：{sorted(deal_ids)}')
             seen_deal = False
-            for x in recs_sorted:
-                if (x['payload'].get('data') or {}).get('dealId'):
+            for x in entries:
+                if x.deal_id:
                     seen_deal = True
                 elif seen_deal:
-                    add(x, 'dealId 不变', f'{eid} 已成交后出现不带 dealId 的报文')
+                    add(source(x), 'dealId 不变', f'{eid} 已成交后出现不带 dealId 的报文')
     return issues
 
 
@@ -587,13 +670,16 @@ def validate_records(sheets: dict[str, dict]) -> list[dict]:
 # ---------------------------------------------------------------------------
 def _accuracy_rows(turns: list[dict], batch_summary: dict | None) -> list[dict]:
     rows: list[dict] = []
-    repo_turns = [t for t in turns if t.get('suite') == 'repo_context']
-    col_turns = [t for t in turns if t.get('suite') == 'collateral_context']
-    cp_total = sum(1 for t in repo_turns if t.get('expected') is not None)
-    cp_ok = sum(1 for t in repo_turns if (t.get('comparison') or {}).get('full_match') is True)
-    col_ok = sum(1 for t in col_turns if t.get('passed'))
+    cp_total = cp_ok = col_total = col_ok = 0
+    for turn in turns:
+        if turn.get('suite') == 'repo_context':
+            cp_total += int(turn.get('expected') is not None)
+            cp_ok += int((turn.get('comparison') or {}).get('full_match') is True)
+        elif turn.get('suite') == 'collateral_context':
+            col_total += 1
+            col_ok += int(bool(turn.get('passed')))
     rows.append({'category': '准确率摘要', 'metric': '多轮回购逐消息检查点准确率', 'value': f'{cp_ok}/{cp_total} ({round(cp_ok * 100.0 / max(1, cp_total), 2)}%)', 'note': '取自 runs.jsonl 每轮 comparison.full_match'})
-    rows.append({'category': '准确率摘要', 'metric': '验券对券专项轮次通过率', 'value': f'{col_ok}/{len(col_turns)} ({round(col_ok * 100.0 / max(1, len(col_turns)), 2)}%)', 'note': '取自 runs.jsonl 每轮 passed'})
+    rows.append({'category': '准确率摘要', 'metric': '验券对券专项轮次通过率', 'value': f'{col_ok}/{col_total} ({round(col_ok * 100.0 / max(1, col_total), 2)}%)', 'note': '取自 runs.jsonl 每轮 passed'})
     acc = (batch_summary or {}).get('accuracy_summary') or {}
     if acc:
         rows.append({'category': '准确率摘要', 'metric': '多轮回购会话终态完整匹配率', 'value': f"{acc.get('repo_context_final_matched')}/{acc.get('repo_context_cases')} ({acc.get('repo_context_final_pass_rate_pct')}%)", 'note': '取自 summary.json'})
@@ -612,33 +698,40 @@ def build_summary_rows(turns: list[dict], collected: dict, sheets: dict[str, dic
     if collected['errors']:
         rows.append({'category': '数据来源', 'metric': '离线重建异常轮次', 'value': len(collected['errors']), 'note': json.dumps(collected['errors'][:5], ensure_ascii=False)})
     total = 0
+    ev_all = Counter()
     for spec in SHEET_SPECS:
         key = spec['key']
         recs = sheets[key]['records']
         total += len(recs)
         ev = Counter(str(r['payload'].get('eventType')) for r in recs)
+        if key != 'message':
+            ev_all.update(ev)
         rows.append({'category': 'Topic 条数', 'metric': f"{spec['topic']}｜{spec['name']}", 'value': len(recs),
                      'note': '；'.join(f'{k} {v}' for k, v in sorted(ev.items())) or '无报文'})
     rows.append({'category': 'Topic 条数', 'metric': '报文合计', 'value': total, 'note': '每条报文一行'})
     rows.append({'category': 'Topic 条数', 'metric': '对券验券 券明细行数', 'value': len(bond_rows), 'note': 'match/verify 报文 bonds 数组逐券展开'})
 
-    all_biz = [r for r in collected['records'] if r['sheet_key'] not in (None, 'message')]
-    ev_all = Counter(str(r['payload'].get('eventType')) for r in all_biz)
     rows.append({'category': '事件类型分布', 'metric': '新建 *.created', 'value': sum(v for k, v in ev_all.items() if k.endswith('.created')), 'note': '；'.join(f'{k} {v}' for k, v in sorted(ev_all.items()) if k.endswith('.created'))})
     rows.append({'category': '事件类型分布', 'metric': '修改 *.updated', 'value': sum(v for k, v in ev_all.items() if k.endswith('.updated')), 'note': '；'.join(f'{k} {v}' for k, v in sorted(ev_all.items()) if k.endswith('.updated'))})
     rows.append({'category': '事件类型分布', 'metric': '撤销 *.cancelled', 'value': sum(v for k, v in ev_all.items() if k.endswith('.cancelled')), 'note': '；'.join(f'{k} {v}' for k, v in sorted(ev_all.items()) if k.endswith('.cancelled')) or '无'})
-    unknown = [r for r in collected['records'] if r['sheet_key'] is None]
+    unknown = Counter(str(r['payload'].get('eventType')) for r in collected['records'] if r['sheet_key'] is None)
     if unknown:
-        rows.append({'category': '事件类型分布', 'metric': '无法归类的 eventType', 'value': len(unknown), 'note': ','.join(sorted({str(r['payload'].get('eventType')) for r in unknown}))})
+        rows.append({'category': '事件类型分布', 'metric': '无法归类的 eventType', 'value': sum(unknown.values()), 'note': ','.join(sorted(unknown))})
 
     ent_specs = (('quote', 'quoteId', '行情 quoteId'), ('deal_inquiry', 'inquiryId', '询价 inquiryId'), ('deal_deal', 'dealId', '成交 dealId'),
                  ('match', 'matchId', '对券 matchId'), ('verify', 'verifyId', '验券 verifyId'))
     inq_all = set()
     for key, ent, label in ent_specs:
-        ids = {(r['scope'], (r['payload'].get('data') or {}).get(ent)) for r in sheets[key]['records'] if (r['payload'].get('data') or {}).get(ent)}
-        if key in ('deal_inquiry', 'deal_deal'):
-            inq_all |= {(r['scope'], (r['payload'].get('data') or {}).get('inquiryId')) for r in sheets[key]['records']}
-        max_ver = max([(r['payload'].get('data') or {}).get('version') or 0 for r in sheets[key]['records']] or [0])
+        ids = set()
+        max_ver = 0
+        for idx, rec in enumerate(sheets[key]['records']):
+            data = rec['payload'].get('data') or {}
+            if data.get(ent):
+                ids.add((rec['scope'], data[ent]))
+            if key in ('deal_inquiry', 'deal_deal'):
+                inq_all.add((rec['scope'], data.get('inquiryId')))
+            version = data.get('version') or 0
+            max_ver = max(max_ver, version) if idx else version
         rows.append({'category': '业务实体', 'metric': label, 'value': len(ids), 'note': f'本表最大 version {max_ver}（按 案例+会话 区分）'})
     rows.append({'category': '业务实体', 'metric': '询价 inquiryId（询价+成交阶段合计）', 'value': len(inq_all), 'note': '同一 inquiryId 成交后仍沿用'})
 
@@ -655,20 +748,6 @@ def build_summary_rows(turns: list[dict], collected: dict, sheets: dict[str, dic
 # ---------------------------------------------------------------------------
 # 导出入口
 # ---------------------------------------------------------------------------
-def _writable_path(preferred: Path) -> Path:
-    if not preferred.exists():
-        return preferred
-    try:
-        preferred.unlink()
-        return preferred
-    except PermissionError:
-        for i in range(2, 100):
-            cand = preferred.with_name(f'{preferred.stem}_v{i}{preferred.suffix}')
-            if not cand.exists():
-                return cand
-    raise PermissionError(f'XLSX_NOT_WRITABLE: {preferred}')
-
-
 def export_money_kafka_workbook(
     turns: list[dict],
     output_path: Path,
@@ -679,11 +758,21 @@ def export_money_kafka_workbook(
     source_label: str = '',
 ) -> dict:
     """生成按 Kafka Topic 分 sheet 的 Excel，返回对账结果字典（可写入 summary.json）。"""
-    collected = collect_records(turns, mq_source=mq_source, fuzzy=fuzzy)
+    output_path = Path(output_path).resolve()
+    output_path.parent.mkdir(parents=True, exist_ok=True)
+    with ExitStack() as stack:
+        def new_rows():
+            return ReportRows(stack.enter_context(tempfile.TemporaryFile(dir=output_path.parent)))
+
+        collected = _collect_into(new_rows(), turns, mq_source, fuzzy, True)
+        return _write_workbook(turns, output_path, batch_summary, source_label, collected, new_rows)
+
+
+def _write_workbook(turns, output_path, batch_summary, source_label, collected, new_rows):
     sheets = build_sheet_rows(collected['records'])
-    bond_rows = build_bond_rows(sheets)
+    bond_rows = _bonds_into(new_rows(), sheets)
     field_rows = reconcile_fields(sheets)
-    issues = validate_records(sheets)
+    issues = _validate_into(new_rows(), sheets)
     summary_rows = build_summary_rows(turns, collected, sheets, bond_rows, field_rows, issues, batch_summary, source_label)
 
     src_note = f"来源：{source_label or '-'}｜业务报文：{SOURCE_STORED if collected['mq_source'] == 'stored' else SOURCE_REBUILT}｜字段口径：docs/资金业务Kafka接口说明.md"
@@ -707,12 +796,7 @@ def export_money_kafka_workbook(
              note='报文级校验：eventId 会话内唯一且格式正确；编号 INQ-/DL-/QT-/CM-/CV-{日期}-{会话短哈希}-{序号}；同一实体 version 从 1 连续加 1；dealId 只在 deal.* 出现且之后不变；状态码值；未知金额/利率不写 0；messageId 与输入消息关联。',
              source=src_note, freeze=3)
 
-    # 先 resolve：validate_file 内部用 path.relative_to(ROOT) 比较，相对路径会报 not in the subpath
-    output_path = Path(output_path).resolve()
-    output_path.parent.mkdir(parents=True, exist_ok=True)
-    out_path = _writable_path(output_path)
-    wb.save(out_path)
-    verify = validate_file(out_path, wb)
+    out_path, verify = publish_workbook(output_path, wb.save, lambda path: validate_file(path, wb))
 
     topic_counts = {spec['name']: len(sheets[spec['key']]['records']) for spec in SHEET_SPECS}
     row_counts = {s['name']: s['data_rows'] for s in verify['sheets']}
@@ -724,6 +808,7 @@ def export_money_kafka_workbook(
         file_label = out_path.resolve().relative_to(ROOT.resolve()).as_posix()
     except ValueError:
         file_label = out_path.name
+    verify['file'] = file_label
     return {
         'file': file_label,
         'file_abs': str(out_path),
@@ -737,7 +822,7 @@ def export_money_kafka_workbook(
         'extra_fields': sorted({f"{f['sheet']}:{f['level']}.{f['field']}" for f in field_rows if f['in_doc'] == '否'}),
         'validation_issues': len(issues),
         'validation_issue_rules': dict(Counter(i['rule'] for i in issues)),
-        'validation_issue_samples': issues[:20],
+        'validation_issue_samples': list(islice(issues, 20)),
         'columns': {spec['name']: [k for k, _ in sheets[spec['key']]['columns']] for spec in SHEET_SPECS},
         'xlsx_verification': verify,
     }
@@ -757,7 +842,6 @@ def main(argv: Iterable[str] | None = None) -> int:
     args = ap.parse_args(list(argv) if argv is not None else None)
 
     runs_dir = args.runs_dir if args.runs_dir.is_absolute() else (ROOT / args.runs_dir)
-    turns = load_runs(runs_dir)
     summary_path = runs_dir / 'summary.json'
     batch_summary = json.loads(summary_path.read_text(encoding='utf-8')) if summary_path.is_file() else None
     out_dir = args.output_dir or runs_dir
@@ -771,7 +855,13 @@ def main(argv: Iterable[str] | None = None) -> int:
         label = runs_dir.resolve().relative_to(ROOT.resolve()).as_posix() + '/runs.jsonl'
     except ValueError:
         label = str(runs_dir / 'runs.jsonl')
-    report = export_money_kafka_workbook(turns, out_dir / name, mq_source=args.mq_source, fuzzy=args.fuzzy, batch_summary=batch_summary, source_label=label)
+    out_dir.mkdir(parents=True, exist_ok=True)
+    with tempfile.TemporaryFile(dir=out_dir) as fp:
+        turns = ReportRows(fp)
+        for turn in _iter_runs(runs_dir):
+            turns.append(turn)
+        report = export_money_kafka_workbook(turns, out_dir / name, mq_source=args.mq_source, fuzzy=args.fuzzy,
+                                             batch_summary=batch_summary, source_label=label)
     if args.report_json:
         rp = args.report_json if args.report_json.is_absolute() else (ROOT / args.report_json)
         rp.parent.mkdir(parents=True, exist_ok=True)

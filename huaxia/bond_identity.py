@@ -45,11 +45,16 @@ _CODE = re.compile(r'([0-9]{6,12})(?:\.([A-Z]{2,4}))?')
 
 
 class _BondSearchAborted(Exception):
-    """ES 传输/熔断/超时异常时中止同一债券的剩余回退查询，避免 3×10s 级联卡死。"""
+    """检索失败时中止同一债券的回退查询，只向调用方传递原因码。"""
 
     def __init__(self, cause: Exception) -> None:
-        self.cause = cause
-        super().__init__(str(cause))
+        if isinstance(cause, (MatchDeadline, EsResponseError, MasterRefreshError)):
+            self.reason = getattr(cause, 'reason', None) or type(cause).__name__
+        elif isinstance(cause, TypeError):
+            self.reason = 'BOND_SEARCH_TYPE_ERROR'
+        else:
+            self.reason = 'BOND_SEARCH_FAILED'
+        super().__init__(self.reason)
 
 
 def bond_code_parts(code: str | None, market: str | None = None) -> tuple[str, str]:
@@ -154,6 +159,23 @@ def bond_span_matches(hit: dict) -> bool:
     return bond_hit_matches(hit, name=token)
 
 
+def _valid_bond_hit(hit: Any) -> bool:
+    if not isinstance(hit, dict):
+        return False
+    aliases = hit.get('aliases')
+    return aliases is None or (
+        isinstance(aliases, (list, tuple)) and all(isinstance(alias, str) for alias in aliases)
+    )
+
+
+def bond_search_matches(response: Any) -> list[dict]:
+    """空列表表示未命中。无效响应不能当作空列表进入本轮缓存。"""
+    hits = response.get('matches') if isinstance(response, dict) else None
+    if not isinstance(hits, list) or not all(_valid_bond_hit(hit) for hit in hits):
+        raise EsResponseError('ES_INVALID_RESPONSE')
+    return hits
+
+
 def _search(service: Any, query: str, *, abort_on_transport_error: bool = False) -> list[dict]:
     if not query or service is None:
         return []
@@ -163,25 +185,27 @@ def _search(service: Any, query: str, *, abort_on_transport_error: bool = False)
                 {'text': query, 'entity_types': ['bond'], 'size': 100},
                 respect_circuit_breaker=True,
             )
-            hits = res.get('matches') if isinstance(res, dict) else []
+            hits = bond_search_matches(res)
         elif hasattr(service, 'fuzzy_match'):
-            hits = service.fuzzy_match({'text': query, 'entity_types': ['bond'], 'size': 100}).get('matches')
+            hits = bond_search_matches(service.fuzzy_match({'text': query, 'entity_types': ['bond'], 'size': 100}))
         elif hasattr(service, 'lookup_best_entity'):
-            hits = [service.lookup_best_entity(query, ('bond',))]
+            hit = service.lookup_best_entity(query, ('bond',))
+            hits = [] if hit is None else [hit]
         elif hasattr(service, 'search_entities'):
             hits = service.search_entities(query, entity_types=['bond'], top_k=100)
         elif hasattr(service, 'search'):
             res = service.search(query, category='bond', size=100)
-            hits = (res.get('items') or res.get('hits')) if isinstance(res, dict) else res
+            hits = res.get('items', res.get('hits')) if isinstance(res, dict) else res
         else:
             return []
-        return [h for h in hits or [] if isinstance(h, dict) and h.get('match_status') != 'ambiguous']
-    except (MatchDeadline, EsResponseError, MasterRefreshError) as exc:
+        if not isinstance(hits, (list, tuple)) or not all(_valid_bond_hit(h) for h in hits):
+            raise EsResponseError('ES_INVALID_RESPONSE')
+        return [h for h in hits if h.get('match_status') != 'ambiguous']
+    except Exception as exc:  # 可插拔后端异常保留原值，错误信息不写入业务结果。
+        failure = _BondSearchAborted(exc)
         if abort_on_transport_error:
-            raise _BondSearchAborted(exc) from exc
-        _log_warning('[BOND_IDENTITY] search failed for %s: %s', query, getattr(exc, 'reason', type(exc).__name__))
-        return []
-    except Exception:  # noqa: BLE001 - 检索后端可插拔，查询失败时保留原值。
+            raise failure from exc
+        _log_warning('[BOND_IDENTITY] search failed: %s', failure.reason)
         return []
 
 
@@ -263,8 +287,7 @@ def resolve_bond_identity(
             return _bond_select(compatible, suffix, name, combined)
         name_hits = [h for h in _search(service, name, abort_on_transport_error=True) if bond_hit_matches(h, name=name)]
     except _BondSearchAborted as aborted:
-        cause = aborted.cause
-        reason = getattr(cause, 'reason', None) or type(cause).__name__
+        reason = aborted.reason
         if warnings is not None:
             warnings.append({
                 'source': 'bond_identity',
@@ -273,7 +296,7 @@ def resolve_bond_identity(
                 'reason': f'债券主数据查询失败（{reason}），保留原值未核实',
             })
         else:
-            _log_warning('[BOND_IDENTITY] aborted fallback queries for %s: %s', combined or name, reason)
+            _log_warning('[BOND_IDENTITY] aborted fallback queries: %s', reason)
         return None, None
     compatible = [h for h in name_hits if bond_hit_matches(h, digits, suffix, name)]
     if compatible:

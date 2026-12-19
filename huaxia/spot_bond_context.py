@@ -22,6 +22,9 @@ import hashlib
 import json
 import re
 
+if 'pack_workflow_object' not in globals():
+    from huaxia.workflow_wire import pack_workflow_object, restore_workflow_object
+
 try:
     import contextvars
     RULE_HINTS = contextvars.ContextVar('RULE_HINTS', default=None)
@@ -1648,6 +1651,7 @@ def load_spot_state(state_json: str | dict | None, message: dict) -> dict:
         parsed = json.loads(state_json)
     else:
         parsed = copy.deepcopy(state_json)
+    parsed = restore_workflow_object(parsed, 'state')
     if not isinstance(parsed, dict) or not parsed.get('conversation_id'):
         return initial_spot_state(message)
     if str(parsed['conversation_id']) != str(message['conversation_id']):
@@ -2141,6 +2145,18 @@ def _link_message_entity(state: dict, message_id: str, entity_id: str) -> None:
     arr = links.setdefault(message_id, [])
     if entity_id not in arr:
         arr.append(entity_id)
+
+
+def _cancel_active_quote(state, quote, mid, quote_results, target_quote_ids):
+    quote['status'] = 'cancelled'
+    quote['version'] += 1
+    quote['updated_message_id'] = mid
+    qid = quote['quote_id']
+    if state.get('focus_quote_id') == qid:
+        state['focus_quote_id'] = None
+    quote_results.append(copy.deepcopy(quote))
+    target_quote_ids.append(qid)
+    _link_message_entity(state, mid, qid)
 
 
 def _active_inquiries(state: dict) -> list[dict]:
@@ -5362,7 +5378,13 @@ def _process_utterance_text(
         zero_vol_cancel = bool(re.search(
             r'(?<![A-Za-z])(?:(?:bid|ofr)\s+\d+(?:\.\d+)?%?|\d+(?:\.\d+)?%?\s+(?:bid|ofr))\s+0\s*$', ln, re.I,
         ))
+        # 明确要求撤销报价时只处理报价本身。引用不唯一、已结案或引用失效时不得改动旁边的询价或成交。
+        quote_only_cancel = re.fullmatch(
+            r'(?:(?:撤销|撤掉|取消|作废)\s*(?:这笔|该笔|本笔)?报价|(?:这笔|该笔|本笔)?报价\s*(?:撤销|撤掉|取消|作废))'
+            r'(?:吧|了|哦|呀)?\s*[!！。.~～]*', ln,
+        )
         has_cn_cancel = bool(
+            quote_only_cancel or
             re.search(
                 r'(?<!不)(?<!别)(?<!未)(?<!没)(?:撤单|撤掉|撤销|撤了|报价作废|询价作废|(?:这笔|这个|本笔|刚才那笔)?(?:取消|作废|不出了|不收了|不要了))(?:吧|了|哦|呀)?\s*[!！。.~～]*$',
                 ln,
@@ -5384,6 +5406,23 @@ def _process_utterance_text(
                 m_cref = re.search(r'(?<![A-Za-z])ref!?|撤单|撤掉|撤销|撤了|报价作废|询价作废|取消|作废|算了', seg_text_base, re.I)
                 if m_cref:
                     seg_rec.add_consumed(*m_cref.span(), 'confirm', m_cref.group(0))
+            if quote_only_cancel:
+                closed = _closed_quote_ids(state)
+                candidates = [
+                    q for q in state['quotes']
+                    if q.get('status') == 'active' and q.get('quote_id') not in closed
+                    and (not referenced or _lot_is_referenced(q, refs))
+                ]
+                if len(candidates) == 1:
+                    _cancel_active_quote(state, candidates[0], mid, quote_results, target_quote_ids)
+                    attribution_records.append(('L2_REPLY_REFERENCE' if referenced else 'L3_UNIQUE_ACTIVE',
+                                                '撤销已唯一定位的活跃报价'))
+                else:
+                    issues.append({'message_id': mid, 'code': 'AMBIGUOUS_CANCEL_TARGET'})
+                    attribution_records.append(('UNRESOLVED', '未能唯一定位可撤销的报价'))
+                if 'CANCEL' not in intents:
+                    intents.append('CANCEL')
+                continue
             if any(eid.startswith(('bd-', 'sd-')) for eid in refs):
                 target = _reply_targets_deal(state, message)
                 if target is None:
@@ -5544,14 +5583,7 @@ def _process_utterance_text(
                         or _bond_key(q['fields'].get('bond_code'), q['fields'].get('bond_name')) == bkey
                         or _inquiry_matches_bond(q, c_code_ref, c_name_ref)
                     ):
-                        q['status'] = 'cancelled'
-                        q['version'] += 1
-                        q['updated_message_id'] = mid
-                        if state.get('focus_quote_id') == q['quote_id']:
-                            state['focus_quote_id'] = None
-                        quote_results.append(copy.deepcopy(q))
-                        target_quote_ids.append(q['quote_id'])
-                        _link_message_entity(state, mid, q['quote_id'])
+                        _cancel_active_quote(state, q, mid, quote_results, target_quote_ids)
                         cancelled_any = True
             if not cancelled_any and (bcode or bname):
                 # 独立撤单语料（如 A006 之前无前序状态）：生成一条完整标准字段的 status='cancelled' 报价记录体现撤单结果
@@ -8578,7 +8610,7 @@ def _open_counter_directed_inquiry(
     return inq
 
 
-def build_business_records(state: dict) -> list[dict]:
+def build_business_records(state: dict, current_mid=None) -> list[dict]:
     """汇总当前会话的活跃/近期询价记录与每只活跃债券锚点的最新有效盘口，避免堆叠历史旧盘口。"""
     records = []
     all_inqs = state.get('inquiries', [])
@@ -8599,7 +8631,7 @@ def build_business_records(state: dict) -> list[dict]:
             'fields': copy.deepcopy(inq['fields']),
             'source_message_ids': list(inq.get('source_message_ids', []))[-12:],
         })
-    # 对报价仅输出每只活跃锚点的最新有效盘口（最多 33 只，不重复堆叠整段会话全部历史旧盘口）
+    # 历史只带最近的锚点，本轮新报的多券、多档须完整呈现。
     latest_quote_by_bkey: dict[str, dict] = {}
     for q in state.get('quotes', []):
         if q.get('status') != 'active':
@@ -8609,7 +8641,12 @@ def build_business_records(state: dict) -> list[dict]:
         if key in latest_quote_by_bkey:
             del latest_quote_by_bkey[key]
         latest_quote_by_bkey[key] = q
-    for q in list(latest_quote_by_bkey.values())[-33:]:
+    visible = {q['quote_id'] for q in list(latest_quote_by_bkey.values())[-33:]}
+    for q in state.get('quotes', []):
+        if q.get('status') != 'active':
+            continue
+        if q['quote_id'] not in visible and not (current_mid and q.get('source_message_id') == current_mid):
+            continue
         records.append({
             'record_id': q['quote_id'],
             'entity_type': 'quote',
@@ -8654,8 +8691,12 @@ def _evict_deals(deals: list[dict], protected_ids: set[str], drop_n: int) -> lis
     return [d for idx, d in enumerate(deals) if idx not in drop]
 
 
-def _compact_spot_state(state: dict, current_mid: str | None = None, max_chars: int = 70000) -> dict:
+def _compact_spot_state(state: dict, current_mid: str | None = None, max_chars: int = 70000, *, for_wire=True) -> dict:
     """每轮归约末尾对 state 执行无损滑动窗口淘汰，100% 保留活跃询价、本轮/焦点目标及其关联锚点/报价，严格满足 Dify < 80,000 字符上限。"""
+    restored = restore_workflow_object(state, 'state')
+    if restored is not state:
+        state.clear()
+        state.update(restored)
     active_statuses = {'inquiring', 'negotiating', 'matched', 'partial_filled'}
     cur_k = str(current_mid) if current_mid else ''
     inqs = state.get('inquiries') or []
@@ -8693,6 +8734,8 @@ def _compact_spot_state(state: dict, current_mid: str | None = None, max_chars: 
     kept_inq_ids = {i['inquiry_id'] for i in [*act_inqs, *term_inqs]} | protected_inq_ids
     state['inquiries'] = [i for i in inqs if i['inquiry_id'] in kept_inq_ids]
     for i in state['inquiries']:
+        if i.get('status') in active_statuses:
+            continue
         if len(i.get('source_message_ids') or []) > 15:
             i['source_message_ids'] = i['source_message_ids'][-15:]
         if len(i.get('related_quote_ids') or []) > 12:
@@ -8749,22 +8792,12 @@ def _compact_spot_state(state: dict, current_mid: str | None = None, max_chars: 
             q['evidence_text'] = str(q['evidence_text'])[:200]
         if len(q.get('source_message_ids') or []) > 12:
             q['source_message_ids'] = q['source_message_ids'][-12:]
-    latest_act_q_by_bk: dict[str, dict] = {}
-    inactive_quotes: list[dict] = []
-    for q in quotes:
-        if q.get('status') == 'active':
-            bk = _bond_key(q['fields'].get('bond_code'), q['fields'].get('bond_name'))
-            key = bk if bk != 'UNKNOWN' else q['quote_id']
-            if key in latest_act_q_by_bk:
-                del latest_act_q_by_bk[key]
-            latest_act_q_by_bk[key] = q
-        else:
-            inactive_quotes.append(q)
-    kept_act_quotes = list(latest_act_q_by_bk.values())[-40:]
-    # 单券锚点只存一档，其余同次报价在下一批进入后仍须支持按原编号引用。
-    origins = {q.get('source_message_id') for q in kept_act_quotes if q.get('source_message_id')}
-    protected_qids.update(q['quote_id'] for q in quotes if q.get('status') == 'active' and q.get('source_message_id') in origins)
-    kept_qids = {q['quote_id'] for q in kept_act_quotes} | {q['quote_id'] for q in inactive_quotes[-6:]} | protected_qids
+    # 活跃档位均可按原编号引用，只有非活跃且无关联的行情才参与历史窗口淘汰。
+    inactive_quotes = [q for q in quotes if q.get('status') != 'active']
+    kept_qids = (
+        {q['quote_id'] for q in quotes if q.get('status') == 'active'}
+        | {q['quote_id'] for q in inactive_quotes[-6:]} | protected_qids
+    )
     state['quotes'] = [q for q in quotes if q['quote_id'] in kept_qids]
 
     for q in state['quotes']:
@@ -8793,20 +8826,18 @@ def _compact_spot_state(state: dict, current_mid: str | None = None, max_chars: 
         state['issues'] = state['issues'][-20:]
 
     seen_ids = state.get('seen_message_ids') or []
-    if len(seen_ids) > 120:
-        state['seen_message_ids'] = seen_ids[-120:]
 
     protected_source_mids: set[str] = {cur_k} if cur_k else set()
     for i in state['inquiries']:
-        if str(i.get('inquiry_id') or '') in protected_inq_ids:
+        if i.get('status') in active_statuses or str(i.get('inquiry_id') or '') in protected_inq_ids:
             for mk in ('created_message_id', 'updated_message_id'):
                 if i.get(mk):
                     protected_source_mids.add(str(i[mk]))
-            for sm in (i.get('source_message_ids') or [])[-4:]:
+            for sm in (i.get('source_message_ids') or []):
                 if sm:
                     protected_source_mids.add(str(sm))
     for q in state['quotes']:
-        if str(q.get('quote_id') or '') in protected_qids_hard:
+        if q.get('status') == 'active' or str(q.get('quote_id') or '') in protected_qids_hard:
             for mk in ('source_message_id', 'updated_message_id'):
                 if q.get(mk):
                     protected_source_mids.add(str(q[mk]))
@@ -8824,12 +8855,7 @@ def _compact_spot_state(state: dict, current_mid: str | None = None, max_chars: 
         for m_k, e_list in raw_links.items():
             kept_e = [eid for eid in (e_list or []) if str(eid) in valid_eids]
             if kept_e:
-                cleaned_l[m_k] = kept_e[-35:]
-        if len(cleaned_l) > 60:
-            items_l = list(cleaned_l.items())[-60:]
-            if cur_k and cur_k in cleaned_l and all(k != cur_k for k, _ in items_l):
-                items_l.append((cur_k, cleaned_l[cur_k]))
-            cleaned_l = dict(items_l)
+                cleaned_l[m_k] = kept_e
         state['message_quote_links'] = cleaned_l
 
         if isinstance(state.get('focus_inquiry_stack'), list):
@@ -8864,6 +8890,9 @@ def _compact_spot_state(state: dict, current_mid: str | None = None, max_chars: 
     _reconcile_spot_refs()
 
     sources = state.get('sources') or {}
+    if len(seen_ids) > 120:
+        referenced = protected_source_mids | set(state['message_quote_links'])
+        state['seen_message_ids'] = [mid for mid in seen_ids[:-120] if mid in referenced] + seen_ids[-120:]
     keep_source_mids = set(state['seen_message_ids'][-35:]) | set(state['message_quote_links'].keys()) | protected_source_mids
     pruned_sources = {}
     for s_mid, src in list(sources.items()):
@@ -8902,10 +8931,7 @@ def _compact_spot_state(state: dict, current_mid: str | None = None, max_chars: 
     while over_budget:
         progressed = False
         if len(state.get('sources', {})) > 5:
-            non_cur = sorted(
-                [k for k in state['sources'] if k != current_mid],
-                key=lambda k: (k in protected_source_mids,),
-            )
+            non_cur = [k for k in state['sources'] if k not in protected_source_mids]
             drop_n = max(1, (len(non_cur) - 4) // 2)
             for k in non_cur[:drop_n]:
                 del state['sources'][k]
@@ -8963,15 +8989,6 @@ def _compact_spot_state(state: dict, current_mid: str | None = None, max_chars: 
             progressed = True
         if progressed and _dump_len() <= max_chars:
             break
-        if not inact_q_indices and len(state['quotes']) > max(10, len(act_inqs)):
-            ref_qids = {e for i in act_inqs for e in (i.get('related_quote_ids') or [])} | protected_qids_hard
-            drop_q_indices = [idx for idx, q in enumerate(state['quotes']) if str(q.get('quote_id') or '') not in ref_qids]
-            if drop_q_indices:
-                drop_set = set(drop_q_indices[:max(1, len(drop_q_indices) // 2)])
-                state['quotes'] = [q for idx, q in enumerate(state['quotes']) if idx not in drop_set]
-                progressed = True
-        if progressed and _dump_len() <= max_chars:
-            break
         act_bkeys = {_bond_key(i['fields'].get('bond_code'), i['fields'].get('bond_name')) for i in act_inqs} | protected_bkeys
         anc_keys = [k for k in state.get('bond_anchors', {}) if k not in act_bkeys]
         if anc_keys and len(state['bond_anchors']) > max(10, len(act_inqs)):
@@ -8981,40 +8998,8 @@ def _compact_spot_state(state: dict, current_mid: str | None = None, max_chars: 
                 progressed = True
         if progressed and _dump_len() <= max_chars:
             break
-        # 极端多券长会话保底：先裁剪非保留集活跃询价的冗余证据与历史，再按最老非保留顺序归档淘汰，避免 SPOT_ACTIVE_STATE_TOO_LARGE
+        # 已无可淘汰的历史时，交给传输层无损封装，不能删除未结案的询价。
         if not progressed:
-            trimmed_verbose = False
-            for inq in state['inquiries']:
-                if str(inq.get('inquiry_id') or '') in protected_inq_ids:
-                    continue
-                if isinstance(inq.get('history'), list) and len(inq['history']) > 1:
-                    inq['history'] = inq['history'][-1:]
-                    trimmed_verbose = True
-                if isinstance(inq.get('evidence_text'), str) and len(inq['evidence_text']) > 40:
-                    inq['evidence_text'] = inq['evidence_text'][:40]
-                    trimmed_verbose = True
-                inf = inq.get('fields')
-                if isinstance(inf, dict) and isinstance(inf.get('evidence_text'), str) and len(inf['evidence_text']) > 40:
-                    inf['evidence_text'] = inf['evidence_text'][:40]
-                    trimmed_verbose = True
-            if trimmed_verbose:
-                progressed = True
-                if _dump_len() <= max_chars:
-                    break
-                continue
-            evictable = [
-                idx for idx, i in enumerate(state['inquiries'])
-                if str(i.get('inquiry_id') or '') not in protected_inq_ids
-            ]
-            if len(evictable) > 5:
-                drop_n = max(1, (len(evictable) - 5) // 2)
-                drop_set = set(evictable[:drop_n])
-                state['inquiries'] = [i for idx, i in enumerate(state['inquiries']) if idx not in drop_set]
-                act_inqs = [i for i in state['inquiries'] if i.get('status') in active_statuses]
-                progressed = True
-                if _dump_len() <= max_chars:
-                    break
-                continue
             break
         over_budget = _dump_len() > max_chars
 
@@ -9025,6 +9010,14 @@ def _compact_spot_state(state: dict, current_mid: str | None = None, max_chars: 
     if retired_qids:
         state['quotes'] = [q for q in state['quotes'] if q['quote_id'] not in retired_qids]
     _reconcile_spot_refs()
+    if for_wire and _dump_len() > max_chars:
+        packed = pack_workflow_object(
+            state, 'state', max_chars,
+            keep_ids=protected_inq_ids | protected_qids_hard | protected_deal_ids,
+            keep_sources={cur_k},
+        )
+        state.clear()
+        state.update(json.loads(packed))
     return state
 
 
@@ -9066,7 +9059,7 @@ def process_spot_message(
         return result
 
     # 幂等去重：已处理过的 message_id 不重复变更状态
-    if mid in state.get('seen_message_ids', []):
+    if mid in state.get('seen_message_ids', []) or mid in (state.get('message_quote_links') or {}):
         if rep is not None:
             rep.finish_message()
         return _format_spot_output(
@@ -9265,7 +9258,7 @@ def process_spot_message(
         _seal_prior_deals(state, prior_deal_snaps, allow_withdraw=True)
         _refresh_deal_results(state, deal_results)
         _refresh_deal_results(state, w_withdrawn)
-        _compact_spot_state(state, current_mid=mid)
+        _compact_spot_state(state, current_mid=mid, for_wire=False)
         has_w_match = bool(w_deals or w_cancelled_quotes or target_inquiry_ids)
         return _format_spot_output(
             state,
@@ -9705,7 +9698,7 @@ def process_spot_message(
     supp_ids = list(dict.fromkeys(str(x) for x in (state.pop('_deal_supplements_turn', []) or [])))
     deal_by_id_now = {str(d.get('deal_id')): d for d in (state.get('deals') or []) if d.get('deal_id')}
     deal_supplements = [copy.deepcopy(deal_by_id_now[x]) for x in supp_ids if x in deal_by_id_now]
-    _compact_spot_state(state, current_mid=mid)
+    _compact_spot_state(state, current_mid=mid, for_wire=False)
 
     primary_attr_level = attribution_records[0][0] if attribution_records else 'NONE'
     primary_attr_reason = '；'.join(dict.fromkeys(r for _, r in attribution_records if r)) or '无状态变更'
@@ -9817,7 +9810,7 @@ def _format_spot_output(
         if fields is not None:
             fields.setdefault('bid_price_yuan', None)
             fields.setdefault('ofr_price_yuan', None)
-    business_records = build_business_records(state)
+    business_records = build_business_records(state, current_mid=message.get('message_id'))
     mid_str = str(message['message_id'])
     changes = []
     if intents != ['DUPLICATE_IGNORED']:

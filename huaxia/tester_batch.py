@@ -11,6 +11,7 @@ import threading
 import time
 from collections import Counter, OrderedDict, deque
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import nullcontext
 from copy import deepcopy
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
@@ -1027,7 +1028,12 @@ class BatchJob:
             }
 
     def start(self, factory, serial):
-        with self.lock:
+        # get() 返回后任务可能已被其他上传淘汰。按预算锁、任务锁的固定顺序
+        # 核对注册并预留 starting，耗时的解析器初始化留在锁外。
+        budget = self._row_budget
+        with (budget.lock if budget is not None else nullcontext()), self.lock:
+            if budget is not None and not budget.contains_job_locked(self):
+                raise BatchError(404, '本批已失效，请重新上传。')
             self.last_access = time.monotonic()
             if self.phase != 'ready':
                 raise BatchError(409, '本批已开始，不能重复执行。')
@@ -1357,6 +1363,8 @@ class BatchJob:
         if budget is not None:
             with budget.lock:
                 with self.lock:
+                    if not budget.contains_job_locked(self):
+                        raise BatchError(404, '本批已失效，请重新上传。')
                     if self.phase != 'completed' or self.version != start_version:
                         raise BatchError(409, '批次状态在核对期间发生变化，请重试。')
                     new_count = len(rows)
@@ -1366,7 +1374,7 @@ class BatchJob:
                             f'核对后总行数（{new_count}）超过系统允许的总行数上限（{budget.max_total_rows}），请拆分标注文件后再核对。',
                         )
                     delta = new_count - len(self.rows)
-                    if delta > 0 and budget.contains_job_locked(self):
+                    if delta > 0:
                         budget.ensure_capacity_locked(delta, exclude_job=self)
                     self.rows, self.details, self.totals = rows, details, totals
                     self.mode = 'gold'

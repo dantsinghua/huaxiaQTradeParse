@@ -910,7 +910,7 @@ def make_tester_handler(
 
                 # 仅拆解 4 列导入文件/文本为原始消息序列（供前端逐条发送实时调用 Dify 解析）
                 if path == '/api/parse-import-text':
-                    msgs = parse_four_column_text(body.get('text') or '')
+                    msgs = self._import_messages(None, body['text'])
                     return self._send_json(200, {'messages': msgs, 'count': len(msgs)})
 
                 if path == '/api/parse-import-file':
@@ -920,7 +920,7 @@ def make_tester_handler(
 
                 # 保留兼容后端批量顺序解析接口
                 if path == '/api/import-text':
-                    msgs = parse_four_column_text(body.get('text') or '')
+                    msgs = self._import_messages(None, body['text'])
                     code, res = gateway.call('POST', '/v1/sessions/batch-parse', {
                         'domain': body.get('domain') or 'spot_bond',
                         'reset_before': bool(body.get('reset_before', True)),
@@ -952,6 +952,8 @@ def make_tester_handler(
                     })
                     return self._send_json(code, {'domain': dom, 'preset_id': pid, 'batch': res})
 
+            except BatchError as exc:
+                return self._send_json(exc.status, {'error': str(exc)})
             except ValueError as ve:
                 return self._send_json(422, {'error': str(ve)})
 
@@ -959,14 +961,19 @@ def make_tester_handler(
 
         def _import_messages(self, name, raw):
             try:
-                msgs = decode_uploaded_messages(name, raw)
+                msgs = parse_four_column_text(raw) if name is None else decode_uploaded_messages(name, raw)
             except (zipfile.BadZipFile, ET.ParseError, KeyError, zlib.error, EOFError, csv.Error) as exc:
                 _LOG.warning('[TESTER] request_id=%s operation=import exception=%s',
                              _REQUEST_ID.get(), type(exc).__name__)
-                raise ValueError('工作簿损坏或格式不正确，请重新导出 Excel 文件。') from None
+                raise BatchError(400, '工作簿损坏或格式不正确，请重新导出 Excel 文件。') from None
+            except ValueError as exc:
+                # 文件结构与容量错误和跑批上传保持一致。可读文件中的业务校验仍返回 422。
+                if str(exc).startswith(('XLSX_', 'CSV_')):
+                    raise BatchError(400, str(exc)) from None
+                raise
             for msg in msgs:
                 if len(str(msg.get('raw_text') or '')) > BATCH_MAX_RECORD_TEXT_CHARS:
-                    raise ValueError('RECORD_TEXT_TOO_LARGE')
+                    raise BatchError(400, 'RECORD_TEXT_TOO_LARGE')
             return msgs
 
         def _relay_mq_websocket(self, raw_query: str) -> None:

@@ -11,6 +11,7 @@ from decimal import Decimal, InvalidOperation
 from pathlib import Path
 
 from huaxia.bond_parser.business_sheets import SpotBusinessSheetBuilder
+from huaxia.workflow_wire import loads_workflow_object, validate_workflow_identity
 from huaxia.es_sync_fuzzy import (
     EsFuzzyService,
     discover_sync_txt_files,
@@ -183,7 +184,9 @@ def project(items, run_db, root=None, *, include_context=False):
                 if sig != rec[9]:
                     raise ValueError('message_changed')
                 run, wf, model, dt, tokens = rec[2:7]
-                r, s = json.loads(rec[7]), json.loads(rec[8])
+                r = loads_workflow_object(rec[7], 'result')
+                s = loads_workflow_object(rec[8], 'state')
+                validate_workflow_identity(p, r, s)
                 if r.get('message_id') != p['message_id']:
                     raise ValueError('run_identity')
                 if p['session_id'] != sid or any(
@@ -550,14 +553,7 @@ def pre_eliminate_unique_bonds(
     left_eligible=None,
     min_size=16,
 ):
-    """线性预消元：剔除双侧券身份严格孤立、数学上必然属于任意最优配对的 (i, j)。
-
-    证明要点（严格孤立条件）：
-    若 left[i] 与 right[j] 命中 match_fn，且 left[i] 的任一非空券码/简称在 right 中
-    只出现于 j，同时 right[j] 的任一非空券码/简称在 left 中只出现于 i，则对任意 j'!=j
-    和任意 i'!=i 均无标的命中。在现券评分权重下（标的命中远大于所有非标的分项与位置项之和），
-    拆开 (i, j) 在任意增广/交换情形下总权严格下降，故 (i, j) 必在所有最优配对中。
-    """
+    """按券码和简称找双侧唯一的候选。局部唯一不保证余下同权配对顺序不变。"""
     n_left, n_right = len(left), len(right)
     if min(n_left, n_right) < min_size:
         return {}, list(range(n_left)), list(range(n_right))
@@ -627,47 +623,43 @@ def pre_eliminate_unique_bonds(
     return fixed, rem_left, rem_right
 
 
-def assign(g, a, *, unscored=()):
-    """最大权一对一。重复标的也只消耗一条实测记录。先线性消元唯一标的，再按短边矩形增广。"""
-    if not g:
-        return [(None, rec) for rec in a]
-    if not a:
-        return [(rec, None) for rec in g]
+def ordered_bond_pairs(left, right, cost, unique_pairs):
+    """只有全部档位唯一对应时才跳过求解。其余按原始矩形的行列次序裁决同权配对。"""
     from functools import lru_cache
-    unscored_set = set(unscored) if unscored else set()
-    scale = 1 + len(unscored_set) * 15_000 if unscored_set else 1
 
-    links, rem_g, rem_a = pre_eliminate_unique_bonds(
-        g,
-        a,
-        match_fn=bond_match,
-        left_eligible=(lambda i: i not in unscored_set) if unscored_set else None,
-    )
+    rows, cols = sorted((len(left), len(right)))
+    if not rows:
+        return {}
+    if rows == cols == len(unique_pairs):
+        return unique_pairs
 
-    if rem_g and rem_a:
-        rows, cols = sorted((len(rem_g), len(rem_a)))
-        transposed = len(rem_g) > len(rem_a)
+    # 先移除一部分唯一档，即使总权重不变，也会改变同权增广路径和逐档判分。
+    transposed = len(left) > len(right)
 
-        def _edge_cost(orig_i, orig_j):
-            c = -rank(g[orig_i], a[orig_j], orig_i, orig_j)
-            return c if (not unscored_set or orig_i in unscored_set) else c * scale
-
-        @lru_cache(maxsize=max(1, 262_144 // cols))
-        def cost_row(r):
-            if transposed:
-                orig_j = rem_a[r]
-                return [_edge_cost(rem_g[c], orig_j) for c in range(cols)]
-            orig_i = rem_g[r]
-            return [_edge_cost(orig_i, rem_a[c]) for c in range(cols)]
-
-        sub_links = minimum_cost_pairs(rows, cols, cost_row)
+    @lru_cache(maxsize=max(1, 262_144 // cols))
+    def cost_row(r):
         if transposed:
-            for r_idx, c_idx in sub_links.items():
-                links[rem_g[c_idx]] = rem_a[r_idx]
-        else:
-            for r_idx, c_idx in sub_links.items():
-                links[rem_g[r_idx]] = rem_a[c_idx]
+            return [cost(c, r) for c in range(cols)]
+        return [cost(r, c) for c in range(cols)]
 
+    links = minimum_cost_pairs(rows, cols, cost_row)
+    return {j: i for i, j in links.items()} if transposed else links
+
+
+def assign(g, a, *, unscored=()):
+    """最大权一对一。重复标的也只消耗一条实测记录。"""
+    unscored_set = set(unscored) if unscored else set()
+    scale = 1 + len(unscored_set) * 15_000
+
+    def _edge_cost(i, j):
+        c = -rank(g[i], a[j], i, j)
+        return c if i in unscored_set else c * scale
+
+    unique, _, _ = pre_eliminate_unique_bonds(
+        g, a,
+        left_eligible=lambda i: i not in unscored_set and bool(g[i].get('name') or g[i].get('code')),
+    )
+    links = ordered_bond_pairs(g, a, _edge_cost, unique)
     matched_a = set(links.values())
     pairs = [(g[i], a[links[i]] if i in links else None) for i in range(len(g))]
     pairs.extend((None, a[j]) for j in range(len(a)) if j not in matched_a)

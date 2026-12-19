@@ -6,6 +6,11 @@ import json
 import math
 import re
 
+if 'pack_workflow_object' not in globals():
+    from huaxia.workflow_wire import (
+        loads_workflow_field, loads_workflow_object, pack_workflow_field, pack_workflow_object, workflow_side_json,
+    )
+
 
 def _unwrap_spot_model_json_text(raw):
     """剥离 Dify 1.18 推理模型可能附带的 <details...Thinking...</details> / <think>...</think> 前缀与代码块围栏。"""
@@ -98,21 +103,6 @@ def _compact_spot_json(obj) -> str:
     return json.dumps(obj, ensure_ascii=False, allow_nan=False, separators=(',', ':'))
 
 
-def _strip_empty_item_fields(items: list[dict], *, cap_evidence: int | None = None) -> list[dict]:
-    slim = []
-    for item in items:
-        if not isinstance(item, dict):
-            slim.append(item)
-            continue
-        c = copy.deepcopy(item)
-        if isinstance(c.get('fields'), dict):
-            c['fields'] = {k: v for k, v in c['fields'].items() if v is not None and v != []}
-        if cap_evidence is not None and isinstance(c.get('evidence_text'), str) and len(c['evidence_text']) > cap_evidence:
-            c['evidence_text'] = c['evidence_text'][:cap_evidence]
-        slim.append(c)
-    return slim
-
-
 def _ensure_state_under_limit(state: dict, current_mid: str | None = None, max_chars: int = 72000) -> str:
     s_json = _compact_spot_json(state)
     if len(s_json) <= max_chars:
@@ -120,8 +110,9 @@ def _ensure_state_under_limit(state: dict, current_mid: str | None = None, max_c
     e = _spot_engine()
     compactor = e.get('_compact_spot_state')
     if compactor is not None:
-        compactor(state, current_mid=current_mid, max_chars=min(max_chars, 70000))
-        s_json = _compact_spot_json(state)
+        copy_for_wire = copy.deepcopy(state)
+        compactor(copy_for_wire, current_mid=current_mid, max_chars=min(max_chars, 70000))
+        s_json = _compact_spot_json(copy_for_wire)
     if len(s_json) > max_chars:
         raise ValueError('SPOT_ACTIVE_STATE_TOO_LARGE')
     return s_json
@@ -551,77 +542,19 @@ def _spot_output_pack(result_with_state: dict) -> dict:
     entity_lookup_requests_list = res.get('entity_lookup_requests') or []
     state_json_str = _ensure_state_under_limit(state, current_mid=mid_str, max_chars=72000)
 
-    result_json_str = _compact_spot_json(res)
-    if len(result_json_str) >= 75000:
-        # 第一级无损减重：entity_lookup_requests 已有独立输出变量 entity_lookup_requests_json；同时精简冗余视图空字段
-        res = copy.deepcopy(res)
-        res.pop('entity_lookup_requests', None)
-        if isinstance(res.get('message_items'), list):
-            res['message_items'] = _strip_empty_item_fields(res['message_items'], cap_evidence=80)
-        if isinstance(res.get('business_records'), list):
-            res['business_records'] = _strip_empty_item_fields(res['business_records'])
-        result_json_str = _compact_spot_json(res)
-
-    if len(result_json_str) >= 75000:
-        # 第二级去重：超大单条批量行情下 quote_results 已完整承载全部报价，剔除 message_items 中与 quote_results 重复的副本
-        qids_in_qr = {q.get('quote_id') for q in (res.get('quote_results') or []) if isinstance(q, dict) and q.get('quote_id')}
-        if qids_in_qr and isinstance(res.get('message_items'), list):
-            res['message_items'] = [
-                it for it in res['message_items']
-                if not (isinstance(it, dict) and it.get('quote_id') in qids_in_qr and not it.get('inquiry_id') and not it.get('deal_id'))
-            ]
-        result_json_str = _compact_spot_json(res)
-
-    if len(result_json_str) >= 75000 and isinstance(res.get('business_records'), list):
-        inqs_br = [r for r in res['business_records'] if r.get('entity_type') == 'inquiry']
-        quotes_br = [r for r in res['business_records'] if r.get('entity_type') != 'inquiry'][-15:]
-        res['business_records'] = [*inqs_br, *quotes_br]
-        result_json_str = _compact_spot_json(res)
-
-    if len(result_json_str) >= 75000:
-        for key in ('current_results', 'final_results', 'quote_results', 'deal_results'):
-            if res.get(key):
-                res[key] = _strip_empty_item_fields(res[key], cap_evidence=80)
-                for it in res[key]:
-                    if isinstance(it, dict) and isinstance(it.get('history'), list) and len(it['history']) > 2:
-                        it['history'] = it['history'][-2:]
-        result_json_str = _compact_spot_json(res)
-
-    if len(result_json_str) >= 75000:
-        # 第五级长会话兜底（如 200+ 轮连续会话）：保留当前聚焦与最新记录，裁剪冗余历史副本，确保严守 Dify 80KB 上限
-        if isinstance(res.get('business_records'), list) and len(res['business_records']) > 20:
-            res['business_records'] = res['business_records'][-20:]
-        if isinstance(res.get('final_results'), list) and len(res['final_results']) > 30:
-            target_ids = set((res.get('message_analysis') or {}).get('target_inquiry_ids') or ())
-            kept = [x for x in res['final_results'] if isinstance(x, dict) and x.get('inquiry_id') in target_ids]
-            kept_ids = {x.get('inquiry_id') for x in kept}
-            tail = [x for x in res['final_results'] if isinstance(x, dict) and x.get('inquiry_id') not in kept_ids][-25:]
-            res['final_results'] = [*tail, *kept]
-        result_json_str = _compact_spot_json(res)
-    if len(result_json_str) >= 75000:
-        raise ValueError('SPOT_RESULT_TOO_LARGE')
-
-    quote_results_list = res.get('quote_results', [])
-    quote_results_str = _compact_spot_json(quote_results_list)
-    if len(quote_results_str) >= 76000:
-        quote_results_str = _compact_spot_json(_strip_empty_item_fields(quote_results_list, cap_evidence=80))
-
-    business_records_list = res.get('business_records', [])
-    business_records_str = _compact_spot_json(business_records_list)
-    if len(business_records_str) >= 76000:
-        business_records_str = _compact_spot_json(_strip_empty_item_fields(business_records_list))
-
+    # 业务结果包含已被其他列表引用的记录，不能为满足单字段预算截去头部档位。
+    result_json_str = pack_workflow_object(res, 'result', 74999)
     return {
         'result_json': result_json_str,
         'state_json': state_json_str,
         'processing_status': res.get('processing_status', 'ok'),
-        'quote_results_json': quote_results_str,
-        'current_results_json': _compact_spot_json(res.get('current_results', [])),
-        'amendment_results_json': _compact_spot_json(res.get('amendment_results', [])),
-        'deal_results_json': _compact_spot_json(res.get('deal_results', [])),
-        'business_records_json': business_records_str,
-        'message_analysis_json': _compact_spot_json(res.get('message_analysis', {})),
-        'entity_lookup_requests_json': _compact_spot_json(entity_lookup_requests_list),
+        'quote_results_json': workflow_side_json(res.get('quote_results', [])),
+        'current_results_json': workflow_side_json(res.get('current_results', [])),
+        'amendment_results_json': workflow_side_json(res.get('amendment_results', [])),
+        'deal_results_json': workflow_side_json(res.get('deal_results', [])),
+        'business_records_json': workflow_side_json(res.get('business_records', [])),
+        'message_analysis_json': workflow_side_json(res.get('message_analysis', {})),
+        'entity_lookup_requests_json': workflow_side_json(entity_lookup_requests_list),
     }
 
 
@@ -1008,7 +941,7 @@ def _image_issue_output(e: dict, message: dict, pre_turn_state: dict, code: str,
     issue = {'message_id': mid_str, 'code': code}
     new_state.setdefault('issues', []).append(issue)
     if '_compact_spot_state' in e:
-        e['_compact_spot_state'](new_state, current_mid=mid_str)
+        e['_compact_spot_state'](new_state, current_mid=mid_str, for_wire=False)
     out = e['_format_spot_output'](
         new_state,
         message,
@@ -1065,28 +998,23 @@ def prepare_spot_context(
     # 若调用方未持久化 state_json 而传入了同会话前序 history_json，按序重放建态
     for old in history:
         e['validate_spot_message'](old)
-        if str(old['conversation_id']) != str(message['conversation_id']):
+        if (str(old['conversation_id']) != str(message['conversation_id'])
+                or (old.get('source_account_id') and message.get('source_account_id')
+                    and old['source_account_id'] != message['source_account_id'])):
             raise ValueError('CROSS_CONVERSATION_HISTORY')
         if str(old['message_id']) == str(message['message_id']):
             continue
-        if str(old['message_id']) not in state.get('seen_message_ids', []):
+        if (str(old['message_id']) not in state.get('seen_message_ids', [])
+                and str(old['message_id']) not in (state.get('message_quote_links') or {})):
             replayed = e['process_spot_message'](old, state)
             state = _enrich_with_master_data(replayed, master_data_json)['state']
 
     # 记录处理本轮消息前的干净前态快照，供 fast='no' 支路（textprompt -> Qwen LLM -> textmerge）无重复建态使用
     pre_turn_state = copy.deepcopy(state)
     pre_turn_state_str = _ensure_state_under_limit(pre_turn_state, max_chars=72000)
-    history_tail = list(history)
-    history_json_str = _compact_spot_json(history_tail)
-    while len(history_json_str) >= 76000 and len(history_tail) > 1:
-        history_tail = history_tail[1:]
-        history_json_str = _compact_spot_json(history_tail)
-    master_json_str = (
-        master_data_json
-        if isinstance(master_data_json, str)
-        else _compact_spot_json(master_data_json)
-    )
-    msg_json_str = _compact_spot_json(message)
+    history_json_str = pack_workflow_field(history[-16:], 'history')
+    master_json_str = pack_workflow_field(master_data_json or '[]', 'master')
+    msg_json_str = pack_workflow_field(message, 'message')
 
     kind = message.get('content_type', 'text')
     raw = str(message.get('raw_text') or '')
@@ -1190,10 +1118,10 @@ def prepare_spot_prompt(
     ocr_output: str = '',
     security_base_state_json: str = '',
 ) -> dict:
-    message = json.loads(message_json)
-    state = json.loads(state_json)
-    original_state = json.loads(security_base_state_json) if security_base_state_json else copy.deepcopy(state)
-    history = json.loads(history_json or '[]') if isinstance(history_json, str) else list(history_json or [])
+    message = loads_workflow_field(message_json, 'message')
+    state = loads_workflow_object(state_json, 'state')
+    original_state = loads_workflow_object(security_base_state_json, 'state') if security_base_state_json else copy.deepcopy(state)
+    history = loads_workflow_field(history_json or '[]', 'history')
     # 若 state 已包含 pre 节点的预演态，回退至本轮前态 original_state 构造给大模型的因果上下文
     prompt_state = original_state if str(message.get('message_id', '')) in (state.get('seen_message_ids') or []) else state
 
@@ -1233,7 +1161,7 @@ def prepare_spot_prompt(
             )
             packed = _spot_output_pack(failed_out)
             # security_blocked=yes 仅作为「短路直出」的路由标记，业务状态为 needs_clarification
-            return dict(packed, payload_json='', message_json=_compact_spot_json(message), security_blocked='yes')
+            return dict(packed, payload_json='', message_json=pack_workflow_field(message, 'message'), security_blocked='yes')
     elif transcription:
         # OCR 转录同义词归一化（0fr→ofr、6id→bid …）：只作用于转录文本，聊天原文不动；前后文本与替换明细留痕
         ocr_trace = _spot_ocr_normalization_trace(transcription)
@@ -1308,23 +1236,20 @@ def prepare_spot_prompt(
         'entity_lookup_requests_json',
     )
     payload_json_str = _compact_spot_json(payload)
-    if len(payload_json_str) >= 76000:
-        payload['message'].pop('reply_context', None)
-        payload['bond_anchors'] = payload.get('bond_anchors', [])[-8:]
-        payload['active_inquiries'] = payload.get('active_inquiries', [])[-6:]
-        if len(str(payload['message'].get('raw_text') or '')) > 12000:
-            payload['message']['raw_text'] = str(payload['message']['raw_text'])[:12000]
+    for recent in (6, 2, 0):
+        if len(payload_json_str) < 75000:
+            break
+        payload['context_truncated'] = True
+        payload['bond_anchors'] = payload['bond_anchors'][-recent:] if recent else []
+        inquiries = payload['active_inquiries']
+        payload['active_inquiries'] = [
+            row for idx, row in enumerate(inquiries)
+            if idx >= len(inquiries) - recent or row['inquiry_id'] == payload.get('focus_inquiry_id')
+        ]
         payload_json_str = _compact_spot_json(payload)
-    msg_out_obj = message
-    msg_out_str = _compact_spot_json(msg_out_obj)
-    if len(msg_out_str) >= 76000:
-        msg_out_obj = copy.deepcopy(message)
-        for k_txt in ('raw_text', 'transcription', 'source_raw_text', 'ocr_text_raw', 'ocr_text_normalized'):
-            if isinstance(msg_out_obj.get(k_txt), str) and len(msg_out_obj[k_txt]) > 20000:
-                msg_out_obj[k_txt] = msg_out_obj[k_txt][:20000]
-        if isinstance(msg_out_obj.get('ocr_replacements'), list) and len(msg_out_obj['ocr_replacements']) > 200:
-            msg_out_obj['ocr_replacements'] = msg_out_obj['ocr_replacements'][:200]
-        msg_out_str = _compact_spot_json(msg_out_obj)
+    if len(payload_json_str) >= 75000:
+        raise ValueError('WORKFLOW_PROMPT_TOO_LARGE')
+    msg_out_str = pack_workflow_field(message, 'message')
     return {
         'payload_json': payload_json_str,
         'message_json': msg_out_str,
@@ -1341,7 +1266,9 @@ def finalize_spot_context(
     security_base_state_json: str = '',
 ) -> dict:
     e = _spot_engine()
-    message = json.loads(message_json)
+    message = loads_workflow_field(message_json, 'message')
+    if isinstance(master_data_json, str) and '_hx_archive_v1' in master_data_json:
+        master_data_json = loads_workflow_field(master_data_json, 'master')
     loaded_state = e['load_spot_state'](state_json, message)
     security_base_state = (
         e['load_spot_state'](security_base_state_json, message)

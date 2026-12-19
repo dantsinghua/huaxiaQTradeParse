@@ -35,6 +35,7 @@ ROOT = Path(__file__).resolve().parents[1]
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
+from huaxia.workflow_wire import loads_workflow_object  # noqa: E402
 from huaxia.bond_parser.business_sheets import (  # noqa: E402
     BATCH_CORPUS_SHEET_COLUMNS,
     COVERAGE_SHEET_COLUMNS,
@@ -44,7 +45,8 @@ from huaxia.bond_parser.business_sheets import (  # noqa: E402
     SpotBusinessSheetBuilder,
     build_three_sheet_summary_rows,
 )
-from scripts.export_excel_results import Workbook  # noqa: E402
+from scripts.batch_checkpoint import publish_workbook  # noqa: E402
+from scripts.export_excel_results import Workbook, validate_file  # noqa: E402
 
 DEFAULT_BATCH_CORPUS = ROOT / 'datasets/spot_bond/批量语料解析原文.xlsx'
 if not DEFAULT_BATCH_CORPUS.is_file() and (ROOT / 'datasets/spot_bond/batch_quote_corpus.xlsx').is_file():
@@ -327,14 +329,16 @@ def run_batch_corpus(
     fuzzy_service: Any | None = None,
     message_time: str | None = None,
     runs_out: Path | None = None,
+    row_factory=list,
 ) -> tuple[list[dict[str, Any]], dict[str, Any]]:
     """每条原文作为一条对手发来的独立消息（独立会话、空状态）解析，逐券出行；没解析出报价的原文出一行说明。"""
     m_time = message_time or datetime.now(CN_TZ).replace(hour=9, minute=30, second=0, microsecond=0).isoformat()
-    builder = SpotBusinessSheetBuilder(fuzzy_service=fuzzy_service)
-    rows: list[dict[str, Any]] = []
-    parsed = unparsed = 0
-    run_lines: list[str] = []
+    rows = row_factory()
+    parsed = unparsed = failed = 0
+    run_lines = row_factory() if runs_out is not None else None
     for row_no, text in corpus:
+        # 每行是独立会话。上一行的引用历史、询价和明细都不参与下一行。
+        builder = SpotBusinessSheetBuilder(fuzzy_service=fuzzy_service)
         mid = f'batch_corpus::r{row_no}'
         msg = {
             'message_id': mid,
@@ -353,19 +357,21 @@ def run_batch_corpus(
         err = None
         try:
             result, state_json = step(msg, '{}')
-            state = json.loads(state_json or '{}')
+            state = loads_workflow_object(state_json or '{}', 'state')
         except Exception as exc:  # noqa: BLE001
-            result, state, err = {}, {}, repr(exc)
+            result, state, err = {}, {}, type(exc).__name__
         clean = {k: v for k, v in (result or {}).items() if k not in ('_dify_proof', '_parser_meta')}
-        start = len(builder.quote_rows)
         builder.add_message(msg, clean, state=state, session_key=mid, session_seq=1, source_kind='批量语料解析原文')
-        q_rows = builder.quote_rows[start:]
+        q_rows = builder.quote_rows
         if q_rows:
             parsed += 1
             for r in q_rows:
                 rows.append({**r, 'corpus_row': row_no})
         else:
-            unparsed += 1
+            if err:
+                failed += 1
+            else:
+                unparsed += 1
             why = err or (
                 f"未解析出报价：意图={','.join(clean.get('message_intents') or []) or '无'}，"
                 f"状态={clean.get('processing_status') or '无结果'}"
@@ -375,20 +381,27 @@ def run_batch_corpus(
                 'message_id': mid,
                 'raw_text': text[:30000],
                 'source_kind': '批量语料解析原文',
-                'intent_category': '未解析出报价',
+                'intent_category': '执行失败' if err else '未解析出报价',
                 'parse_note': why,
             })
-        run_lines.append(json.dumps({'corpus_row': row_no, 'message': msg, 'result': clean, 'error': err}, ensure_ascii=False))
+        if run_lines is not None:
+            run_lines.append({'corpus_row': row_no, 'message': msg, 'result': clean, 'error': err})
     if runs_out is not None:
         runs_out.parent.mkdir(parents=True, exist_ok=True)
-        runs_out.write_text('\n'.join(run_lines) + '\n', encoding='utf-8')
+        with tempfile.TemporaryDirectory(dir=runs_out.parent, prefix='.batch-corpus-') as stage:
+            tmp = Path(stage) / runs_out.name
+            with tmp.open('w', encoding='utf-8') as fp:
+                for line in run_lines:
+                    fp.write(json.dumps(line, ensure_ascii=False, allow_nan=False) + '\n')
+            os.replace(tmp, runs_out)
     per_row_counts = Counter(
-        r.get('corpus_row') for r in rows if r.get('intent_category') != '未解析出报价'
+        r.get('corpus_row') for r in rows if r.get('intent_category') not in ('未解析出报价', '执行失败')
     )
     stats = {
         'corpus_rows': len(corpus),
         'parsed_rows': parsed,
         'unparsed_rows': unparsed,
+        'failed_rows': failed,
         'quote_rows': sum(per_row_counts.values()),
         'engine': engine_label,
         'per_row': [
@@ -415,8 +428,6 @@ def write_spot_business_workbook(
 ) -> Path:
     path = Path(path)
     path.parent.mkdir(parents=True, exist_ok=True)
-    if path.exists():
-        path.unlink()
     all_summary = [*summary_rows, *build_three_sheet_summary_rows(sheets['stats'], batch_stats)]
     wb = Workbook(title)
     wb.sheet('跑批统计汇总', SUMMARY_COLUMNS, all_summary,
@@ -430,8 +441,8 @@ def write_spot_business_workbook(
                  note=SHEET_NOTES['批量语料解析原文'] + (f"（引擎：{batch_stats.get('engine')}）" if batch_stats else ''),
                  source=source_info, freeze=3)
     wb.sheet('消息覆盖核对', list(COVERAGE_SHEET_COLUMNS), sheets['coverage_rows'], note=SHEET_NOTES['消息覆盖核对'], source=source_info, freeze=5)
-    wb.save(path)
-    return path
+    saved, _ = publish_workbook(path, wb.save, lambda staged: validate_file(staged.resolve(), wb))
+    return saved
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -471,7 +482,7 @@ def main(argv: list[str] | None = None) -> int:
         f"离线重导：{rel_runs}/runs.jsonl（执行模式 {exec_mode}，{len(records)} 条消息）｜"
         f"生成时间：{datetime.now(timezone.utc).strftime('%Y-%m-%dT%H:%M:%SZ')}"
     )
-    write_spot_business_workbook(
+    out = write_spot_business_workbook(
         out, sheets=sheets, summary_rows=summary_rows_from_summary_json(summary),
         batch_rows=batch_rows, batch_stats=batch_stats, source_info=src_info,
     )
@@ -482,7 +493,7 @@ def main(argv: list[str] | None = None) -> int:
         'batch_corpus': {k: (v if k != 'per_row' else {str(x['corpus_row']): x['quotes'] for x in v}) for k, v in (batch_stats or {}).items()},
     }
     print(json.dumps(report, ensure_ascii=False))
-    return 0
+    return int(bool((batch_stats or {}).get('failed_rows')))
 
 
 if __name__ == '__main__':

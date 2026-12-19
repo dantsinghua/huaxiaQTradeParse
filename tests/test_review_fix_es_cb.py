@@ -280,7 +280,7 @@ class DifyContextClientBreakerTests(unittest.TestCase):
         self.assertEqual(cb.snapshot()['state'], 'open')
 
     def test_transient_codes_unchanged(self):
-        self.assertEqual(cc._TRANSIENT_HTTP_CODES, (408, 502, 503, 504))
+        self.assertEqual(cc._TRANSIENT_HTTP_CODES, (408, 429, 500, 502, 503, 504))
 
     def test_http_error_message_redacts_credentials(self):
         own_key = 'plainOwnSecretKey9876'

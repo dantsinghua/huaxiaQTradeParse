@@ -14,6 +14,8 @@ import threading
 import time
 from typing import Callable
 
+from huaxia.workflow_wire import loads_workflow_object, validate_workflow_identity
+
 
 def build_session_pair_id(our_party: str | None, counterparty: str | None, prefix: str = '') -> str:
     """构建标准 `a1-b1` 会话标识（本方 a1 - 对手方 b1）。"""
@@ -39,6 +41,17 @@ def derive_session_key(message: dict) -> str:
     if conv_id:
         return conv_id
     raise ValueError('SESSION_KEY_MISSING')
+
+
+def _message_scope(message: dict) -> tuple[str, str]:
+    return tuple(str(message.get(k) or '').strip() for k in ('source_account_id', 'conversation_id'))
+
+
+def bind_session_scope(scopes: dict, key: str, message: dict) -> None:
+    """显式会话号或双方名称相同也不能跨账户、跨对话共享状态。"""
+    scope = _message_scope(message)
+    if scopes.setdefault(key, scope) != scope:
+        raise ValueError('SESSION_SCOPE_MISMATCH')
 
 
 StepHandler = Callable[[dict, str], tuple[dict, str]]
@@ -103,6 +116,7 @@ class SessionParallelDispatcher:
         self._pool = ThreadPoolExecutor(max_workers=self._max_workers, thread_name_prefix='hx-session')
         self._coord_lock = threading.Lock()
         self._session_locks: dict[str, threading.Lock] = {}
+        self._session_scopes: dict[str, tuple[str, str]] = {}
         self._session_queues: dict[str, deque[tuple[dict, Future]]] = {}
         self._session_active: set[str] = set()
         self._states: dict[str, str] = dict(initial_states or {})
@@ -145,6 +159,7 @@ class SessionParallelDispatcher:
                 return False
             self._states.pop(session_key, None)
             self._session_locks.pop(session_key, None)
+            self._session_scopes.pop(session_key, None)
             self._session_queues.pop(session_key, None)
             self._in_flight_per_session.pop(session_key, None)
             self._faulted_sessions.pop(session_key, None)
@@ -177,6 +192,7 @@ class SessionParallelDispatcher:
         skey = session_key or derive_session_key(message)
         fut: Future = Future()
         with self._coord_lock:
+            bind_session_scope(self._session_scopes, skey, message)
             q = self._session_queues.setdefault(skey, deque())
             if skey not in self._session_locks:
                 self._session_locks[skey] = threading.Lock()
@@ -198,7 +214,7 @@ class SessionParallelDispatcher:
                     return
                 message, fut = q.popleft()
 
-            if fut.cancelled():
+            if not fut.set_running_or_notify_cancel():
                 continue
 
             # 会话级互斥锁：严格保证同一会话在任意时刻最多只有 1 条消息执行
@@ -220,98 +236,68 @@ class SessionParallelDispatcher:
                 try:
                     if cur_in_flight > 1:
                         raise RuntimeError(f'INTRA_SESSION_SERIAL_VIOLATION:{session_key}')
+                    next_state = prev_state
                     if already_faulted:
-                        with self._coord_lock:
-                            self._processed_per_session[session_key] = self._processed_per_session.get(session_key, 0) + 1
-                            ord_q = self._execution_order_per_session.get(session_key)
-                            if ord_q is None:
-                                ord_q = deque(maxlen=self._max_order_history)
-                                self._execution_order_per_session[session_key] = ord_q
-                            ord_q.append(str(message.get('message_id', '')))
-                            self._blocked_messages += 1
-                        step_payload = {
-                            'session_key': session_key,
-                            'message_id': message.get('message_id'),
-                            'execution': 'blocked_after_failed_message',
-                            'error': 'BLOCKED_AFTER_PREVIOUS_ERROR',
-                            'elapsed_ms': 0.0,
-                            'result': _make_error_spot_result(message, 'BLOCKED_AFTER_PREVIOUS_ERROR', blocked=True),
-                            'state_json': prev_state if self._retain_state_json else '{}',
-                        }
-                        if self._on_step_done is not None:
-                            try:
-                                self._on_step_done(step_payload)
-                            except Exception:
-                                pass
-                        fut.set_result(step_payload)
+                        execution = 'blocked_after_failed_message'
+                        error = 'BLOCKED_AFTER_PREVIOUS_ERROR'
+                        result_obj = _make_error_spot_result(message, error, blocked=True)
+                        elapsed_ms = 0.0
                     else:
-                        result_obj, next_state = self._step_handler(message, prev_state)
+                        try:
+                            result_obj, next_state = self._step_handler(message, prev_state)
+                            execution, error = 'succeeded', None
+                        except Exception as exc:
+                            if not self._halt_session_on_error or str(exc).startswith('INTRA_SESSION_SERIAL_VIOLATION:'):
+                                raise
+                            execution = 'failed'
+                            error = f'{type(exc).__name__}: {str(exc)[:240]}'
+                            result_obj = _make_error_spot_result(message, error)
+                            if getattr(exc, 'run_id', None) or getattr(exc, 'attempts', None):
+                                result_obj['_dify_proof'] = {
+                                    'workflow_run_id': getattr(exc, 'run_id', None),
+                                    'workflow_id': None,
+                                    'dify_elapsed_seconds': None,
+                                    'attempts': len(getattr(exc, 'attempts', None) or ()),
+                                }
                         elapsed_ms = round((time.perf_counter() - t0) * 1000.0, 3)
-                        with self._coord_lock:
-                            self._states[session_key] = next_state
-                            self._processed_per_session[session_key] = self._processed_per_session.get(session_key, 0) + 1
-                            ord_q = self._execution_order_per_session.get(session_key)
-                            if ord_q is None:
-                                ord_q = deque(maxlen=self._max_order_history)
-                                self._execution_order_per_session[session_key] = ord_q
-                            ord_q.append(str(message.get('message_id', '')))
-                        step_payload = {
-                            'session_key': session_key,
-                            'message_id': message.get('message_id'),
-                            'execution': 'succeeded',
-                            'error': None,
-                            'elapsed_ms': elapsed_ms,
-                            'result': result_obj,
-                            'state_json': next_state if self._retain_state_json else '{}',
-                        }
+
+                    step_payload = {
+                        'session_key': session_key,
+                        'message_id': message.get('message_id'),
+                        'execution': execution,
+                        'error': error,
+                        'elapsed_ms': elapsed_ms,
+                        'result': result_obj,
+                        'state_json': next_state if self._retain_state_json else '{}',
+                    }
+                    # 回调负责必要持久化。失败时让 Future 抛出原异常，不重入回调或提交新状态。
+                    persisted = False
+                    try:
                         if self._on_step_done is not None:
-                            try:
-                                self._on_step_done(step_payload)
-                            except Exception:
-                                pass
-                        fut.set_result(step_payload)
+                            self._on_step_done(step_payload)
+                        persisted = True
+                    finally:
+                        with self._coord_lock:
+                            if not persisted:
+                                self._failed_messages += 1
+                                self._faulted_sessions[session_key] = 'ON_STEP_DONE_FAILED'
+                            elif execution == 'succeeded':
+                                self._states[session_key] = next_state
+                            elif execution == 'failed':
+                                self._faulted_sessions[session_key] = error
+                                self._failed_messages += 1
+                            else:
+                                self._blocked_messages += 1
+                            self._processed_per_session[session_key] = self._processed_per_session.get(session_key, 0) + 1
+                            order = self._execution_order_per_session.get(session_key)
+                            if order is None:
+                                order = deque(maxlen=self._max_order_history)
+                                self._execution_order_per_session[session_key] = order
+                            order.append(str(message.get('message_id', '')))
+                    fut.set_result(step_payload)
+                    del step_payload, result_obj
                 except BaseException as exc:
-                    if (
-                        self._halt_session_on_error
-                        and isinstance(exc, Exception)
-                        and not str(exc).startswith('INTRA_SESSION_SERIAL_VIOLATION:')
-                    ):
-                        elapsed_ms = round((time.perf_counter() - t0) * 1000.0, 3)
-                        err_str = f'{type(exc).__name__}: {str(exc)[:240]}'
-                        with self._coord_lock:
-                            self._faulted_sessions[session_key] = err_str
-                            self._processed_per_session[session_key] = self._processed_per_session.get(session_key, 0) + 1
-                            ord_q = self._execution_order_per_session.get(session_key)
-                            if ord_q is None:
-                                ord_q = deque(maxlen=self._max_order_history)
-                                self._execution_order_per_session[session_key] = ord_q
-                            ord_q.append(str(message.get('message_id', '')))
-                            self._failed_messages += 1
-                        err_res = _make_error_spot_result(message, err_str, blocked=False)
-                        if getattr(exc, 'run_id', None) or getattr(exc, 'attempts', None):
-                            err_res['_dify_proof'] = {
-                                'workflow_run_id': getattr(exc, 'run_id', None),
-                                'workflow_id': None,
-                                'dify_elapsed_seconds': None,
-                                'attempts': len(getattr(exc, 'attempts', None) or ()),
-                            }
-                        step_payload = {
-                            'session_key': session_key,
-                            'message_id': message.get('message_id'),
-                            'execution': 'failed',
-                            'error': err_str,
-                            'elapsed_ms': elapsed_ms,
-                            'result': err_res,
-                            'state_json': prev_state if self._retain_state_json else '{}',
-                        }
-                        if self._on_step_done is not None:
-                            try:
-                                self._on_step_done(step_payload)
-                            except Exception:
-                                pass
-                        fut.set_result(step_payload)
-                    else:
-                        fut.set_exception(exc)
+                    fut.set_exception(exc)
                 finally:
                     with self._coord_lock:
                         self._in_flight_per_session[session_key] = max(0, self._in_flight_per_session.get(session_key, 1) - 1)
@@ -328,6 +314,13 @@ class SessionParallelDispatcher:
             futures.append(fut)
             prepared_pairs.append((skey, msg, fut))
         with self._coord_lock:
+            # 先验证整批，避免后续冲突导致前面的消息已排队却没有调度线程。
+            scopes = {}
+            for skey, msg, _ in prepared_pairs:
+                if skey in self._session_scopes:
+                    scopes[skey] = self._session_scopes[skey]
+                bind_session_scope(scopes, skey, msg)
+            self._session_scopes.update(scopes)
             for skey, msg, fut in prepared_pairs:
                 q = self._session_queues.setdefault(skey, deque())
                 if skey not in self._session_locks:
@@ -339,6 +332,11 @@ class SessionParallelDispatcher:
         for skey in to_schedule:
             self._pool.submit(self._drain_session_queue, skey)
         return [f.result() for f in futures]
+
+
+def _workflow_state_json(value) -> str:
+    state = loads_workflow_object(value, 'state')
+    return json.dumps(state, ensure_ascii=False, allow_nan=False, separators=(',', ':'))
 
 
 def make_spot_bond_step_handler(
@@ -355,11 +353,11 @@ def make_spot_bond_step_handler(
             if isinstance(master_data_json, str) and master_data_json.strip() not in ('', '[]')
             else None
         )
-        session_histories: dict[str, list[dict]] = {}
+        session_histories: dict[tuple, list[dict]] = {}
         hist_lock = threading.Lock()
 
         def _live_spot_step(message: dict, prev_state_json: str) -> tuple[dict, str]:
-            conv_key = derive_session_key(message)
+            conv_key = (derive_session_key(message), *_message_scope(message))
             with hist_lock:
                 history_slice = list(session_histories.get(conv_key, ()))
             prev_state = json.loads(prev_state_json) if prev_state_json and prev_state_json != '{}' else {}
@@ -371,6 +369,7 @@ def make_spot_bond_step_handler(
                 [],
                 master_data=master_obj,
             )
+            validate_workflow_identity(message, res, res.get('state') or {})
             is_blocked = res.get('processing_status') == 'security_blocked'
             if is_blocked:
                 next_st = prev_state_json or '{}'
@@ -408,7 +407,7 @@ def make_spot_bond_step_handler(
             False,
             master_data_json,
         )
-        return json.loads(out['result_json']), out['state_json']
+        return loads_workflow_object(out['result_json'], 'result'), _workflow_state_json(out['state_json'])
 
     return _step
 
@@ -438,16 +437,17 @@ def make_money_market_step_handler(
 
     if dify_client is not None:
         master_obj = json.loads(master_data_json) if isinstance(master_data_json, str) and master_data_json != '[]' else None
-        money_histories: dict[str, list[dict]] = {}
+        money_histories: dict[tuple, list[dict]] = {}
         hist_lock = threading.Lock()
 
         def _live_step(message: dict, prev_state_json: str) -> tuple[dict, str]:
-            conv_key = derive_session_key(message)
+            conv_key = (derive_session_key(message), *_message_scope(message))
             eff_state_json = _resolve_prev_state_for_date(message, prev_state_json)
             prev_state = json.loads(eff_state_json) if eff_state_json != '{}' else None
             with hist_lock:
                 hist_slice = list(money_histories.get(conv_key, ()))
             res, proof = dify_client.parse(message, prev_state, hist_slice, [], master_data=master_obj)
+            validate_workflow_identity(message, res, res.get('state') or {})
             is_blocked = res.get('processing_status') == 'security_blocked'
             if is_blocked:
                 next_st = eff_state_json
@@ -489,30 +489,34 @@ def make_money_market_step_handler(
             master_data_json,
         )
         if out.get('fast') == 'yes':
-            res_obj = json.loads(out['result_json'])
+            res_obj = loads_workflow_object(out['result_json'], 'result')
             if res_obj.get('processing_status') == 'security_blocked':
                 return res_obj, eff_state_json
-            return res_obj, out['state_json']
+            return res_obj, _workflow_state_json(out['state_json'])
 
         # 慢路径：完整经过 prepare_prompt -> llm_fn（未配置时默认返回空事件列表）-> contextual_result
+        state_json = _workflow_state_json(out['state_json'])
+        security_base = out.get('security_base_state_json', '')
+        if security_base:
+            security_base = _workflow_state_json(security_base)
         prompt_out = prepare_prompt(
             out['message_json'],
-            out['state_json'],
+            state_json,
             out.get('history_json', '[]'),
             '',
-            out.get('security_base_state_json', ''),
+            security_base,
         )
         if prompt_out.get('security_blocked') == 'yes':
-            return json.loads(prompt_out['result_json']), eff_state_json
+            return loads_workflow_object(prompt_out['result_json'], 'result'), eff_state_json
         model_text = llm_fn(prompt_out['payload_json']) if llm_fn is not None else '{"events": []}'
         fin_out = contextual_result(
             model_text,
             prompt_out['message_json'],
-            out['state_json'],
+            state_json,
             out.get('master_data_json', master_data_json),
-            out.get('security_base_state_json', ''),
+            security_base,
         )
-        return json.loads(fin_out['result_json']), fin_out['state_json']
+        return loads_workflow_object(fin_out['result_json'], 'result'), _workflow_state_json(fin_out['state_json'])
 
     return _step
 

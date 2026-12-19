@@ -14,6 +14,7 @@ import urllib.error
 import urllib.parse
 import urllib.request
 import urllib.response
+import weakref
 
 from huaxia.fuzzy_errors import MatchDeadline
 
@@ -44,6 +45,50 @@ def _safe_close_conn(conn) -> None:
         conn.close()
     except OSError:
         logging.getLogger(__name__).warning('[ES_FUZZY] late connection close failed')
+
+
+class ThreadResourceCache:
+    """线程退出时注销并关闭空闲资源，显式关闭后不再复用其他线程的旧缓存。"""
+
+    def __init__(self, lock, live: set, limit: int):
+        self._lock = lock
+        self._live = live
+        self._idle = {}
+        self._limit = limit
+        # 只持有缓存内容和注册表。回调不能引用线程局部对象本身或所属客户端。
+        weakref.finalize(self, self._drain, lock, live, self._idle)
+
+    @staticmethod
+    def _drain(lock, live, idle):
+        with lock:
+            resources = live.intersection(idle.values())
+            live.difference_update(resources)
+            idle.clear()
+        for resource in resources:
+            _safe_close_conn(resource)
+
+    def clear(self):
+        self._drain(self._lock, self._live, self._idle)
+
+    def get(self, key, *, take=False):
+        with self._lock:
+            item = self._idle.pop(key, None) if take else self._idle.get(key)
+            return item if item in self._live else None
+
+    def put(self, key, item):
+        with self._lock:
+            if item not in self._live:
+                # close() 与请求完成并发，旧请求不能把已注销的连接重新放回缓存。
+                retired = item
+            else:
+                retired = self._idle.pop(key, None)
+                if len(self._idle) >= self._limit:
+                    retired = self._idle.pop(next(iter(self._idle)))
+                self._idle[key] = item
+                if retired is item or retired not in self._live:
+                    return
+                self._live.remove(retired)
+        _safe_close_conn(retired)
 
 
 class SearchBudget:
@@ -184,10 +229,10 @@ class SearchHandler(urllib.request.HTTPSHandler):
                 self._default_ssl_context = ssl.create_default_context(cafile=ca_file)
             return self._default_ssl_context
 
-    def _thread_pool(self) -> dict[tuple[str, str, int], http.client.HTTPConnection]:
+    def _thread_pool(self) -> ThreadResourceCache:
         pool = getattr(self._local, 'conns', None)
         if pool is None:
-            pool = {}
+            pool = ThreadResourceCache(self._lock, self._live_conns, _MAX_POOLED_CONNS_PER_THREAD)
             self._local.conns = pool
         return pool
 
@@ -199,7 +244,7 @@ class SearchHandler(urllib.request.HTTPSHandler):
         budget: SearchBudget | None,
     ) -> tuple[http.client.HTTPConnection, bool]:
         pool = self._thread_pool()
-        existing = pool.pop(key, None)
+        existing = pool.get(key, take=True)
         if existing is not None:
             if existing.sock is not None:
                 return existing, True
@@ -219,15 +264,7 @@ class SearchHandler(urllib.request.HTTPSHandler):
         if conn.sock is None:
             self._untrack_and_close(conn)
             return
-        pool = self._thread_pool()
-        prev = pool.pop(key, None)
-        if prev is not None and prev is not conn:
-            self._untrack_and_close(prev)
-        while len(pool) >= _MAX_POOLED_CONNS_PER_THREAD:
-            oldest_key = next(iter(pool))
-            oldest_conn = pool.pop(oldest_key)
-            self._untrack_and_close(oldest_conn)
-        pool[key] = conn
+        self._thread_pool().put(key, conn)
 
     def _untrack_and_close(self, conn: http.client.HTTPConnection | None) -> None:
         if conn is None:
@@ -242,15 +279,9 @@ class SearchHandler(urllib.request.HTTPSHandler):
             conns = list(self._live_conns)
             self._live_conns.clear()
         pool = getattr(self._local, 'conns', None)
-        if isinstance(pool, dict):
-            conns.extend(pool.values())
+        if pool is not None:
             pool.clear()
-        seen: set[int] = set()
         for conn in conns:
-            cid = id(conn)
-            if cid in seen:
-                continue
-            seen.add(cid)
             _safe_close_conn(conn)
 
     def http_open(self, req):
@@ -369,6 +400,11 @@ class SearchHandler(urllib.request.HTTPSHandler):
                 if budget is not None and budget.timed_out:
                     raise MatchDeadline() from exc
                 raise urllib.error.URLError(exc) from exc
+            except BaseException:
+                if budget is not None and attached:
+                    budget.detach(conn)
+                self._untrack_and_close(conn)
+                raise
 
     https_open = http_open
 

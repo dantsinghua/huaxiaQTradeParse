@@ -5,6 +5,8 @@ import threading
 import time
 from typing import Callable
 
+from huaxia.circuit_permit import CircuitPermit, CircuitPermits
+
 
 class TokenBucket:
     """线程安全的平滑令牌桶。"""
@@ -67,6 +69,7 @@ class CircuitBreaker:
         self._opened_at = 0.0
         self._half_open_inflight = 0
         self._lock = threading.Lock()
+        self._permits = CircuitPermits()
 
     @property
     def state(self) -> str:
@@ -74,26 +77,22 @@ class CircuitBreaker:
             return self._state
 
     def try_acquire(self) -> tuple[bool, bool]:
-        """申请一次放行许可，返回 ``(allowed, is_probe)``。
+        """申请一次放行许可，返回 (allowed, is_probe)。"""
+        permit = self.acquire_permit()
+        return (True, self._permits.remember(permit)) if permit is not None else (False, False)
 
-        ``is_probe=True`` 表示本次调用占用了一个半开探针名额（探针归属方），只有它才可以
-        ``release_probe(owned=True)`` 归还名额，或以 ``record_failure(probe_owned=True)`` 重开熔断。
-        """
+    def acquire_permit(self) -> CircuitPermit | None:
         with self._lock:
-            now = self._clock()
             if self._state == 'closed':
-                return True, False
+                return self._permits.issue()
             if self._state == 'open':
-                if (now - self._opened_at) >= self._open_seconds:
-                    self._state = 'half_open'
-                    self._half_open_inflight = 1
-                    return True, True
-                return False, False
-            # half_open
+                if self._clock() - self._opened_at < self._open_seconds:
+                    return None
+                self._state = 'half_open'
             if self._half_open_inflight < self._half_open_max:
                 self._half_open_inflight += 1
-                return True, True
-            return False, False
+                return self._permits.issue(probe=True)
+            return None
 
     def allow(self) -> bool:
         """兼容旧接口：只返回是否放行（需要探针归属时请用 :meth:`try_acquire`）。"""
@@ -108,7 +107,7 @@ class CircuitBreaker:
                 return (self._clock() - self._opened_at) < self._open_seconds
             return self._half_open_inflight >= self._half_open_max
 
-    def release_probe(self, owned: bool = True) -> None:
+    def release_probe(self, owned: bool = True, *, permit: CircuitPermit | None = None) -> None:
         """半开探针因超时/信号量失败提前退出时归还名额，防止永久锁死。
 
         ``owned=False`` 为空操作：非探针调用绝不能归还（清掉）其他调用持有的探针名额。
@@ -116,33 +115,28 @@ class CircuitBreaker:
         if not owned:
             return
         with self._lock:
-            if self._state == 'half_open' and self._half_open_inflight > 0:
+            if self._state == 'half_open' and self._permits.settle(permit, closed=False, owned=True):
                 self._half_open_inflight -= 1
 
-    def record_success(self) -> None:
+    def record_success(self, *, permit: CircuitPermit | None = None) -> None:
         with self._lock:
+            if not self._permits.settle(permit, closed=self._state == 'closed'):
+                return
+            if self._state == 'half_open':
+                self._permits.invalidate()
             self._state = 'closed'
             self._failures = 0
             self._half_open_inflight = 0
 
-    def record_failure(self, probe_owned: bool | None = None) -> None:
-        """记录一次失败。
-
-        - ``probe_owned=True``：半开探针失败，立即重开熔断窗口；
-        - ``probe_owned=False``：非探针调用；熔断器已不在 closed 态时视为开路前发出的陈旧调用，忽略；
-        - ``probe_owned=None``：旧调用方，保持历史语义。
-        """
+    def record_failure(self, probe_owned: bool | None = None, *, permit: CircuitPermit | None = None) -> None:
+        """探针失败立即重开熔断窗口，过期或已结算的请求不能改动本轮状态。"""
         with self._lock:
-            now = self._clock()
-            if probe_owned is False and self._state != 'closed':
+            if not self._permits.settle(permit, closed=self._state == 'closed', owned=probe_owned):
                 return
-            if self._state == 'half_open':
+            if self._state == 'closed':
+                self._failures += 1
+            if self._state == 'half_open' or self._failures >= self._threshold:
+                self._permits.invalidate()
                 self._state = 'open'
-                self._opened_at = now
-                self._half_open_inflight = 0
-                return
-            self._failures += 1
-            if self._failures >= self._threshold:
-                self._state = 'open'
-                self._opened_at = now
+                self._opened_at = self._clock()
                 self._half_open_inflight = 0

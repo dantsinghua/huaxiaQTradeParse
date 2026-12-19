@@ -178,6 +178,29 @@ def save_cursor(path, updated_at, entity_id):
     temporary.replace(path)
 
 
+def _preserve_existing():
+    return os.environ.get('ES_PRESERVE_EXISTING', '').strip().lower() in ('1', 'true', 'yes', 'on')
+
+
+def _allow_deletes():
+    value = os.environ.get('ES_ALLOW_DELETE', '').strip().lower()
+    return value in ('1', 'true', 'yes', 'on') if value else not _preserve_existing()
+
+
+def _begin_full_sync(elastic, full):
+    # 切别名本身就会隐藏旧数据。即使显式允许逐条删除，保留模式也只能原地更新。
+    if full and not _preserve_existing() and _allow_deletes() and getattr(elastic, 'supports_alias_swap', False):
+        return elastic.begin_alias_rebuild()
+    return None
+
+
+def _check_full_source(indexed, rejected):
+    if rejected:
+        raise SyncError('SYNC_REBUILD_REJECTED_ROWS')
+    if not indexed:
+        raise SyncError('SYNC_REBUILD_EMPTY')
+
+
 def run_sync(source, elastic, state_path, batch, full):
     started_all = time.monotonic()
     if state_path.exists() and not state_path.is_file():
@@ -197,9 +220,8 @@ def run_sync(source, elastic, state_path, batch, full):
         state_file=str(state_path),
         resume_cursor=f"{cursor[0]}|{cursor[1]}" if cursor else "START",
     )
-    rebuild_plan = None
-    if full and getattr(elastic, 'supports_alias_swap', False):
-        rebuild_plan = elastic.begin_alias_rebuild()
+    rebuild_plan = _begin_full_sync(elastic, full)
+    allow_deletes = _allow_deletes()
 
     indexed = deleted = rejected = 0
     page_no = 0
@@ -219,7 +241,9 @@ def run_sync(source, elastic, state_path, batch, full):
             for row in rows:
                 mark = _watermark(row)
                 try:
-                    actions.append(to_action(row))
+                    action = to_action(row)
+                    if action['op'] == 'index' or allow_deletes:
+                        actions.append(action)
                 except SyncError as row_err:
                     rejected += 1
                     page_rejected += 1
@@ -281,7 +305,11 @@ def run_sync(source, elastic, state_path, batch, full):
 
         swap_meta = None
         if rebuild_plan is not None:
-            swap_meta = elastic.commit_alias_rebuild(rebuild_plan[0], rebuild_plan[1])
+            _check_full_source(len(seen_in_staging), rejected)
+            # 提交请求可能已生效，即使回执丢失也不能再删除这个索引。
+            staging, previous = rebuild_plan
+            rebuild_plan = None
+            swap_meta = elastic.commit_alias_rebuild(staging, previous)
             if cursor is not None:
                 save_cursor(state_path, cursor[0], cursor[1])
     except Exception:
@@ -453,7 +481,7 @@ class ElasticIndex:
         try:
             return self.ensure_mapping_additive()
         except SyncError as exc:
-            if str(exc) == 'ELASTICSEARCH_MAPPING_CONFLICT':
+            if str(exc) != 'ELASTICSEARCH_HTTP_403':
                 raise
             log_warn("ES", "es_mapping_additive_skipped", index=self.index, reason=str(exc))
             return 'skipped'
@@ -462,22 +490,25 @@ class ElasticIndex:
         """原地写入既有索引前（每实例一次）：索引已存在则增量补齐新字段映射。"""
         if self._additive_mapping_checked:
             return
-        self._additive_mapping_checked = True
         try:
             exists = self.exists()
         except SyncError as exc:
+            if str(exc) != 'ELASTICSEARCH_HTTP_403':
+                raise
             log_warn("ES", "es_mapping_additive_skipped", index=self.index, reason=str(exc))
             return
         if exists:
             self._ensure_mapping_additive_tolerant()
+        else:
+            self.create()
+        self._additive_mapping_checked = True
 
     def create(self):
         started = time.monotonic()
         if self.exists():
-            preserve_mode = (os.environ.get('ES_PRESERVE_EXISTING') or '').strip().lower() in ('1', 'true', 'yes', 'on')
             # 增量补映射只新增字段、绝不删改已有字段与数据，无论是否 ES_PRESERVE_EXISTING 都执行：
             # 老 dynamic:strict 索引升级后缺 primary_key / business_id 等新字段时，bulk 会报 strict_dynamic_mapping_exception。
-            if preserve_mode:
+            if _preserve_existing():
                 self.ensure_mapping_additive()
             else:
                 self._ensure_mapping_additive_tolerant()
@@ -504,6 +535,8 @@ class ElasticIndex:
         return 'created'
 
     def begin_alias_rebuild(self):
+        if _preserve_existing() or not _allow_deletes():
+            return None
         mode, old_indices = self.inspect_target()
         if mode == 'concrete_index':
             log_warn("ES", "es_alias_swap_skipped_concrete_index", index=self.index)
@@ -520,19 +553,27 @@ class ElasticIndex:
         return new_index, old_indices
 
     def commit_alias_rebuild(self, new_index, old_indices):
-        self._open(self.base + '/' + new_index + '/_refresh', b'', 'POST', 'application/json')
+        if _preserve_existing() or not _allow_deletes():
+            raise SyncError('SYNC_REBUILD_PRESERVE_EXISTING')
+        refresh = self._open(self.base + '/' + new_index + '/_refresh', b'', 'POST', 'application/json')
+        shards = refresh.get('_shards') if isinstance(refresh, dict) else None
+        if (not isinstance(shards, dict) or type(shards.get('failed')) is not int or shards['failed'] != 0
+                or type(shards.get('successful')) is not int or shards['successful'] <= 0):
+            raise SyncError('ELASTICSEARCH_STAGING_REFRESH_FAILED')
         alias_actions = [
             {'remove': {'index': old_idx, 'alias': self.index}}
             for old_idx in old_indices
             if old_idx != new_index
         ]
         alias_actions.append({'add': {'index': new_index, 'alias': self.index}})
-        self._open(
+        response = self._open(
             self.base + '/_aliases',
             json.dumps({'actions': alias_actions}, ensure_ascii=False).encode('utf-8'),
             'POST',
             'application/json',
         )
+        if not isinstance(response, dict) or response.get('acknowledged') is not True or response.get('errors'):
+            raise SyncError('ELASTICSEARCH_ALIAS_SWAP_UNCONFIRMED')
         removed = []
         for old_idx in old_indices:
             if old_idx != new_index:
@@ -549,28 +590,10 @@ class ElasticIndex:
 
     def full_rebuild_with_alias(self, actions, batch=500):
         """创建带时间戳物理新索引 -> 分批写入全量文档 -> `/_aliases` 原子无损切换 -> 删除旧物理索引（历史具体物理索引或 ES_PRESERVE_EXISTING=1 无损保留模式下自动走原地增量 upsert，绝不删除已有索引或存量文档）。"""
-        preserve_mode = (os.environ.get('ES_PRESERVE_EXISTING') or '').strip().lower() in ('1', 'true', 'yes', 'on')
-        allow_delete = (os.environ.get('ES_ALLOW_DELETE') or '').strip().lower() in ('1', 'true', 'yes', 'on')
-        if preserve_mode and self.exists():
-            self.ensure_mapping_additive()
-            self._additive_mapping_checked = True
-            safe_actions = actions if allow_delete else [a for a in actions if a.get('op') == 'index']
-            indexed = deleted = 0
-            for i in range(0, len(safe_actions), batch):
-                chunk = safe_actions[i : i + batch]
-                self.bulk(chunk)
-                indexed += sum(item['op'] == 'index' for item in chunk)
-                deleted += sum(item['op'] == 'delete' for item in chunk)
-            return {
-                'alias_swapped': False,
-                'preserve_existing': True,
-                'physical_index': self.index,
-                'removed_indices': [],
-                'indexed': indexed,
-                'deleted': deleted,
-            }
-        plan = self.begin_alias_rebuild()
+        plan = _begin_full_sync(self, True)
         if plan is None:
+            if not _allow_deletes():
+                actions = [a for a in actions if a['op'] == 'index']
             indexed = deleted = 0
             for i in range(0, len(actions), batch):
                 chunk = actions[i : i + batch]
@@ -579,6 +602,7 @@ class ElasticIndex:
                 deleted += sum(item['op'] == 'delete' for item in chunk)
             return {
                 'alias_swapped': False,
+                'preserve_existing': _preserve_existing(),
                 'physical_index': self.index,
                 'removed_indices': [],
                 'indexed': indexed,
@@ -600,17 +624,18 @@ class ElasticIndex:
                 chunk = staging_actions[i : i + batch]
                 self.bulk_to_index(new_index, chunk)
                 indexed += sum(item['op'] == 'index' for item in chunk)
-            swap_meta = self.commit_alias_rebuild(new_index, old_indices)
-            return {
-                'alias_swapped': True,
-                'physical_index': swap_meta['physical_index'],
-                'removed_indices': swap_meta['removed_indices'],
-                'indexed': indexed,
-                'deleted': 0,
-            }
+            _check_full_source(len(seen_ids), 0)
         except Exception:
             self.abort_alias_rebuild(new_index)
             raise
+        swap_meta = self.commit_alias_rebuild(new_index, old_indices)
+        return {
+            'alias_swapped': True,
+            'physical_index': swap_meta['physical_index'],
+            'removed_indices': swap_meta['removed_indices'],
+            'indexed': indexed,
+            'deleted': 0,
+        }
 
     def bulk_to_index(self, target_index, actions):
         body = bulk_body(target_index, actions)
@@ -632,9 +657,11 @@ class ElasticIndex:
         )
 
     def bulk(self, actions):
+        if not _allow_deletes():
+            actions = [a for a in actions if a['op'] == 'index']
         if actions:
             self.ensure_existing_mapping_once()
-        self.bulk_to_index(self.index, actions)
+            self.bulk_to_index(self.index, actions)
 
 
 class SqlSource:
@@ -775,17 +802,24 @@ def run_file_sync(
             raise SyncError('SYNC_TXT_FILES_NOT_FOUND')
 
     prev_state: dict = {}
-    if state_path.is_file():
+    if state_path.exists():
         try:
             loaded = json.loads(state_path.read_text(encoding='utf-8'))
-            if isinstance(loaded, dict) and isinstance(loaded.get('files'), dict):
-                prev_state = loaded['files']
-        except Exception:
-            prev_state = {}
+        except (OSError, ValueError):
+            raise SyncError('SYNC_STATE_INVALID') from None
+        if not isinstance(loaded, dict) or not isinstance(loaded.get('files'), dict):
+            raise SyncError('SYNC_STATE_INVALID')
+        prev_state = loaded['files']
+        for meta in prev_state.values():
+            if not isinstance(meta, dict) or not isinstance(meta.get('entity_ids', []), list):
+                raise SyncError('SYNC_STATE_INVALID')
+            if any(not isinstance(eid, str) or not eid for eid in meta.get('entity_ids', [])):
+                raise SyncError('SYNC_STATE_INVALID')
 
-    rebuild_plan = None
-    if full and getattr(elastic, 'supports_alias_swap', False):
-        rebuild_plan = elastic.begin_alias_rebuild()
+    if full and not _preserve_existing() and _allow_deletes() and set(prev_state) - set(discovered):
+        raise SyncError('SYNC_REBUILD_MISSING_FILE_KINDS')
+    rebuild_plan = _begin_full_sync(elastic, full)
+    allow_deletes = _allow_deletes()
 
     total_indexed = 0
     total_deleted = 0
@@ -801,6 +835,7 @@ def run_file_sync(
                 f_sha = hashlib.sha256(raw_bytes).hexdigest()
                 parsed = parse_es_sync_txt_content(raw_bytes, filename=path.name, file_kind=kind, sync_date=target_date)
                 docs = parsed['documents']
+                _check_full_source(len(docs), parsed['rejected_count'])
                 new_ids = {d['entity_id'] for d in docs}
                 actions = [{'op': 'index', 'entity_id': d['entity_id'], 'document': d} for d in docs]
                 for i in range(0, len(actions), batch):
@@ -830,11 +865,11 @@ def run_file_sync(
                     indexed=len(docs),
                     rejected=parsed['rejected_count'],
                 )
-            swap_meta = elastic.commit_alias_rebuild(staging_index, old_indices)
-            _save_file_sync_state(state_path, new_file_states)
         except Exception:
             elastic.abort_alias_rebuild(staging_index)
             raise
+        swap_meta = elastic.commit_alias_rebuild(staging_index, old_indices)
+        _save_file_sync_state(state_path, new_file_states)
 
         log_info(
             'SYNC',
@@ -872,7 +907,8 @@ def run_file_sync(
         docs = parsed['documents']
         new_ids = {d['entity_id'] for d in docs}
         old_ids = set(prev_meta.get('entity_ids') or [])
-        stale_ids = sorted(old_ids - new_ids)
+        # 不完整的输入不能作为删除依据。保留模式仍需记住旧编号，以便后续同步可追溯。
+        stale_ids = sorted(old_ids - new_ids) if allow_deletes and docs and not parsed['rejected_count'] else []
 
         actions = [{'op': 'delete', 'entity_id': eid} for eid in stale_ids]
         actions.extend({'op': 'index', 'entity_id': d['entity_id'], 'document': d} for d in docs)
@@ -894,7 +930,7 @@ def run_file_sync(
             'filename': path.name,
             'sync_date': parsed['sync_date'],
             'sha256': f_sha,
-            'entity_ids': sorted(new_ids),
+            'entity_ids': sorted(new_ids | (old_ids - set(stale_ids))),
         }
         # 每完成一个 kind 的 bulk 立即原子写盘更新 state_path，防止后续类别失败导致已入库 entity_ids 丢失
         _save_file_sync_state(state_path, new_file_states)

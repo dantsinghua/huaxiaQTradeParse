@@ -45,12 +45,13 @@ import urllib.request
 import zipfile
 
 from huaxia.bond_identity import bond_code_display, bond_lookup_key, bond_name_key, bond_span_matches, resolve_bond_identity
+from huaxia.circuit_permit import CircuitPermit, CircuitPermits
 from huaxia.entity_resolution import _critical_tokens, normalize_entity_code, normalize_entity_name
 from huaxia.fuzzy_errors import (
     EsResponseError, MasterRefreshError, MatchDeadline, MatchInputError,
     fuzzy_error_response, match_error_response,
 )
-from huaxia.fuzzy_http import SearchBudget, SearchHandler
+from huaxia.fuzzy_http import SearchBudget, SearchHandler, ThreadResourceCache
 from huaxia.master_db_source import MasterDataDbSource, normalize_source_mode
 from huaxia.money_brokers import BROKERS, broker_id, broker_label_id, mask_broker_mentions
 
@@ -3163,29 +3164,24 @@ class EsCircuitBreaker:
         self.failure_threshold = max(0, int(failure_threshold))
         self.open_seconds = max(1.0, float(open_seconds))
         self._lock = threading.Lock()
+        self._permits = CircuitPermits()
         self._failures = 0
         self._opened_until = 0.0
         self._half_open_probe = False
         self._last_reason = ''
 
     def try_acquire(self) -> tuple[bool, bool]:
-        """申请一次请求许可，返回 ``(allowed, is_probe)``。
-
-        ``is_probe=True`` 表示本次调用拿到了半开探针（探针归属方），只有它才可以 ``release_probe(owned=True)``
-        或以 ``record_failure(..., probe_owned=True)`` 重开熔断窗口；其他线程的失败/早退不得清掉别人的探针。
-        """
-        if self.failure_threshold <= 0:
-            return True, False
-        now = time.monotonic()
+        """申请一次请求许可，返回 (allowed, is_probe)。"""
         with self._lock:
-            if self._opened_until <= 0.0:
-                return True, False
-            if now < self._opened_until:
-                return False, False
-            if self._half_open_probe:
+            if self.failure_threshold <= 0 or self._opened_until <= 0.0:
+                return True, self._permits.remember(self._permits.issue())
+            if time.monotonic() < self._opened_until or self._half_open_probe:
                 return False, False
             self._half_open_probe = True
-            return True, True
+            return True, self._permits.remember(self._permits.issue(probe=True))
+
+    def acquire_permit(self) -> CircuitPermit | None:
+        return self._permits.capture(self.try_acquire)
 
     def allow_request(self) -> bool:
         """兼容旧接口：只返回是否放行（拿到的探针归属请用 :meth:`try_acquire`）。"""
@@ -3201,14 +3197,24 @@ class EsCircuitBreaker:
                 return False
             return now < self._opened_until or self._half_open_probe
 
-    def record_success(self) -> None:
-        with self._lock:
-            self._failures = 0
-            self._opened_until = 0.0
-            self._half_open_probe = False
-            self._last_reason = ''
+    def _reset_locked(self) -> None:
+        self._permits.invalidate()
+        self._failures = 0
+        self._opened_until = 0.0
+        self._half_open_probe = False
+        self._last_reason = ''
 
-    def release_probe(self, owned: bool = True) -> None:
+    def record_success(self, *, permit: CircuitPermit | None = None) -> None:
+        with self._lock:
+            if not self._permits.settle(permit, closed=self._opened_until <= 0.0):
+                return
+            if self._half_open_probe:
+                self._reset_locked()
+            else:
+                self._failures = 0
+                self._last_reason = ''
+
+    def release_probe(self, owned: bool = True, *, permit: CircuitPermit | None = None) -> None:
         """探针归属方异常早退（如输入非法或刷新失败）且未结算时释放半开探针，避免 ES 熔断器永久锁死。
 
         ``owned=False`` 时为空操作：非探针请求绝不能清掉其他线程正在进行的半开探针。
@@ -3216,38 +3222,28 @@ class EsCircuitBreaker:
         if not owned:
             return
         with self._lock:
-            self._half_open_probe = False
-
-    def record_failure(self, reason: str = '', *, probe_owned: bool | None = None) -> None:
-        """记录一次失败。
-
-        - ``probe_owned=True``：本次是半开探针，可熔断类失败立即重开窗口，其他失败仅释放探针；
-        - ``probe_owned=False``：非探针请求；若熔断器此时已处于开路/半开（opened_until>0），这是开路前就发出的
-          陈旧请求，不得改动探针或延长窗口；闭合态下正常累计失败；
-        - ``probe_owned=None``：旧调用方，保持历史语义。
-        """
-        if self.failure_threshold <= 0:
-            return
-        if reason and reason not in _CB_TRIP_REASONS:
-            if probe_owned is False:
-                return
-            with self._lock:
+            if self._half_open_probe and self._permits.settle(permit, closed=False, owned=True):
                 self._half_open_probe = False
-            return
-        now = time.monotonic()
+
+    def record_failure(self, reason: str = '', *, probe_owned: bool | None = None,
+                       permit: CircuitPermit | None = None) -> None:
+        """本代可熔断故障才记账，探针遇到其他故障时仅释放名额。"""
         with self._lock:
-            self._last_reason = reason or 'ES_UNAVAILABLE'
-            if probe_owned is False and self._opened_until > 0.0:
+            if not self._permits.settle(permit, closed=self._opened_until <= 0.0, owned=probe_owned):
                 return
+            if self.failure_threshold <= 0 or (reason and reason not in _CB_TRIP_REASONS):
+                self._half_open_probe = False
+                return
+            self._last_reason = reason or 'ES_UNAVAILABLE'
             self._failures += 1
-            if probe_owned is True or self._failures >= self.failure_threshold or (
-                probe_owned is None and self._half_open_probe
-            ):
-                self._opened_until = now + self.open_seconds
+            if self._half_open_probe or self._failures >= self.failure_threshold:
+                self._permits.invalidate()
+                self._opened_until = time.monotonic() + self.open_seconds
                 self._half_open_probe = False
 
     def reset(self) -> None:
-        self.record_success()
+        with self._lock:
+            self._reset_locked()
 
     def snapshot(self) -> dict:
         now = time.monotonic()
@@ -3373,6 +3369,7 @@ class EsFuzzyService:
         self.db_source = db_source
         self._last_db_direct_refresh_ts: float = 0.0
         self._local_tls = threading.local()
+        self._search_handlers: set[SearchHandler] = set()
         eff_cache_ttl = (
             float(query_cache_ttl)
             if query_cache_ttl is not None
@@ -3533,47 +3530,33 @@ class EsFuzzyService:
     def _opener(self, base_url: str | None = None):
         eff_url = base_url if base_url is not None else self.es_base_url
         use_https = eff_url.lower().startswith('https://')
-        cached_scheme = getattr(self._local_tls, 'scheme', None)
-        op = getattr(self._local_tls, 'opener', None)
-        if op is None or cached_scheme != use_https:
-            prev_handler = getattr(self._local_tls, 'search_handler', None)
-            if prev_handler is not None:
-                try:
-                    prev_handler.close()
-                except Exception:
-                    pass
-                with self._lock:
-                    self.__dict__.get('_search_handlers', set()).discard(prev_handler)
-            handlers: list[urllib.request.BaseHandler] = [
-                urllib.request.ProxyHandler({}),
-                NoRedirectHandler(),
-            ]
-            if use_https:
-                with self._ssl_lock:
-                    if self._es_ssl_context is None:
-                        self._es_ssl_context = ssl.create_default_context(cafile=self.ca_file)
-            sh = SearchHandler(self._es_ssl_context if use_https else None)
-            handlers.append(sh)
-            op = urllib.request.build_opener(*handlers)
-            self._local_tls.opener = op
-            self._local_tls.scheme = use_https
-            self._local_tls.search_handler = sh
-            with self._lock:
-                self.__dict__.setdefault('_search_handlers', set()).add(sh)
+        origin = _url_origin_tuple(eff_url)
+        cache = getattr(self._local_tls, 'handlers', None)
+        if cache is None:
+            cache = ThreadResourceCache(self._lock, self._search_handlers, 1)
+            self._local_tls.handlers = cache
+        if cache.get(origin) is not None:
+            return self._local_tls.opener
+        cache.clear()
+        if use_https:
+            with self._ssl_lock:
+                if self._es_ssl_context is None:
+                    self._es_ssl_context = ssl.create_default_context(cafile=self.ca_file)
+        sh = SearchHandler(self._es_ssl_context if use_https else None)
+        op = urllib.request.build_opener(urllib.request.ProxyHandler({}), NoRedirectHandler(), sh)
+        self._local_tls.opener = op
+        with self._lock:
+            self._search_handlers.add(sh)
+            cache.put(origin, sh)
         return op
 
     def close(self) -> None:
         """关闭本服务在各线程持有的 ES HTTP Keep-Alive 连接。"""
         with self._lock:
-            handlers = list(self.__dict__.get('_search_handlers', ()))
-            self.__dict__.get('_search_handlers', set()).clear()
-        cur_handler = getattr(getattr(self, '_local_tls', None), 'search_handler', None)
-        if cur_handler is not None and cur_handler not in handlers:
-            handlers.append(cur_handler)
-        if hasattr(self, '_local_tls'):
-            self._local_tls.opener = None
-            self._local_tls.scheme = None
-            self._local_tls.search_handler = None
+            handlers = list(self._search_handlers)
+            self._search_handlers.clear()
+        self._local_tls.opener = None
+        self._local_tls.handlers = None
         for h in handlers:
             try:
                 h.close()
@@ -3717,14 +3700,17 @@ class EsFuzzyService:
     def _ensure_additive_mapping_once(self) -> None:
         """既有索引（多为老版本 dynamic:strict）写入前，每个 (base_url, index) 只做一次增量补映射。
 
-        只新增字段、绝不删改已有字段或数据；无 manage 权限等 HTTP 拒绝只告警一次不阻断写入，
-        真正的映射类型冲突（EsResponseError）与网络类故障照常上抛，绝不静默掩盖。
+        仅保留无 manage 权限时告警一次、继续写入的兼容行为。其他错误保留给调用方，
+        下一次写入重新尝试补映射。
         """
         if self._additive_mapping_is_done():
             return
         try:
             res = self._put_additive_mapping()
         except urllib.error.HTTPError as he:
+            if he.code != 403:
+                raise
+            he.close()
             logging.getLogger(__name__).warning('es_mapping_additive_skipped index=%s http_status=%s', self.es_index, he.code)
             self._mark_additive_mapping_done()
             return
@@ -4788,17 +4774,16 @@ class EsFuzzyService:
         cb = self.circuit_breaker
         pre_es_url = self._snapshot_remote_config()[0]
         cb_checked = bool(respect_circuit_breaker and pre_es_url)
-        cb_state = {'acquired': False, 'probe': False, 'settled': False}
+        permit = None
 
         def _cb_enter() -> None:
+            nonlocal permit
             # 只在真正要碰远端 ES（db_direct 刷新推送或检索）时才申请许可；开路时直接拒绝，绝不穿透
-            if not cb_checked or cb_state['acquired']:
+            if not cb_checked or permit is not None:
                 return
-            allowed, is_probe = cb.try_acquire()
-            if not allowed:
+            permit = cb.acquire_permit()
+            if permit is None:
                 raise EsResponseError('ES_CIRCUIT_OPEN')
-            cb_state['acquired'] = True
-            cb_state['probe'] = is_probe
 
         try:
             # db_direct 且启用查询缓存：必须先按 MASTER_DB_CACHE_TTL_SECONDS 刷新，再判断是否命中查询缓存。
@@ -4813,10 +4798,9 @@ class EsFuzzyService:
             if cache_allowed:
                 cached = self._query_cache.get(cache_key)
                 if cached is not None:
-                    if cb_state['acquired']:
+                    if permit is not None:
                         # 刷新时已成功推送远端 ES：作为一次成功结算（同时结束半开探针）
-                        cb.record_success()
-                        cb_state['settled'] = True
+                        permit.finish(cb.record_success)
                     cached['cache_hit'] = True
                     return cached
 
@@ -4828,18 +4812,16 @@ class EsFuzzyService:
                 res = self.fuzzy_match(payload)
             finally:
                 tls.skip_db_refresh = prev_skip
-            if es_url:
-                cb.record_success()
-                cb_state['settled'] = True
+            if es_url and permit is not None:
+                permit.finish(cb.record_success)
         except (MatchDeadline, EsResponseError) as exc:
             reason = getattr(exc, 'reason', '')
-            if reason != 'ES_CIRCUIT_OPEN' and pre_es_url and (cb_state['acquired'] or not respect_circuit_breaker):
-                cb.record_failure(reason, probe_owned=cb_state['probe'])
-                cb_state['settled'] = True
+            if reason != 'ES_CIRCUIT_OPEN' and permit is not None:
+                permit.finish(cb.record_failure, reason, probe_owned=permit.probe)
             raise
         finally:
-            if cb_state['probe'] and not cb_state['settled']:
-                cb.release_probe(owned=True)
+            if permit is not None and permit.probe and not permit.settled:
+                permit.finish(cb.release_probe, owned=True)
         _, _, _, end_rev = self._snapshot_remote_config()
         if end_rev == start_rev and cache_allowed:
             ttl_ov = (

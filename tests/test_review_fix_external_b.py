@@ -505,7 +505,7 @@ class F10DifyAccountingAndKeyTests(unittest.TestCase):
                 cc.DifyContextClient('http://dify.invalid/v1', key_file=kf_empty)
 
     def test_f10_transient_http_codes_remain_compatible(self):
-        self.assertEqual(cc._TRANSIENT_HTTP_CODES, (408, 502, 503, 504))
+        self.assertEqual(cc._TRANSIENT_HTTP_CODES, (408, 429, 500, 502, 503, 504))
 
 
 # =============================================================================

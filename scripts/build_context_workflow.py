@@ -10,6 +10,7 @@ import textwrap
 import yaml
 
 ROOT=Path(__file__).resolve().parents[1];sys.path.insert(0,str(ROOT))
+from huaxia.workflow_wire import loads_workflow_object
 from scripts.build_workflow import (
     DIFY_118_DSL_VERSION,
     DIFY_118_PROVIDER,
@@ -94,7 +95,7 @@ def verify_money_deal_flow_sandbox(pre_code: str, finish_code: str) -> list:
         'our_account_raw': '华夏合盈46号', 'counterparty_account_raw': '西藏信托128号', 'funding_direction': 'borrow',
         'tenor': '7D', 'amount_wan': 5000, 'rate_pct': 1.85}}]}, ensure_ascii=False)
     f1 = p1 if p1.get('fast') == 'yes' else step('finish1', finish_code, (llm_open, p1['message_json'], p1['state_json'], '[]', p1['security_base_state_json']))
-    current = json.loads(f1['result_json']).get('current_results') or []
+    current = loads_workflow_object(f1['result_json'], 'result').get('current_results') or []
     if not current:
         raise RuntimeError('money deal smoke: quote did not open an inquiry')
     inq_id = current[0]['inquiry_id']
@@ -145,7 +146,8 @@ def build():
     security_code=_strip_future((ROOT/'huaxia/prompt_injection.py').read_text())
     brokers_code=_strip_future((ROOT/'huaxia/money_brokers.py').read_text())
     matching_code='\n'.join(_strip_future((ROOT/('huaxia/'+name+'.py')).read_text()) for name in ('prompt_injection','source_evidence','entity_resolution','release_policy','context_matching'))
-    core=_strip_future((ROOT/'huaxia/context_engine.py').read_text())
+    core='\n'.join(_strip_future((ROOT/'huaxia'/name).read_text())
+                   for name in ('workflow_wire.py', 'context_engine.py'))
     adapters=_strip_future((ROOT/'huaxia/context_workflow.py').read_text())
     guards=_strip_future((ROOT/'huaxia/context_guards.py').read_text())
     guards+='\n'+_strip_future((ROOT/'huaxia/funding_blocks.py').read_text())
@@ -278,7 +280,7 @@ def main():
     header='# Dify 1.18.x App DSL 0.7.0（导入时选择 YAML 文件，配置行内 OpenAI 兼容模型后发布）\n'
     data=header+yaml.safe_dump(build(),allow_unicode=True,sort_keys=False,width=120);p.write_text(data,encoding='utf-8')
     target_118=build_dify_118_main(quiet=True)
-    manifest={f.relative_to(ROOT).as_posix():hashlib.sha256(f.read_bytes()).hexdigest() for f in [p,target_118,ROOT/'huaxia/context_engine.py',ROOT/'huaxia/context_fast_rules.py',ROOT/'huaxia/repo_rules.py',ROOT/'huaxia/quote_conditions.py',ROOT/'huaxia/context_amendments.py',ROOT/'huaxia/context_guards.py',ROOT/'huaxia/ocr_normalize.py',ROOT/'huaxia/entity_resolution.py',ROOT/'huaxia/source_evidence.py',ROOT/'huaxia/release_policy.py',ROOT/'huaxia/context_matching.py',ROOT/'huaxia/collateral_rules.py',ROOT/'huaxia/context_collateral.py',ROOT/'huaxia/guard.py',ROOT/'schemas/contract.json',ROOT/'huaxia/context_workflow.py',ROOT/'prompts/context-events.txt',ROOT/'prompts/context-collateral-events.txt',ROOT/'schemas/context-contract.json',ROOT/'schemas/quote-conditions.json']}
+    manifest={f.relative_to(ROOT).as_posix():hashlib.sha256(f.read_bytes()).hexdigest() for f in [p,target_118,ROOT/'huaxia/workflow_wire.py',ROOT/'huaxia/context_engine.py',ROOT/'huaxia/context_fast_rules.py',ROOT/'huaxia/repo_rules.py',ROOT/'huaxia/quote_conditions.py',ROOT/'huaxia/context_amendments.py',ROOT/'huaxia/context_guards.py',ROOT/'huaxia/ocr_normalize.py',ROOT/'huaxia/entity_resolution.py',ROOT/'huaxia/source_evidence.py',ROOT/'huaxia/release_policy.py',ROOT/'huaxia/context_matching.py',ROOT/'huaxia/collateral_rules.py',ROOT/'huaxia/context_collateral.py',ROOT/'huaxia/guard.py',ROOT/'schemas/contract.json',ROOT/'huaxia/context_workflow.py',ROOT/'prompts/context-events.txt',ROOT/'prompts/context-collateral-events.txt',ROOT/'schemas/context-contract.json',ROOT/'schemas/quote-conditions.json']}
     manifest['huaxia/prompt_injection.py']=hashlib.sha256((ROOT/'huaxia/prompt_injection.py').read_bytes()).hexdigest()
     manifest['huaxia/funding_blocks.py']=hashlib.sha256((ROOT/'huaxia/funding_blocks.py').read_bytes()).hexdigest()
     for extra_rel in ('huaxia/money_brokers.py','huaxia/bond_identity.py','huaxia/repo_parser/targets.py','huaxia/repo_parser/collateral_binding.py','huaxia/repo_parser/rules.py'):

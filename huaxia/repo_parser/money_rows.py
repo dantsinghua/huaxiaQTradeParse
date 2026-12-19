@@ -9,6 +9,7 @@ from huaxia.bond_identity import (
     bond_code_display,
     bond_code_parts,
     bond_name_key,
+    bond_search_matches,
     bound_bond_entity,
     resolve_bond_identity,
 )
@@ -158,8 +159,8 @@ class _BondSearch:
                 resp = cached_fn(payload, respect_circuit_breaker=True)
             else:
                 resp = self.service.fuzzy_match(payload)
-            answers = (resp.get('matches') if isinstance(resp, dict) else None) or []
-            self.cache[key] = {'matches': [_combined(hit) for hit in answers]}
+            answers = bond_search_matches(resp)
+            self.cache[key] = {'matches': [item for hit in answers if (item := _combined(hit)) is not None]}
         return self.cache[key]
 
 
@@ -250,7 +251,8 @@ def displayed_bond(col, bond, message):
 
 def _collateral_rows(message, result, es, service, inquiries, links=None):
     lookup = {k: _combined(v) for k, v in (es.get('bond_lookup') or {}).items()}
-    resolver = _BondSearch(service) if hasattr(service, 'fuzzy_match') else service
+    resolver = _BondSearch(service) if hasattr(service, 'fuzzy_match') or callable(
+        getattr(type(service), 'fuzzy_match_cached', None)) else service
     records = collateral_turn_records(result, message.get('message_id'))
     state = result.get('state') or {}
     for i, col in enumerate(records, 1):
@@ -284,7 +286,9 @@ def _collateral_rows(message, result, es, service, inquiries, links=None):
             position = col['_indexes'][j - 1] if col.get('_indexes') else j
             risks = collateral_warnings(col, bond, message, es.get('risk_flags') or [], f'{ref}#{position}')
             if not entity and not ambiguous and 'bond_lookup' not in es and resolver:
-                entity, warning = resolve_bond_identity(resolver, code, market, name)
+                warnings = []
+                entity, warning = resolve_bond_identity(resolver, code, market, name, warnings=warnings)
+                risks.extend(w['reason'] for w in warnings if w['reason'] not in risks)
                 if warning and warning.get('reason') and warning['reason'] not in risks:
                     risks.append(warning['reason'])
             if risks:

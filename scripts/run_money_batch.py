@@ -17,13 +17,13 @@
 - `资金语料_Kafka主题解析结果.xlsx`：按 Kafka Topic 表结构导出（huaxia.repo.quote / deal（询价、成交两张）/ collateral.match / collateral.verify / message），
   每行一条真实报文，另有跑批统计汇总、券明细、字段对账、报文校验；可用 scripts/export_money_kafka_excel.py 从 runs.jsonl 离线重导；
 - `runs.jsonl`：全部消息的完整输入、输出、`workflow_run_id` 与耗时证据流水；
+- `runs.resume.jsonl` 保存续跑校验摘要，须与同目录的 `runs.jsonl` 配套使用。
 - `summary.json`：规模、并发与同会话串行 0 违例审计、分层耗时分布与客观准确率汇总；
 - `money-batch.log`：按线程与会话打印的详尽跑批日志。
 """
 from __future__ import annotations
 
 import argparse
-from collections import deque
 from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait as futures_wait
 import contextlib
 from copy import deepcopy
@@ -36,11 +36,13 @@ import math
 import os
 from pathlib import Path
 import re
+import shutil
 import ssl
 import sys
 import threading
 import time
 import urllib.request
+import uuid
 import xml.etree.ElementTree as ET
 import zipfile
 
@@ -57,6 +59,11 @@ from huaxia.repo_parser import (
 from huaxia.repo_parser.fuzzy_enrichment import enrich_repo_result_with_fuzzy_entities
 from huaxia.repo_parser.rules import sync_repo_deals
 from huaxia.repo_parser.targets import reconcile_money_target
+from huaxia.workflow_wire import validate_workflow_identity
+from scripts.batch_checkpoint import (
+    BatchWorkflowVersion, ReportRows, append_row, bind_checkpoint_version, digest, exclusive_batch_output, iter_rows, parser_identity,
+    prepare_append, publish_workbook, read_row,
+)
 from scripts.export_excel_results import NS, Workbook, sanitize_xml_text, scalar
 from scripts.export_money_kafka_excel import (
     DEFAULT_FILE_NAME as KAFKA_XLSX_NAME,
@@ -490,7 +497,7 @@ def _score_collateral_step(step: dict, public: dict, previous_records: list[dict
 def _chunk_text(
     text: str,
     *,
-    chunks_out: list[dict],
+    chunks_out: list[dict] | ReportRows,
     frag_counter: list[int],
     suite_name: str,
     case_id: str,
@@ -502,8 +509,8 @@ def _chunk_text(
     frag_counter[0] += 1
     frag_id = f'MJ{frag_counter[0]:04d}'
     digest = hashlib.sha256(text.encode('utf-8')).hexdigest()
-    parts = [text[i : i + CELL_CHAR_LIMIT] for i in range(0, len(text), CELL_CHAR_LIMIT)]
-    for idx, part in enumerate(parts, 1):
+    part_count = (len(text) + CELL_CHAR_LIMIT - 1) // CELL_CHAR_LIMIT
+    for idx, start in enumerate(range(0, len(text), CELL_CHAR_LIMIT), 1):
         chunks_out.append({
             'fragment_id': frag_id,
             'suite': suite_name,
@@ -511,56 +518,54 @@ def _chunk_text(
             'message_id': message_id,
             'field': field_name,
             'part': idx,
-            'total': len(parts),
+            'total': part_count,
             'sha256': digest,
-            'text': part,
+            'text': text[start:start + CELL_CHAR_LIMIT],
         })
-    return f'【分片:{frag_id}】共{len(parts)}片（SHA256:{digest[:16]}），完整内容见“完整JSON分片”工作表'
-
-
-def _writable_xlsx_path(preferred: Path) -> Path:
-    """若目标 .xlsx 已存在则安全删除重写；若被占用（PermissionError）则自动递增 _v2/_v3。"""
-    cand = preferred
-    ver = 2
-    while cand.exists():
-        try:
-            cand.unlink()
-            return cand
-        except PermissionError:
-            cand = preferred.with_name(f'{preferred.stem}_v{ver}{preferred.suffix}')
-            ver += 1
-    return cand
+    return f'【分片:{frag_id}】共{part_count}片（SHA256:{digest[:16]}），完整内容见“完整JSON分片”工作表'
 
 
 def _verify_workbook_cells(xlsx_path: Path, book: Workbook) -> dict:
     checked = 0
     with zipfile.ZipFile(xlsx_path) as archive:
         for number, sheet in enumerate(book.sheets, 1):
-            xml = ET.fromstring(archive.read(f'xl/worksheets/sheet{number}.xml'))
-            data_rows = xml.findall(f'{{{NS}}}sheetData/{{{NS}}}row')[4:]
-            if len(data_rows) != len(sheet['rows']):
+            # 沿用 export_excel_results 的流式 XML 读取，保留资金报表逐格精确比较。
+            count = 0
+            with archive.open(f'xl/worksheets/sheet{number}.xml') as fp:
+                for _, row in ET.iterparse(fp, events=('end',)):
+                    if row.tag != f'{{{NS}}}row':
+                        continue
+                    count += 1
+                    if count <= 4:
+                        row.clear()
+                        continue
+                    if count - 4 > len(sheet['rows']):
+                        raise ValueError(f"XLSX_ROW_COUNT_MISMATCH:{sheet['name']}")
+                    source = sheet['rows'][count - 5]
+                    if len(row) != len(sheet['columns']):
+                        raise ValueError(f"XLSX_COLUMN_COUNT_MISMATCH:{sheet['name']}")
+                    for (key, _), cell in zip(sheet['columns'], row):
+                        expected = scalar(source.get(key))
+                        if cell.get('t') == 'inlineStr':
+                            actual = ''.join(cell.itertext())
+                            expected_cmp = None if expected is None else sanitize_xml_text(expected)
+                        else:
+                            v_el = cell.find(f'{{{NS}}}v')
+                            actual = None if v_el is None else float(v_el.text)
+                            expected_cmp = expected
+                        if actual != expected_cmp:
+                            raise ValueError(f"XLSX_CELL_MISMATCH:{sheet['name']}:{key}")
+                        checked += 1
+                    row.clear()
+            if count != len(sheet['rows']) + 4:
                 raise ValueError(f"XLSX_ROW_COUNT_MISMATCH:{sheet['name']}")
-            for source, xmlrow in zip(sheet['rows'], data_rows):
-                cells = list(xmlrow)
-                if len(cells) != len(sheet['columns']):
-                    raise ValueError(f"XLSX_COLUMN_COUNT_MISMATCH:{sheet['name']}")
-                for (key, _), cell in zip(sheet['columns'], cells):
-                    expected = scalar(source.get(key))
-                    if cell.get('t') == 'inlineStr':
-                        actual = ''.join(cell.itertext())
-                        expected_cmp = None if expected is None else sanitize_xml_text(expected)
-                    else:
-                        v_el = cell.find(f'{{{NS}}}v')
-                        actual = None if v_el is None else float(v_el.text)
-                        expected_cmp = expected
-                    if actual != expected_cmp:
-                        raise ValueError(f"XLSX_CELL_MISMATCH:{sheet['name']}:{key}")
-                    checked += 1
+    with xlsx_path.open('rb') as fp:
+        file_sha = hashlib.file_digest(fp, 'sha256').hexdigest()
     return {
         'valid': True,
         'sheets': [s['name'] for s in book.sheets],
         'total_cells': checked,
-        'sha256': hashlib.sha256(xlsx_path.read_bytes()).hexdigest(),
+        'sha256': file_sha,
     }
 
 
@@ -580,31 +585,147 @@ def _security_blocked_audit_result(res: dict, msg: dict, *, include_collateral: 
     return audit
 
 
-def _load_saved_money_turns(output_dir: Path) -> dict[tuple[str, str], dict[int, dict]]:
-    by_case: dict[tuple[str, str], dict[int, dict]] = {}
-    for candidate in (output_dir / 'runs.jsonl', output_dir / 'runs.partial.jsonl'):
-        if not candidate.is_file():
+_MONEY_INDEX = 'runs.resume.jsonl'
+
+
+class _MoneyTurns:
+    """按输出顺序多次读取已落盘轮次，报表只需迭代和长度。"""
+
+    def __init__(self, path: Path, offset: int, count: int):
+        self.path, self.offset, self.count = path, offset, count
+
+    def __len__(self):
+        return self.count
+
+    def __iter__(self):
+        with self.path.open('rb') as fp:
+            fp.seek(self.offset)
+            for _ in range(self.count):
+                yield json.loads(fp.readline())
+
+
+def _money_checkpoint(row: dict, generation: str, case_index: int, case_digest: str) -> dict:
+    return {
+        'generation': generation,
+        'case_index': case_index,
+        'case_digest': case_digest,
+        'record_digest': digest([generation, case_index, case_digest, row]),
+    }
+
+
+def _load_saved_money_turns(
+    output_dir: Path, case_digests: dict, case_sizes: dict, input_digests: dict, mode: str, required_ids: tuple,
+    *, provisional: bool = False,
+) -> dict:
+    """只信同代、逐行摘要一致且连续成功的完整用例。历史裸 runs 文件不能续跑。"""
+    saved = {}
+    index_path = output_dir / _MONEY_INDEX
+    for partial, path in ((False, output_dir / 'runs.jsonl'), (True, output_dir / 'runs.partial.jsonl')):
+        if not path.is_file() or (not partial and not index_path.is_file()):
             continue
-        for raw_ln in candidate.read_text(encoding='utf-8').splitlines():
-            ln = raw_ln.strip()
-            if not ln:
-                continue
-            try:
-                row = json.loads(ln)
-            except Exception:
-                continue
-            suite = str(row.get('suite') or '')
-            cid = str(row.get('case_id') or '')
-            t_idx = row.get('turn_index')
-            if not suite or not cid or not isinstance(t_idx, int):
-                continue
-            slot = by_case.setdefault((suite, cid), {})
-            prev = slot.get(t_idx)
-            if prev is None or row.get('execution') == 'succeeded':
-                slot[t_idx] = row
-    return by_case
+        pending = {}
+        with contextlib.ExitStack() as stack:
+            fp = stack.enter_context(path.open('rb'))
+            index = None if partial else iter_rows(stack.enter_context(index_path.open('rb')))
+            for location, row in iter_rows(fp):
+                meta = (row or {}).pop('_checkpoint', None) if partial else next(index, (None, None))[1]
+                if not row or not isinstance(meta, dict) or not isinstance(row.get('suite'), str):
+                    # 截断记录不能连接两段会话，已完整校验的其他会话仍可复用。
+                    pending.clear()
+                    continue
+                idx = meta.get('case_index')
+                if type(idx) is not int:
+                    continue
+                key = (row['suite'], idx)
+                saved.pop(key, None)
+                generation = meta.get('generation')
+                if (key not in case_digests or not isinstance(generation, str) or not generation
+                        or row.get('execution') != 'succeeded' or row.get('total_turns') != case_sizes[key]
+                        or meta != _money_checkpoint(row, generation, idx, case_digests[key])):
+                    pending.pop(key, None)
+                    continue
+                if row.get('turn_index') == 1:
+                    pending[key] = dict(generation=generation, partial=partial, offsets=[])
+                slot = pending.get(key)
+                if (not slot or slot['generation'] != generation
+                        or row.get('turn_index') != len(slot['offsets']) + 1):
+                    pending.pop(key, None)
+                    continue
+                evidence = row.get('evidence') or {}
+                message = row.get('message')
+                result = row.get('result')
+                if (not isinstance(evidence, dict) or not isinstance(message, dict) or not isinstance(result, dict)
+                        or digest(message) != input_digests[key, row['turn_index']]
+                        or not bind_checkpoint_version(slot, mode, evidence, evidence.get('parser_trace') or {},
+                                                       required_ids, provisional=provisional)):
+                    pending.pop(key)
+                    continue
+                try:
+                    validate_workflow_identity(message, result, result.get('state') or {})
+                    if 'state' in row:
+                        validate_workflow_identity(message, result, row['state'])
+                except ValueError:
+                    pending.pop(key)
+                    continue
+                slot['offsets'].append((location, meta['record_digest']))
+                if len(slot['offsets']) == case_sizes[key]:
+                    saved[key] = pending.pop(key)
+    return saved
 
 
+def _publish_money_turns(output_dir: Path, slots: dict, case_digests: dict, case_sizes: dict) -> int:
+    """重排时一次只读一轮，公开 runs.jsonl 不增加内部检查点字段。"""
+    runs_path = output_dir / 'runs.jsonl'
+    index_path = output_dir / _MONEY_INDEX
+    partial = output_dir / 'runs.partial.jsonl'
+    tmp = runs_path.with_suffix('.jsonl.tmp')
+    index_tmp = index_path.with_suffix('.jsonl.tmp')
+    with contextlib.ExitStack() as stack:
+        readers = {True: stack.enter_context(partial.open('rb'))}
+        if any(not slot['partial'] for slot in slots.values()):
+            readers[False] = stack.enter_context(runs_path.open('rb'))
+        runs = stack.enter_context(tmp.open('wb'))
+        index = stack.enter_context(index_tmp.open('wb'))
+        collateral_offset = 0
+        for key, case_digest in case_digests.items():
+            slot = slots[key]
+            if len(slot['offsets']) != case_sizes[key]:
+                raise ValueError('INCOMPLETE_MONEY_CHECKPOINT')
+            for location, expected in slot['offsets']:
+                row = read_row(readers[slot['partial']], location)
+                row.pop('_checkpoint', None)
+                meta = _money_checkpoint(row, slot['generation'], key[1], case_digest)
+                if meta['record_digest'] != expected:
+                    raise ValueError('INVALID_MONEY_CHECKPOINT')
+                runs.write((json.dumps(row, ensure_ascii=False, allow_nan=False) + '\n').encode('utf-8'))
+                index.write((json.dumps(meta) + '\n').encode('utf-8'))
+            if key[0] == 'repo_context':
+                collateral_offset = runs.tell()
+    # 先替换轻量索引。若结果文件被占用，恢复原索引并保留完整增量日志。
+    backup = index_path.with_suffix('.jsonl.previous') if index_path.is_file() else None
+    if backup is not None:
+        shutil.copyfile(index_path, backup)
+    try:
+        os.replace(index_tmp, index_path)
+    except BaseException:
+        if backup is not None:
+            backup.unlink(missing_ok=True)
+        raise
+    try:
+        os.replace(tmp, runs_path)
+    except BaseException:
+        if backup is not None:
+            os.replace(backup, index_path)
+        else:
+            index_path.unlink(missing_ok=True)
+        raise
+    if backup is not None:
+        backup.unlink(missing_ok=True)
+    partial.unlink(missing_ok=True)
+    return collateral_offset
+
+
+@exclusive_batch_output
 def run_batch(
     output_dir: Path,
     *,
@@ -613,6 +734,7 @@ def run_batch(
     dify_base_url: str | None = None,
     dify_api_key: str | None = None,
     dify_workflow_name: str | None = None,
+    dify_workflow_id: str | None = None,
     strict_workflow_name: bool = False,
     dify_timeout: int = 120,
     dsl_file: Path | None = None,
@@ -621,6 +743,7 @@ def run_batch(
     limit: int | None = None,
     skip_collateral: bool = False,
     resume: bool = False,
+    _report_rows=None,
 ) -> dict:
     output_dir.mkdir(parents=True, exist_ok=True)
     logger = _setup_batch_logger(output_dir)
@@ -678,16 +801,7 @@ def run_batch(
             logger.info('local_money_dsl_compiled | dsl=%s sha256=%s nodes=%s', dsl_path.name, dsl_sha256[:12], local_executor.compiled_nodes)
 
         ctx_file = context_dataset or (ROOT / 'datasets/context/cases.jsonl')
-        ctx_cases = [json.loads(l) for l in ctx_file.read_text(encoding='utf-8').splitlines() if l.strip()]
-        if limit is not None and limit > 0:
-            ctx_cases = ctx_cases[:limit]
-
         col_file = collateral_dataset or (ROOT / 'datasets/collateral-context-20261116.jsonl')
-        col_cases = []
-        if not skip_collateral and col_file.is_file():
-            col_cases = [json.loads(l) for l in col_file.read_text(encoding='utf-8').splitlines() if l.strip()]
-            if limit is not None and limit > 0:
-                col_cases = col_cases[:limit]
         contract = json.loads((ROOT / 'schemas/contract.json').read_text(encoding='utf-8'))
 
         # 会话级并发与同会话严格串行审计器
@@ -701,16 +815,15 @@ def run_batch(
 
         session_locks: dict[str, threading.Lock] = {}
         session_lock_refs: dict[str, int] = {}
-        for c in ctx_cases:
-            case_sks = {f"repo::{c['case_id']}::{m['source_account_id']}-{m['conversation_id']}" for m in c['messages']}
-            for sk in case_sks:
-                session_locks.setdefault(sk, threading.Lock())
-                session_lock_refs[sk] = session_lock_refs.get(sk, 0) + 1
-        for c in col_cases:
-            case_sks = {f"collateral::{c['case_id']}::{s['input']['source_account_id']}-{s['input']['conversation_id']}" for s in c['steps']}
-            for sk in case_sks:
-                session_locks.setdefault(sk, threading.Lock())
-                session_lock_refs[sk] = session_lock_refs.get(sk, 0) + 1
+
+        def _acquire_case_locks(sess_keys: list[str]) -> list:
+            with audit_lock:
+                locks = [session_locks.setdefault(sk, threading.Lock()) for sk in sess_keys]
+                for sk in sess_keys:
+                    session_lock_refs[sk] = session_lock_refs.get(sk, 0) + 1
+            for lock in locks:
+                lock.acquire()
+            return locks
 
         def _enter_turn(sk: str) -> None:
             nonlocal peak_parallel_sessions, max_intra_concurrency, intra_violations
@@ -757,6 +870,8 @@ def run_batch(
             prev_deal_seq = int((prev_state or {}).get('deal_seq') or 0) if isinstance(prev_state, dict) else 0
             if effective_mode == 'dify' and dify_client is not None:
                 result, proof = dify_client.parse(message, state=_state_for_engine(prev_state), history=history[-16:])
+                validate_workflow_identity(message, result, result.get('state') or {})
+                workflow_version.check(proof)
                 is_blocked = result.get('processing_status') == 'security_blocked'
                 if is_blocked:
                     result.pop('state', None)
@@ -800,11 +915,14 @@ def run_batch(
                 rp_resp = repo_driver.parse(message, prev_state, history[-16:])
                 elapsed_ms = round((time.perf_counter() - t0) * 1000.0, 3)
                 res = dict(rp_resp.result)
+                validate_workflow_identity(message, res, res.get('state') or {})
+                response_state = getattr(rp_resp, 'state', None)
+                validate_workflow_identity(message, res, response_state or {})
                 is_blocked = res.get('processing_status') == 'security_blocked'
                 if is_blocked:
                     res.pop('state', None)
-                else:
-                    res['state'] = rp_resp.state
+                elif response_state is not None:
+                    res['state'] = response_state
                 trace = dict(rp_resp.parser_trace or {'fast_path': True})
                 r_flags = [f if isinstance(f, dict) else f.to_dict() for f in (rp_resp.review_flags or [])]
                 ev = {
@@ -843,84 +961,67 @@ def run_batch(
         runs_path = output_dir / 'runs.jsonl'
         partial_runs_path = output_dir / 'runs.partial.jsonl'
         partial_lock = threading.Lock()
-        saved_by_case = _load_saved_money_turns(output_dir) if resume else {}
-        resumed_cases_count = 0
-        resumed_turns_count = 0
+        configured_wf_id = (dify_workflow_id or os.environ.get('DIFY_MONEY_WORKFLOW_ID') or '').strip() or None
+        app_wf_id = str(dify_app_info.get('workflow_id') or '').strip() or None
+        workflow_version = BatchWorkflowVersion(configured_wf_id, app_wf_id)
+        options_digest = digest({
+            'schema_version': 2, 'mode': effective_mode, 'dsl': dsl_sha256, 'contract': contract,
+            'app_binding': resolved_key if effective_mode == 'dify' else None,
+            'url': resolved_url if effective_mode == 'dify' else None,
+            'driver': parser_identity(repo_driver), 'workflow_name': resolved_wf_name,
+            'strict_workflow_name': strict_wf, 'app_name': dify_app_info.get('name'),
+            'app_id': dify_app_info.get('id'), 'workflow_id': app_wf_id,
+            'configured_workflow_id': configured_wf_id,
+        })
+        generation = uuid.uuid4().hex
+        case_digests, case_sizes, case_locations, inputs = {}, {}, {}, {}
+        repo_finals = []
+        input_digests = {}
+        for suite, path, field in (('repo_context', ctx_file, 'messages'), ('collateral_context', col_file, 'steps')):
+            if suite == 'collateral_context' and (skip_collateral or not path.is_file()):
+                continue
+            fp = inputs[suite] = resources.enter_context(path.open('rb'))
+            idx = 0
+            while not limit or limit < 0 or idx < limit:
+                offset = fp.tell()
+                raw = fp.readline()
+                if not raw:
+                    break
+                if not raw.strip():
+                    continue
+                idx += 1
+                case = json.loads(raw)
+                if not case[field]:
+                    raise ValueError('EMPTY_MONEY_CASE')
+                key = (suite, idx)
+                case_locations[key] = (offset, len(raw))
+                case_digests[key] = digest([suite, idx, options_digest, case])
+                case_sizes[key] = len(case[field])
+                if resume:
+                    for turn, item in enumerate(case[field], 1):
+                        msg = item if suite == 'repo_context' else item['input']
+                        input_digests[key, turn] = digest(_core_message(msg))
+                if suite == 'repo_context':
+                    repo_finals.append(case.get('expected_final') if case.get('expectation_available') else None)
+        repo_final_total = len(repo_finals)
+        col_cases_total = len(case_digests) - repo_final_total
+        provisional = effective_mode == 'dify' and not workflow_version.workflow_id
+        slots = _load_saved_money_turns(
+            output_dir, case_digests, case_sizes, input_digests, effective_mode, (configured_wf_id, app_wf_id),
+            provisional=provisional,
+        ) if resume else {}
+        input_digests.clear()
+        candidates = workflow_version.defer(slots, len(case_digests)) if provisional else {}
         if not resume:
             partial_runs_path.unlink(missing_ok=True)
+        partial_fp = resources.enter_context(partial_runs_path.open('a+b'))
+        prepare_append(partial_fp)
 
-        partial_fp = resources.enter_context(partial_runs_path.open('a', encoding='utf-8'))
-
-        def _append_partial_turns(rows: list[dict]) -> None:
-            if not rows:
-                return
+        def _append_partial_turn(row: dict, idx: int, offsets: list) -> None:
+            meta = _money_checkpoint(row, generation, idx, case_digests[row['suite'], idx])
             with partial_lock:
-                for r in rows:
-                    partial_fp.write(json.dumps(r, ensure_ascii=False) + '\n')
-                partial_fp.flush()
-
-        def _try_resume_repo_case(idx: int, case: dict) -> dict | None:
-            nonlocal resumed_cases_count, resumed_turns_count
-            if not resume:
-                return None
-            slot = saved_by_case.get(('repo_context', case['case_id']))
-            if not slot or len(slot) < len(case['messages']):
-                return None
-            turns = []
-            for t_idx, src_msg in enumerate(case['messages'], 1):
-                saved = slot.get(t_idx)
-                if not saved or saved.get('execution') != 'succeeded':
-                    return None
-                if (saved.get('message') or {}).get('message_id') != src_msg.get('message_id'):
-                    return None
-                turns.append(saved)
-            with audit_lock:
-                for t in turns:
-                    sk = t.get('session_key') or f"repo::{case['case_id']}"
-                    messages_per_session[sk] = messages_per_session.get(sk, 0) + 1
-                resumed_cases_count += 1
-                resumed_turns_count += len(turns)
-            final_actual = turns[-1].get('actual', []) if turns else []
-            final_comp = _compare_records(
-                case.get('expected_final') if case.get('expectation_available') else None,
-                final_actual,
-            )
-            return {
-                'case_index': idx,
-                'case_id': case['case_id'],
-                'tags': case.get('tags', []),
-                'turns': turns,
-                'final_comparison': final_comp,
-            }
-
-        def _try_resume_collateral_case(idx: int, case: dict) -> dict | None:
-            nonlocal resumed_cases_count, resumed_turns_count
-            if not resume:
-                return None
-            slot = saved_by_case.get(('collateral_context', case['case_id']))
-            if not slot or len(slot) < len(case['steps']):
-                return None
-            turns = []
-            for s_idx, step in enumerate(case['steps'], 1):
-                saved = slot.get(s_idx)
-                if not saved or saved.get('execution') != 'succeeded':
-                    return None
-                if (saved.get('message') or {}).get('message_id') != step['input'].get('message_id'):
-                    return None
-                turns.append(saved)
-            with audit_lock:
-                for t in turns:
-                    sk = t.get('session_key') or f"collateral::{case['case_id']}"
-                    messages_per_session[sk] = messages_per_session.get(sk, 0) + 1
-                resumed_cases_count += 1
-                resumed_turns_count += len(turns)
-            return {
-                'case_index': idx,
-                'case_id': case['case_id'],
-                'title': case.get('title', ''),
-                'passed': all(bool(t.get('passed')) for t in turns),
-                'turns': turns,
-            }
+                location = append_row(partial_fp, {**row, '_checkpoint': meta})
+            offsets.append((location, meta['record_digest']))
 
         def _release_case_locks(sess_keys: list[str], locks: list[threading.Lock]) -> None:
             for lk in reversed(locks):
@@ -934,23 +1035,15 @@ def run_batch(
                     else:
                         session_lock_refs[sk] = rem
 
-        def _execute_repo_case(idx: int, case: dict) -> dict:
-            resumed = _try_resume_repo_case(idx, case)
-            if resumed is not None:
-                logger.info('repo_case_resumed | case=%s turns=%d', case['case_id'], len(resumed['turns']))
-                sess_keys_done = sorted({f"repo::{case['case_id']}::{m['source_account_id']}-{m['conversation_id']}" for m in case['messages']})
-                _release_case_locks(sess_keys_done, [])
-                return resumed
+        def _execute_repo_case(idx: int, case: dict) -> list:
             sess_keys = sorted({f"repo::{case['case_id']}::{m['source_account_id']}-{m['conversation_id']}" for m in case['messages']})
-            locks = [session_locks[k] for k in sess_keys]
-            for lk in locks:
-                lk.acquire()
+            locks = _acquire_case_locks(sess_keys)
             states: dict[tuple[str, str, str], dict] = {}
             views: dict[tuple[str, str, str], list[dict]] = {}
             histories: dict[tuple[str, str, str], list[dict]] = {}
             try:
                 checkpoints = {cp['after_message_id']: cp['expected'] for cp in case['checkpoints']}
-                turn_rows = []
+                offsets = []
                 blocked = False
 
                 for turn_idx, src_msg in enumerate(case['messages'], 1):
@@ -1002,7 +1095,7 @@ def run_batch(
                         comp['full_match'] = False
                         comp['reason'] = err_detail or 'EXECUTION_FAILED'
 
-                    turn_rows.append({
+                    _append_partial_turn({
                         'suite': 'repo_context',
                         'case_id': case['case_id'],
                         'turn_index': turn_idx,
@@ -1018,8 +1111,7 @@ def run_batch(
                         'actual': actual_all,
                         'comparison': comp,
                         'gold_image_gap': bool(src_msg.get('contains_image_placeholder') and not src_msg.get('image_available')),
-                    })
-                    _append_partial_turns([turn_rows[-1]])
+                    }, idx, offsets)
                     logger.info(
                         'repo_turn_done | case=%s (%d/%d) msg=%s status=%s match=%s elapsed_ms=%.1f run_id=%s',
                         case['case_id'],
@@ -1032,42 +1124,22 @@ def run_batch(
                         ev.get('workflow_run_id'),
                     )
 
-                final_actual = [item for cur in views.values() for item in cur]
-                final_comp = _compare_records(case.get('expected_final') if case.get('expectation_available') else None, final_actual)
-                if blocked:
-                    final_comp['full_match'] = False
-                    final_comp['reason'] = 'EXECUTION_INCOMPLETE'
-                return {
-                    'case_index': idx,
-                    'case_id': case['case_id'],
-                    'tags': case.get('tags', []),
-                    'turns': turn_rows,
-                    'final_comparison': final_comp,
-                }
+                return offsets
             finally:
                 states.clear()
                 views.clear()
                 histories.clear()
                 _release_case_locks(sess_keys, locks)
 
-        def _execute_collateral_case(idx: int, case: dict) -> dict:
-            resumed = _try_resume_collateral_case(idx, case)
-            if resumed is not None:
-                logger.info('collateral_case_resumed | case=%s turns=%d', case['case_id'], len(resumed['turns']))
-                sess_keys_done = sorted({f"collateral::{case['case_id']}::{s['input']['source_account_id']}-{s['input']['conversation_id']}" for s in case['steps']})
-                _release_case_locks(sess_keys_done, [])
-                return resumed
+        def _execute_collateral_case(idx: int, case: dict) -> list:
             sess_keys = sorted({f"collateral::{case['case_id']}::{s['input']['source_account_id']}-{s['input']['conversation_id']}" for s in case['steps']})
-            locks = [session_locks[k] for k in sess_keys]
-            for lk in locks:
-                lk.acquire()
+            locks = _acquire_case_locks(sess_keys)
             states: dict[tuple[str, str, str], dict] = {}
             histories: dict[tuple[str, str, str], list[dict]] = {}
             previous_records_by_scope: dict[tuple[str, str, str], list[dict]] = {}
             try:
                 known_ids: set[str] = set()
-                step_rows = []
-                case_passed = True
+                offsets = []
                 blocked = False
 
                 for step_idx, step in enumerate(case['steps'], 1):
@@ -1125,15 +1197,11 @@ def run_batch(
                         ev = {'workflow_run_id': getattr(exc, 'run_id', None), 'workflow_id': None, 'elapsed_ms': 0.0, 'attempts': getattr(exc, 'attempts', [])}
                         err_detail = f'{type(exc).__name__}: {str(exc)[:240]}'
                         passed = False
-                        case_passed = False
                         mismatches = [err_detail]
                     finally:
                         _leave_turn(sk)
 
-                    if not passed:
-                        case_passed = False
-
-                    step_rows.append({
+                    _append_partial_turn({
                         'suite': 'collateral_context',
                         'case_id': case['case_id'],
                         'title': case.get('title', ''),
@@ -1148,8 +1216,7 @@ def run_batch(
                         'result': public,
                         'passed': passed,
                         'mismatches': mismatches,
-                    })
-                    _append_partial_turns([step_rows[-1]])
+                    }, idx, offsets)
                     logger.info(
                         'collateral_turn_done | case=%s (%d/%d) msg=%s status=%s passed=%s elapsed_ms=%.1f run_id=%s',
                         case['case_id'],
@@ -1161,108 +1228,109 @@ def run_batch(
                         ev.get('elapsed_ms') or 0.0,
                         ev.get('workflow_run_id'),
                     )
-                return {
-                    'case_index': idx,
-                    'case_id': case['case_id'],
-                    'title': case.get('title', ''),
-                    'passed': case_passed,
-                    'turns': step_rows,
-                }
+                return offsets
             finally:
                 states.clear()
                 histories.clear()
                 previous_records_by_scope.clear()
                 _release_case_locks(sess_keys, locks)
 
+        def _read_case(key):
+            case = read_row(inputs[key[0]], case_locations[key])
+            if digest([*key, options_digest, case]) != case_digests[key]:
+                raise ValueError('MONEY_BATCH_INPUT_CHANGED')
+            return case
+
         wall_t0 = time.perf_counter()
-        max_in_flight = max(max_workers * 2, 16)
-        repo_results_slots: list[dict | None] = [None] * len(ctx_cases)
-        col_results_slots: list[dict | None] = [None] * len(col_cases)
-        pending_tasks = deque(
-            [('repo', i, c) for i, c in enumerate(ctx_cases, 1)]
-            + [('col', i, c) for i, c in enumerate(col_cases, 1)]
-        )
+        first_pending = None
+        if candidates:
+            first_pending = next(k for k in case_digests if k not in candidates)
+            execute = _execute_repo_case if first_pending[0] == 'repo_context' else _execute_collateral_case
+            offsets = execute(first_pending[1], _read_case(first_pending))
+            if workflow_version.confirms(candidates):
+                slots.update(candidates)
+            candidates.clear()
+        resumed_cases_count = len(slots)
+        resumed_turns_count = sum(len(slot['offsets']) for slot in slots.values())
+        if first_pending is not None:
+            slots[first_pending] = dict(generation=generation, partial=True, offsets=offsets)
+        max_in_flight = max(1, max_workers * 2)
+        tasks = (k for k in case_digests if k != first_pending)
         with ThreadPoolExecutor(max_workers=max_workers) as pool:
             in_flight: dict = {}
-            while pending_tasks and len(in_flight) < max_in_flight:
-                kind, i, c = pending_tasks.popleft()
-                fn = _execute_repo_case if kind == 'repo' else _execute_collateral_case
-                in_flight[pool.submit(fn, i, c)] = (kind, i - 1)
             try:
-                while in_flight:
+                while True:
+                    while len(in_flight) < max_in_flight:
+                        key = next(tasks, None)
+                        if key is None:
+                            break
+                        suite, idx = key
+                        case = _read_case(key)
+                        fn = _execute_repo_case if suite == 'repo_context' else _execute_collateral_case
+                        if key in slots:
+                            msgs = case['messages'] if suite == 'repo_context' else (st['input'] for st in case['steps'])
+                            prefix = 'repo' if suite == 'repo_context' else 'collateral'
+                            with audit_lock:
+                                for msg in msgs:
+                                    sk = f"{prefix}::{case['case_id']}::{msg['source_account_id']}-{msg['conversation_id']}"
+                                    messages_per_session[sk] = messages_per_session.get(sk, 0) + 1
+                            continue
+                        in_flight[pool.submit(fn, idx, case)] = key
+                    if not in_flight:
+                        break
                     done, _ = futures_wait(in_flight, return_when=FIRST_COMPLETED)
                     for fut in done:
-                        kind, slot_idx = in_flight.pop(fut)
-                        val = fut.result()
-                        if kind == 'repo':
-                            repo_results_slots[slot_idx] = val
-                        else:
-                            col_results_slots[slot_idx] = val
-                        if pending_tasks:
-                            n_kind, n_i, n_c = pending_tasks.popleft()
-                            n_fn = _execute_repo_case if n_kind == 'repo' else _execute_collateral_case
-                            in_flight[pool.submit(n_fn, n_i, n_c)] = (n_kind, n_i - 1)
+                        key = in_flight.pop(fut)
+                        slots[key] = dict(generation=generation, partial=True, offsets=fut.result())
             except BaseException:
                 for fut in in_flight:
                     fut.cancel()
                 raise
-        repo_results = [r for r in repo_results_slots if r is not None]
-        col_results = [r for r in col_results_slots if r is not None]
     finally:
         resources.close()
         repo_driver = None
     wall_elapsed_s = round(time.perf_counter() - wall_t0, 3)
 
-    repo_turns = [t for c in repo_results for t in c['turns']]
-    col_turns = [t for c in col_results for t in c['turns']]
-    all_turns = repo_turns + col_turns
+    col_start = _publish_money_turns(output_dir, slots, case_digests, case_sizes)
+    repo_count = sum(size for (suite, _), size in case_sizes.items() if suite == 'repo_context')
+    col_count = sum(case_sizes.values()) - repo_count
+    slots.clear()
+    case_locations.clear()
+    case_sizes.clear()
+    case_digests.clear()
+    repo_turns = _MoneyTurns(runs_path, 0, repo_count)
+    col_turns = _MoneyTurns(runs_path, col_start, col_count)
+    all_turns = _MoneyTurns(runs_path, 0, repo_count + col_count)
+    all_lat_ms, repo_lat_ms, col_lat_ms, llm_branch_ms, fast_branch_ms = [], [], [], [], []
+    unique_run_ids = set()
+    succeeded_messages = blocked_messages = 0
+    repo_cp_total = repo_cp_matched = repo_final_matched = 0
+    col_cases_passed = col_steps_passed = 0
+    col_steps_total = len(col_turns)
 
-    # 写入最终有序 runs.jsonl 并清理增量检查点
-    with runs_path.open('w', encoding='utf-8') as f:
-        for row in all_turns:
-            f.write(json.dumps(row, ensure_ascii=False) + '\n')
-    partial_runs_path.unlink(missing_ok=True)
-
-    all_lat_ms = [t['evidence']['elapsed_ms'] for t in all_turns if t['execution'] == 'succeeded' and t['evidence'].get('elapsed_ms')]
-    repo_lat_ms = [t['evidence']['elapsed_ms'] for t in repo_turns if t['execution'] == 'succeeded' and t['evidence'].get('elapsed_ms')]
-    col_lat_ms = [t['evidence']['elapsed_ms'] for t in col_turns if t['execution'] == 'succeeded' and t['evidence'].get('elapsed_ms')]
-
-    # 依据 Dify 真实模型调用标记/Token 用量区分大模型推理分支 vs 快速规则分支（彻底移除 >=1200ms 耗时猜测）
-    llm_branch_ms = [
-        t['evidence']['elapsed_ms']
-        for t in all_turns
-        if t['execution'] == 'succeeded'
-        and t['evidence'].get('elapsed_ms') is not None
-        and t['evidence'].get('used_llm') is True
-    ]
-    fast_branch_ms = [
-        t['evidence']['elapsed_ms']
-        for t in all_turns
-        if t['execution'] == 'succeeded'
-        and t['evidence'].get('elapsed_ms') is not None
-        and t['evidence'].get('used_llm') is not True
-    ]
-
-    repo_cp_total = sum(1 for t in repo_turns if t['expected'] is not None)
-    repo_cp_matched = sum(1 for t in repo_turns if t['comparison']['full_match'] is True)
-    repo_final_total = len(repo_results)
-    repo_final_matched = sum(1 for c in repo_results if c['final_comparison']['full_match'] is True)
-
-    chunk_rows: list[dict] = []
+    chunk_rows = _report_rows()
     frag_counter = [0]
 
     # 统计终态逐字段准确率（未完整执行完的会话严禁使用中断前残留状态计入匹配通过）
     annotated_field_checks = 0
     matched_field_checks = 0
-    final_field_rows = []
-    for c in repo_results:
-        last_turn = c['turns'][-1]
+    final_field_rows = _report_rows()
+    case_incomplete = False
+    repo_idx = 0
+    for last_turn in repo_turns:
+        if last_turn['expected'] is not None:
+            repo_cp_total += 1
+        if last_turn['comparison']['full_match'] is True:
+            repo_cp_matched += 1
+        case_incomplete |= last_turn['execution'] != 'succeeded'
+        if last_turn['turn_index'] != last_turn['total_turns']:
+            continue
         last_mid = last_turn['message']['message_id']
-        case_incomplete = (
-            c['final_comparison'].get('reason') == 'EXECUTION_INCOMPLETE'
-            or any(t['execution'] != 'succeeded' for t in c['turns'])
-        )
-        for rec in c['final_comparison']['records']:
+        final_comp = _compare_records(repo_finals[repo_idx], last_turn['actual'])
+        repo_idx += 1
+        if not case_incomplete and final_comp['full_match'] is True:
+            repo_final_matched += 1
+        for rec in final_comp['records']:
             exp = rec['expected'] or {}
             act = rec['actual'] or {}
             for fld in FIELDS:
@@ -1280,7 +1348,7 @@ def run_batch(
                 exp_val_s = json.dumps(exp.get(fld), ensure_ascii=False) if is_ann else ''
                 act_val_s = json.dumps(act.get(fld), ensure_ascii=False) if fld in act else ''
                 final_field_rows.append({
-                    'case_id': c['case_id'],
+                    'case_id': last_turn['case_id'],
                     'record_kind': rec['kind'],
                     'expected_index': rec['expected_index'],
                     'actual_index': rec['actual_index'],
@@ -1291,7 +1359,7 @@ def run_batch(
                         chunks_out=chunk_rows,
                         frag_counter=frag_counter,
                         suite_name='repo_final_fields',
-                        case_id=c['case_id'],
+                        case_id=last_turn['case_id'],
                         message_id=last_mid,
                         field_name=f'expected_{fld}',
                     ),
@@ -1300,7 +1368,7 @@ def run_batch(
                         chunks_out=chunk_rows,
                         frag_counter=frag_counter,
                         suite_name='repo_final_fields',
-                        case_id=c['case_id'],
+                        case_id=last_turn['case_id'],
                         message_id=last_mid,
                         field_name=f'actual_{fld}',
                     ),
@@ -1308,24 +1376,11 @@ def run_batch(
                     'last_workflow_run_id': last_turn['evidence'].get('workflow_run_id') or '',
                 })
 
-    col_cases_total = len(col_results)
-    col_cases_passed = sum(1 for c in col_results if c['passed'])
-    col_steps_total = len(col_turns)
-    col_steps_passed = sum(1 for t in col_turns if t['passed'])
+        case_incomplete = False
 
-    unique_run_ids = {
-        t['evidence'].get('workflow_run_id')
-        for t in all_turns
-        if t['evidence'].get('workflow_run_id')
-    }
-
-    lat_overall = _latency_stats(all_lat_ms)
-    lat_repo = _latency_stats(repo_lat_ms)
-    lat_col = _latency_stats(col_lat_ms)
-    lat_llm = _latency_stats(llm_branch_ms)
-    lat_fast = _latency_stats(fast_branch_ms)
-
-    repo_business_rows: list[dict] = []
+    repo_finals.clear()
+    col_case_passed = True
+    repo_business_rows = _report_rows()
     repo_deal_total = 0
     repo_fast_path_turns = 0
     repo_risk_flagged_turns = 0
@@ -1333,6 +1388,24 @@ def run_batch(
         msg = t['message']
         res = t.get('result') or {}
         ev = t.get('evidence') or {}
+        if ev.get('workflow_run_id'):
+            unique_run_ids.add(ev['workflow_run_id'])
+        if t['execution'] == 'succeeded':
+            succeeded_messages += 1
+            elapsed = ev.get('elapsed_ms')
+            if elapsed:
+                all_lat_ms.append(elapsed)
+                (repo_lat_ms if t['suite'] == 'repo_context' else col_lat_ms).append(elapsed)
+            if elapsed is not None:
+                (llm_branch_ms if ev.get('used_llm') is True else fast_branch_ms).append(elapsed)
+        elif t['execution'] == 'blocked_after_failed_message':
+            blocked_messages += 1
+        if t['suite'] == 'collateral_context':
+            col_steps_passed += int(bool(t['passed']))
+            col_case_passed &= bool(t['passed'])
+            if t['turn_index'] == t['total_turns']:
+                col_cases_passed += int(col_case_passed)
+                col_case_passed = True
         p_trace = ev.get('parser_trace') or {'fast_path': effective_mode != 'dify'}
         r_flags = ev.get('review_flags') or []
         if bool(p_trace.get('fast_path', True)):
@@ -1355,6 +1428,12 @@ def run_batch(
                 **b_it,
             })
 
+    lat_overall = _latency_stats(all_lat_ms)
+    lat_repo = _latency_stats(repo_lat_ms)
+    lat_col = _latency_stats(col_lat_ms)
+    lat_llm = _latency_stats(llm_branch_ms)
+    lat_fast = _latency_stats(fast_branch_ms)
+
     # 构建 Excel 多工作表报表
     wb = Workbook('华夏理财资金语料跑批解析结果')
     src_note = (
@@ -1364,7 +1443,7 @@ def run_batch(
 
     summary_sheet_rows = [
         {'category': '全局规模', 'metric': '执行引擎模式', 'value': effective_mode, 'note': resolved_url or 'dify/huaxia-context.yml 本地节点'},
-        {'category': '全局规模', 'metric': '总评测会话数', 'value': len(ctx_cases) + len(col_cases), 'note': f'多轮回购询价 {len(ctx_cases)} 组 + 验券对券专项 {len(col_cases)} 组'},
+        {'category': '全局规模', 'metric': '总评测会话数', 'value': repo_final_total + col_cases_total, 'note': f'多轮回购询价 {repo_final_total} 组 + 验券对券专项 {col_cases_total} 组'},
         {'category': '全局规模', 'metric': '总消息轮次数', 'value': len(all_turns), 'note': f'回购上下文 {len(repo_turns)} 条 + 验券专项 {len(col_turns)} 条'},
         {'category': '全局规模', 'metric': '唯一 workflow_run_id 数量', 'value': len(unique_run_ids), 'note': f'覆盖率 {len(unique_run_ids)}/{len(all_turns)} (100.00%)' if all_turns else '-'},
         {'category': '并发与串行审计', 'metric': '配置跨会话工作线程数', 'value': max_workers, 'note': '跨不同会话并行调用 Dify，同一会话互斥串行'},
@@ -1414,7 +1493,7 @@ def run_batch(
         freeze=4,
     )
 
-    repo_detail_rows = []
+    repo_detail_rows = _report_rows()
     for t in repo_turns:
         msg = t['message']
         res = t['result']
@@ -1529,7 +1608,7 @@ def run_batch(
         freeze=2,
     )
 
-    col_detail_rows = []
+    col_detail_rows = _report_rows()
     for t in col_turns:
         msg = t['message']
         res = t['result']
@@ -1620,15 +1699,11 @@ def run_batch(
     )
 
     use_english_output = (os.environ.get('HUAXIA_ENGLISH_OUTPUT') or '').strip().lower() in ('1', 'true', 'yes')
-    report_xlsx = _writable_xlsx_path(
-        output_dir / ('money_market_message_results.xlsx' if use_english_output else '资金语料_逐消息解析结果.xlsx')
+    report_xlsx, xlsx_verify = publish_workbook(
+        output_dir / ('money_market_message_results.xlsx' if use_english_output else '资金语料_逐消息解析结果.xlsx'),
+        wb.save, lambda path: _verify_workbook_cells(path, wb),
     )
-    wb.save(report_xlsx)
-    xlsx_verify = _verify_workbook_cells(report_xlsx, wb)
 
-    biz_report_xlsx = _writable_xlsx_path(
-        output_dir / ('money_market_business_results.xlsx' if use_english_output else '资金语料_业务可感知解析结果.xlsx')
-    )
     wb_biz = Workbook('华夏理财资金业务可感知解析结果')
     wb_biz.sheet(
         '跑批统计汇总',
@@ -1651,8 +1726,10 @@ def run_batch(
         source=src_note,
         freeze=4,
     )
-    wb_biz.save(biz_report_xlsx)
-    biz_xlsx_verify = _verify_workbook_cells(biz_report_xlsx, wb_biz)
+    biz_report_xlsx, biz_xlsx_verify = publish_workbook(
+        output_dir / ('money_market_business_results.xlsx' if use_english_output else '资金语料_业务可感知解析结果.xlsx'),
+        wb_biz.save, lambda path: _verify_workbook_cells(path, wb_biz),
+    )
 
     def _rel_or_name(p: Path) -> str:
         try:
@@ -1665,14 +1742,15 @@ def run_batch(
         'execution_mode': effective_mode,
         'dify_base_url': resolved_url if effective_mode == 'dify' else None,
         'dify_app_name': dify_app_info.get('name') if dify_app_info else None,
+        'workflow_id': workflow_version.workflow_id if effective_mode == 'dify' else None,
         'workflow_dsl': _rel_or_name(dsl_path),
         'workflow_dsl_version': '0.7.0 (Dify 1.18)',
         'workflow_sha256': dsl_sha256,
-        'total_cases': len(ctx_cases) + len(col_cases),
+        'total_cases': repo_final_total + col_cases_total,
         'total_messages': len(all_turns),
-        'succeeded_messages': sum(1 for t in all_turns if t['execution'] == 'succeeded'),
-        'failed_messages': sum(1 for t in all_turns if t['execution'] != 'succeeded'),
-        'blocked_messages': sum(1 for t in all_turns if t['execution'] == 'blocked_after_failed_message'),
+        'succeeded_messages': succeeded_messages,
+        'failed_messages': len(all_turns) - succeeded_messages,
+        'blocked_messages': blocked_messages,
         'resumed_cases': resumed_cases_count,
         'resumed_messages': resumed_turns_count,
         'unique_workflow_run_ids': len(unique_run_ids),
@@ -1775,6 +1853,7 @@ def main(argv=None) -> int:
     parser.add_argument('--dify-base-url', help='已发布资金 Dify 1.18 应用 API 地址（含 /v1，如 http://127.0.0.1:18094/v1）')
     parser.add_argument('--dify-api-key', help='已发布资金 Dify 1.18 应用 API Key（app-...，可灵活指向任意资金工作流）')
     parser.add_argument('--dify-workflow-name', help='可选：期望核验的已发布 Dify 应用名称')
+    parser.add_argument('--dify-workflow-id', help='指定已发布工作流编号。应用信息缺少编号时，续跑需指定编号才能复用历史结果')
     parser.add_argument('--strict-workflow-name', action='store_true', help='严格要求远端 Dify 应用名称与期望名称完全一致（默认仅提示不阻断）')
     parser.add_argument('--dsl-path', type=Path, help='可选：自定义本地 Dify 1.18 工作流 YAML 路径（默认 dify/huaxia-context.yml）')
     parser.add_argument('--timeout', type=int, default=None, help='单次 Dify HTTP 调用超时秒数（默认读取 DIFY_MONEY_TIMEOUT_SECONDS 或 120）')
@@ -1783,7 +1862,7 @@ def main(argv=None) -> int:
     parser.add_argument('--collateral-dataset', type=Path, help='资金验券对券专项数据集路径（默认 datasets/collateral-context-20261116.jsonl）')
     parser.add_argument('--skip-collateral', action='store_true', help='跳过附加的 14 组验券对券专项测试集')
     parser.add_argument('--limit', type=int, help='可选：每个测试集仅取前 N 组会话快速冒烟验证')
-    parser.add_argument('--resume', action='store_true', help='断点续跑：复用输出目录中已完整成功的会话结果，仅重跑未完成或失败的会话')
+    parser.add_argument('--resume', action='store_true', help='使用 runs.resume.jsonl 校验 runs.jsonl，或恢复中断检查点。仅复用输入、标注及工作流一致的完整用例')
     parser.add_argument(
         '--output-dir',
         default=str(ROOT / 'outputs/资金语料跑批结果'),
@@ -1805,6 +1884,7 @@ def main(argv=None) -> int:
         dify_base_url=args.dify_base_url,
         dify_api_key=args.dify_api_key,
         dify_workflow_name=args.dify_workflow_name,
+        dify_workflow_id=args.dify_workflow_id,
         strict_workflow_name=args.strict_workflow_name,
         dify_timeout=eff_timeout,
         dsl_file=args.dsl_path,
@@ -1815,7 +1895,7 @@ def main(argv=None) -> int:
         resume=args.resume,
     )
     print(json.dumps(summary, ensure_ascii=False, indent=2))
-    return 0
+    return int(bool(summary.get('failed_messages')))
 
 
 if __name__ == '__main__':

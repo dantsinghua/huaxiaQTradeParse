@@ -8,6 +8,9 @@ import math
 import re
 import unicodedata
 
+if 'restore_workflow_object' not in globals():
+    from huaxia.workflow_wire import restore_workflow_object
+
 CONTEXT_FIELDS = ('our_account_raw','funding_direction','huaxia_repo_direction','tenor','amount_wan','rate_pct',
                   'counterparty_account_raw','counterparty_institution_raw','our_trader_raw','counterparty_trader_raw')
 CORE_FIELDS = ('our_account_raw','funding_direction','tenor','amount_wan','rate_pct','counterparty_account_raw')
@@ -86,7 +89,7 @@ def initial_state(message):
 
 
 def load_state(value, message):
-    state = _json(value) if value else initial_state(message)
+    state = restore_workflow_object(_json(value), 'state') if value else initial_state(message)
     if not state:
         state = initial_state(message)
     if state.get('conversation_id') != message['conversation_id'] or state.get('source_account_id') != message['source_account_id']:
@@ -927,7 +930,6 @@ def apply_events(message,state,events):
                     if base:
                         base['superseded_by_quote_id']=state['quotes'][-1]['quote_id']
                         state['quotes'][-1]['replaces_quote_id']=base['quote_id']
-                    state['quotes']=state['quotes'][-40:]
                     changes.append({'event_type':'quote','quote_id':state['quotes'][-1]['quote_id']})
                     _p5_fill_tenor_siblings(state,message)
                     continue
@@ -1017,7 +1019,7 @@ def apply_events(message,state,events):
                         clone['fields']['tenor']=extra_tenor;clone['split_from_quote_id']=base_quote['quote_id']
                         clone['field_sources']['tenor']={'message_ids':[message['message_id']],'kind':'explicit','evidence_complete':message.get('source_text_complete') is not False}
                         state['quotes'].append(clone);changes.append({'event_type':'quote','quote_id':clone['quote_id']})
-                state['quotes']=state['quotes'][-40:]
+                # 40 档是单条报价的输入限制，不是整场会话的活跃档位上限。
                 changes.append({'event_type':'quote','quote_id':base_quote['quote_id']})
                 continue
             if kind=='open':
@@ -1115,7 +1117,8 @@ def apply_events(message,state,events):
             for proof in quote.get('field_sources',{}).values():needed.update(proof.get('message_ids',[]))
         for inquiry in state['inquiries']:
             for proof in inquiry['field_sources'].values():needed.update(proof.get('message_ids',[]))
-        needed.update(state['seen_message_ids'][-30:])
+        # 幂等判重需要完整摘要。旧消息仍在 seen_message_ids 内时保留可核对的来源。
+        needed.update(state['seen_message_ids'])
         needed.update(state.get('message_quote_links',{}))
         state['sources']={mid:s for mid,s in state['sources'].items() if mid in needed}
         state.pop('explicit_split',None)
