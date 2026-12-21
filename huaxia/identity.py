@@ -159,9 +159,9 @@ def normalize_identity_profile(raw=None):
     for k in list_keys:
         if k in raw and raw[k] is not None:
             cleaned = _clean_str_list(raw[k])
-            if k == 'org_aliases' and canon not in cleaned:
-                cleaned.insert(0, canon)
             base[k] = cleaned
+    if canon not in base['org_aliases']:
+        base['org_aliases'].insert(0, canon)
 
     raw_traders = raw.get('own_traders')
     raw_uins = raw.get('own_trader_uins')
@@ -255,6 +255,51 @@ def _strip_external_lookalikes(text, prof):
     return s
 
 
+_FULL_ORG_BRAND_SUFFIXES = ('理财', '证券', '基金', '信托', '资管', '银行', '公司')
+_IN_TEXT_LEFT_BOUNDARY = (
+    r'(?:(?<!\w)|(?<=[发给请与和跟同帮替定向对为由找问按从到把将叫让是在用走挂放落出买卖收报点拿归属的以经转致待看回约])'
+    r'|(?<=买自)|(?<=请问)|(?<=我方)|(?<=本方)|(?<=你们)|(?<=我们)|(?<=麻烦)|(?<=烦请)|(?<=通知)|(?<=联系)|(?<=确认)|(?<=委托)|(?<=关于))'
+)
+_IN_TEXT_SHORT_RIGHT_BOUNDARY = (
+    r'(?!\w)|(?=Z\d{4,10}\b)'
+    r'|(?=(?:户|账户|账号|产品|专户|这边|那边|的|出|收|买|卖|要|拿|点|给|发|报|确认|成交|问|询价|报价|做|借|押))'
+)
+
+
+def matches_own_org_alias(name, profile=None, *, in_text=False):
+    """机构名按完整主体匹配。短别名不得截取另一机构或产品内的同名片段。"""
+    text = str(name or '').strip()
+    prof = _as_profile(profile)
+    if not text:
+        return False
+    if in_text:
+        text = _strip_external_lookalikes(text, prof)
+    elif is_external_lookalike(text, prof):
+        return False
+    left = _IN_TEXT_LEFT_BOUNDARY if in_text else r'^[【\[(（]*'
+    for alias in (prof.get('canonical_name'), *(prof.get('org_aliases') or ())):
+        if not alias or alias not in text:
+            continue
+        if text == alias:
+            return True
+        # 全称及明确的机构品牌允许通道前缀及中间产品系列词（如「外贸信托-华夏理财清溪29号」）。
+        if len(alias) > 2 and re.search(
+                r'[-—·/【\[(（\s]' + re.escape(alias)
+                + r'[\u4e00-\u9fffA-Za-z0-9·_()（）]{0,20}?(?:\d{1,6}|[一二三四五六七八九十百零〇]+)(?:号|期)',
+                text, re.I):
+            return True
+        is_full_brand = len(alias) > 2 and alias.endswith(_FULL_ORG_BRAND_SUFFIXES)
+        if is_full_brand:
+            suffix = ''
+        elif in_text:
+            suffix = _IN_TEXT_SHORT_RIGHT_BOUNDARY
+        else:
+            suffix = r'(?!\w)|(?=Z\d{4,10}\b)'
+        if re.search(left + re.escape(alias) + '(?:' + suffix + ')', text):
+            return True
+    return False
+
+
 def classify_institution_tier(name, profile=None, *, clean_fn=None):
     """分级判定买/卖方或账户名称的本方归属优先级：
     - 0：明确外部机构（同业理财、外部同名近邻、券商/银行/基金/保险/资管、裸外部信托或独立『华夏』）
@@ -279,9 +324,8 @@ def classify_institution_tier(name, profile=None, *, clean_fn=None):
         return 0
 
     # 3. 强本方机构别名与本方产品前缀（如 华夏理财 / 华理 / 华夏合盈46号）
-    org_aliases = tuple(prof.get('org_aliases') or ())
     prod_prefixes = tuple(prof.get('own_product_prefixes') or ())
-    has_strong_brand = any(alias and alias in s for alias in org_aliases)
+    has_strong_brand = matches_own_org_alias(s, prof)
     has_own_prod = any(pref and pref in s for pref in prod_prefixes)
 
     # 外部机构类别词排除（除非同时含强本方品牌，如「华夏理财...基金型产品」）
@@ -292,7 +336,7 @@ def classify_institution_tier(name, profile=None, *, clean_fn=None):
     if has_strong_brand or has_own_prod:
         return 2
 
-    # 4. 脱敏测试语料占位词（仅在 enable_test_mask_aliases=True 时生效；独立「华夏」永远不归本方）
+    # 4. 脱敏测试语料占位词只在开启兼容时生效。显式维护的机构别名已在上方判定。
     if prof.get('enable_test_mask_aliases'):
         if any(tok in s for tok in _TEST_MASK_STRONG_EXACT) or _TEST_MASK_SHORT_RE.search(s):
             return 2
@@ -315,9 +359,8 @@ def has_explicit_own_institution_evidence(text, profile=None):
         return False
     prof = _as_profile(profile)
     cleaned = _strip_external_lookalikes(s, prof)
-    for alias in prof.get('org_aliases') or ():
-        if alias and alias in cleaned:
-            return True
+    if matches_own_org_alias(cleaned, prof, in_text=True):
+        return True
     for pref in prof.get('own_product_prefixes') or ():
         if pref and pref in cleaned:
             return True
@@ -356,12 +399,10 @@ def is_own_trader_uin(uin, profile=None):
     traders = prof.get('own_traders') or ()
     if traders:
         for item in traders:
-            if not isinstance(item, dict) or not item.get('enabled', True):
+            if not isinstance(item, dict) or str(item.get('uin') or '').strip() != u:
                 continue
-            if item.get('is_test') and not treat_test:
-                continue
-            if str(item.get('uin') or '').strip() == u:
-                return True
+            # 兼容的 UIN 列可能由同一份明细生成，不能把已停用或排除的在测人员重新激活。
+            return bool(item.get('enabled', True) and (treat_test or not item.get('is_test')))
     return u in set(prof.get('own_trader_uins') or ())
 
 

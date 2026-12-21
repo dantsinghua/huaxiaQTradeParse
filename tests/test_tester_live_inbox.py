@@ -114,8 +114,65 @@ class LiveInboxTests(unittest.TestCase):
         a, b = self.box.claim(),self.box.claim()
         self.assertEqual({a['message_id'],b['message_id']},{'1','3'})
         self.assertIsNone(self.box.claim())
-        self.box.finish('A-1', 'failed', error='BAD_TEXT')
+        self.box.finish(a['id'], 'succeeded', turn={'turn_no': 1})
         self.assertEqual(self.box.claim()['message_id'], '2')
+
+    def test_parse_failure_skips_queued_successor_but_other_conversations_run(self):
+        first = record('first', chat='desk-a', time_ms=10)
+        later = record('dependent', chat='desk-a', time_ms=20)
+        other = record('independent', chat='desk-b', time_ms=30)
+        for message in (first, later, other):
+            self.assertEqual(self.box.admit(message)[0], 200)
+        self.assertEqual(self.box.claim()['id'], first['id'])
+        self.box.finish(first['id'], 'failed', stage='dify', error='PARSE_FAILED')
+        self.assertEqual(self.box.claim()['id'], other['id'])
+        self.box.finish(other['id'], 'succeeded', turn={'turn_no': 1})
+        self.assertIsNone(self.box.claim())
+        events = {row['message_id']: row for row in self.box.events(0, 20)['events']}
+        self.assertEqual(events['first']['status'], 'failed')
+        self.assertEqual(events['first']['error'], 'PARSE_FAILED')
+        self.assertEqual(events['independent']['status'], 'succeeded')
+        skipped = events['dependent']
+        self.assertEqual((skipped['status'], skipped['stage'], skipped['error']),
+                         ('skipped', 'dependency', 'MESSAGE_PREVIOUS_FAILED'))
+        self.assertIsNone(skipped['turn'])
+
+    def test_failure_rejects_older_message_then_restarts_same_parties_in_fresh_context(self):
+        def message(mid, time_ms):
+            item = record(mid, chat='desk-c', time_ms=time_ms)
+            item['event'].update(sender_id='trader-a', receiver_id='trader-b')
+            return item
+
+        original = message('original', 10)
+        self.assertEqual(self.box.admit(original)[0], 200)
+        prior = self.box.claim()
+        self.box.finish(prior['id'], 'failed', stage='dify', error='PARSE_FAILED')
+        code, late = self.box.admit(message('older', 5))
+        self.assertEqual((code, late['status']), (200, 'skipped'))
+        self.assertIsNone(self.box.claim())
+        events = {row['message_id']: row for row in self.box.events(0, 20)['events']}
+        self.assertEqual((events['older']['stage'], events['older']['error']),
+                         ('order', 'MESSAGE_OUT_OF_ORDER'))
+        self.assertIsNone(events['older']['turn'])
+
+        code, ack = self.box.admit(message('later', 20))
+        self.assertEqual((code, ack['status']), (200, 'queued'))
+        self.assertIs(ack['restarted_after_failure'], True)
+        fresh = self.box.claim()
+        self.assertIs(fresh['restarted_after_failure'], True)
+        self.assertEqual(fresh['message_id'], 'later')
+        self.assertEqual(fresh['session_id'], original['session_id'])
+        self.assertEqual(ack['session_id'], original['session_id'])
+        self.assertEqual(fresh['event']['sender_id'], 'trader-a')
+        self.assertEqual(fresh['event']['receiver_id'], 'trader-b')
+        self.assertTrue(prior['internal_session'])
+        self.assertTrue(fresh['internal_session'])
+        self.assertNotEqual(fresh['internal_session'], prior['internal_session'])
+        self.box.finish(fresh['id'], 'succeeded', turn={'turn_no': 1})
+        code, continuation = self.box.admit(message('continuation', 30))
+        self.assertEqual((code, continuation['status']), (200, 'queued'))
+        self.assertFalse(continuation.get('restarted_after_failure'))
+        self.assertEqual(self.box.claim()['internal_session'], fresh['internal_session'])
 
     def test_simultaneous_mode_change_and_acceptance_are_serialized(self):
         with ThreadPoolExecutor(2) as pool:

@@ -102,7 +102,7 @@ class ReviewQueue:
         *,
         maxsize: int = 100,
         workers: int = 1,
-        timeout_ms: int = 12000,
+        timeout_ms: int = 180000,
     ) -> None:
         self.executor = executor
         self.sink = sink

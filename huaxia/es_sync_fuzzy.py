@@ -5975,6 +5975,13 @@ class EsFuzzyService:
 
         # 提前解析 entity_lookup_requests 的显式裁剪类型，使 Step 1 优先使用定向窄类型且每个唯一词条最多查 1 次
         explicit_reqs = entity_lookup_requests if entity_lookup_requests is not None else engine_out.get('entity_lookup_requests')
+        if domain == 'spot_bond' and isinstance(explicit_reqs, list):
+            # 旧工作流和兼容旁路可能把模型建议与正式请求放在同一列表。
+            # 在预取前分开，防止建议占用正式实体的角色、焦点券或去重位置。
+            explicit_reqs = [
+                req for req in explicit_reqs
+                if isinstance(req, dict) and str(req.get('role') or '').strip() != 'llm_hint'
+            ]
         explicit_types_by_role: dict[tuple[str, str], tuple[str, ...]] = {}
         if isinstance(explicit_reqs, list) and explicit_reqs:
             for req_item in explicit_reqs:

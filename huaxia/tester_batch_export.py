@@ -10,6 +10,7 @@ from zipfile import ZIP_DEFLATED, ZipFile
 
 from huaxia.money_fields import MONEY_DOMAIN, MONEY_HEADERS, MONEY_LABELS, MONEY_RATES
 from huaxia.tester_batch_io import template_bytes
+from huaxia.terminal_messages import SPOT_DEAL_FIELDS, TERMINAL_HEADERS, TERMINAL_KEYS
 from scripts.export_excel_results import NS, Workbook, colname
 from scripts.spot_eval.bank_review import FEEDBACK_COLUMN
 from scripts.spot_eval.fields import BATCH_FIELDS, MESSAGE_KEYS, make_context_note
@@ -139,6 +140,10 @@ def export_batch(job, *, sink=None):
     money = domain == MONEY_DOMAIN
     headers = list(MONEY_HEADERS if money else BATCH_FIELDS)
     fields = headers[len(MESSAGE_KEYS):]
+    terminal = bool(next(iter(getattr(job, 'items', ())), {}).get('terminal'))
+    raw_keys = TERMINAL_KEYS if terminal else MESSAGE_KEYS
+    if terminal:
+        headers = [*TERMINAL_HEADERS, *fields]
     if gold:
         headers += [
             '行方标注复核',
@@ -148,6 +153,10 @@ def export_batch(job, *, sink=None):
             '核对取值',
             '核对来源',
         ]
+    if terminal:
+        if not money:
+            headers.extend(SPOT_DEAL_FIELDS.values())
+        headers.extend(('会话标识', '会话内序号', '工作流编号', '运行编号'))
     headers += ['解析状态', '耗时（毫秒）', '失败原因', '来源工作表', '来源行']
     extra_columns = []
     if money:
@@ -174,6 +183,8 @@ def export_batch(job, *, sink=None):
         headers.extend(('行方判定', '行方分类', '复跑结论', '复跑差异字段', '行方核对依据'))
     writer = Workbook('资金测试' if money else '现券测试')
     widths = {
+        '工作流编号': 42, '运行编号': 42, '对方机构': 30, '对方姓名|昵称': 22,
+        '本方产品': 35, '对方产品': 35, '买入方': 35, '卖出方': 35, '会话标识': 28,
         '发送方': 20,
         '接收方': 20,
         '序号': 10,
@@ -195,9 +206,10 @@ def export_batch(job, *, sink=None):
         '押券要求': 32,
         '实测押券要求': 32,
         '风险标记': 48,
+        '账户分配明细': 58,
     }
     out_sink = sink if sink is not None else BytesIO()
-    inputs = {m['mid']: m for m in getattr(job, 'items', ()) if m.get('session') and m.get('direction')}
+    inputs = {} if terminal else {m['mid']: m for m in getattr(job, 'items', ()) if m.get('session') and m.get('direction')}
     note_column = len(BATCH_FIELDS) + 1 if gold and not money else 3
     notes = []
     styles, percent = _money_styles(writer._styles()) if money else (writer._styles(), {})
@@ -234,10 +246,15 @@ def export_batch(job, *, sink=None):
                     notes.append((r, make_context_note(src['session'], src['direction'], row['sender'],
                                                        row['seq'], row['text'], receiver=row.get('receiver') or '')))
                 if len(records) > 1:
-                    merges.extend(f'<mergeCell ref="{c}{r}:{c}{r + len(records) - 1}"/>' for c in 'ABCDE')
+                    merges.extend(f'<mergeCell ref="{c}{r}:{c}{r + len(records) - 1}"/>' for c in ('ABCDEFGH' if terminal else 'ABCDE'))
                 for offset, detail in enumerate(records):
-                    cells = [row.get(k) for k in MESSAGE_KEYS] if not offset else [None] * len(MESSAGE_KEYS)
+                    cells = [row.get(k) for k in raw_keys] if not offset else [None] * len(raw_keys)
                     cells.extend(_values(row, detail, gold, fields))
+                    if terminal:
+                        if not money:
+                            cells.extend((detail.get('actual') or {}).get(h) for h in SPOT_DEAL_FIELDS.values())
+                        cells.extend((row.get('session'), row.get('seq'), getattr(job, 'workflow_ids', {}).get(key, ''),
+                                      getattr(job, 'run_ids', {}).get(key, '')))
                     cells.extend(
                         [
                             _STATES.get(row['state'], str(row.get('state') or '')),

@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import copy
 import json
+import re
 import tempfile
 import unittest
 from pathlib import Path
@@ -82,7 +83,7 @@ def feed(builder: SpotBusinessSheetBuilder, conv: str, turns: list, *, strip_eng
     return out
 
 
-def feed_case(builder: SpotBusinessSheetBuilder, case_id: str, stop_suffix: str | None = None) -> list[tuple[dict, dict]]:
+def feed_case(builder: SpotBusinessSheetBuilder, case_id: str, stop_suffix: str | None = None, *, distinct_agreements: bool = False) -> list[tuple[dict, dict]]:
     out = []
     st = None
     seq = 0
@@ -91,6 +92,16 @@ def feed_case(builder: SpotBusinessSheetBuilder, case_id: str, stop_suffix: str 
         if m['case_id'] != case_id:
             continue
         seq += 1
+        if distinct_agreements:
+            # 仅在正例副本中为带分笔序号和完整券码的成交行追加独立约定号。
+            rows = []
+            for leg, row in enumerate(m['raw_text'].split('\n'), 1):
+                if (re.search(r'(?<!\d)\d{1,2}[)）]', row)
+                        and re.search(r'(?<!\d)\d{6,9}\.(?:IB|SH|SZ)', row, re.I)
+                        and re.search(r'出给|卖给|买自|(?<![a-z])to(?![a-z])', row, re.I)):
+                    row += f' 约定号 QA149-{seq}-{leg}'
+                rows.append(row)
+            m = {**m, 'raw_text': '\n'.join(rows)}
         r = process_spot_message(m, st)
         st = r['state']
         builder.add_message(m, {k: v for k, v in r.items() if k != 'state'}, state=st,
@@ -324,6 +335,27 @@ class DealAccountSupplementTests(unittest.TestCase):
     def test_e_r149_remainder_accounts(self) -> None:
         b = SpotBusinessSheetBuilder()
         out = feed_case(b, '全流程3.0case::case3.0_case3', stop_suffix='m037_r149')
+        # 原始七腿中有两腿无约定号且四要素相同，独立分笔序号不产生第二个成交编号。
+        before = out[-2][1]['state']
+        result = out[-1][1]
+        self.assertEqual(len(before['deals']), 6)
+        self.assertFalse(any(d['fields'].get('agreement_no') for d in before['deals']))
+        self.assertIn('DEAL_ALLOCATION_VOLUME_CONFLICT', {q['code'] for q in result['issues']})
+        self.assertEqual(result['state']['deals'], before['deals'])
+        self.assertFalse(result.get('deal_results'))
+        rows = b.finalize()['deal_rows']
+        # 成交表保留历史版本，同一编号可有多行。拒绝分配不能抹掉原有账户。
+        self.assertEqual(len({row['deal_id'] for row in rows}), 6)
+        self.assertFalse(any(row.get('account_allocations_text') for row in rows))
+        alloc_mid = out[-1][0]['message_id']
+        self.assertFalse(any(alloc_mid in (row.get('account_source') or '') for row in rows))
+
+    def test_e_r149_remainder_accounts_distinct_agreements(self) -> None:
+        b = SpotBusinessSheetBuilder()
+        out = feed_case(b, '全流程3.0case::case3.0_case3', stop_suffix='m037_r149', distinct_agreements=True)
+        first_deals = out[-2][1]['state']['deals']
+        self.assertEqual(len(first_deals), 7)
+        self.assertEqual(len({d['fields']['agreement_no'] for d in first_deals}), 7)
         alloc_mid = out[-1][0]['message_id']
         sheets = b.finalize()
         first_ticket = [r for r in sheets['deal_rows'] if r['deal_event'] == '首次成交']

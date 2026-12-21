@@ -417,7 +417,7 @@ class TesterJobsTimeoutTests(unittest.TestCase):
     def test_wait_timeout_parsing_safe_fallback(self):
         from huaxia import tester_jobs
 
-        for raw, expected in (('abc', 300.0), ('nan', 300.0), ('inf', 300.0), ('', 300.0), ('1', 5.0), ('42', 42.0)):
+        for raw, expected in (('abc', 900.0), ('nan', 900.0), ('inf', 900.0), ('', 900.0), ('1', 5.0), ('42', 42.0)):
             with mock.patch.dict(os.environ, {'TESTER_JOB_WAIT_TIMEOUT_SECONDS': raw}):
                 self.assertEqual(tester_jobs._wait_timeout_seconds(), expected, raw)
 

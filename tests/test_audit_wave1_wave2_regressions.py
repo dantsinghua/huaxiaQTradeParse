@@ -130,7 +130,7 @@ class AuditWave1Wave2RegressionTests(unittest.TestCase):
                     if sb.call(mm[k], k, model, ip['message_json'], pi['state_json'], pi['master_data_json'],
                                pi['security_base_state_json']):
                         executed.add('money:' + k)
-        # ---- 现券：imgyes/imgno → pre → textprompt/imageprompt → textmerge/imagemerge
+        # ---- 现券：pre/preimg → textprompt/imageprompt → textmerge/imagemerge
         sp_nodes = _dsl_code_nodes('dify/huaxia-spot-bond-context.yml')
         self.assertTrue({'pre', 'textprompt', 'textmerge', 'imageprompt', 'imagemerge'} <= set(sp_nodes), sorted(sp_nodes))
         sp = {k: sb.load('spot:' + k, v) for k, v in sp_nodes.items()}
@@ -154,6 +154,10 @@ class AuditWave1Wave2RegressionTests(unittest.TestCase):
                     if sb.call(sp[merge], merge, smodel, tp['message_json'], spre['state_json'], spre['master_data_json'],
                                spre['security_base_state_json']):
                         executed.add('spot:' + merge)
+        if 'preimg' in sp:
+            simg = dict(smsg, message_id='sb-sp-3', raw_text='[/pic/b.png]', content_type='image')
+            if sb.call(sp['preimg'], 'spot:preimg', json.dumps(simg, ensure_ascii=False), '{}', '[]', True, '[]'):
+                executed.add('spot:preimg')
         self.assertEqual(sb.violations, [], '受限标准库导入在真实 Dify 1.18 沙箱内会被拦截（P0-1）')
         expected = {f'money:{k}' for k in mm_nodes} | {f'spot:{k}' for k in sp_nodes}
         self.assertEqual(expected - executed, set(), '全部 code 节点都必须被实际执行一次')

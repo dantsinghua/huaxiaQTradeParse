@@ -23,6 +23,7 @@ CREATE TABLE IF NOT EXISTS hx_sessions (
     histories_by_date_json LONGTEXT NOT NULL,
     lease_id VARCHAR(64) CHARACTER SET ascii COLLATE ascii_bin NULL,
     lease_until_ms BIGINT NOT NULL DEFAULT 0,
+    im_last_order_json TEXT NULL,
     created_at VARCHAR(40) CHARACTER SET ascii COLLATE ascii_bin NOT NULL,
     updated_at VARCHAR(40) CHARACTER SET ascii COLLATE ascii_bin NOT NULL,
     PRIMARY KEY (domain, session_id),
@@ -145,7 +146,9 @@ CREATE TABLE IF NOT EXISTS hx_qidian_messages (
     updated_at VARCHAR(40) CHARACTER SET ascii COLLATE ascii_bin NOT NULL,
     PRIMARY KEY (message_id),
     KEY ix_hx_qidian_msg_queue (status, available_at_ms, occurred_at_ms, source_sequence),
-    KEY ix_hx_qidian_msg_session (domain, session_id(120), status, occurred_at_ms, source_sequence)
+    KEY ix_hx_qidian_msg_session (domain, session_id(120), status, occurred_at_ms, source_sequence),
+    KEY ix_hx_qidian_msg_batch (source_id, batch_id, status),
+    KEY ix_hx_qidian_msg_sid (session_id, status, occurred_at_ms)
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_bin;
 
 CREATE TABLE IF NOT EXISTS hx_collector_sources (

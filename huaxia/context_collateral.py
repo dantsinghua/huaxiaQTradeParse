@@ -728,7 +728,8 @@ def attach_collateral(output, message, model_items=None, candidate=None, images_
                 items = []
         elif model_items:
             items, issues = cc_validator(model_items, message)
-    if items or issues:
+    # 非请求项会在 cc_apply_item 中忽略，不能仅因模型返回了占位项就消耗本轮去重编号。
+    if issues or any(i.get('request_kind', 'request') == 'request' for i in items or []):
         state['collateral_seen_ids'] = (state.get('collateral_seen_ids', []) + [mid])[-1000:]
     for index, item in enumerate(items or []):
         warnings = ['IMAGE_ORIGINAL_MISSING'] if images_missing else []

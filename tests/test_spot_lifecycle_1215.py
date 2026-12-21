@@ -604,22 +604,24 @@ class DealIdentityTest(SessionTest):
             (fields["filled_volume_wan"], fields["remaining_volume_wan"]), (1100, 1100)
         )
 
-    def test_identical_broker_tickets_with_different_message_ids_are_separate_fills(
+    def test_identical_broker_tickets_with_different_message_ids_count_once(
         self,
     ):
         result = self.send(order(A, 2.43, 2200), ours=True)
         (current,) = self.targets(result)
         text = ticket(A, 2.43, 1100)
         self.send(text)
+        first = self.state['deals'][0]
         self.send(text)
         deals = self.state["deals"]
-        self.assertEqual(len({d["deal_id"] for d in deals}), 2)
-        self.assertEqual([d["inquiry_id"] for d in deals], [current["inquiry_id"]] * 2)
+        self.assertEqual(len({d["deal_id"] for d in deals}), 1)
+        self.assertEqual(deals, [first])
+        self.assertEqual(first['inquiry_id'], current['inquiry_id'])
         row = self.inquiry(current["inquiry_id"])
-        self.assertEqual(row["status"], "filled")
+        self.assertEqual(row["status"], "partial_filled")
         self.assertEqual(
             (row["fields"]["filled_volume_wan"], row["fields"]["remaining_volume_wan"]),
-            (2200, 0),
+            (1100, 2200 - 1100),
         )
 
     def test_first_matching_broker_ticket_confirms_the_oral_deal_without_creating_another(

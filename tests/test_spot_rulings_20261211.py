@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import copy
 import json
+import re
 import unittest
 from pathlib import Path
 
@@ -58,7 +59,7 @@ def run(conv: str, turns: list[tuple[str, str]], state: dict | None = None) -> t
     return outs, st
 
 
-def replay_case(case_id: str, stop_suffix: str | None = None) -> tuple[list[tuple[dict, dict]], dict]:
+def replay_case(case_id: str, stop_suffix: str | None = None, *, distinct_agreements: bool = False) -> tuple[list[tuple[dict, dict]], dict]:
     """按 datasets/spot_bond/messages.jsonl 重放一个案例；返回 [(消息, 结果)] 与最终 state。"""
     pairs: list[tuple[dict, dict]] = []
     st = None
@@ -67,6 +68,16 @@ def replay_case(case_id: str, stop_suffix: str | None = None) -> tuple[list[tupl
             m = json.loads(line)
             if m['case_id'] != case_id:
                 continue
+            if distinct_agreements:
+                # 仅在正例副本中为带分笔序号和完整券码的成交行追加独立约定号。
+                rows = []
+                for leg, row in enumerate(m['raw_text'].split('\n'), 1):
+                    if (re.search(r'(?<!\d)\d{1,2}[)）]', row)
+                            and re.search(r'(?<!\d)\d{6,9}\.(?:IB|SH|SZ)', row, re.I)
+                            and re.search(r'出给|卖给|买自|(?<![a-z])to(?![a-z])', row, re.I)):
+                        row += f' 约定号 QA149-{len(pairs) + 1}-{leg}'
+                    rows.append(row)
+                m = {**m, 'raw_text': '\n'.join(rows)}
             mm = {k: m.get(k) for k in ('message_id', 'conversation_id', 'sender_id', 'message_direction',
                                         'message_time', 'raw_text', 'reply_to_message_id')}
             r = process_spot_message(mm, st)
@@ -373,6 +384,22 @@ class S7PostDealAccountAllocationTests(unittest.TestCase):
 
     def test_r149_liaoneng_each_5k_rest_to_huixin29(self) -> None:
         pairs, _ = replay_case('全流程3.0case::case3.0_case3', stop_suffix='m037_r149')
+        # 原始七腿中有两腿无约定号且四要素相同，独立分笔序号不产生第二个成交编号。
+        before = pairs[-2][1]['state']
+        result = pairs[-1][1]
+        self.assertEqual(len(before['deals']), 6)
+        self.assertFalse(any(d['fields'].get('agreement_no') for d in before['deals']))
+        self.assertIn('DEAL_ALLOCATION_VOLUME_CONFLICT', {q['code'] for q in result['issues']})
+        self.assertEqual(result['state']['deals'], before['deals'])
+        self.assertFalse(result.get('deal_results'))
+        self.assertEqual(result['state']['inquiries'], before['inquiries'])
+        self.assertFalse(result.get('amendment_results'))
+
+    def test_r149_liaoneng_each_5k_rest_to_huixin29_distinct_agreements(self) -> None:
+        pairs, _ = replay_case('全流程3.0case::case3.0_case3', stop_suffix='m037_r149', distinct_agreements=True)
+        first_deals = pairs[-2][1]['state']['deals']
+        self.assertEqual(len(first_deals), 7)
+        self.assertEqual(len({d['fields']['agreement_no'] for d in first_deals}), 7)
         self.assertTrue(pairs[-1][0]['message_id'].endswith('m037_r149'))
         before = pairs[-2][1]['state']
         r = pairs[-1][1]

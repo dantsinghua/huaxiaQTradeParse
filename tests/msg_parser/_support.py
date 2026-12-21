@@ -716,10 +716,14 @@ def run_turns(pipeline, turns: list, *, conv: str = 'mp-test', extras: dict[int,
 def offline_replay(messages: list[dict]) -> list[dict]:
     """离线规则内核参考结果（huaxia.spot_bond_context.process_spot_message）。"""
     from huaxia.spot_bond_context import process_spot_message
+    from huaxia.spot_bond_workflow import _apply_spot_canonical_enrichment
     state = None
     outs = []
     for m in messages:
-        out = process_spot_message(copy.deepcopy(m), copy.deepcopy(state) if state else None)
+        message = copy.deepcopy(m)
+        out = process_spot_message(message, copy.deepcopy(state) if state else None)
+        # 直接回放内核，按工作流输出协议补齐当轮字段后再递推状态。
+        out = _apply_spot_canonical_enrichment(out, message)
         outs.append(out)
         state = out.get('state')
     return outs

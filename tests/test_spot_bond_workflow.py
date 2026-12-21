@@ -257,7 +257,7 @@ class SpotBondWorkflowTest(unittest.TestCase):
 
         doc_015 = yaml.safe_load((ROOT / 'dify/huaxia-spot-bond-context.yml').read_text(encoding='utf-8'))
         code_nodes = [n for n in doc_015['workflow']['graph']['nodes'] if n['data']['type'] == 'code']
-        self.assertEqual(len(code_nodes), 7)
+        self.assertEqual(len(code_nodes), 6)
 
         # 直接在隔离命名空间执行 Dify DSL 内嵌的 pre 节点代码，验证零外部依赖可运行性
         pre_node = next(n for n in code_nodes if n['id'] == 'pre')

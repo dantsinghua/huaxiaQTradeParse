@@ -23,7 +23,9 @@ import os
 import re
 from typing import Any
 
-from huaxia.bond_identity import bond_code_display, bond_hit_matches, bound_bond_entity, resolve_bond_identity
+from huaxia.bond_identity import (
+    bond_code_display, bond_code_parts, bond_hit_matches, bound_bond_entity, resolve_bond_identity,
+)
 from huaxia.bond_parser.extractors import format_epoch_ms, format_trade_date_yyyymmdd
 from huaxia.context_amendments import am_reference
 from huaxia.context_collateral import cc_positions
@@ -35,7 +37,7 @@ from huaxia.repo_parser.collateral_binding import (
     INQUIRY_INACTIVE, checked_collateral_inquiry, collateral_warnings, explicit_bond_result,
     is_collateral_action, mark_inquiry_review,
 )
-from huaxia.repo_parser.fuzzy_enrichment import account_binding
+from huaxia.repo_parser.fuzzy_enrichment import _lookup_persisted_bond, account_binding
 from huaxia.repo_parser.targets import _reference_ids, money_effect_blocked, pending_amendment, source_quote_id
 
 REPO_TOPIC_DEAL_DEFAULT = 'huaxia.repo.deal'
@@ -224,6 +226,95 @@ def _entity_standard_name(ent: dict[str, Any] | None, raw_fallback: str = '') ->
         if name:
             return name
     return str(raw_fallback or '').strip()
+
+
+def _persisted_account_entity(state: dict[str, Any], role: str, raw_name: str) -> dict[str, Any] | None:
+    raw_clean = str(raw_name or '').strip()
+    if not raw_clean or not isinstance(state, dict):
+        return None
+    persisted = state.get('resolved_entities')
+    if not isinstance(persisted, dict):
+        return None
+    accounts = persisted.get('accounts')
+    if not isinstance(accounts, dict):
+        return None
+    ent = accounts.get(f'{role}|{raw_clean}')
+    if isinstance(ent, dict) and ent.get('match_status') != 'ambiguous':
+        return ent
+    return None
+
+
+def _carry_forward_aligned_entity(
+    raw_val: str,
+    std_val: str,
+    pk_val: str,
+    prev_snap: dict[str, Any],
+    prev_raw: str,
+    name_key: str,
+    pk_key: str,
+    *,
+    cleared: bool = False,
+) -> tuple[str, str]:
+    """跨轮未改原名且本轮未命中 ES（如「成交」短答）时沿用前快照的标准名与主键，防止误清空或误升版。"""
+    if cleared:
+        return std_val, pk_val
+    prev_name = str(prev_snap.get(name_key) or '').strip()
+    prev_pk = str(prev_snap.get(pk_key) or '').strip()
+    if not std_val and prev_name:
+        return prev_name, prev_pk
+    raw_clean = str(raw_val or '').strip()
+    if not pk_val and prev_pk and raw_clean and raw_clean in (str(prev_raw or '').strip(), prev_name):
+        return prev_name or std_val, prev_pk
+    return std_val, pk_val
+
+
+def _carry_forward_collateral_bond(
+    raw_bcode: str,
+    raw_bmkt: str,
+    raw_bname: str,
+    comb_code: str,
+    std_bcode: str,
+    std_bname: str,
+    b_pk: str,
+    prev_match_bonds: list[dict[str, Any]],
+    prev_raw_bonds: list[list[str]],
+    bond_row: dict[str, Any],
+) -> tuple[str, str, str]:
+    """验券短答（如「都通过」）缺少本轮 ES 命中时，按唯一原券映射保留标准市场后缀与 bondId。"""
+    if (b_pk and '.' in std_bcode) or not prev_match_bonds:
+        return std_bcode, std_bname, b_pk
+    matched_idx: list[int] = []
+    if len(prev_raw_bonds) == len(prev_match_bonds):
+        target_raw = [raw_bcode, raw_bmkt, raw_bname]
+        matched_idx = [i for i, rb in enumerate(prev_raw_bonds) if rb == target_raw]
+    if len(matched_idx) != 1:
+        prev_views = [
+            {'bond_code': pb.get('bondCode'), 'bond_name_raw': pb.get('bondName'), 'face_amount_wan': pb.get('faceAmountWan')}
+            for pb in prev_match_bonds
+        ]
+        matched_idx = cc_positions(prev_views, bond_row)
+    if len(matched_idx) != 1 and raw_bcode:
+        digits, mkt = bond_code_parts(raw_bcode, raw_bmkt)
+        by_code = []
+        for i, pb in enumerate(prev_match_bonds):
+            p_digits, p_mkt = bond_code_parts(pb.get('bondCode'))
+            if digits and p_digits == digits and (not mkt or not p_mkt or p_mkt == mkt):
+                by_code.append(i)
+        if len(by_code) == 1:
+            matched_idx = by_code
+    if len(matched_idx) != 1:
+        return std_bcode, std_bname, b_pk
+    prev_b = prev_match_bonds[matched_idx[0]]
+    p_code = str(prev_b.get('bondCode') or '').strip()
+    p_name = str(prev_b.get('bondName') or '').strip()
+    p_id = str(prev_b.get('bondId') or '').strip()
+    if not b_pk and p_id:
+        b_pk = p_id
+    if '.' not in std_bcode and p_code and _bond_code_consistent(comb_code, {'code': p_code}):
+        std_bcode = p_code
+    if p_name and (not std_bname or (b_pk and p_id == b_pk)):
+        std_bname = p_name
+    return std_bcode, std_bname, b_pk
 
 
 def _resolve_entity_alignment(
@@ -512,6 +603,7 @@ def build_repo_mq_messages(
     business_rows: list[dict[str, Any]] | None = None,
     topics_override: dict[str, str] | None = None,
     deal_condition_rule: str | None = None,
+    workflow_authoritative: bool = False,
 ) -> list[dict[str, Any]]:
     """在 `repo_parser` 解析动作内，生成资金业务四路业务 Kafka 消息（`deal` / `quote` / `collateral.match` / `collateral.verify`），
     并将跨轮持久化的业务编号账本写入 `enriched_result['state']['_repo_mq_ledger']`。
@@ -657,6 +749,12 @@ def build_repo_mq_messages(
             if not inst_std:
                 inst_std = str(prev_q_snap.get('institution') or '')
                 inst_pk = str(prev_q_snap.get('institutionId') or '')
+            else:
+                inst_std, inst_pk = _carry_forward_aligned_entity(
+                    raw_inst, inst_std, inst_pk, prev_q_snap,
+                    str(existing_q.get('last_raw_institution') or ''),
+                    'institution', 'institutionId',
+                )
 
         slots_used_in_message.add(slot_key)
         q_turn_cleared: set[str] = set()
@@ -687,6 +785,7 @@ def build_repo_mq_messages(
         if not is_new_q and existing_q.get('last_snapshot') == compare_snap:
             continue
         existing_q['last_snapshot'] = compare_snap
+        existing_q['last_raw_institution'] = raw_inst
         existing_q['direction'] = q_dir
         existing_q['tenor'] = q_tenor
         q_version = int(existing_q.get('version') or 0) + 1
@@ -818,53 +917,67 @@ def build_repo_mq_messages(
             is_cancelled=is_cancelled,
         )
 
+        prev_raw_names = rec_entry.get('last_raw_names') if isinstance(rec_entry.get('last_raw_names'), dict) else {}
+
         our_prod_raw = str(inf.get('our_account_raw') or '').strip()
+        our_slot = account_binding(es_info, 'our_account', our_prod_raw, allow_fuzzy=True) or _persisted_account_entity(state, 'our_account', our_prod_raw)
         our_prod_std, our_prod_pk, _ = _resolve_entity_alignment(
             our_prod_raw,
-            account_binding(es_info, 'our_account', our_prod_raw, allow_fuzzy=True) or None,
+            our_slot or None,
             fuzzy_service,
             ('product', 'plan', 'institution'),
             align_cache=align_cache,
         )
-        if not our_prod_std and prev_snap.get('ourProduct'):
-            our_prod_std = str(prev_snap.get('ourProduct') or '')
-            our_prod_pk = str(prev_snap.get('ourProductId') or '')
+        our_prod_std, our_prod_pk = _carry_forward_aligned_entity(
+            our_prod_raw, our_prod_std, our_prod_pk, prev_snap,
+            str(prev_raw_names.get('ourProduct') or ''), 'ourProduct', 'ourProductId',
+            cleared=('our_account_raw' in inq_turn_cleared),
+        )
 
         cp_prod_raw = str(inf.get('counterparty_account_raw') or '').strip()
+        cp_slot = account_binding(es_info, 'counterparty_account', cp_prod_raw, allow_fuzzy=True) or _persisted_account_entity(state, 'counterparty_account', cp_prod_raw)
         cp_prod_std, cp_prod_pk, _ = _resolve_entity_alignment(
             cp_prod_raw,
-            account_binding(es_info, 'counterparty_account', cp_prod_raw, allow_fuzzy=True) or None,
+            cp_slot or None,
             fuzzy_service,
             ('plan', 'product', 'institution'),
             align_cache=align_cache,
         )
-        if not cp_prod_std and prev_snap.get('counterpartyProduct'):
-            cp_prod_std = str(prev_snap.get('counterpartyProduct') or '')
-            cp_prod_pk = str(prev_snap.get('counterpartyProductId') or '')
+        cp_prod_std, cp_prod_pk = _carry_forward_aligned_entity(
+            cp_prod_raw, cp_prod_std, cp_prod_pk, prev_snap,
+            str(prev_raw_names.get('counterpartyProduct') or ''), 'counterpartyProduct', 'counterpartyProductId',
+            cleared=('counterparty_account_raw' in inq_turn_cleared),
+        )
 
         cp_inst_raw = str(inf.get('counterparty_institution_raw') or cp_inst_default).strip()
         if broker_label_id(cp_inst_raw):
             cp_inst_raw = ''
+        cp_inst_slot = account_binding(es_info, 'counterparty_institution', cp_inst_raw, allow_fuzzy=True) or _persisted_account_entity(state, 'counterparty_institution', cp_inst_raw)
         cp_inst_std, cp_inst_pk, _ = _resolve_entity_alignment(
             cp_inst_raw,
-            account_binding(es_info, 'counterparty_institution', cp_inst_raw, allow_fuzzy=True) or None,
+            cp_inst_slot or None,
             fuzzy_service,
             ('institution',),
             align_cache=align_cache,
         )
-        if not cp_inst_std and prev_snap.get('counterpartyInstitution'):
-            cp_inst_std = str(prev_snap.get('counterpartyInstitution') or '')
-            cp_inst_pk = str(prev_snap.get('counterpartyInstitutionId') or '')
+        cp_inst_std, cp_inst_pk = _carry_forward_aligned_entity(
+            cp_inst_raw, cp_inst_std, cp_inst_pk, prev_snap,
+            str(prev_raw_names.get('counterpartyInstitution') or ''), 'counterpartyInstitution', 'counterpartyInstitutionId',
+            cleared=('counterparty_institution_raw' in inq_turn_cleared),
+        )
 
         our_trader = str(inf.get('our_trader_raw') or prev_snap.get('ourTrader') or our_trader_default).strip()
         cp_trader = str(inf.get('counterparty_trader_raw') or prev_snap.get('counterpartyTrader') or '').strip()
 
         had_deal_before = bool(rec_entry.get('deal_id'))
-        deal_satisfied_now = (not is_cancelled) and evaluate_repo_deal_condition(
-            inq,
-            linked_deal,
-            rule_mode=deal_condition_rule,
-        )
+        # 正式流程只给工作流已签发的成交分配外部编号。询价要素齐备不能代替成交。
+        if workflow_authoritative:
+            deal_satisfied_now = bool(not is_cancelled and linked_deal and linked_deal.get('deal_id')
+                                      and linked_deal.get('status') == 'confirmed')
+        else:
+            deal_satisfied_now = (not is_cancelled) and evaluate_repo_deal_condition(
+                inq, linked_deal, rule_mode=deal_condition_rule,
+            )
         newly_dealt = False
         if not had_deal_before and deal_satisfied_now:
             rec_entry['deal_id'] = _alloc_prefixed_id(ledger, 'deal', 'DL', date_tag)
@@ -907,6 +1020,11 @@ def build_repo_mq_messages(
         if not is_new_inq and rec_entry.get('last_snapshot') == d_payload:
             continue
         rec_entry['last_snapshot'] = copy.deepcopy(d_payload)
+        rec_entry['last_raw_names'] = {
+            'ourProduct': our_prod_raw,
+            'counterpartyProduct': cp_prod_raw,
+            'counterpartyInstitution': cp_inst_raw,
+        }
         d_version = int(rec_entry.get('version') or 0) + 1
         rec_entry['version'] = d_version
         d_id_keys = ('inquiryId', 'dealId')
@@ -994,9 +1112,18 @@ def build_repo_mq_messages(
             continue
 
         match_bonds: list[dict[str, Any]] = []
+        raw_bond_tuples: list[list[str]] = []
         verify_bonds: list[dict[str, Any]] = []
         verify_values = []
         has_any_verify_conclusion = False
+        prev_col_entry = col_ledger.get(rec_key) if isinstance(col_ledger.get(rec_key), dict) else {}
+        prev_match_bonds = prev_col_entry.get('last_match_snap') if isinstance(prev_col_entry.get('last_match_snap'), list) else []
+        prev_raw_bonds = prev_col_entry.get('last_raw_bonds') if isinstance(prev_col_entry.get('last_raw_bonds'), list) else []
+        persisted_bonds = (
+            (state.get('resolved_entities') or {}).get('bonds')
+            if isinstance(state.get('resolved_entities'), dict)
+            else None
+        ) or {}
         # 只送名单的对券可保留主数据排名首选项，原风险仍随识别结果展示。
         # 既有券单的更新、验券结论和码名冲突均不得使用这个例外。
         listing = (c_rec.get('kind') in ('COLLATERAL_REQUEST', 'BOND_LIST') and not reply_to_id
@@ -1023,6 +1150,8 @@ def build_repo_mq_messages(
             if not comb_code and not raw_bname:
                 break
             b_ent = bound_bond_entity(b, bond_lookup)
+            if b_ent is None and persisted_bonds:
+                b_ent = _lookup_persisted_bond(b, persisted_bonds)
             if b_ent is None and 'bond_lookup' not in es_info:
                 # 单独跑批构造报文时没有解析服务的逐券绑定。已有绑定时沿用其未命中或歧义结论。
                 b_ent, risk = resolve_bond_identity(fuzzy_service, raw_bcode, raw_bmkt, raw_bname)
@@ -1037,6 +1166,10 @@ def build_repo_mq_messages(
                 std_bcode = comb_code
                 std_bname = raw_bname
                 b_pk = ''
+            std_bcode, std_bname, b_pk = _carry_forward_collateral_bond(
+                raw_bcode, raw_bmkt, raw_bname, comb_code, std_bcode, std_bname, b_pk,
+                prev_match_bonds, prev_raw_bonds, b,
+            )
 
             face_raw = b.get('face_amount_wan')
             face_val = float(face_raw) if isinstance(face_raw, (int, float)) and not isinstance(face_raw, bool) else None
@@ -1046,6 +1179,7 @@ def build_repo_mq_messages(
             if elig_bool is not None or ratio is not None:
                 has_any_verify_conclusion = True
 
+            raw_bond_tuples.append([raw_bcode, raw_bmkt, raw_bname])
             match_bonds.append({
                 'bondCode': std_bcode,
                 'bondName': std_bname,
@@ -1079,6 +1213,7 @@ def build_repo_mq_messages(
             if is_new_match:
                 c_entry['match_id'] = _alloc_prefixed_id(ledger, 'collateral_match', 'CM', date_tag)
             c_entry['last_match_snap'] = copy.deepcopy(match_bonds)
+            c_entry['last_raw_bonds'] = copy.deepcopy(raw_bond_tuples)
             m_version = int(c_entry.get('match_version') or 0) + 1
             c_entry['match_version'] = m_version
             cm_data = {

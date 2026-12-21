@@ -50,6 +50,9 @@ def _summarize_collateral(fields: dict[str, Any], collateral_results: list[dict[
     rating = str(fields.get('rating_requirement_raw') or '').strip()
     if rating and rating not in parts:
         parts.append(rating)
+    other = str(fields.get('other_requirements_raw') or '').strip()
+    if other and other not in parts:
+        parts.append(other)
     if not parts and collateral_results:
         last_c = collateral_results[-1]
         bonds = last_c.get('bond_items') or []
@@ -129,9 +132,10 @@ def fill_price_sides(row, item, state, message, *, deal=False):
                 row[side + suffix] = prior[key]
 
 
-def _business_prices(item, state, message, *, deal=False):
-    prices = {}
-    fill_price_sides(prices, item, state, message, deal=deal)
+def _business_prices(item, state, message, *, deal=False, prices=None):
+    if prices is None:
+        prices = {}
+        fill_price_sides(prices, item, state, message, deal=deal)
     return {
         'our_rate_pct': format_repo_rate(prices.get('our_rate')),
         'our_amount_wan': prices.get('our_amount'),
@@ -147,6 +151,7 @@ def build_repo_business_rows(
     parser_trace: dict[str, Any] | None = None,
     review_flags: list[dict[str, Any]] | None = None,
     es_resolved: dict[str, Any] | None = None,
+    projected_prices: dict[str, dict] | None = None,
 ) -> list[dict[str, Any]]:
     """将资金单轮解析结果转化为精简业务可感知记录列表（含模糊匹配标准化产品户、资管计划、机构、债券代码）。"""
     msg = message or {}
@@ -165,6 +170,7 @@ def build_repo_business_rows(
 
     es_info = es_resolved or engine_result.get('es_entity_recognitions') or {}
     state = engine_result.get('state') or {}
+    prices = projected_prices or {}
 
     def account_codes(fields):
         ours = account_binding(es_info, 'our_account', fields.get('our_account_raw'))
@@ -224,7 +230,7 @@ def build_repo_business_rows(
             'our_direction': f_dir,
             'repo_direction': r_dir,
             'tenor': df.get('tenor') or '',
-            **_business_prices(by_id.get(d.get('inquiry_id'), {}), state, msg, deal=True),
+            **_business_prices(by_id.get(d.get('inquiry_id'), {}), state, msg, deal=True, prices=prices.get(d.get('deal_id'))),
             'deal_id': d.get('deal_id') or '',
             'inquiry_id': d.get('inquiry_id') or '',
             'deal_amount_wan': amt_v,
@@ -247,17 +253,22 @@ def build_repo_business_rows(
         for ch in changes
         if isinstance(ch, dict) and ch.get('inquiry_id')
     }
+    ack = (engine_result.get('message_analysis') or {}).get('ack_resolution') or {}
     for inq in state_inqs:
         if not isinstance(inq, dict):
             continue
         iid = str(inq.get('inquiry_id') or '')
         ev_kind = changed_inq_events.get(iid, '')
-        is_touched = bool(ev_kind) or str(inq.get('updated_message_id') or '') == mid or str(inq.get('created_message_id') or '') == mid
+        acknowledged = (ack.get('kind') == 'modification' and ack.get('effect') == 'already_applied'
+                        and ack.get('inquiry_id') == iid)
+        is_touched = acknowledged or bool(ev_kind) or str(inq.get('updated_message_id') or '') == mid or str(inq.get('created_message_id') or '') == mid
         if not is_touched or pending_amendment(inq, state):
             continue
         inf = inq.get('fields') or {}
         st_val = str(inq.get('status') or 'draft')
-        if st_val == 'cancelled' or ev_kind == 'cancel':
+        if acknowledged:
+            sub = f'{actor_lbl}确认修改'
+        elif st_val == 'cancelled' or ev_kind == 'cancel':
             sub = f'{actor_lbl}撤销询价'
         elif ev_kind == 'open' or (str(inq.get('created_message_id') or '') == mid and int(inq.get('version') or 1) <= 1):
             sub = f'{actor_lbl}新增询价'
@@ -272,7 +283,7 @@ def build_repo_business_rows(
             'our_direction': f_dir,
             'repo_direction': r_dir,
             'tenor': inf.get('tenor') or '',
-            **_business_prices(inq, state, msg),
+            **_business_prices(inq, state, msg, prices=prices.get(iid)),
             'deal_id': '',
             'inquiry_id': iid,
             'deal_amount_wan': None,
@@ -296,8 +307,6 @@ def build_repo_business_rows(
         qf = q.get('fields') if isinstance(q.get('fields'), dict) else q
         f_dir = str(qf.get('funding_direction') or '')
         r_dir = str(qf.get('huaxia_repo_direction') or ('正回购' if f_dir == '借' else ('逆回购' if f_dir == '出' else '')))
-        rate_v = format_repo_rate(qf.get('rate_pct'))
-        amt_v = qf.get('amount_wan')
         sub = '我方发布行情' if is_sent else '对方发布行情'
         rows.append({
             'intent_category': '行情',
@@ -305,10 +314,7 @@ def build_repo_business_rows(
             'our_direction': f_dir,
             'repo_direction': r_dir,
             'tenor': qf.get('tenor') or ','.join(qf.get('tenor_options') or []),
-            'our_rate_pct': rate_v if is_sent else None,
-            'our_amount_wan': amt_v if is_sent else None,
-            'counter_rate_pct': rate_v if not is_sent else None,
-            'counter_amount_wan': amt_v if not is_sent else None,
+            **_business_prices(q, state, msg, prices=prices.get(q.get('quote_id'))),
             'deal_id': '',
             'inquiry_id': '',
             'deal_amount_wan': None,

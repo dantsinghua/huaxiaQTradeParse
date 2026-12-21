@@ -66,7 +66,8 @@ def parse_time_ms(value) -> int:
             raise ImEventError('TIME_INVALID') from None
         if dt.tzinfo is None or dt.utcoffset() is None:
             raise ImEventError('TIME_TZ_REQUIRED')
-        ms = int(dt.timestamp() * 1000)
+        # 先拆整秒与毫秒，避免浮点时间在毫秒边界被截到上一毫秒。
+        ms = int(dt.replace(microsecond=0).timestamp()) * 1000 + dt.microsecond // 1000
     else:
         raise ImEventError('TIME_INVALID')
     if not _MIN_MS <= ms <= _MAX_MS:
@@ -181,7 +182,9 @@ def _digest_segments(segs: list[dict]) -> dict:
             ignored.append(t[:32])
     if len(attachments) > MAX_ATTACHMENTS:
         raise ImEventError('ATTACHMENTS_TOO_MANY')
-    raw_text = ''.join(texts).strip()
+    raw_text = ''.join(texts)
+    if not raw_text.strip():
+        raw_text = ''
     if len(raw_text) > MAX_TEXT_CHARS:
         raise ImEventError('TEXT_TOO_LONG')
     return {'raw_text': raw_text, 'attachments': attachments, 'reply': reply, 'ignored_segment_types': ignored}

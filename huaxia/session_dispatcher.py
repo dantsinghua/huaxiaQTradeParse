@@ -119,6 +119,10 @@ class SessionParallelDispatcher:
         self._quantum = max(1, int(quantum))
         self._pool = ThreadPoolExecutor(max_workers=self._max_workers, thread_name_prefix='hx-session')
         self._coord_lock = threading.Lock()
+        self._drained = threading.Condition(self._coord_lock)
+        self._closed = False
+        self._rejecting = 0
+        self._local = threading.local()
         self._session_locks: dict[str, threading.Lock] = {}
         self._session_scopes: dict[str, tuple[str, str]] = {}
         self._session_queues: dict[str, deque[tuple[dict, Future]]] = {}
@@ -141,7 +145,53 @@ class SessionParallelDispatcher:
         self._evicted_messages = 0
 
     def close(self) -> None:
+        """停止接收新消息，保留时间片轮转，等已接收的消息全部结算后再关闭线程池。"""
+        if getattr(self._local, 'dispatching', False):
+            raise RuntimeError('DISPATCHER_CANNOT_CLOSE_FROM_WORKER')
+        with self._drained:
+            self._closed = True
+            self._drained.wait_for(lambda: not self._session_active and not self._rejecting)
         self._pool.shutdown(wait=True)
+
+    def _release_session_locked(self, session_key: str) -> None:
+        self._session_active.discard(session_key)
+        if self._closed and not self._session_active:
+            self._drained.notify_all()
+
+    def _schedule(self, session_key: str) -> None:
+        # 线程池先入队再启动线程。若线程启动失败，残留的工作项不能接管后来重试的同名会话。
+        gate = threading.Lock()
+        accepted = False
+
+        def run(key: str) -> None:
+            with gate:
+                if not accepted:
+                    return
+            self._drain_session_queue(key)
+
+        with gate:
+            self._pool.submit(run, session_key)
+            accepted = True
+
+    def _reject_queued(self, session_keys: list[str], exc: BaseException) -> None:
+        # 首投或重投期间，其他调用方可能已向同一队列追加消息并拿到 Future。
+        with self._drained:
+            pending = [fut for key in session_keys for _, fut in self._session_queues.pop(key, ())]
+            self._session_active.difference_update(session_keys)
+            self._rejecting += 1
+        # Future 回调可能查询状态或投递新任务，不能在协调锁内调用。
+        previous = getattr(self._local, 'dispatching', False)
+        self._local.dispatching = True
+        try:
+            for fut in pending:
+                if fut.set_running_or_notify_cancel():
+                    fut.set_exception(exc)
+        finally:
+            self._local.dispatching = previous
+            with self._drained:
+                self._rejecting -= 1
+                if self._closed:
+                    self._drained.notify_all()
 
     def __enter__(self) -> 'SessionParallelDispatcher':
         return self
@@ -202,6 +252,8 @@ class SessionParallelDispatcher:
         skey = session_key or derive_session_key(message)
         fut: Future = Future()
         with self._coord_lock:
+            if self._closed:
+                raise RuntimeError('DISPATCHER_CLOSED')
             bind_session_scope(self._session_scopes, skey, message)
             q = self._session_queues.setdefault(skey, deque())
             if skey not in self._session_locks:
@@ -212,14 +264,14 @@ class SessionParallelDispatcher:
                 self._session_active.add(skey)
         if should_schedule:
             try:
-                self._pool.submit(self._drain_session_queue, skey)
-            except BaseException:
-                with self._coord_lock:
-                    self._session_active.discard(skey)
+                self._schedule(skey)
+            except BaseException as exc:
+                self._reject_queued([skey], exc)
                 raise
         return fut
 
     def _drain_session_queue(self, session_key: str) -> None:
+        self._local.dispatching = True
         owns_active = True
         try:
             processed_in_quantum = 0
@@ -231,7 +283,7 @@ class SessionParallelDispatcher:
                     with self._coord_lock:
                         q = self._session_queues.get(session_key)
                         if not q:
-                            self._session_active.discard(session_key)
+                            self._release_session_locked(session_key)
                             owns_active = False
                             return
                         session_lock = self._session_locks.get(session_key)
@@ -338,20 +390,18 @@ class SessionParallelDispatcher:
                     q = self._session_queues.get(session_key)
                     if not q:
                         # 队空时先释放 _session_active 再唤醒 Future，保证 fut.result() 后立即 evict_session 零自旋成功
-                        self._session_active.discard(session_key)
+                        self._release_session_locked(session_key)
                         owns_active = False
                     elif is_last_in_quantum:
                         need_resubmit = True
 
                 if need_resubmit:
                     # 公平跨会话调度：时间片用尽且队非空时重新入线程池队尾，避免突发会话长期独占工作线程
+                    owns_active = False
                     try:
-                        self._pool.submit(self._drain_session_queue, session_key)
-                        owns_active = False
-                    except BaseException:
-                        with self._coord_lock:
-                            self._session_active.discard(session_key)
-                            owns_active = False
+                        self._schedule(session_key)
+                    except BaseException as exc:
+                        self._reject_queued([session_key], exc)
 
                 if outcome_exc is not None:
                     fut.set_exception(outcome_exc)
@@ -362,9 +412,9 @@ class SessionParallelDispatcher:
                 if not owns_active:
                     return
         finally:
+            self._local.dispatching = False
             if owns_active:
-                with self._coord_lock:
-                    self._session_active.discard(session_key)
+                self._reject_queued([session_key], RuntimeError('DISPATCHER_WORKER_STOPPED'))
 
     def run_batch(self, messages: list[dict], *, session_key_fn: Callable[[dict], str] | None = None) -> list[dict]:
         """批量输入消息流：不同会话并行执行，同一会话按输入先后顺序严格串行执行，最终按原消息顺序返回结果。"""
@@ -377,6 +427,8 @@ class SessionParallelDispatcher:
             futures.append(fut)
             prepared_pairs.append((skey, msg, fut))
         with self._coord_lock:
+            if self._closed:
+                raise RuntimeError('DISPATCHER_CLOSED')
             # 先验证整批，避免后续冲突导致前面的消息已排队却没有调度线程。
             scopes = {}
             for skey, msg, _ in prepared_pairs:
@@ -394,11 +446,9 @@ class SessionParallelDispatcher:
                     to_schedule.append(skey)
         for idx, skey in enumerate(to_schedule):
             try:
-                self._pool.submit(self._drain_session_queue, skey)
-            except BaseException:
-                with self._coord_lock:
-                    for rem_key in to_schedule[idx:]:
-                        self._session_active.discard(rem_key)
+                self._schedule(skey)
+            except BaseException as exc:
+                self._reject_queued(to_schedule[idx:], exc)
                 raise
         return [f.result() for f in futures]
 
@@ -582,10 +632,10 @@ def make_money_market_step_handler(
         return _live_step
 
     if dsl_pre_fn is None:
-        from huaxia.context_workflow import contextual_result, prepare_context as handler_fn, prepare_prompt
+        from huaxia.context_workflow import contextual_result, prepare_context as handler_fn, prepare_money_model_prompt
     else:
         handler_fn = dsl_pre_fn
-        from huaxia.context_workflow import contextual_result, prepare_prompt
+        from huaxia.context_workflow import contextual_result, prepare_money_model_prompt
 
     def _step(message: dict, prev_state_json: str) -> tuple[dict, str]:
         eff_state_json = _resolve_prev_state_for_date(message, prev_state_json)
@@ -608,7 +658,7 @@ def make_money_market_step_handler(
         security_base = out.get('security_base_state_json', '')
         if security_base:
             security_base = _workflow_state_json(security_base)
-        prompt_out = prepare_prompt(
+        prompt_out = prepare_money_model_prompt(
             out['message_json'],
             state_json,
             out.get('history_json', '[]'),
@@ -624,6 +674,7 @@ def make_money_market_step_handler(
             state_json,
             out.get('master_data_json', master_data_json),
             security_base,
+            model_refs_json=prompt_out['model_refs_json'],
         )
         return loads_workflow_object(fin_out['result_json'], 'result'), _workflow_state_json(fin_out['state_json'])
 

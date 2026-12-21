@@ -16,6 +16,10 @@ from zlib import error as ZlibError
 from huaxia.identity import classify_institution_tier, is_own_trader_name, is_own_trader_uin
 from huaxia.money_fields import MONEY_AMOUNTS, MONEY_DOMAIN, MONEY_HEADERS, MONEY_KEYS, MONEY_RATES
 from huaxia.tester_xls import is_percent_format
+from huaxia.terminal_messages import (
+    TERMINAL_HEADERS, TERMINAL_KEYS, direction_for_role, is_terminal_header, legacy_playback_messages, order_terminal_items,
+    playback_message,
+)
 from scripts.export_excel_results import Workbook
 from scripts.spot_eval.bank_review import FEEDBACK_COLUMN, FEEDBACK_SHEET
 from scripts.spot_eval.continuation import reoffer_references
@@ -97,7 +101,18 @@ def _money_hints(mode):
     return ''.join(out) + '</dataValidations>'
 
 
-def template_bytes(mode: str, *, domain: str = 'spot_bond') -> bytes:
+def _terminal_hints():
+    return """<dataValidations count="2">
+    <dataValidation type="list" allowBlank="0" showInputMessage="1" showErrorMessage="0"
+      promptTitle="消息角色" prompt="发送表示姓名列的本方发出，接收表示对方发来。收发时请勿交换两列姓名。" sqref="A2:A1048576">
+        <formula1>"发送,接收"</formula1>
+    </dataValidation>
+    <dataValidation type="none" allowBlank="0" showInputMessage="1" promptTitle="消息时间"
+      prompt="填写完整日期和时分秒，跨会话从旧到新，同一时刻按原表和行号排序。" sqref="G2:G1048576"/>
+    </dataValidations>"""
+
+
+def template_bytes(mode: str, *, domain: str = 'spot_bond', layout: str = 'legacy') -> bytes:
     if mode not in ('raw', 'gold'):
         raise ValueError('请选择原始或带标注模板')
     if domain == MONEY_DOMAIN:
@@ -112,11 +127,18 @@ def template_bytes(mode: str, *, domain: str = 'spot_bond') -> bytes:
         raise ValueError('跑批类型无效')
     if mode == 'raw':
         headers = headers[:len(MESSAGE_KEYS)]
+    if layout not in ('terminal', 'legacy'):
+        raise ValueError('未知的模板版本')
+    terminal = layout == 'terminal'
+    if terminal:
+        headers = (*TERMINAL_HEADERS, *headers[len(MESSAGE_KEYS):])
+        widths = (14, 18, 19, 22, 21, 29, 27, 64, *widths[len(MESSAGE_KEYS):])
+        text_cols = (1, 2, 3, 4, 5, 6, 8, *(col + 3 for col in text_cols if col > len(MESSAGE_KEYS)))
     money = domain == MONEY_DOMAIN
     heading = ' s="4"' if money else ''
     text_style = 13 if money else 1
     height = ' ht="28" customHeight="1"' if money else ''
-    hints = _money_hints(mode) if money else ''
+    hints = _terminal_hints() if terminal else _money_hints(mode) if money else ''
     cells = ''.join(
         f'<c r="{chr(65 + i)}1"{heading} t="inlineStr"><is><t>{header}</t></is></c>'
         for i, header in enumerate(headers)
@@ -584,6 +606,7 @@ def _timestamp(value, use_1904, tab, row):
                 if parts[4]:
                     text += f'T{parts[4]:0>2}{parts[5]}'
             instant = datetime.fromisoformat(text.replace('Z', '+00:00'))
+        # 先按源时间的完整精度排消息，统一到毫秒的动作留给工作流入站。
         if instant.tzinfo is None:
             instant = instant.replace(tzinfo=_LOCAL)
         return instant.astimezone(_LOCAL).isoformat()
@@ -712,11 +735,85 @@ def _money_parties(fields, context, tab, row):
     return sender, receiver, 'sent' if sent else 'received'
 
 
-def _read(filename, raw, mode, trader, *, money=False, identity_profile=None):
+def _terminal_columns(values, mode, tab, row, *, money):
+    """前八列是唯一的消息输入。仅按明示的标准标注列评分，忽略导出中的解析结果。"""
+    names = tuple(v.strip() for v in values)
+    labels, keys = (MONEY_HEADERS, MONEY_KEYS) if money else (BATCH_FIELDS, BATCH_KEYS)
+    labels = labels[len(MESSAGE_KEYS):]
+    is_output = '解析状态' in names and '核对状态' not in names
+    gold = not is_output and names[8:8 + len(labels)] == tuple(labels)
+    if mode == 'gold' and not gold:
+        raise _location(tab, row, '八列后请使用本业务的带标注模板')
+    columns = dict(zip(TERMINAL_KEYS, range(8)))
+    if gold and mode != 'raw':
+        columns.update({k: i for i, k in enumerate(keys[len(MESSAGE_KEYS):], 8)})
+        if '行方标注复核' in names:
+            columns['reason'] = names.index('行方标注复核')
+        if not money:
+            if FEEDBACK_COLUMN in names:
+                columns['bank_feedback'] = names.index(FEEDBACK_COLUMN)
+            if '行方核对范围' in names:
+                columns['bank_scope'] = names.index('行方核对范围')
+        return columns, 'gold'
+    return columns, 'raw'
+
+
+def _terminal_item(fields, title, tab, row, value, use_1904):
+    for key, label in (('our', '姓名'), ('peer', '对方姓名或昵称'), ('text', '消息内容'), ('time', '消息时间')):
+        if not fields[key].strip():
+            raise _location(tab, row, label + '不能为空')
+    try:
+        direction = direction_for_role(fields['message_role'])
+    except ValueError as exc:
+        raise _location(tab, row, str(exc)) from None
+    if isinstance(value, str) and not re.search(r'\d[ T]\d{1,2}:\d{2}', value):
+        raise _location(tab, row, '八列消息时间必须同时包含日期和时分')
+    stamp = _timestamp(value, use_1904, tab, row)
+    if 'T' not in stamp:
+        raise _location(tab, row, '八列消息时间必须同时包含日期和时分')
+    item = {key: fields[key].strip() for key in TERMINAL_KEYS}
+    sender, receiver = item['our'], item['peer']
+    if direction == 'received':
+        sender, receiver = receiver, sender
+    item.update(terminal=True, sender=sender, receiver=receiver, direction=direction, time=stamp,
+                text=fields['text'], tab=tab, row=row, sheet=title, gold=[])
+    return item
+
+
+def terminal_text_messages(rows):
+    """支持模拟对话中粘贴的八列 TSV 及 CSV，包含带引号换行的单元格。"""
+    items = []
+    for n, cells in enumerate(rows, 2):
+        values = [_text(x) for x in cells[:8]]
+        if not any(v.strip() for v in values):
+            continue
+        fields = dict(zip(TERMINAL_KEYS, values + [''] * 8))
+        items.append(_terminal_item(fields, '', 0, n, fields['time'], False))
+    if not items:
+        raise _Invalid('没有有效消息')
+    order_terminal_items(items)
+    return [playback_message(a) for a in items]
+
+
+def is_legacy_batch_header(values):
+    """识别旧跑批表的专用列。错写时间或正文列仍由跑批校验，不能退回四列拼接。"""
+    names = [_NAMES.get(str(v or '').strip().casefold()) for v in values[:len(MESSAGE_KEYS)]]
+    return (names[:3] in (['sender', 'receiver', 'seq'], ['sender', 'seq', 'time'])
+            or sum(a == b for a, b in zip(names, MESSAGE_KEYS)) >= 4)
+
+
+class _LegacyBatchTemplate(Exception):
+    """由标准跑批导入器重新校验所有工作表，避免按普通四列模拟文件拼接。"""
+
+
+def _read(filename, raw, mode, trader, *, money=False, identity_profile=None, terminal_only=False, text_rows=None):
     items = []
     restored_sessions = set()
+    terminal = None
+    requested_mode = mode
     count = chars = sessions = 0
-    sheets = _sheets(filename, raw, percent_headers=_PERCENT_HEADERS if money else (), spot=not money)
+    sheets = (_sheets(filename, raw, percent_headers=_PERCENT_HEADERS if money else (), spot=not money)
+              if text_rows is None else [('文本', enumerate(text_rows, 1), False, ())])
     gold = _MONEY_GOLD if money else _GOLD
     for tab, (title, rows, use_1904, comments) in enumerate(sheets):
         groups = {}
@@ -740,6 +837,28 @@ def _read(filename, raw, mode, trader, *, money=False, identity_profile=None):
             if not any(value.strip() for value in values):
                 continue
             if columns is None:
+                uses_terminal = is_terminal_header(values)
+                if terminal is not None and uses_terminal != terminal:
+                    raise _location(tab, row, '同一文件不可混用八列与旧版输入')
+                terminal = uses_terminal
+                if terminal:
+                    columns, sheet_mode = _terminal_columns(values, requested_mode, tab, row, money=money)
+                    if mode != 'auto' and sheet_mode != mode:
+                        raise _location(tab, row, '各工作表必须使用相同的模板')
+                    mode = sheet_mode
+                    continue
+                if terminal_only:
+                    trimmed = list(values)
+                    while trimmed and not trimmed[-1].strip():
+                        trimmed.pop()
+                    if trimmed and trimmed[0].strip().lstrip('\ufeff') == '消息角色' and (
+                        len(trimmed) >= 8 or any(v.strip() == '对方用户类型' for v in trimmed)
+                    ):
+                        raise _location(tab, row, '八列表头或列次序错误')
+                    if is_legacy_batch_header(values):
+                        raise _LegacyBatchTemplate
+                    # 旧表仍由模拟页原读取器处理，继续检查其他工作表的表头，避免静默漏掉八列消息。
+                    break
                 columns, mode = _header(values, mode, tab, row, money=money)
                 review_index = len(BATCH_KEYS) if 'receiver' in columns else len(HEADERS)
                 if not money and columns.get('reason') == review_index:
@@ -767,7 +886,26 @@ def _read(filename, raw, mode, trader, *, money=False, identity_profile=None):
                     if col < len(cells) and isinstance(cells[col], Decimal):
                         detail[key] = _price_or_quantity(cells[col])
             has_detail = any(value.strip() for value in detail.values())
-            if any(fields.get(key, '').strip() for key in MESSAGE_KEYS):
+            if terminal:
+                if any(fields[k].strip() for k in TERMINAL_KEYS):
+                    current = _terminal_item(fields, title, tab, row, cells[6] if len(cells) > 6 else None, use_1904)
+                    if 'bank_feedback' in detail:
+                        # 整条消息没有标注时仍需计入行方分母，不能为此伪造业务档位。
+                        current['bank_input'] = True
+                    items.append(current)
+                elif has_detail:
+                    if current is None or row != previous + 1:
+                        raise _location(tab, row, '标注明细没有可连续归属的消息')
+                    if scope and (scope == '三类') != bool(current.get('bank_input')):
+                        raise _location(tab, row, '同一消息各档的行方核对范围应一致')
+                    if not current.get('bank_input') and 'bank_feedback' in detail:
+                        if detail['bank_feedback'].strip():
+                            raise _location(tab, row, '同一消息各档的行方核对范围应一致')
+                        del detail['bank_feedback']
+                else:
+                    current = None
+                    continue
+            elif any(fields.get(key, '').strip() for key in MESSAGE_KEYS):
                 if not fields['sender'].strip() or not fields['text'].strip():
                     raise _location(tab, row, '发送方和消息内容不能为空')
                 serial = fields['seq'].strip()
@@ -889,8 +1027,16 @@ def _read(filename, raw, mode, trader, *, money=False, identity_profile=None):
                     detail['settle'] = _timestamp(cells[settle], use_1904, tab, row)[:10]
                 current['gold'].append(detail)
             previous = row
+    if terminal_only and not terminal:
+        return None
     if not items:
-        raise _Invalid('工作簿中没有有效消息，请填写发送方和消息内容')
+        raise _Invalid('工作簿中没有有效消息')
+    if terminal:
+        try:
+            order_terminal_items(items)
+        except ValueError as exc:
+            raise _Invalid(str(exc)) from None
+        return mode, items
     if not money:
         _complete_spot_parties(items)
     if restored_sessions:
@@ -899,6 +1045,35 @@ def _read(filename, raw, mode, trader, *, money=False, identity_profile=None):
             if item['mid'] in references:
                 item['prior_ticket'] = references[item['mid']]
     return mode, items
+
+
+def _playback_profile(identity_profile):
+    # 仅旧跑批表须读取账户配置来恢复收发角色，四列模拟和终端八列不额外访问后端。
+    return identity_profile() if callable(identity_profile) else identity_profile
+
+
+def legacy_text_messages(rows, *, domain, identity_profile=None):
+    if domain not in ('spot_bond', MONEY_DOMAIN):
+        raise ValueError('跑批类型无效')
+    _, items = _read('', b'', 'auto', '', money=domain == MONEY_DOMAIN, text_rows=rows,
+                     identity_profile=_playback_profile(identity_profile))
+    return legacy_playback_messages(items)
+
+
+def terminal_workbook_messages(filename: str, raw: bytes, *, domain='spot_bond', identity_profile=None):
+    """终端八列和有序号的历史跑批表共用跑批导入器。普通模拟四列交回原读取器。"""
+    if len(raw) > MAX_BYTES:
+        raise ValueError('Excel 文件超过 16 MiB')
+    try:
+        result = _read(filename, raw, 'raw', '', terminal_only=True, money=domain == MONEY_DOMAIN)
+    except _LegacyBatchTemplate:
+        _, items = import_workbook(filename, raw, domain=domain, identity_profile=_playback_profile(identity_profile))
+        return legacy_playback_messages(items)
+    except _Invalid:
+        raise
+    except (ET.ParseError, BadZipFile, ZlibError, ArithmeticError, LookupError, OSError, EOFError, ValueError, RuntimeError):
+        raise ValueError('Excel 文件损坏或格式不受支持') from None
+    return None if result is None else [playback_message(item) for item in result[1]]
 
 
 def import_workbook(filename: str, raw: bytes, mode: str = 'auto', trader: str = '', *,
@@ -931,6 +1106,9 @@ def import_workbook(filename: str, raw: bytes, mode: str = 'auto', trader: str =
 
 
 def _key(item):
+    if item.get('terminal'):
+        return ('terminal', item['our'], item['peer'], item['peer_type'], item['peer_org'], item['time'],
+                item['direction'], item['text'].replace('\r\n', '\n').replace('\r', '\n').strip())
     return tuple(item[field].replace('\r\n', '\n').replace('\r', '\n').strip() for field in ('sender', 'text'))
 
 

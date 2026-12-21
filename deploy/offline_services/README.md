@@ -47,7 +47,7 @@ cd huaxia-services
 | `./status.sh` | 查看端口、PID 与状态（双端就绪退出 0；未运行或旧版退出 3；冲突异常退出 1）。 |
 | `./check-config.sh` | 离线校验配置、依赖、工作流与端口，不发起外部网络请求。 |
 | `./selftest.sh` | 纯离线自检：校验便携 Python、依赖库、前端资源、本地记忆 ES 索引及两份 Dify DSL。 |
-| `./dify-check.sh` | 只读探测已配置的现券/资金 Dify `/v1/parameters` 连通性。 |
+| `./dify-check.sh` | 只读探测已配置的现券/资金 Dify `/v1/info`（`GET /info`）连通性与应用名称。 |
 | `./es-check.sh` | 只读检查接收端与测试台 ES 索引计数（不建索引、不刷新、不写数据）。 |
 | `./verify.sh` | 按 `SHA256SUMS` 校验随包文件完整性。 |
 | `./logs.sh` | 查看启停记录和日志路径。 |
@@ -57,19 +57,13 @@ cd huaxia-services
 ## 从旧版升级
 
 1. **停前备份**：导出测试台内存中尚未下载的跑批结果；备份旧目录的 `msg_receiver.env`、`msg_tester_web.env`、密钥文件（`*.key`）、`outputs/`、`run/tester-internal.key`（如有）。如需文件级备份 SQLite，先停写并关闭服务，同时保留 WAL 配套文件。
-2. **导入新版 Dify 1.18 工作流**：在 Dify 1.18 控制台分别导入随包 `dify/huaxia-spot-bond-context.yml`（现券）与 `dify/huaxia-context.yml`（资金），核对各 LLM 节点模型（预置 `qwen3.8-27B`，按行内实际名称调整）并**点击发布**，记录应用 Base URL（含 `/v1`）与 API Key。
+2. **导入新版 Dify 1.18 工作流**：在 Dify 1.18 控制台分别导入随包 `dify/huaxia-spot-bond-context.yml`（现券）与 `dify/huaxia-context.yml`（资金），核对各 LLM 节点模型（预置 `Qwen3.8-27B`，按行内实际名称调整）并**点击发布**，记录应用 Base URL（含 `/v1`）与 API Key。
 3. **解压新版并校验**。解压到独立新目录（如 `$HOME/hx90/20261218-r3`），保留旧目录。在新目录依次执行 `./verify.sh`、`./selftest.sh`。
 4. **停旧服务**：在旧目录（或新目录）执行 `./stop.sh`，随后执行 `./status.sh` 确认 18181/18182/18185 均已停止（退出码 3）。
 5. **迁移并更新配置**：
    - 将旧版 `msg_receiver.env`、`msg_tester_web.env`、密钥文件复制到新目录，并按需迁移 `outputs/msg_receiver_runtime`、`outputs/msg_tester_runtime`（注意核对 `tester.env` 与密钥相对路径）。
-   - **必改项（`msg_tester_web.env`）**：删除或替换原有的 `MSG_TESTER_BATCH_MODE=dsl`，统一改为：
-     - `MSG_TESTER_BATCH_MODE=dify`
-     - `MSG_TESTER_BATCH_DIFY_URL=http://<Dify地址>/v1`
-     - `MSG_TESTER_BATCH_KEY_FILE=<现券跑批密钥文件路径>`
-     - `MSG_TESTER_MONEY_BATCH_MODE=dify`
-     - `MSG_TESTER_MONEY_BATCH_DIFY_URL=http://<Dify地址>/v1`
-     - `MSG_TESTER_MONEY_BATCH_KEY_FILE=<资金跑批密钥文件路径>`
-   - **必核项（`msg_receiver.env`）**：确认 `DIFY_SPOT_BOND_BASE_URL` / `DIFY_SPOT_BOND_KEY_FILE`、`DIFY_MONEY_BASE_URL` / `DIFY_MONEY_KEY_FILE` 已指向刚刚发布的新版 Dify 1.18 工作流。
+   - **配置核对（`msg_tester_web.env`）**：删除或替换遗留的 `MSG_TESTER_BATCH_MODE=dsl` / `MSG_TESTER_MONEY_BATCH_MODE=dsl`，保持 `MSG_TESTER_BATCH_MODE=dify`（`MSG_TESTER_MONEY_BATCH_MODE` 留空继承 `dify` 或显式设为 `dify`）。同机部署且已配对 `MSG_TESTER_INTERNAL_PORT` 与 `MSG_TESTER_INTERNAL_KEY` 时，测试台的模拟、联网与跑批测试（`/batch`、`/batch#money`）统一经私有回放通道复用接收端 `tester.env` / `msg_receiver.env` 的 `DIFY_SPOT_BOND_*` 与 `DIFY_MONEY_*` 配置，**无需**在 `msg_tester_web.env` 重复填写第二套 `MSG_TESTER_*BATCH_DIFY_URL` / `KEY_FILE`（仅当作为独立离线开发工具或不走私有回放通道兼容旧表时才按需配置）。
+   - **必核项（`msg_receiver.env` / `tester.env`）**：确认 `DIFY_SPOT_BOND_BASE_URL` / `DIFY_SPOT_BOND_API_KEY`、`DIFY_MONEY_BASE_URL` / `DIFY_MONEY_API_KEY` 已指向刚刚发布的新版 Dify 1.18 工作流。
 6. **配置校验与启动**：在新目录执行 `./check-config.sh` → `./dify-check.sh` → `./es-check.sh` → `./start.sh` → `./status.sh`。
 7. **页面回归验收**：打开 `http://<主机>:18182/`，分别在「现券解析」「资金解析」「跑批测试」抽样验证一条消息，确认页面显示真实 Dify 运行号（`run_id`）且无 503 报错。
 

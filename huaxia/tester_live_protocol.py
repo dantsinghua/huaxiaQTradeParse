@@ -253,11 +253,22 @@ def _qtrade(body: dict, account: str) -> tuple[dict, str]:
     return message, sid
 
 
+def _first_ident(source: dict, keys: tuple[str, ...], code: str) -> str:
+    """按优先级取首个非空标识，主键为空字符串/空白/None 时回落到别名键。"""
+    for key in keys:
+        if key not in source:
+            continue
+        val = _ident(source[key], code, required=False)
+        if val:
+            return val
+    return ''
+
+
 def _hash(*values) -> str:
     return hashlib.sha256(json.dumps(values, separators=(',', ':')).encode('ascii')).hexdigest()
 
 
-def normalize_live_message(body: dict, *, collector_id: str, parse: bool = True) -> dict:
+def normalize_live_message(body: dict, *, collector_id: str, parse: bool = True, identity_profile=None) -> dict:
     """返回可交给 build_dispatch_payload 的事件和独立于解析模式的首次受理键。"""
     collector = _ident(collector_id, 'COLLECTOR_ID')
     declared = live_collector_id(body)
@@ -286,10 +297,17 @@ def normalize_live_message(body: dict, *, collector_id: str, parse: bool = True)
         raise ImEventError('CHANNEL_REQUIRED')
     event, session = (_qtrade if qt else _onebot)(body, account)
     event['collector_id'] = collector
+    # 只使用测试实例配置的本方身份。采集器不能通过上报覆盖交易员清单。
+    event.pop('identity_profile', None)
+    # 部分私聊上报中 user_id 与 target_id 均填对方。发出消息的作者仍是本方账户，
+    # 否则相邻两轮在应答和改成交的同人检查中会被误当成同一位发言人。
+    if (event.get('message_type') == 'private' and event.get('post_type') == 'message_sent'
+            and event.get('target_id') is not None and str(event.get('user_id')) == str(event['target_id'])):
+        event['user_id'] = account
     if isinstance(event.get('time'), float) and not math.isfinite(event['time']):
         raise ImEventError('TIME_INVALID')
     try:
-        ev = normalize_event(event)
+        ev = normalize_event(event, identity_profile=identity_profile)
     except (OverflowError, UnicodeError):
         raise ImEventError('MESSAGE_INVALID') from None
     if ev['ignored']:
@@ -300,6 +318,19 @@ def normalize_live_message(body: dict, *, collector_id: str, parse: bool = True)
         att['ref'] = att['file_id']
     if qt:
         ev['peer_name'] = event['group_name'] or event['target_name']
+    source = body['payload'] if qt else body
+    # 终端列始终按本方、对方解释，收发方向、昵称和备注变化不改变采集端会话键。
+    ev['self_name'] = _first_ident(source, ('our_party', 'our', 'self_name'), 'OUR_PARTY') or ev['self_name']
+    ev['peer_name'] = _first_ident(source, ('counterparty', 'peer'), 'COUNTERPARTY') or ev['peer_name']
+    party = {
+        'counterparty_id': event['target_id'] if qt else ev['peer_id'],
+        **{key: _first_ident(source, (key, alias), key.upper())
+           for key, alias in (('counterparty_institution', 'peer_org'), ('counterparty_type', 'peer_type'),
+                              ('counterparty_remark', 'peer_remark'))},
+    }
+    ev.update(party)
+    if identity_profile is not None:
+        ev['identity_profile'] = identity_profile
     # 分开哈希各字段，避免消息号、群号包含分隔符时互相碰撞。
     epoch = body['payload'].get('identity_epoch', 0) if qt else 0
     if isinstance(epoch, bool) or not isinstance(epoch, int) or epoch < 0:
@@ -328,7 +359,7 @@ def normalize_live_message(body: dict, *, collector_id: str, parse: bool = True)
         'ignored': False, 'id': mid, 'conversation_id': chat, 'digest': digest,
         'message_id': ev['message_id'], 'collector_id': collector, 'account_id': account,
         'session_id': display, 'channel': channel, 'our_party': ev['self_name'] or account,
-        'counterparty': ev['peer_name'], 'sender_name': ev['sender_name'] or ev['user_id'],
+        'counterparty': ev['peer_name'], 'sender_name': ev['sender_name'] or ev['user_id'], **party,
         'message_type': ev['message_type'], 'group_id': ev['group_id'], 'sender_id': ev['user_id'],
         'reply_to_id': reply['internal_id'] if reply else None,
         'reply_to_message_id': reply['id'] if reply else None,

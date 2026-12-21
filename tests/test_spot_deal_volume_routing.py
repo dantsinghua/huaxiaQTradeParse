@@ -197,22 +197,27 @@ class DealIdentityAndVolumeRoutingTests(unittest.TestCase):
 
     def test_replying_to_a_ticket_amends_that_deal_instead_of_opening_another(self) -> None:
         old = '【平安】2) 4.44Y + N  242580017  25农行永续债01BC  2.23行权  3000  12.19+0 机构待定 出给 中国'
-        new = '【平安】1) 4.44Y + N  242580017  25农行永续债01BC  2.23行权  2000  12.19+0 兴银理财 出给 中国'
+        conflicting = '【平安】1) 4.44Y + N  242580017  25农行永续债01BC  2.23行权  2000  12.19+0 兴银理财 出给 中国'
+        new = '【平安】1) 4.44Y + N  242580017  25农行永续债01BC  2.23行权  2000  12.19+0 机构待定 出给 中国'
         st = process_spot_message(_m('r1', old, 'received', conv='reply-amend'))['state']
         born_id = st['deals'][0]['deal_id']
         born_bond = st['deals'][0]['fields']['bond_name']
         born_dir = st['deals'][0]['fields']['our_direction']
+        rejected = process_spot_message(_m('r2', conflicting, 'received', minute=1, reply_to_message_id='r1', conv='reply-amend'), st)
+        self.assertEqual(rejected['state']['deals'], st['deals'])
+        self.assertIn('DEAL_COUNTERPARTY_CONFLICT', [issue['code'] for issue in rejected['issues']])
+        self.assertFalse(rejected['deal_results'])
         out = process_spot_message(_m('r2', new, 'received', minute=1, reply_to_message_id='r1', conv='reply-amend'), st)
         self.assertEqual(len(out['state']['deals']), 1)
         deal = out['state']['deals'][0]
         self.assertEqual(deal['deal_id'], born_id)
         self.assertEqual(deal['fields']['volume_wan'], 2000.0)
         self.assertEqual(deal['fields']['yield_pct'], 2.23)
-        self.assertIn('兴银', deal['fields'].get('counterparty_name') or '')
+        self.assertEqual(deal['fields']['counterparty_name'], '机构待定')
         self.assertEqual(deal['fields']['bond_name'], born_bond)
         self.assertEqual(deal['fields']['our_direction'], born_dir)
 
-    def test_explicit_amend_preface_then_corrected_ticket_stays_one_deal(self) -> None:
+    def test_explicit_preface_and_ticket_cannot_replace_original_institution(self) -> None:
         original = '【平安】1) 4.44Y + N  242580017  25农行永续债01BC  2.23行权  2000  12.19+0 机构待定 出给 中国'
         corrected = '【平安】1) 4.44Y + N  242580017  25农行永续债01BC  2.23行权  2000  12.19+0 兴银理财 出给 中国'
         st = process_spot_message(_m('s1', original, 'received', conv='preface'))['state']
@@ -220,15 +225,25 @@ class DealIdentityAndVolumeRoutingTests(unittest.TestCase):
         st = process_spot_message(_m('s2', '机构改一下', 'received', minute=1, conv='preface'), st)['state']
         self.assertEqual(st['deals'][0]['fields']['volume_wan'], 2000.0)
         self.assertEqual(len(st['deals']), 1)
-        st = process_spot_message(_m('s3', '改兴银理财', 'received', minute=2, conv='preface'), st)['state']
+        rejected = process_spot_message(_m('s3', '改兴银理财', 'received', minute=2, conv='preface'), st)
+        self.assertIn('DEAL_COUNTERPARTY_CONFLICT', [issue['code'] for issue in rejected['issues']])
+        self.assertFalse(rejected['deal_results'])
+        st = rejected['state']
         self.assertEqual(st['deals'][0]['deal_id'], born_id)
-        self.assertIn('兴银', st['deals'][0]['fields'].get('counterparty_name') or '')
+        self.assertEqual(st['deals'][0]['fields']['counterparty_name'], '机构待定')
         self.assertEqual(st['deals'][0]['fields']['yield_pct'], 2.23)
         self.assertEqual(st['deals'][0]['fields']['volume_wan'], 2000.0)
         out = process_spot_message(_m('s4', corrected, 'received', minute=3, conv='preface'), st)
-        self.assertEqual(len(out['state']['deals']), 1)
+        self.assertEqual(len(out['state']['deals']), 2)
         self.assertEqual(out['state']['deals'][0]['deal_id'], born_id)
-        self.assertIn('兴银', out['state']['deals'][0]['fields'].get('counterparty_name') or '')
+        self.assertEqual(out['state']['deals'][0]['fields']['counterparty_name'], '机构待定')
+        self.assertIn('DEAL_COUNTERPARTY_CONFLICT', [issue['code'] for issue in out['issues']])
+        other, = out['deal_results']
+        self.assertEqual(other, out['state']['deals'][1])
+        self.assertEqual(out['state']['deals'][0], st['deals'][0])
+        self.assertNotEqual(other['deal_id'], st['deals'][0]['deal_id'])
+        self.assertIsNone(other.get('inquiry_id'))
+        self.assertIn('兴银', other['fields']['counterparty_name'])
         self.assertEqual(out['state']['deals'][0]['fields']['volume_wan'], 2000.0)
         self.assertEqual(out['state']['deals'][0]['fields']['yield_pct'], 2.23)
 

@@ -19,6 +19,30 @@ if 'classify_institution_tier' not in globals():
     )
 
 
+if 'prepare_reference' not in globals():
+    from huaxia.spot_reference import add_reference_risk, prepare_reference
+
+if 'bond_code_parts' not in globals():
+    from huaxia.bond_identity import bond_code_parts
+
+
+def _reference_candidates(index):
+    if not index:
+        return []
+    by_meta = index[2] if len(index) > 2 and isinstance(index[2], dict) else {}
+    out = []
+    for code, markets in index[1].items():
+        for market, name in markets.items():
+            entry = {'bond_code': code, 'market': market, 'bond_name': name}
+            meta = by_meta.get((code, market)) or {}
+            if meta.get('full_name'):
+                entry['full_name'] = meta['full_name']
+            if meta.get('aliases'):
+                entry['aliases'] = list(meta['aliases'])
+            out.append(entry)
+    return out
+
+
 def _unwrap_spot_model_json_text(raw):
     """剥离 Dify 1.18 推理模型可能附带的 <details...Thinking...</details> / <think>...</think> 前缀与代码块围栏。"""
     if not isinstance(raw, str):
@@ -110,11 +134,90 @@ def _compact_spot_json(obj) -> str:
     return json.dumps(obj, ensure_ascii=False, allow_nan=False, separators=(',', ':'))
 
 
+def _spot_target_line(text, fields):
+    """多行消息必须在本询价唯一被点名的行内核验，单行也不能借另一只券的代码。"""
+    lines = [s.strip() for s in text.splitlines() if s.strip()]
+    name = fields.get('bond_name') or ''
+    code = str(fields.get('bond_code') or '').split('.')[0]
+    if len(lines) > 1:
+        lines = [line for line in lines if (name and name in line) or (
+            code and re.search(r'(?<!\d)' + re.escape(code) + r'(?!\d)', line))]
+    if len(lines) != 1:
+        return ''
+    line = lines[0]
+    codes = set(re.findall(r'(?<![\d.])(\d{6,9})(?!\d)', line))
+    if len(codes) > 1 or (code and codes and code not in codes):
+        return ''
+    return line
+
+
+def _unique_yield_evidence(value, text):
+    """补收益率时排除日期、编号、未标单位的整数以及同句无法归属的多个价。"""
+    if not 0.3 <= value <= 15 or not _numeric_token_in_masked_text(value, text):
+        return False
+    rates = set()
+    for match in re.finditer(r'(?<![\d.])(\d{1,2}(?:\.\d+)?)([ \t]*[%％])?(?![\d.])', text):
+        number = match[1]
+        if '.' not in number and not match[2]:
+            continue
+        if re.match(r'\s*(?:万|亿|号|年|月|日|天|[YyDdWwKk])', text[match.end():]):
+            continue
+        candidate = float(number)
+        if 0.3 <= candidate <= 15:
+            rates.add(candidate)
+    return rates == {value}
+
+
+def _strip_anchor_aliases_copy(state: dict) -> dict:
+    """传输副本瘦身：剥离可由规范券码/券名重建的 bond_anchors.aliases 与空值，避免 90+ 券行情撑爆外层预览。"""
+    slim = copy.deepcopy(state)
+    anchors = slim.get('bond_anchors')
+    if isinstance(anchors, dict):
+        compact_anchors = {}
+        for k, a in anchors.items():
+            if isinstance(a, dict):
+                compact_anchors[k] = {
+                    ak: av for ak, av in a.items()
+                    if ak != 'aliases' and av is not None and av != []
+                }
+            else:
+                compact_anchors[k] = a
+        slim['bond_anchors'] = compact_anchors
+    return slim
+
+
 def _ensure_state_under_limit(state: dict, current_mid: str | None = None, max_chars: int = 72000) -> str:
     s_json = _compact_spot_json(state)
     if len(s_json) <= max_chars:
         return s_json
     e = _spot_engine()
+    # 末轮已经应用了业务窗口。模型分支传入上一轮快照时不能再按当前轮淘汰一次。
+    keep_ids = set((state.get('message_quote_links') or {}).get(current_mid) or ())
+    protected = e.get('_compaction_protected_deal_ids')
+    if protected is not None:
+        keep_ids.update(protected(state))
+    keep_sources = {current_mid} if current_mid else ()
+    try:
+        return pack_workflow_object(
+            state, 'state', max_chars, keep_ids=keep_ids, keep_sources=keep_sources,
+        )
+    except ValueError as exc:
+        if str(exc) != 'WORKFLOW_STATE_TOO_LARGE':
+            raise
+    # 90+ 券批量行情等场景外层预览被 bond_anchors.aliases 或大批 keep_ids 撑大时，先瘦身锚点预览再收窄外层索引（归档内仍全量保留）。
+    slim = _strip_anchor_aliases_copy(state)
+    hot_ids = {
+        str(state[k]) for k in ('focus_inquiry_id', 'focus_quote_id', 'active_fuzzy_inquiry_id', 'pending_deal_amend_id', 'amendment_receipt_id')
+        if state.get(k)
+    }
+    for cand_ids in (keep_ids, hot_ids):
+        try:
+            return pack_workflow_object(
+                slim, 'state', max_chars, keep_ids=cand_ids, keep_sources=keep_sources,
+            )
+        except ValueError as exc:
+            if str(exc) != 'WORKFLOW_STATE_TOO_LARGE':
+                raise
     compactor = e.get('_compact_spot_state')
     if compactor is not None:
         copy_for_wire = copy.deepcopy(state)
@@ -284,8 +387,11 @@ def _build_spot_entity_lookup_requests(
                 _add_bond(did, 'deal_bond', df)
                 if df.get('counterparty_name'):
                     _add_party(f'{did}#counterparty', 'counterparty_institution', str(df['counterparty_name']), prefer_inst=True)
-                if df.get('our_party_name'):
-                    _add_party(f'{did}#our_party', 'our_account', str(df['our_party_name']), prefer_inst=False)
+                our_account = df.get('our_account_raw') or df.get('our_party_name')
+                if our_account:
+                    _add_party(f'{did}#our_party', 'our_account', str(our_account), prefer_inst=False)
+                if df.get('counterparty_account_raw'):
+                    _add_party(f'{did}#counter_account', 'counterparty_account', str(df['counterparty_account_raw']), prefer_inst=False)
 
     raw_text = str((message or {}).get('raw_text') or '')
     valid_types = {'institution', 'bond', 'plan', 'product'}
@@ -341,6 +447,77 @@ def _effective_workflow_direction(message: dict, state: dict | None = None) -> s
         profile=prof,
     )
     return d if d in ('sent', 'received') else 'received'
+
+
+def _norm_bname_key(name: str | None) -> str:
+    return re.sub(r'\s+|\([^()]*\)|【[^【】]*】|BC$', '', str(name or '')).strip().upper()
+
+
+def _resolve_our_direction_for_quote(
+    qf: dict,
+    quote_obj: dict,
+    *,
+    state: dict,
+    message: dict,
+) -> str:
+    """为批量行情匹配我方已确立的交易方向（不从对手盘口买/卖边反向伪造我方方向）：
+    1. 同券在谈询价单（按代码或规范化简称匹配）的 `our_direction`；
+    2. 关联父模糊询盘 `parent_fuzzy_inquiry_id` 的 `our_direction`；
+    3. 会话内所有活跃询价/模糊询盘方向一致时的唯一我方方向；
+    若我方尚无方向，返回 ""，遵循《14-森浦Quebee三接口适配.md》“我方还没有方向时，行情不发，只在内部保留盘口”。
+    """
+    split_code_market = _spot_engine()['split_code_market']
+    q_security = str(qf.get('security_id') or qf.get('bond_code') or '')
+    q_code, q_suffix = split_code_market(q_security)
+    q_market = qf.get('market') or (q_suffix if '.' in q_security else None)
+    q_nk = _norm_bname_key(qf.get('symbol') or qf.get('bond_name'))
+
+    active_dirs: set[str] = set()
+    previous_bond = ''
+    for inq in state.get('inquiries') or []:
+        if not isinstance(inq, dict) or inq.get('status') in ('cancelled', 'expired'):
+            continue
+        inf = inq.get('fields') or {}
+        od = str(inf.get('our_direction') or '').strip().lower()
+        if od not in ('bid', 'ofr'):
+            continue
+        security = str(inf.get('security_id') or inf.get('bond_code') or '')
+        ic, suffix = split_code_market(security)
+        market = inf.get('market') or (suffix if '.' in security else None)
+        ink = _norm_bname_key(inf.get('symbol') or inf.get('bond_name'))
+        same = (q_code == ic) if q_code and ic else bool(q_nk and ink and q_nk == ink)
+        if same and q_market and market and q_market != market:
+            continue
+        # 已匹配且等待成交确认的询价也只与本券有关，不能成为其他券的方向。
+        if inq.get('status') == 'matched' or _spot_engine()['_is_focus_closed'](state, inq):
+            if same and not previous_bond:
+                previous_bond = od
+            continue
+        active_dirs.add(od)
+        if same:
+            return od
+
+    pfid = str(quote_obj.get('parent_fuzzy_inquiry_id') or '').strip()
+    for fz in state.get('fuzzy_inquiries') or []:
+        if not isinstance(fz, dict) or fz.get('status') in ('cancelled', 'expired'):
+            continue
+        f_od = str((fz.get('fields') or {}).get('our_direction') or '').strip().lower()
+        if f_od in ('bid', 'ofr'):
+            active_dirs.add(f_od)
+            if pfid and str(fz.get('fuzzy_inquiry_id') or '') == pfid:
+                return f_od
+
+    # 存在在谈业务时，已成交记录不能改变当前方向；已结案的其他券方向也不外溢给无关新券（仅保留同券历史）。
+    if not active_dirs:
+        if previous_bond:
+            return previous_bond
+    if len(active_dirs) == 1:
+        return next(iter(active_dirs))
+
+    explicit_our = str(message.get('our_direction') or '').strip().lower()
+    if explicit_our in ('bid', 'ofr'):
+        return explicit_our
+    return ''
 
 
 def _apply_spot_canonical_enrichment(result_with_state: dict, message: dict) -> dict:
@@ -420,7 +597,12 @@ def _apply_spot_canonical_enrichment(result_with_state: dict, message: dict) -> 
             if not conds.get(ck) and cv:
                 conds[ck] = cv
         b_id = ext['broker_id'](qf, ev_text, raw_text) or global_broker_id
+        direction = _resolve_our_direction_for_quote(qf, q, state=state, message=message)
         qf.update({
+            'side_code': ext['extract_quebee_side'](direction, ev_text, is_market_quote=True),
+            'security_type': ext['extract_security_type'](
+                qf.get('bond_code'), qf.get('bond_name'), raw_text=ev_text, counterparty_name=cp_name,
+            ),
             'on_behalf_of_comp_id': b_id,
             'price_type': p_type,
             'price_str': p_str,
@@ -448,6 +630,32 @@ def _apply_spot_canonical_enrichment(result_with_state: dict, message: dict) -> 
     mid = str(message.get('message_id') or '')
     t_inqs = set((result_with_state.get('message_analysis') or {}).get('target_inquiry_ids') or [])
 
+    touched = [
+        item for item in state.get('inquiries') or []
+        if (item.get('inquiry_id') in t_inqs or mid in (item.get('updated_message_id'), item.get('created_message_id')))
+    ]
+    multiple = len(t_inqs) > 1 or len(touched) > 1 or len(q_list) > 1
+    inq_sources = {}
+    is_bulk_bondless = False
+    if multiple:
+        # 多券消息只有本券的独立证据段可以补协议字段。不能从别的询价抽净价、行权或清算。
+        fragments = re.split(r'[\r\n;；]+', raw_text)
+        for part in fragments:
+            matched = []
+            for item in touched:
+                fields = item.get('fields') or {}
+                code = str(fields.get('bond_code') or '').split('.')[0]
+                name = str(fields.get('bond_name') or '')
+                if ((code and re.search(r'(?<!\d)' + re.escape(code) + r'(?!\d)', part))
+                        or (name and name in part)):
+                    matched.append(item.get('inquiry_id'))
+            if len(matched) == 1:
+                inq_sources.setdefault(matched[0], []).append(part)
+        # 无点名券码/券名的批量统一指令（如「都要了 tkn」「都要了 行权」）作用于全部触达询价。
+        bond_mentions = (result_with_state.get('message_analysis') or {}).get('bond_mentions') or []
+        if not inq_sources and not q_list and not bond_mentions and not re.search(r'(?<!\d)\d{6,9}(?!\d)', raw_text):
+            is_bulk_bondless = True
+
     def _enrich_inq(inq_obj: dict, *, compact_state: bool = False) -> None:
         iid = str(inq_obj.get('inquiry_id') or '')
         inf = inq_obj.setdefault('fields', {})
@@ -457,6 +665,8 @@ def _apply_spot_canonical_enrichment(result_with_state: dict, message: dict) -> 
             or str(inq_obj.get('created_message_id') or '') == mid
         )
         src_text = raw_text if is_touched else ''
+        if multiple and is_touched and not is_bulk_bondless:
+            src_text = ' '.join(inq_sources.get(iid, ()))
         if is_touched and inf.get('volume_wan') is None:
             _, _, p_inq_vol = _spot_extract_p_divided_volumes(
                 src_text, bond_code=inf.get('bond_code'), bond_name=inf.get('bond_name'),
@@ -473,14 +683,17 @@ def _apply_spot_canonical_enrichment(result_with_state: dict, message: dict) -> 
             price_form=inf.get('our_price_form'),
         )
         if is_touched or 'yield_type' not in inf:
-            if is_touched:
-                inf['yield_type'] = ext['extract_yield_type'](raw_text, price_type=p_type)
+            if is_touched and src_text:
+                yt = ext['extract_yield_type'](src_text, price_type=p_type)
+                if inf.get('exercise_flag') == '行权' and '到期' not in src_text and yt in ('', 'MATURITY'):
+                    yt = 'EXERCISE'
+                inf['yield_type'] = yt
             else:
                 inf['yield_type'] = 'EXERCISE' if inf.get('exercise_flag') == '行权' else ('MATURITY' if p_type == '3' else '')
         if is_touched or 'bargain_flag' not in inf:
-            inf['bargain_flag'] = ext['extract_bargain_flag'](raw_text) if is_touched else inf.get('bargain_flag', '0')
+            inf['bargain_flag'] = ext['extract_bargain_flag'](src_text) if is_touched else inf.get('bargain_flag', '0')
         if is_touched or 'quote_divided_flag' not in inf:
-            inf['quote_divided_flag'] = ext['extract_quote_divided_flag'](raw_text) if is_touched else inf.get('quote_divided_flag', 'N')
+            inf['quote_divided_flag'] = ext['extract_quote_divided_flag'](src_text) if is_touched else inf.get('quote_divided_flag', 'N')
         if is_touched or 'oco_flag' not in inf:
             new_oco = global_oco if is_touched else '0'
             inf['oco_flag'] = new_oco if (is_touched and (new_oco != '0' or 'oco_flag' not in inf)) else inf.get('oco_flag', '0')
@@ -495,6 +708,10 @@ def _apply_spot_canonical_enrichment(result_with_state: dict, message: dict) -> 
                 src_text, counterparty_name=cp_name, sender_name=sender_name, broker_raw=inf.get('broker_raw'),
             ) or b_id
         inf['on_behalf_of_comp_id'] = b_id
+        if is_touched or not compact_state:
+            inf['security_type'] = inf.get('security_type') or ext['extract_security_type'](
+                inf.get('bond_code'), inf.get('bond_name'), raw_text=src_text, counterparty_name=cp_name,
+            )
         if compact_state and not (is_touched and ('price_type' in inf or 'side_code' in inf)):
             return
         settl = ext['extract_settlement_quebee'](inf.get('settlement_raw'), src_text, msg_time)
@@ -538,8 +755,16 @@ def _apply_spot_canonical_enrichment(result_with_state: dict, message: dict) -> 
             full_price=df.get('full_price'),
             price_form=df.get('price_form'),
         )
-        y_type = ext['extract_yield_type'](ev_text, price_type=p_type)
+        y_type = {'行权': 'EXERCISE', '到期': 'MATURITY'}.get(df.get('exercise_flag'))
+        if not y_type:
+            y_type = ext['extract_yield_type'](ev_text, price_type=p_type)
         settl = ext['extract_settlement_quebee'](df.get('settlement_raw') or df.get('clearing_time'), ev_text, msg_time)
+        # 改户、改量时证据原文仍是原成交单，实际户名以当前成交字段为准。
+        direction = df.get('our_direction')
+        mine = df.get('buyer_raw') if direction == 'bid' else df.get('seller_raw') if direction == 'ofr' else None
+        other = df.get('seller_raw') if direction == 'bid' else df.get('buyer_raw') if direction == 'ofr' else None
+        df['party_name'] = df.get('our_account_raw') or mine or ''
+        df['counter_party_name'] = df.get('counterparty_account_raw') or df.get('counterparty_name') or other or ''
         side_code = ext['extract_quebee_side'](
             df.get('our_direction'), ev_text, intents=intents, message_direction=msg_dir, is_deal=True,
         )
@@ -560,20 +785,38 @@ def _apply_spot_canonical_enrichment(result_with_state: dict, message: dict) -> 
         })
 
     result_with_state['quebee_fields_canonical'] = True
+    # 即使本轮没有业务行也返回空数组，防止不同入口据原文重新判断。
+    row_builder = globals().get('build_bond_business_rows')
+    if row_builder is None:
+        from huaxia.bond_parser.business_view import build_bond_business_rows as row_builder
+    result_with_state['business_rows'] = row_builder(
+        result_with_state, message=message, review_flags=result_with_state.get('issues') or [],
+    )
     return result_with_state
 
 
-def _spot_output_pack(result_with_state: dict) -> dict:
+def _spot_output_pack(result_with_state: dict, *, candidate_event_count: int | None = None) -> dict:
     res = {k: v for k, v in result_with_state.items() if k != 'state'}
     state = result_with_state.get('state', {})
     mid_str = str(res.get('message_id') or '')
+    res.setdefault('business_rows', [])
     if 'entity_lookup_requests' not in res:
         res['entity_lookup_requests'] = _build_spot_entity_lookup_requests(result_with_state)
     entity_lookup_requests_list = res.get('entity_lookup_requests') or []
+    # 模型可选的类型建议只留在兼容输出里。不能让临时建议抢占正式实体的角色、
+    # 标的或对手。没有业务请求时也显式返回 []，避免接收端用旁路列表回填。
+    res['entity_lookup_requests'] = [
+        item for item in entity_lookup_requests_list
+        if isinstance(item, dict) and item.get('role') != 'llm_hint'
+    ]
     state_json_str = _ensure_state_under_limit(state, current_mid=mid_str, max_chars=72000)
 
     # 业务结果包含已被其他列表引用的记录，不能为满足单字段预算截去头部档位。
     result_json_str = pack_workflow_object(res, 'result', 74999)
+    analysis_detail = dict(res.get('message_analysis') or {})
+    if candidate_event_count is not None:
+        # 原始候选数量属于运行证据。主结果仅统计经仲裁后确实写入字段的事件。
+        analysis_detail['llm_candidate_count'] = candidate_event_count
     return {
         'result_json': result_json_str,
         'state_json': state_json_str,
@@ -583,7 +826,7 @@ def _spot_output_pack(result_with_state: dict) -> dict:
         'amendment_results_json': workflow_side_json(res.get('amendment_results', [])),
         'deal_results_json': workflow_side_json(res.get('deal_results', [])),
         'business_records_json': workflow_side_json(res.get('business_records', [])),
-        'message_analysis_json': workflow_side_json(res.get('message_analysis', {})),
+        'message_analysis_json': workflow_side_json(analysis_detail),
         'entity_lookup_requests_json': workflow_side_json(entity_lookup_requests_list),
     }
 
@@ -624,10 +867,11 @@ def _security_spot_output(message: dict, state: dict, security: dict) -> dict:
     return _spot_output_pack(result)
 
 
-def _build_master_data_index(
-    master_data_json: str | list | dict,
-) -> tuple[dict[str, tuple[str, str | None, str]], dict[str, tuple[str, str | None, str]], set[str]] | None:
-    """V-03：把标准债券主数据快照一次性反序列化并索引为 (by_name, by_code)，避免 history 重放时 O(H*M) 重复解析。"""
+_SpotMasterIndex = tuple[dict[str, set[tuple[str, str]]], dict[str, dict[str, str]], dict[tuple[str, str], dict[str, object]]]
+
+
+def _build_master_data_index(master_data_json: str | list | dict) -> _SpotMasterIndex | None:
+    """V-03：把标准债券主数据快照一次性反序列化并索引为 (by_name, by_code, by_meta)，避免 history 重放时 O(H*M) 重复解析。"""
     if not master_data_json:
         return None
     master = json.loads(master_data_json) if isinstance(master_data_json, str) else master_data_json
@@ -660,9 +904,9 @@ def _build_master_data_index(
 
     e = _spot_engine()
     norm_name = lambda s: re.sub(r'\s+', '', str(s or '')).upper()
-    by_name: dict[str, tuple[str, str | None, str]] = {}
-    ambiguous_names: set[str] = set()
-    by_code: dict[str, tuple[str, str | None, str]] = {}
+    by_name: dict[str, set[tuple[str, str]]] = {}
+    by_code: dict[str, dict[str, str]] = {}
+    by_meta: dict[tuple[str, str], dict[str, object]] = {}
 
     for row in [*unkeyed_rows, *latest_by_eid.values()]:
         if row.get('entity_type') not in (None, '', 'bond'):
@@ -677,69 +921,82 @@ def _build_master_data_index(
 
         code = str(row.get('bond_code') or meta.get('bond_code') or '').strip()
         name = str(row.get('bond_name') or row.get('name') or '').strip()
-        mkt = str(row.get('market') or meta.get('market') or '').strip().upper() or None
+        full_name = str(row.get('full_name') or meta.get('full_name') or '').strip()
+        mkt = str(row.get('market') or meta.get('market') or '').strip().upper().lstrip('.')
         if '.' in code:
             code_part, suffix_mkt = code.split('.', 1)
             code = code_part.strip()
-            mkt = mkt or (suffix_mkt.strip().upper() or None)
+            suffix_mkt = suffix_mkt.strip().upper()
+            if mkt and suffix_mkt and mkt != suffix_mkt:
+                continue
+            mkt = mkt or suffix_mkt
         if code and not mkt and 'infer_market' in e:
-            mkt = e['infer_market'](code)
+            mkt = e['infer_market'](code) or ''
         if not code:
             continue
 
-        candidate_labels = [name] if name else []
-        for alias in (row.get('aliases') or []):
-            if isinstance(alias, str) and alias.strip():
-                candidate_labels.append(alias.strip())
+        row_aliases = [
+            alias.strip() for alias in (row.get('aliases') or meta.get('aliases') or [])
+            if isinstance(alias, str) and alias.strip()
+        ]
+        candidate_labels = [lbl for lbl in (name, full_name, *row_aliases) if lbl]
         for label in candidate_labels:
             n_key = norm_name(label)
-            if not n_key or n_key in ambiguous_names:
-                continue
-            if n_key in by_name:
-                if by_name[n_key][0] != code:
-                    ambiguous_names.add(n_key)
-                    del by_name[n_key]
-            else:
-                by_name[n_key] = (code, mkt, name or label)
-
-        if code not in by_code:
-            by_code[code] = (code, mkt, name)
-
-    if not by_name and not by_code:
-        return None
-    return by_name, by_code, ambiguous_names
+            if n_key:
+                by_name.setdefault(n_key, set()).add((code, mkt))
+        # 同码异市场保留独立身份。缺少市场的输入只能补入唯一匹配项。
+        markets = by_code.setdefault(code, {})
+        if not markets.get(mkt):
+            markets[mkt] = name
+        meta_entry = by_meta.setdefault((code, mkt), {'full_name': '', 'aliases': []})
+        if full_name and not meta_entry['full_name']:
+            meta_entry['full_name'] = full_name
+        existing_aliases = meta_entry['aliases']
+        for al in row_aliases:
+            if al not in existing_aliases:
+                existing_aliases.append(al)
+    return (by_name, by_code, by_meta) if by_code else None
 
 
 def _enrich_with_master_data(
     result_with_state: dict,
     master_data_json: str | list | dict,
     *,
-    master_index: tuple[dict[str, tuple[str, str | None, str]], dict[str, tuple[str, str | None, str]], set[str]] | None = None,
+    master_index: _SpotMasterIndex | None = None,
 ) -> dict:
     """若传入标准债券主数据快照，为仅有简称无代码的记录自动补齐标准券码与市场后缀。"""
     if master_index is None:
         master_index = _build_master_data_index(master_data_json)
     if not master_index:
         return result_with_state
-    by_name, by_code, ambiguous_names = master_index
+    by_name, by_code = master_index[0], master_index[1]
     e = _spot_engine()
     norm_name = lambda s: re.sub(r'\s+', '', str(s or '')).upper()
 
     def fill_fields(f: dict) -> None:
         if not isinstance(f, dict):
             return
-        c = f.get('bond_code')
+        code, _, suffix = str(f.get('bond_code') or '').strip().upper().partition('.')
+        market = str(f.get('market') or '').strip().upper().lstrip('.')
+        if suffix and market and suffix != market:
+            return
+        market = market or suffix
         n = norm_name(f.get('bond_name'))
-        if not c and n and n not in ambiguous_names and n in by_name:
-            f['bond_code'], mkt, _ = by_name[n]
-            if mkt and not f.get('market'):
-                f['market'] = mkt
-        elif c and c in by_code:
-            _, mkt, std_name = by_code[c]
-            if mkt and not f.get('market'):
-                f['market'] = mkt
-            if std_name and not f.get('bond_name'):
-                f['bond_name'] = std_name
+        if code:
+            candidates = [(code, m) for m in by_code.get(code, {})
+                          if (not market or market == m) and (n not in by_name or (code, m) in by_name[n])]
+        else:
+            candidates = [(c, m) for c, m in by_name.get(n, ()) if not market or market == m]
+        if len(candidates) != 1:
+            return
+        digits, mkt = candidates[0]
+        if not code:
+            f['bond_code'] = digits
+        if mkt and not f.get('market'):
+            f['market'] = mkt
+        std_name = by_code[digits][mkt]
+        if std_name and not f.get('bond_name'):
+            f['bond_name'] = std_name
 
     for arr_key in ('quote_results', 'current_results', 'final_results', 'deal_results', 'business_records', 'message_items'):
         for item in result_with_state.get(arr_key, []):
@@ -748,9 +1005,7 @@ def _enrich_with_master_data(
         fill_fields(bond)
     for am in result_with_state.get('amendment_results', []):
         if isinstance(am, dict) and not am.get('bond_code'):
-            am_n = norm_name(am.get('bond_name'))
-            if am_n and am_n not in ambiguous_names and am_n in by_name:
-                am['bond_code'] = by_name[am_n][0]
+            fill_fields(am)
 
     state = result_with_state.get('state', {})
     for arr_key in ('quotes', 'inquiries', 'deals'):
@@ -766,9 +1021,12 @@ def _enrich_with_master_data(
             if clean_c and 'split_code_market' in e:
                 clean_c, inferred_m = e['split_code_market'](str(clean_c))
                 anc['bond_code'] = clean_c
-                if inferred_m and not anc.get('market'):
+                if inferred_m and not anc.get('market') and len(by_code.get(clean_c, {})) <= 1:
                     anc['market'] = inferred_m
             target_key = f'CODE:{clean_c}' if (clean_c and str(old_key).startswith('NAME:')) else old_key
+            other = migrated_anchors.get(target_key) or anchors.get(target_key)
+            if other and anc.get('market') and other.get('market') not in (None, '', anc['market']):
+                target_key = f"CODE:{clean_c}.{anc['market']}"
             anc['bond_key'] = target_key
             if '_build_bond_aliases' in e:
                 anc['aliases'] = e['_build_bond_aliases'](anc.get('bond_name'), anc.get('bond_code'))
@@ -900,26 +1158,28 @@ def _mask_spot_text_for_numeric_evidence(
 
 
 def _volume_has_valid_evidence(f_num: float, masked_text: str) -> bool:
-    """现券数量槽位证据门控：>=100 万可直接匹配未遮罩数字；<100 万必须带显式量级单位（万/w/千/k/千万/kw/亿/e），防止2位尾数混入数量。"""
+    """模型只能补入唯一可核对的数量。相同数量按万元合并，低于 100 万须明示单位。"""
     if f_num <= 0.0 or f_num > 500000.0:
         return False
-    if f_num >= 100.0 and _numeric_token_in_masked_text(f_num, masked_text):
-        return True
-    unit_checks = (
-        (f_num, r'(?:万|w|W)'),
-        (f_num / 1000.0, r'(?:千万|kw|KW)'),
-        (f_num / 100.0, r'(?:千|k|K)'),
-        (f_num / 10000.0, r'(?:亿|e|E)'),
-    )
-    for scaled, unit_pat in unit_checks:
-        if scaled <= 0:
+    engine = _spot_engine()
+    text = re.sub(r'(?<![A-Za-z])(?:bid|ofr|offer)(?![A-Za-z])', ' ', masked_text, flags=re.I)
+    if '净价' in text or '全价' in text:
+        cash = engine['extract_price_form_token'](text)
+        if cash:
+            a, b = cash['span']
+            text = text[:a] + ' ' + text[b:]
+    amounts = set()
+    for match in re.finditer(
+        r'(?<![0-9A-Za-z.])(\d+(?:\.\d+)?)(?:\s*(kw|k|ed|e|w|千万|亿元|万元|亿|万|千))?(?![0-9A-Za-z.%])',
+        text, re.I,
+    ):
+        number, unit = match.groups()
+        if not unit and float(number) < 100:
             continue
-        tok = f'{scaled:g}'
-        if 'e' in tok or 'E' in tok:
-            continue
-        if re.search(rf'(?<![0-9.])0*{re.escape(tok)}0*\s*{unit_pat}', masked_text):
-            return True
-    return False
+        amount = float(number) * 100 if unit == '千' else engine['parse_single_volume'](match[0])
+        if amount is not None and 0 < amount <= 500000:
+            amounts.add(amount)
+    return amounts == {f_num}
 
 
 def _has_second_person_yield_recap(raw_text: str, f_num: float, our_direction: str | None) -> bool:
@@ -1061,6 +1321,12 @@ def prepare_spot_context(
             replayed = e['process_spot_message'](old, state)
             state = _enrich_with_master_data(replayed, master_data_json, master_index=master_index)['state']
 
+    # 先验证同会话历史，再在工作流内解析短称。宿主只提供候选，不得改变上一轮状态。
+    message.pop('_spot_reference_risk', None)
+    state, reference_risk = prepare_reference(message, state, _reference_candidates(master_index), history)
+    if reference_risk:
+        message['_spot_reference_risk'] = reference_risk
+
     # 记录处理本轮消息前的干净前态快照，供 fast='no' 支路（textprompt -> Qwen LLM -> textmerge）无重复建态使用
     pre_turn_state = copy.deepcopy(state)
     pre_turn_state_str = _ensure_state_under_limit(pre_turn_state, max_chars=72000)
@@ -1078,6 +1344,7 @@ def prepare_spot_context(
 
     def _pack_fast(out_obj: dict) -> dict:
         out_obj = _enrich_with_master_data(out_obj, master_data_json, master_index=master_index)
+        add_reference_risk(out_obj, reference_risk)
         out_obj = _apply_spot_canonical_enrichment(out_obj, message)
         out_obj['entity_lookup_requests'] = _build_spot_entity_lookup_requests(out_obj, message)
         packed_obj = _spot_output_pack(out_obj)
@@ -1102,6 +1369,7 @@ def prepare_spot_context(
         out = e['process_spot_message'](message, copy.deepcopy(pre_turn_state))
         _add_notice(out, 'IMAGE_SKIPPED', message)
         out = _enrich_with_master_data(out, master_data_json, master_index=master_index)
+        add_reference_risk(out, reference_risk)
         needs_llm = bool(llm_enabled and out.get('message_analysis', {}).get('needs_llm_fallback'))
         if not needs_llm:
             out = _apply_spot_canonical_enrichment(out, message)
@@ -1147,6 +1415,7 @@ def prepare_spot_context(
 
     out = e['process_spot_message'](message, copy.deepcopy(pre_turn_state))
     out = _enrich_with_master_data(out, master_data_json, master_index=master_index)
+    add_reference_risk(out, reference_risk)
     needs_llm = bool(llm_enabled and out.get('message_analysis', {}).get('needs_llm_fallback'))
     if not needs_llm:
         out = _apply_spot_canonical_enrichment(out, message)
@@ -1161,6 +1430,42 @@ def prepare_spot_context(
         history_json=history_json_str,
         master_data_json=master_json_str,
     )
+
+
+def _spot_prompt_ref(value: str) -> str:
+    """去掉会话键产生的随机前缀差异，保留业务实体的种类和顺序。"""
+    return re.sub(r'^([a-z]{1,12})-[0-9a-f]{6,8}-(\d{4,})$', r'\1-local-\2', value)
+
+
+def _spot_model_view(payload: dict) -> dict:
+    """仅对送模型的标识做等价映射，原消息、引用和状态仍按真实主键保存。"""
+    messages = {}
+
+    def project(obj, field=''):
+        if isinstance(obj, dict):
+            return {key: project(obj[key], key) for key in sorted(obj)}
+        if isinstance(obj, list):
+            return [project(item, field) for item in obj]
+        if not isinstance(obj, str) or not obj:
+            return obj
+        if field == 'conversation_id':
+            return 'current-session'
+        if field.endswith(('message_id', 'message_ids')):
+            return messages.setdefault(obj, f'msg-{len(messages) + 1}')
+        if field.endswith(('inquiry_id', 'quote_id', 'deal_id', 'inquiry_ids', 'quote_ids', 'deal_ids')):
+            return _spot_prompt_ref(obj)
+        return obj
+
+    return project(payload)
+
+
+def _spot_model_inquiry(target: str, prior: dict) -> str | None:
+    if not target or '-local-' not in target:
+        return target
+    # 仅允许命中本会话已有的唯一询价。非法目标不允许降级成未指定目标。
+    matches = [str(i['inquiry_id']) for i in prior.get('inquiries') or []
+               if i.get('inquiry_id') and _spot_prompt_ref(str(i['inquiry_id'])) == target]
+    return matches[0] if len(matches) == 1 else None
 
 
 def prepare_spot_prompt(
@@ -1287,6 +1592,7 @@ def prepare_spot_prompt(
         'message_analysis_json',
         'entity_lookup_requests_json',
     )
+    payload = _spot_model_view(payload)
     payload_json_str = _compact_spot_json(payload)
     for recent in (6, 2, 0):
         if len(payload_json_str) < 75000:
@@ -1367,8 +1673,9 @@ def finalize_spot_context(
         analysis=analysis_obj,
         quote_results=quote_list,
     )
-    valid_llm_events = []
-    any_inquiry_mutated = False
+    model_events = parsed_model.get('events') if isinstance(parsed_model, dict) else None
+    events = [ev for ev in model_events if isinstance(ev, dict)] if isinstance(model_events, list) else []
+    applied_events = set()
     is_withdraw_or_cancel = bool(
         re.search(r'\[\s*withdraw\s+msg\s*\]', raw_text, re.I)
         or 'CANCEL' in (out.get('message_intents') or [])
@@ -1381,12 +1688,7 @@ def finalize_spot_context(
         and not is_withdraw_or_cancel
         and analysis_obj.get('llm_patch_allowed', True)
     )
-    if patch_allowed and isinstance(parsed_model, dict) and isinstance(parsed_model.get('events'), list):
-        # 券码只按“同一只券”核对：锚点（含主数据富化）里简称→券码。不能拿会话里任意一只券的券码填到当前询价上
-        codes_by_name: dict[str, set] = {}
-        for a in out['state'].get('bond_anchors', {}).values():
-            if a.get('bond_code') and a.get('bond_name'):
-                codes_by_name.setdefault(str(a['bond_name']), set()).add(str(a['bond_code']).split('.')[0])
+    if patch_allowed and events:
         rule_tids = [str(x) for x in (analysis_obj.get('target_inquiry_ids') or []) if x]
         closed_statuses = frozenset({'filled', 'cancelled', 'withdrawn', 'expired'})
         forbidden_ev_intents = frozenset({'CANCEL', 'CHAT', 'DEAL', 'DEAL_REPORT'})
@@ -1394,14 +1696,13 @@ def finalize_spot_context(
             'our_yield_pct': 'yield_pct',
             'our_volume_wan': 'volume_wan',
         }
-        for ev in parsed_model['events']:
-            if not isinstance(ev, dict):
-                continue
-            valid_llm_events.append(ev)
+        for event_index, ev in enumerate(events):
             ev_intent = str(ev.get('intent') or '').strip().upper()
             if ev_intent in forbidden_ev_intents:
                 continue
-            tid = str(ev.get('target_inquiry_id') or '').strip()
+            tid = _spot_model_inquiry(str(ev.get('target_inquiry_id') or '').strip(), base_state)
+            if tid is None:
+                continue
             raw_fields = ev.get('fields') or {}
             if not isinstance(raw_fields, dict):
                 continue
@@ -1438,7 +1739,18 @@ def finalize_spot_context(
                             target_inqs = matched_active
 
             for inq in target_inqs:
-                if str(inq.get('status') or '') in closed_statuses:
+                if (str(inq.get('status') or '') in closed_statuses or inq.get('deal_locked')
+                        or message.get('source_text_complete') is False):
+                    continue
+                scoped = _spot_target_line(raw_text, inq['fields'])
+                if (not scoped or len(set(rule_tids)) > 1 or e['CONDITIONAL_RE'].search(scoped)
+                        or e['ACK_CTX_NEGATION_RE'].search(scoped) or out.get('issues')):
+                    continue
+                # 目标即使由询价号命中，也须满足本轮明示的券码和市场。
+                cur_code, cur_mkt = bond_code_parts(inq['fields'].get('bond_code'), inq['fields'].get('market'))
+                ev_code, ev_mkt = bond_code_parts(fields.get('bond_code'), fields.get('market'))
+                if ((cur_code and ev_code and cur_code != ev_code) or (cur_mkt and ev_mkt and cur_mkt != ev_mkt)
+                        or (ev_mkt and fields.get('market') and str(fields['market']).upper() != ev_mkt)):
                     continue
                 mutated = False
                 for fk, fv in fields.items():
@@ -1458,20 +1770,16 @@ def finalize_spot_context(
                         if fk in ('counter_yield_pct', 'counter_volume_wan'):
                             continue
 
-                    # 原文与锚点证据门控：模型补充字段必须在当前未遮罩原文或同券已知锚点中有据可查
-                    if fk in ('our_account_raw', 'settlement_raw') and isinstance(fv, str) and fv.strip() and fv.strip() in raw_text:
-                        inq['fields'][fk] = fv.strip()
-                        if fk == 'settlement_raw' and 'enrich_delivery_date_fields' in e:
-                            e['enrich_delivery_date_fields'](inq['fields'], message.get('message_time'))
-                        mutated = True
-                    elif fk == 'exercise_flag' and fv in ('行权', '到期') and fv in raw_text:
-                        inq['fields'][fk] = fv
-                        mutated = True
-                    elif fk == 'our_direction' and fv in ('bid', 'ofr'):
+                    # 户名、清算、行权和标的已按原文边界、报价归属及主数据处理。
+                    # 任意子串、模型推算日期或另一行数字不能再次改写这些字段。
+                    if fk == 'our_direction' and fv in ('bid', 'ofr'):
+                        if (quote_list or not rule_tids or '要素' in scoped
+                                or not re.search(r'买|卖|收|出|(?:^|[^A-Za-z])(?:bid|ofr|offer)(?![A-Za-z])', scoped, re.I)):
+                            continue
                         # 仅当原文明确含对应方向线索时补齐缺失的 our_direction；对方发来消息时买卖词需按我方视角翻转
                         msg_dir_u = msg_dir
                         self_bid_cue, self_ofr_cue = _spot_self_direction_cues(
-                            raw_text, e,
+                            scoped, e,
                             bond_names=(fields.get('bond_name'), inq['fields'].get('bond_name')),
                             bond_codes=(fields.get('bond_code'), inq['fields'].get('bond_code')),
                         )
@@ -1483,39 +1791,9 @@ def finalize_spot_context(
                         if (fv == 'bid' and bid_cue and not ofr_cue) or (fv == 'ofr' and ofr_cue and not bid_cue):
                             inq['fields'][fk] = fv
                             mutated = True
-                    elif fk == 'market' and isinstance(fv, str) and fv.strip().upper() in ('IB', 'SH', 'SZ', 'BJ'):
-                        mkt_u = fv.strip().upper()
-                        mkt_cues = {
-                            'IB': r'\.IB\b|银行间',
-                            'SH': r'\.SH\b|上交所|沪市',
-                            'SZ': r'\.SZ\b|深交所|深市',
-                            'BJ': r'\.BJ\b|北交所',
-                        }
-                        if re.search(mkt_cues[mkt_u], raw_text, re.I):
-                            inq['fields'][fk] = mkt_u
-                            mutated = True
-                    elif fk == 'bond_name' and isinstance(fv, str) and len(fv.strip()) >= 2 and fv.strip() in raw_text:
-                        inq['fields'][fk] = fv.strip()
-                        mutated = True
-                    elif fk == 'delivery_date' and isinstance(fv, str) and re.fullmatch(r'\d{4}-\d{2}-\d{2}', fv.strip()):
-                        if inq['fields'].get('settlement_raw'):
-                            inq['fields'][fk] = fv.strip()
-                            mutated = True
-                    elif fk == 'delivery_date_cn' and isinstance(fv, str) and fv.strip():
-                        if inq['fields'].get('settlement_raw'):
-                            inq['fields'][fk] = fv.strip()
-                            mutated = True
-                    elif (
-                        fk == 'bond_code' and isinstance(fv, str)
-                        and re.fullmatch(r'\d{6,9}(?:\.(?:IB|SH|SZ|BJ))?', fv.strip(), re.I)
-                        and (
-                            fv.strip() in raw_text
-                            or fv.strip().split('.')[0] in codes_by_name.get(str(inq['fields'].get('bond_name') or ''), set())
-                        )
-                    ):
-                        inq['fields'][fk] = fv.strip()
-                        mutated = True
                     elif fk in ('yield_pct', 'counter_yield_pct', 'volume_wan', 'counter_volume_wan'):
+                        if '\n' in raw_text.strip():
+                            continue
                         if isinstance(fv, bool) or not isinstance(fv, (int, float)):
                             continue
                         try:
@@ -1525,9 +1803,7 @@ def finalize_spot_context(
                         if not math.isfinite(f_num):
                             continue
                         if fk in ('yield_pct', 'counter_yield_pct'):
-                            if not (0.3 <= f_num <= 15.0):
-                                continue
-                            if _numeric_token_in_masked_text(f_num, masked_numeric_source):
+                            if _unique_yield_evidence(f_num, masked_numeric_source):
                                 inq['fields'][fk] = f_num
                                 mutated = True
                         else:
@@ -1535,7 +1811,7 @@ def finalize_spot_context(
                                 inq['fields'][fk] = f_num
                                 mutated = True
                 if mutated:
-                    any_inquiry_mutated = True
+                    applied_events.add(event_index)
                     if inq['fields'].get('volume_wan') is not None:
                         filled_v = float(inq['fields'].get('filled_volume_wan') or 0.0)
                         inq['fields']['remaining_volume_wan'] = max(0.0, float(inq['fields']['volume_wan']) - filled_v)
@@ -1548,7 +1824,7 @@ def finalize_spot_context(
                             if isinstance(item, dict) and item.get('inquiry_id') == inq['inquiry_id'] and 'fields' in item:
                                 item['fields'] = copy.deepcopy(inq['fields'])
 
-    if any_inquiry_mutated:
+    if applied_events:
         if 'build_business_records' in e:
             out['business_records'] = e['build_business_records'](out['state'])
         else:
@@ -1559,8 +1835,8 @@ def finalize_spot_context(
 
     if llm_invoked:
         out.setdefault('message_analysis', {})['llm_invoked'] = True
-        out['message_analysis']['llm_event_count'] = len(valid_llm_events)
-        out['message_analysis']['llm_patch_applied'] = any_inquiry_mutated
+        out['message_analysis']['llm_event_count'] = len(applied_events)
+        out['message_analysis']['llm_patch_applied'] = bool(applied_events)
     if message.get('ocr_status') == 'ok' and message.get('ocr_text_normalized'):
         ma = out.setdefault('message_analysis', {})
         ma['ocr_text_raw'] = message.get('ocr_text_raw') or ''
@@ -1587,6 +1863,7 @@ def finalize_spot_context(
         else []
     )
     out = _enrich_with_master_data(out, master_data_json)
+    add_reference_risk(out, message.get('_spot_reference_risk'))
     out = _apply_spot_canonical_enrichment(out, message)
     out['entity_lookup_requests'] = _build_spot_entity_lookup_requests(out, message, llm_hints=llm_entity_hints)
-    return _spot_output_pack(out)
+    return _spot_output_pack(out, candidate_event_count=len(events) if llm_invoked else None)

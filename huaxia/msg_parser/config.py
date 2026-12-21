@@ -22,7 +22,7 @@ class FlowConfig:
     category: str
     base_url: str
     api_key: str
-    timeout_ms: int = 8000
+    timeout_ms: int = 180000
     concurrency: int = 4
     max_retries: int = 1
     cb_failures: int = 5
@@ -39,8 +39,8 @@ class ParserConfig:
     flows: dict[str, FlowConfig] = dataclasses.field(default_factory=dict)
     initial_policy: LlmPolicy = dataclasses.field(default_factory=LlmPolicy)
     kill_switch: bool = False
-    timeout_ms: int = 8000
-    deadline_ms: int = 25000
+    timeout_ms: int = 180000
+    deadline_ms: int = 300000
     min_confidence: float = 0.8
     global_concurrency: int = 8
     max_inflight: int = 32
@@ -91,8 +91,8 @@ class ParserConfig:
                 return default
 
         base_url = (_s('DIFY_FLOW_BASE_URL') or _s('DIFY_SPOT_BOND_BASE_URL')).rstrip('/')
-        timeout_ms = _i('LLM_TIMEOUT_MS', 8000, 50)
-        deadline_ms = _i('LLM_MESSAGE_DEADLINE_MS', 25000, 100)
+        timeout_ms = _i('LLM_TIMEOUT_MS', 180000, 50)
+        deadline_ms = _i('LLM_MESSAGE_DEADLINE_MS', 300000, 100)
         min_conf = min(1.0, _f('LLM_MIN_CONFIDENCE', 0.8, 0.0))
         global_conc = _i('LLM_GLOBAL_CONCURRENCY', 8, 1)
         max_inflight = _i('MSG_PARSER_MAX_INFLIGHT', 32, 1)

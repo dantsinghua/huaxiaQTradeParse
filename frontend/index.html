@@ -54,6 +54,10 @@
           <label class="meta-chip">我方 <input type="text" id="our-party" value="我方交易员" oninput="window.hxApp.previewSessionId()" onchange="window.hxApp.commitPartyChange()" /></label>
           <label class="meta-chip">对手 <input type="text" id="peer-party" value="平安信用债" oninput="window.hxApp.previewSessionId()" onchange="window.hxApp.commitPartyChange()" /></label>
           <label class="meta-chip id-chip">ID <input type="text" id="session-id" value="我方交易员-平安信用债" onchange="window.hxApp.onManualSessionIdChange()" /></label>
+          <label class="meta-chip">对方机构 <input type="text" id="peer-org" data-message-field="counterparty_institution" onchange="window.hxApp.commitPartyChange()" /></label>
+          <label class="meta-chip">对方用户类型 <input type="text" id="peer-type" data-message-field="counterparty_type" onchange="window.hxApp.commitPartyChange()" /></label>
+          <label class="meta-chip">备注名 <input type="text" id="peer-remark" data-message-field="counterparty_remark" /></label>
+          <label class="meta-chip">消息时间 <input type="text" id="message-time" data-message-field="message_time" placeholder="留空取当前时间" title="本条消息的北京时间，格式为 YYYY-MM-DD HH:mm:ss，可带小数秒或时区" /></label>
         </div>
         <button class="btn-clear" id="btn-reset" onclick="window.hxApp.resetCurrentSession()">清空会话</button>
       </div>
@@ -76,6 +80,7 @@
         </div>
       </div>
 
+      <button type="button" class="ghost-btn" id="history-earlier" hidden onclick="window.hxApp.loadEarlierTurns()">加载更早消息</button>
       <div class="chat-stream" id="chat-list"></div>
 
       <div class="composer-dock">
@@ -113,6 +118,8 @@
       <div class="inspector-scroll" id="result-pane">
         <!-- 现券看板 -->
         <div id="spot-inspector-group" class="domain-inspector-group">
+          <div class="mono turn-workflow" id="spot-workflow"></div>
+          <div class="turn-notices" id="spot-notices" role="status"></div>
           <div class="inspector-card glass-panel" id="spot-active-bonds-card" style="display:none;">
             <div class="rb-filter-bar">
               <div class="card-title">
@@ -263,6 +270,8 @@
 
         <!-- 资金看板 -->
         <div id="money-inspector-group" class="domain-inspector-group" style="display:none;">
+          <div class="mono turn-workflow" id="mm-workflow"></div>
+          <div class="turn-notices" id="mm-notices" role="status"></div>
           <div class="inspector-card glass-panel" id="mm-inquiry-detail">
             <div class="card-header">
               <div class="card-title"><span class="spark"></span><span id="mm-inquiry-title">本轮资金解析</span><span class="turn-sub" id="mm-turn-indicator"></span></div>
@@ -771,11 +780,12 @@
   <div class="modal-mask" id="import-modal" onclick="window.hxApp.onMaskClick(event, 'import-modal')">
     <div class="modal-box">
       <div class="modal-head">
-        <h3>↑ 批量导入同会话测试语料（直连 `/v1/imports/*`）</h3>
+        <h3>↑ 导入消息并按会话逐条解析（直连 `/v1/imports/*`）</h3>
         <button class="ghost-btn" onclick="window.hxApp.closeModal('import-modal')">✕ 关闭</button>
       </div>
       <p style="font-size:12px;color:var(--text-secondary);line-height:1.6;margin-bottom:12px;">
-        标准 4 列格式：<strong><code>消息角色</code>、<code>我方</code>、<code>对方</code>、<code>消息内容</code></strong>。导入后逐条发送至后端实时解析并落库。
+        <strong>终端八列</strong>按顺序填写消息角色、姓名、对方用户类型、对方姓名|昵称、备注名、对方机构、消息时间、消息内容。<br>
+        消息角色填发送或接收，姓名固定为本方。对方姓名也可作表头，备注名可空。按时间从早到晚回放，同一会话按顺序接续。兼容原四列格式。
       </p>
       <div style="display:flex;gap:10px;align-items:center;flex-wrap:wrap;margin-bottom:12px;">
         <input type="file" id="import-file" accept=".xlsx,.csv,.tsv,.txt" class="dark-input" style="width:auto;flex:1;" />
@@ -783,10 +793,12 @@
         <a class="ghost-btn js-dl-xlsx" href="#" download="会话语料批量导入模板.xlsx">下载 .xlsx 模板</a>
         <a class="ghost-btn js-dl-csv" href="#" download="会话语料批量导入模板.csv">下载 .csv 模板</a>
       </div>
+      <p style="font-size:12px;color:var(--text-secondary);margin-bottom:10px;">旧版四列模板　<a href="#" id="legacy-xlsx">Excel</a>　<a href="#" id="legacy-csv">CSV</a></p>
+      <p style="font-size:12px;color:var(--text-secondary);margin-bottom:6px;">也可粘贴含表头的八列表格或旧版四列，支持制表符或逗号分隔。</p>
       <textarea id="import-paste-text" class="dark-textarea"></textarea>
       <div style="display:flex;justify-content:space-between;align-items:center;margin-top:12px;flex-wrap:wrap;gap:10px;">
         <label style="font-size:12px;color:var(--text-secondary);cursor:pointer;">
-          <input type="checkbox" id="import-reset-chk" checked /> 发送前先重置该会话上下文
+          <input type="checkbox" id="import-reset-chk" checked /> 首次发送前分别清空各会话的旧上下文
         </label>
         <button class="btn-primary-send" onclick="window.hxApp.submitPastedBatch()">▶ 逐条发送并实时解析</button>
       </div>

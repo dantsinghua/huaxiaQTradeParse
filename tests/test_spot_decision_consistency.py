@@ -39,13 +39,15 @@ class SpotDecisions(unittest.TestCase):
 
     def test_two_fills_same_reference_for_text_and_ticket(self):
         for correction in ('量改为1000', ticket(1000)):
-            out = replay(ASK, ticket(1200), ticket(1200), (correction, 'received', 2))
+            out = replay(ASK, ticket(1200) + ' 约定号: 81357001', ticket(1200) + ' 约定号: 81357002', (correction, 'received', 2))
+            self.assertEqual({d['fields']['agreement_no'] for d in out['state']['deals']}, {'81357001', '81357002'})
             self.assertEqual(amounts(out), [1000, 1200])
             self.assertEqual(out['state']['inquiries'][0]['fields']['filled_volume_wan'], 2200)
             self.assertEqual(out['amendment_results'][0]['deal_id'], out['deal_results'][0]['deal_id'])
 
     def test_ambiguous_reply_no_last_fill_default(self):
-        out = replay(ASK, ticket(1200) + '\n' + ticket(1200), ('量改为1000', 'received', 2))
+        out = replay(ASK, ticket(1200) + ' 约定号: 91357001' + '\n' + ticket(1200) + ' 约定号: 91357002', ('量改为1000', 'received', 2))
+        self.assertEqual({d['fields']['agreement_no'] for d in out['state']['deals']}, {'91357001', '91357002'})
         self.assertEqual(amounts(out), [1200, 1200])
         self.assertEqual(out['processing_status'], 'needs_clarification')
         self.assertFalse(out['deal_results'])
@@ -81,15 +83,20 @@ class SpotDecisions(unittest.TestCase):
         for price in ('2.31', '净价99.12', '全价100.21'):
             turns = ((f'{BOND} {price} bid 2400', 'sent'), 'done', ticket(price=price))
             self.assertEqual(amounts(replay(*turns)), [2400])
-            self.assertEqual(amounts(replay(*turns, ticket(price=price))), [2400, 2400])
+            repeated = replay(*turns, ticket(price=price))
+            self.assertEqual(amounts(repeated), [2400])
+            self.assertFalse(repeated['deal_results'])
 
-    def test_reply_ticket_closes_oral_stage_and_consumes_one_receipt(self):
+    def test_reply_ticket_closes_oral_stage_and_repeat_preserves_fill(self):
         turns = (ASK, 'done', (ticket(), 'received', 2))
         out = replay(*turns)
         self.assertEqual(amounts(out), [2400])
         self.assertEqual(out['state']['deals'][0]['confirmation_stage'], 'broker_ticket')
         self.assertEqual(out['state']['inquiries'][0]['fields']['filled_volume_wan'], 2400)
-        self.assertEqual(amounts(replay(*turns, ticket())), [2400, 2400])
+        repeated = replay(*turns, ticket())
+        self.assertEqual(repeated['state']['deals'], out['state']['deals'])
+        self.assertEqual(repeated['state']['inquiries'][0]['fields']['filled_volume_wan'], 2400)
+        self.assertFalse(repeated['deal_results'])
 
     def test_no_withdrawal_by_confirmation_echo_or_different_body(self):
         for turns in (
@@ -115,7 +122,8 @@ class SpotDecisions(unittest.TestCase):
     def test_confirmation_and_amendment_respect_remaining_capacity(self):
         out = replay(ASK, 'done', ticket(900), ticket(2400))
         self.assertLessEqual(out['state']['inquiries'][0]['fields']['filled_volume_wan'], 2400)
-        out = replay(ASK, ticket(1200), ticket(1200), (ticket(1400), 'received', 2))
+        out = replay(ASK, ticket(1200) + ' 约定号: 91357001', ticket(1200) + ' 约定号: 91357002', (ticket(1400), 'received', 2))
+        self.assertEqual({d['fields']['agreement_no'] for d in out['state']['deals']}, {'91357001', '91357002'})
         self.assertEqual(amounts(out), [1200, 1200])
 
     def test_non_positive_ticket_cannot_create_or_change_deal(self):
@@ -172,14 +180,29 @@ class SpotDecisions(unittest.TestCase):
 
     def test_distinct_counterparty_not_substring(self):
         confirm = '债券代码:230211.IB 债券名称:23国开11 金额:2400 价格:2.31 交易方向:bid DONE 交易对手:甲银行 清算:12.17+0'
-        self.assertEqual(len(amounts(replay(confirm, ticket()))), 1)
-        self.assertEqual(len(amounts(replay(confirm, ticket(seller='甲银行理财')))), 2)
+        matching = replay(confirm, ticket())
+        self.assertEqual(len(amounts(matching)), 1)
+        self.assertEqual(matching['state']['deals'][0]['confirmation_stage'], 'broker_ticket')
+        conflict = replay(confirm, ticket(seller='甲银行理财'))
+        self.assertEqual(len(conflict['state']['deals']), 2)
+        self.assertEqual(conflict['state']['deals'][0], replay(confirm)['state']['deals'][0])
+        first, second = conflict['state']['deals']
+        self.assertEqual(conflict['deal_results'], [second])
+        self.assertNotEqual(second['deal_id'], first['deal_id'])
+        self.assertIsNone(second.get('inquiry_id'))
+        self.assertIn('DEAL_COUNTERPARTY_CONFLICT', [i['code'] for i in conflict['issues']])
 
-    def test_amendment_consumed_and_emitted(self):
-        for text in ('清算改为12.18+0', '对手改为乙银行'):
+    def test_only_permitted_amendments_are_consumed_and_emitted(self):
+        for text, changes_institution in (('清算改为12.18+0', False), ('对手改为乙银行', True)):
             out = replay(ticket(), text)
-            self.assertEqual(len(out['amendment_results']), 1)
-            self.assertEqual(len(out['deal_results']), 1)
+            if changes_institution:
+                self.assertIn('DEAL_COUNTERPARTY_CONFLICT', [issue['code'] for issue in out['issues']])
+                self.assertFalse(out['deal_results'])
+                self.assertFalse(out['amendment_results'])
+                self.assertEqual(out['state']['deals'][0]['fields']['counterparty_name'], replay(ticket())['state']['deals'][0]['fields']['counterparty_name'])
+            else:
+                self.assertEqual(len(out['amendment_results']), 1)
+                self.assertEqual(len(out['deal_results']), 1)
             self.assertFalse(out['state'].get('pending_deal_amend_id'))
             self.assertEqual(amounts(replay(ticket(), text, ticket(3000))), [2400, 3000])
 

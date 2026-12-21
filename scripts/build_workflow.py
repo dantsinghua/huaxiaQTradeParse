@@ -5,10 +5,12 @@ import ast
 import builtins
 import copy
 import hashlib
+import io
 import json
 from pathlib import Path
 import re
 import textwrap
+import tokenize
 import yaml
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -23,6 +25,10 @@ DIFY_118_DSL_VERSION = '0.7.0'
 # 构建期在每个生成的 code 节点顶部（from __future__ 之后）注入 `_DIFY_SANDBOX = True`。
 # ---------------------------------------------------------------------------
 SANDBOX_MARKER_LINE = '_DIFY_SANDBOX = True'
+SANDBOX_WARNING_LINES = (
+    'import warnings\n'
+    'warnings.filterwarnings("ignore", category=DeprecationWarning)\n'
+)
 # 沙箱里禁止尝试导入的模块（按「整名或前缀.」匹配）；urllib.parse 合法，urllib.request 禁止。
 SANDBOX_FORBIDDEN_MODULES = (
     'huaxia', 'os', 'pathlib', 'logging', 'subprocess', 'socket', 'threading',
@@ -34,28 +40,191 @@ def strip_future(code: str) -> str:
     return re.sub(r'^\s*from __future__ import annotations[ \t]*$', '', code, flags=re.M)
 
 
+def minify_sandbox_code(code: str) -> str:
+    """无损剥离 Dify 沙箱代码中的注释、纯文档字符串与多余空行，减小单节点体积与冷编译耗时。"""
+    if not isinstance(code, str) or not code.strip():
+        return code
+    tree = ast.parse(code)
+    docstring_starts: dict[tuple[int, int], bool] = {}
+
+    def _visit_body(stmts):
+        if stmts and isinstance(stmts[0], ast.Expr):
+            val = getattr(stmts[0], 'value', None)
+            if isinstance(val, ast.Constant) and isinstance(val.value, str):
+                docstring_starts[(val.lineno, val.col_offset)] = (len(stmts) == 1)
+        for st in stmts:
+            for attr in ('body', 'orelse', 'finalbody'):
+                sub = getattr(st, attr, None)
+                if isinstance(sub, list):
+                    _visit_body(sub)
+            for handler in getattr(st, 'handlers', None) or ():
+                if isinstance(getattr(handler, 'body', None), list):
+                    _visit_body(handler.body)
+
+    _visit_body(tree.body)
+    lines = code.splitlines(keepends=True)
+    # 按行/列掩码移除纯注释与文档字符串，完整保留原始缩进、正则与字符串字面量
+    removals: list[tuple[tuple[int, int], tuple[int, int], str]] = []
+    tokens = list(tokenize.generate_tokens(io.StringIO(code).readline))
+    for tok in tokens:
+        if tok.type == tokenize.COMMENT:
+            removals.append((tok.start, tok.end, ''))
+        elif tok.type == tokenize.STRING and tok.start in docstring_starts:
+            sole = docstring_starts[tok.start]
+            removals.append((tok.start, tok.end, 'pass' if sole else ''))
+    if not removals:
+        out = code
+    else:
+        # 计算每行起始字符偏移，再逆序替换，O(N) 且绝不误伤引号内 `#`
+        offsets = [0]
+        for ln in lines:
+            offsets.append(offsets[-1] + len(ln))
+        buf = list(code)
+        for (s_line, s_col), (e_line, e_col), repl in sorted(removals, key=lambda x: x[0], reverse=True):
+            a = offsets[s_line - 1] + s_col
+            b = offsets[e_line - 1] + e_col
+            buf[a:b] = list(repl)
+        out = ''.join(buf)
+    cleaned_lines = []
+    for ln in out.splitlines():
+        stripped = ln.rstrip()
+        if not stripped:
+            continue
+        cleaned_lines.append(stripped)
+    result = '\n'.join(cleaned_lines) + '\n'
+    compile(result, '<dify-sandbox-minified>', 'exec')
+    return result
+
+
+def prune_unused_top_level(code: str, roots: tuple[str, ...]) -> str:
+    """针对 prompt 等轻量节点按顶层 AST 可达性裁剪不可达函数/常量定义，自动保留动态字典/globals 键引用。"""
+    if not isinstance(code, str) or not roots:
+        return code
+    tree = ast.parse(code)
+    lines = code.splitlines(keepends=True)
+    body = tree.body
+    defined_by: dict[str, list[int]] = {}
+    mandatory: set[int] = set()
+    stmt_refs: list[set[str]] = []
+
+    def _collect_targets(node_t) -> set[str]:
+        out: set[str] = set()
+        if isinstance(node_t, ast.Name):
+            out.add(node_t.id)
+        elif isinstance(node_t, (ast.Tuple, ast.List)):
+            for elt in node_t.elts:
+                out.update(_collect_targets(elt))
+        return out
+
+    def _collect_refs(stmt_node) -> set[str]:
+        refs: set[str] = set()
+        for sub in ast.walk(stmt_node):
+            if isinstance(sub, ast.Name) and isinstance(sub.ctx, ast.Load):
+                refs.add(sub.id)
+            elif isinstance(sub, ast.Subscript):
+                sl = sub.slice
+                if isinstance(sl, ast.Constant) and isinstance(sl.value, str) and sl.value.isidentifier():
+                    refs.add(sl.value)
+            elif isinstance(sub, ast.Call):
+                for arg in sub.args:
+                    if isinstance(arg, ast.Constant) and isinstance(arg.value, str) and arg.value.isidentifier():
+                        refs.add(arg.value)
+        return refs
+
+    def _is_huaxia_import(n) -> bool:
+        if isinstance(n, ast.Import):
+            return any((a.name or '').split('.', 1)[0] == 'huaxia' for a in n.names)
+        if isinstance(n, ast.ImportFrom):
+            return (n.module or '').split('.', 1)[0] == 'huaxia'
+        return False
+
+    def _is_host_fallback_guard(stmt_node) -> bool:
+        if isinstance(stmt_node, (ast.If, ast.Try)):
+            return any(_is_huaxia_import(sub) for sub in ast.walk(stmt_node))
+        return False
+
+    for idx, stmt in enumerate(body):
+        stmt_refs.append(_collect_refs(stmt))
+        if _is_huaxia_import(stmt) or _is_host_fallback_guard(stmt):
+            continue
+        if isinstance(stmt, (ast.Import, ast.ImportFrom)):
+            mandatory.add(idx)
+        elif isinstance(stmt, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+            defined_by.setdefault(stmt.name, []).append(idx)
+        elif isinstance(stmt, ast.Assign):
+            names: set[str] = set()
+            for tgt in stmt.targets:
+                names.update(_collect_targets(tgt))
+            if names and all(isinstance(t, (ast.Name, ast.Tuple, ast.List)) for t in stmt.targets):
+                for nm in names:
+                    defined_by.setdefault(nm, []).append(idx)
+                if '_DIFY_SANDBOX' in names:
+                    mandatory.add(idx)
+            else:
+                mandatory.add(idx)
+        elif isinstance(stmt, ast.AnnAssign) and isinstance(stmt.target, ast.Name):
+            defined_by.setdefault(stmt.target.id, []).append(idx)
+        elif isinstance(stmt, ast.Expr) and isinstance(getattr(stmt, 'value', None), ast.Constant) and isinstance(stmt.value.value, str):
+            continue
+        else:
+            mandatory.add(idx)
+
+    keep: set[int] = set(mandatory)
+    queue: list[int] = list(mandatory)
+    for root_name in roots:
+        for idx in defined_by.get(root_name, ()):
+            if idx not in keep:
+                keep.add(idx)
+                queue.append(idx)
+    while queue:
+        cur = queue.pop()
+        for sym in stmt_refs[cur]:
+            for nxt in defined_by.get(sym, ()):
+                if nxt not in keep:
+                    keep.add(nxt)
+                    queue.append(nxt)
+    kept_chunks = [''.join(lines[body[i].lineno - 1:body[i].end_lineno]) for i in sorted(keep)]
+    result = ''.join(kept_chunks)
+    compile(result, '<dify-sandbox-pruned>', 'exec')
+    return result
+
+
 def inject_sandbox_marker(code: str) -> str:
-    """在代码顶部（所有 from __future__ 语句之后）插入 `_DIFY_SANDBOX = True`；幂等。"""
+    """在代码顶部（所有 from __future__ 语句之后）插入 `_DIFY_SANDBOX = True` 及 DeprecationWarning 过滤；幂等。"""
     if not isinstance(code, str):
         return code
     tree = ast.parse(code)
+    has_marker = False
+    marker_end_line = 0
+    has_warn_filter = 'warnings.filterwarnings("ignore", category=DeprecationWarning)' in code
     for stmt in tree.body:
         if (isinstance(stmt, ast.Assign) and len(stmt.targets) == 1 and isinstance(stmt.targets[0], ast.Name)
                 and stmt.targets[0].id == '_DIFY_SANDBOX'):
-            return code
-    insert_after = 0
-    for stmt in tree.body:
-        if isinstance(stmt, ast.ImportFrom) and stmt.module == '__future__':
-            insert_after = stmt.end_lineno
-        elif isinstance(stmt, ast.Expr) and isinstance(getattr(stmt, 'value', None), ast.Constant) and isinstance(stmt.value.value, str) and insert_after == 0 and stmt is tree.body[0]:
-            continue  # 模块文档字符串可以在 __future__ 之前
-        else:
+            has_marker = True
+            marker_end_line = stmt.end_lineno
             break
+    if has_marker and has_warn_filter:
+        return code
     lines = code.splitlines(keepends=True)
-    head = ''.join(lines[:insert_after])
-    if head and not head.endswith('\n'):
-        head += '\n'
-    out = head + SANDBOX_MARKER_LINE + '\n' + ''.join(lines[insert_after:])
+    if has_marker:
+        head = ''.join(lines[:marker_end_line])
+        if head and not head.endswith('\n'):
+            head += '\n'
+        out = head + SANDBOX_WARNING_LINES + ''.join(lines[marker_end_line:])
+    else:
+        insert_after = 0
+        for stmt in tree.body:
+            if isinstance(stmt, ast.ImportFrom) and stmt.module == '__future__':
+                insert_after = stmt.end_lineno
+            elif isinstance(stmt, ast.Expr) and isinstance(getattr(stmt, 'value', None), ast.Constant) and isinstance(stmt.value.value, str) and insert_after == 0 and stmt is tree.body[0]:
+                continue  # 模块文档字符串可以在 __future__ 之前
+            else:
+                break
+        head = ''.join(lines[:insert_after])
+        if head and not head.endswith('\n'):
+            head += '\n'
+        tail_prefix = SANDBOX_MARKER_LINE + '\n' + ('' if has_warn_filter else SANDBOX_WARNING_LINES)
+        out = head + tail_prefix + ''.join(lines[insert_after:])
     compile(out, '<dify-sandbox-marker>', 'exec')
     return out
 

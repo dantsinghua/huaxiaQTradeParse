@@ -4,13 +4,14 @@ from __future__ import annotations
 
 import re
 
-from huaxia import spot_bond_context as spot
-from huaxia.bond_identity import _search, _select, bond_code_parts, bond_name_key
-from huaxia.spot_bond_parser import (
-    norm_spot_text,
-    parse_deal_tickets,
-    strip_broker_decor,
-)
+if 'load_spot_state' not in globals():
+    from huaxia.spot_bond_context import (
+        BANK_SHORT_ALIASES, GENERIC_BOND_STEMS, _build_bond_aliases, _field_anchor_key, _party_conflict,
+        _upsert_bond_anchor, load_spot_state,
+    )
+    from huaxia.bond_identity import _search, _select, bond_code_parts, bond_name_key
+    from huaxia.spot_bond_parser import norm_spot_text, parse_deal_tickets, strip_broker_decor
+
 
 # 识别报价动作前的发券人短称。完整代码、多券列表、普通应答仍交原规则。
 _SHORT = re.compile(
@@ -40,7 +41,7 @@ def short_reference(text):
         if not spaced or not _PRODUCT.search(spaced[1]):
             return ''
         term = spaced[1]
-    if term in spot.GENERIC_BOND_STEMS or _GENERIC.match(term):
+    if term in GENERIC_BOND_STEMS or _GENERIC.match(term):
         return ''
     return term
 
@@ -49,7 +50,7 @@ def _stem(value):
     name = re.sub(r'^(?:19|20)?\d{2}', '', bond_name_key(value))
     name = re.sub(r'永续债', '永续', name)
     name = re.sub(r'二级(?:资本)?债', '二级', name)
-    for short, full in spot.BANK_SHORT_ALIASES.items():
+    for short, full in BANK_SHORT_ALIASES.items():
         if name.startswith(full) and len(full) > len(short):
             return short + name[len(full) :]
         if name.startswith('中国' + full) and len(full) > len(short):
@@ -65,7 +66,7 @@ def _similarity(term, name):
         return 3
     if key and body.startswith(key):
         return 2
-    if term in spot._build_bond_aliases(name, None):
+    if term in _build_bond_aliases(name, None):
         return 1
     return 0
 
@@ -103,7 +104,8 @@ def _master_match(term, service):
     if service is None:
         return None, None
     candidates = []
-    for hit in _search(service, term):
+    # 在节点内只选取本次传入并经主数据索引校验的候选，不在沙箱内访问 ES。
+    for hit in service if isinstance(service, list) else _search(service, term):
         code, market = bond_code_parts(hit.get('code') or hit.get('bond_code'), hit.get('market'))
         name = hit.get('short_name') or hit.get('bond_name') or hit.get('name')
         if not re.fullmatch(r'\d{6,12}', code) or hit.get('entity_type', 'bond') != 'bond' or not name:
@@ -145,7 +147,7 @@ def prepare_reference(message, previous, service=None, history=(), *, prior_tick
         return previous, None
     sid = message.get('conversation_id')
     state = previous or {}
-    if spot._party_conflict(state, message) or state.get('conversation_id') not in (None, sid) or message.get('message_id') in state.get(
+    if _party_conflict(state, message) or state.get('conversation_id') not in (None, sid) or message.get('message_id') in state.get(
         'seen_message_ids', ()
     ):
         return previous, None
@@ -169,15 +171,15 @@ def prepare_reference(message, previous, service=None, history=(), *, prior_tick
                 return previous, None
             hit = {'bond_code': None, 'market': None, 'bond_name': term}
         rows = [hit]
-    result = spot.load_spot_state(state, message)
+    result = load_spot_state(state, message)
     for row in rows:
-        key = spot._field_anchor_key(result, row)
+        key = _field_anchor_key(result, row)
         if key is not None:
             anchor = result['bond_anchors'][key]
             if anchor.get('last_yield_pct') is None and row.get('last_yield_pct') is not None:
                 anchor['last_yield_pct'] = row['last_yield_pct']
         else:
-            anchor = spot._upsert_bond_anchor(result, **row)
+            anchor = _upsert_bond_anchor(result, **row)
         if term not in anchor['aliases']:
             anchor['aliases'].append(term)
     return result, risk

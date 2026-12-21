@@ -2,19 +2,21 @@
 from __future__ import annotations
 
 import copy
-import http.client
+import inspect
+import json
 import os
 from pathlib import Path
+import re
 import threading
 import time
-import urllib.error
 from typing import Any, Mapping
 
-from huaxia.context_client import workflow_used_model
+from huaxia.context_client import DifyContextClient, workflow_used_model
 from huaxia.context_engine import (
     CORE_FIELDS, _amounts, _direction_from_source, _exact_money_terms, _missing, _rates, _source_tenors,
 )
 from huaxia.context_guards import cg_account_shape_ok, cg_is_single_term_ack, cg_nonassertive_instruction, cg_strip_broker
+from huaxia.funding_blocks import _fb_dir_subject
 from huaxia.identity import extract_identity_profile, has_explicit_own_institution_evidence
 from huaxia.es_sync_fuzzy import EsFuzzyService
 from huaxia.master_db_source import MasterDataDbSource
@@ -27,10 +29,15 @@ from huaxia.repo_parser.contracts import (
     RepoParserError,
     parse_repo_request,
 )
-from huaxia.repo_parser.fuzzy_enrichment import enrich_repo_result_with_fuzzy_entities
-from huaxia.repo_parser.targets import money_effect_blocked, pending_amendment, reconcile_money_target
+from huaxia.repo_parser.fuzzy_enrichment import (
+    enrich_authoritative_ocr_result,
+    enrich_repo_result_with_fuzzy_entities,
+)
+from huaxia.repo_parser.money_rows import money_review_flags, project_money_workflow_rows, validate_money_workflow_rows
 from huaxia.repo_parser.mq_format import build_repo_mq_messages
 from huaxia.repo_parser.rules import RepoRuleEngine, RepoRuleOutcome, _num_same, sync_repo_deals
+from huaxia.repo_parser.targets import money_effect_blocked, pending_amendment, reconcile_money_target
+from huaxia.workflow_candidates import workflow_candidates
 
 ROOT = Path(__file__).resolve().parents[2]
 
@@ -40,6 +47,34 @@ def _env_bool(env: Mapping[str, Any], key: str, default: bool) -> bool:
     if raw is None or str(raw).strip() == '':
         return default
     return str(raw).strip().lower() in ('1', 'true', 'yes', 'on')
+
+
+def _workflow_input_options(client, service, message, history, master_json, image_paths):
+    """先检查适配器实际支持的参数，避免捕获 TypeError 后重复提交同一轮。"""
+    options = {}
+    try:
+        parameters = inspect.signature(client.parse).parameters
+    except (ValueError, TypeError):
+        parameters = {}
+    accepts_kwargs = any(p.kind == inspect.Parameter.VAR_KEYWORD for p in parameters.values())
+    if image_paths or accepts_kwargs or 'image_paths' in parameters:
+        options['image_paths'] = image_paths
+    if not (accepts_kwargs or 'master_data' in parameters):
+        return options
+    try:
+        master = json.loads(master_json or '[]')
+    except (ValueError, TypeError) as exc:
+        raise RepoContractError('MASTER_DATA_INVALID') from exc
+    if isinstance(master, list):
+        master = {'records': master}
+    if not isinstance(master, dict) or not isinstance(master.get('records'), list):
+        raise RepoContractError('MASTER_DATA_INVALID')
+    candidates = workflow_candidates(service, 'money_market', message, history)
+    if candidates:
+        master['fuzzy_matches'] = candidates['fuzzy_matches']
+        master['es_warnings'] = candidates.get('es_warnings') or []
+    options['master_data'] = master
+    return options
 
 
 def _default_fuzzy_service() -> EsFuzzyService:
@@ -85,6 +120,7 @@ class RepoPipeline:
         llm_enabled: bool = True,
         policy_mode: str = 'off',
         llm_policy: str | None = None,
+        deal_condition_rule: str = '',
         fuzzy_service: EsFuzzyService | None = None,
         max_inflight: int = 32,
         driver_mode: str = 'embedded',
@@ -92,6 +128,7 @@ class RepoPipeline:
         self.rule_engine = rule_engine or RepoRuleEngine()
         self.llm_client = llm_client
         self.money_mode = str(money_mode or 'auto').strip().lower()
+        self.deal_condition_rule = str(deal_condition_rule or '').strip()
         self.llm_enabled = bool(llm_enabled)
         eff_p = llm_policy if llm_policy is not None else policy_mode
         self.policy_mode = eff_p if eff_p in ('off', 'shadow', 'assist') else 'off'
@@ -136,6 +173,7 @@ class RepoPipeline:
             money_mode=mm_mode,
             llm_enabled=llm_en,
             policy_mode=pmode,
+            deal_condition_rule=e.get('REPO_DEAL_CONDITION_RULE', ''),
             fuzzy_service=fuzzy_service,
             max_inflight=max_inf,
             driver_mode=driver_mode,
@@ -330,7 +368,12 @@ class RepoPipeline:
                         if llm_subj is None and message.get('message_direction') == 'received':
                             stripped_raw = cg_strip_broker(raw_txt)
                             profile = extract_identity_profile(message, base_state)
-                            if has_explicit_own_institution_evidence(stripped_raw, profile):
+                            own_kv = re.search(r'本方(?:账户|户)\s*[:：]\s*([^\n;；]+)', stripped_raw)
+                            formal_own = bool(
+                                own_kv and re.search(r'方向\s*[:：]', stripped_raw)
+                                and has_explicit_own_institution_evidence(own_kv[1], profile)
+                            )
+                            if formal_own or _fb_dir_subject(stripped_raw, message, base_state) == 'local':
                                 eff_subj = 'local'
                         try:
                             grounded_dir = _direction_from_source(message, eff_subj)
@@ -476,48 +519,47 @@ class RepoPipeline:
             if eff_mm_mode == 'dify' and llm_requested and (client is None or not hasattr(client, 'parse')):
                 raise RuntimeError('DIFY_CLIENT_NOT_CONFIGURED')
 
-            # 兼容现网完整 Dify 1.18 资金工作流直连模式（mode=='dify' 强制走工作流；auto+client 且未启用规则仲裁策略时也直连）
+            # 正式工作流只调用一次；显式配置 policy_mode='shadow' 时不得因 client 类型被静默覆盖为直出模式。
             use_dify_direct = (
                 eff_mm_mode != 'dsl'
                 and eff_llm
                 and client is not None
                 and hasattr(client, 'parse')
-                and (eff_mm_mode == 'dify' or (self.policy_mode == 'off' and not req.options.force_llm))
+                and not (eff_mode == 'shadow' and eff_mm_mode != 'dify')
+                and (eff_mm_mode == 'dify' or isinstance(client, DifyContextClient)
+                     or (eff_mode == 'off' and not req.options.force_llm))
             )
             if use_dify_direct:
+                # 正式工作流一次返回完整终态。失败或缺少输出时禁止混入离线规则结果。
+                history = req.history[-16:]
+                workflow_message = req.message
+                if self.deal_condition_rule and not workflow_message.get('deal_condition_rule'):
+                    workflow_message = dict(workflow_message, deal_condition_rule=self.deal_condition_rule)
+                options = _workflow_input_options(
+                    client, eff_fuzzy, workflow_message, history, req.options.master_data_json, image_paths,
+                )
                 t_llm0 = time.perf_counter()
-                try:
-                    parsed, proof = client.parse(req.message, dify_state_in, req.history[-16:], image_paths=image_paths)
-                    llm_ms = (time.perf_counter() - t_llm0) * 1000.0
-                    exec_tag = f"dify-http:{(proof or {}).get('workflow_run_id', '')}"
-                    fast_flag = not workflow_used_model(parsed, proof)
-                    if not fast_flag:
-                        llm_calls.append({'flow': 'DIFY_HTTP_WORKFLOW', 'status': 'ok', 'run_id': (proof or {}).get('workflow_run_id', ''), 'latency_ms': round(llm_ms, 2)})
-                    final_res = reconcile_money_target(req.message, req.state, copy.deepcopy(parsed))
-                    final_state = final_res.get('state') if isinstance(final_res.get('state'), dict) else {}
-                    sync_repo_deals(final_state, final_res, req.message, prev_deals=prev_deals, prev_deal_seq=prev_deal_seq)
-                    final_res['state'] = final_state
-                    fast_reason = 'DIFY_HTTP_RULES' if fast_flag else 'DIFY_HTTP_WORKFLOW'
-                    rule_ms = 0.0
-                except (urllib.error.URLError, http.client.HTTPException, TimeoutError, ConnectionError, RuntimeError) as exc:
-                    llm_ms = (time.perf_counter() - t_llm0) * 1000.0
-                    llm_calls.append({'flow': 'DIFY_HTTP_WORKFLOW', 'status': 'error', 'error': type(exc).__name__, 'latency_ms': round(llm_ms, 2)})
-                    if eff_mm_mode == 'dify':
-                        raise
-                    fallbacks.append(f'DIFY_HTTP_FALLBACK:{type(exc).__name__}')
-                    rule_out = self.rule_engine.run(
-                        req.message,
-                        req.state,
-                        req.history,
-                        master_data_json=req.options.master_data_json,
-                    )
-                    rule_ms = (time.perf_counter() - t_rule0) * 1000.0
-                    final_res = copy.deepcopy(rule_out.result)
-                    final_state = copy.deepcopy(rule_out.state_after)
-                    final_res['state'] = final_state
-                    exec_tag = rule_out.exec_tag
-                    fast_flag = rule_out.fast_path
-                    fast_reason = rule_out.fast_reason
+                parsed, proof = client.parse(workflow_message, dify_state_in, history, **options)
+                llm_ms = (time.perf_counter() - t_llm0) * 1000.0
+                if not isinstance(parsed, dict) or not isinstance(parsed.get('state'), dict):
+                    raise RuntimeError('MONEY_WORKFLOW_STATE_INVALID')
+                proof = proof if isinstance(proof, dict) else {}
+                is_workflow = eff_mm_mode == 'dify' or isinstance(client, DifyContextClient) or bool(proof.get('workflow_id'))
+                run_id = proof.get('workflow_run_id')
+                if is_workflow and not run_id:
+                    raise RuntimeError('WORKFLOW_EVIDENCE_REQUIRED')
+                # auto 下的离线适配器可只返回状态。正式应用和带业务行的响应一律按完整协议校验。
+                if is_workflow or any(k in parsed for k in ('business_rows', 'money_rows', 'money_row_links')):
+                    validate_money_workflow_rows(parsed)
+                exec_tag = f'dify-http:{run_id}' if run_id else 'repo-adapter'
+                fast_flag = not workflow_used_model(parsed, proof)
+                if not fast_flag:
+                    llm_calls.append({'flow': 'DIFY_HTTP_WORKFLOW' if run_id else 'REPO-LLM', 'status': 'ok',
+                                      'run_id': run_id, 'latency_ms': round(llm_ms, 2)})
+                final_res = copy.deepcopy(parsed)
+                final_state = final_res['state']
+                fast_reason = ('DIFY_HTTP_RULES' if fast_flag else 'DIFY_HTTP_WORKFLOW') if run_id else 'REPO_ADAPTER'
+                rule_ms = 0.0
             else:
                 rule_out = self.rule_engine.run(
                     req.message,
@@ -608,7 +650,8 @@ class RepoPipeline:
                 or (src_entry.get('transcription') if isinstance(src_entry, dict) else '')
                 or ''
             ).strip()
-            if ocr_norm and ocr_norm not in str(req.message.get('raw_text') or ''):
+            ocr_produced = bool(ocr_norm and ocr_norm not in str(req.message.get('raw_text') or ''))
+            if ocr_produced:
                 eff_msg = {
                     **req.message,
                     'source_raw_text': (
@@ -621,40 +664,68 @@ class RepoPipeline:
                     'transcription': ocr_norm,
                 }
 
-            # 核心强制步骤 1：在 repo_parser 解析动作内调用加固后的模糊匹配接口识别产品户、机构、债券、资管计划
-            t_fz0 = time.perf_counter()
-            enriched_res, es_resolved = enrich_repo_result_with_fuzzy_entities(
-                final_res,
-                message=eff_msg,
-                fuzzy_service=eff_fuzzy,
-                previous_collaterals=(req.state or {}).get('collateral_records'),
-                prev_deals=prev_deals,
-                prev_deal_seq=prev_deal_seq,
+            needs_post_ocr_es = (
+                use_dify_direct
+                and eff_fuzzy is not None
+                and not money_effect_blocked(final_res)
+                and (
+                    ocr_produced
+                    or (
+                        bool(ocr_norm)
+                        and (
+                            bool(image_paths)
+                            or req.message.get('content_type') in ('image', 'mixed')
+                            or any(
+                                isinstance(fl, dict) and fl.get('code') == 'BOND_IDENTITY_UNRESOLVED'
+                                for fl in [*(final_res.get('review_flags') or []),
+                                           *((final_res.get('es_entity_recognitions') or {}).get('risk_flags') or [])]
+                            )
+                        )
+                    )
+                )
             )
-            final_state = enriched_res.get('state') if isinstance(enriched_res.get('state'), dict) else final_state
-            risk_flags.extend(es_resolved.get('risk_flags') or [])
-            for es_w in (es_resolved.get('es_warnings') or []):
+
+            t_fz0 = time.perf_counter()
+            if use_dify_direct and not needs_post_ocr_es:
+                enriched_res = final_res
+                es_resolved = final_res.get('es_entity_recognitions') or {}
+                risk_flags = list(final_res.get('review_flags') or [])
+            elif needs_post_ocr_es:
+                prev_workflow_flags = [
+                    fl for fl in (final_res.get('review_flags') or [])
+                    if isinstance(fl, dict) and fl.get('code') not in (
+                        'BOND_IDENTITY_UNRESOLVED', 'NEEDS_CLARIFICATION', 'COLLATERAL_REPLY_PENDING',
+                    ) and fl.get('source') != 'es_fuzzy'
+                ]
+                enriched_res, es_resolved = enrich_authoritative_ocr_result(
+                    final_res,
+                    message=eff_msg,
+                    fuzzy_service=eff_fuzzy,
+                    previous_collaterals=(req.state or {}).get('collateral_records'),
+                    prev_deals=prev_deals,
+                    prev_deal_seq=prev_deal_seq,
+                    deal_condition_rule=self.deal_condition_rule or eff_msg.get('deal_condition_rule'),
+                )
+                final_state = enriched_res.get('state') if isinstance(enriched_res.get('state'), dict) else final_state
+                project_money_workflow_rows(eff_msg, enriched_res, es_resolved=es_resolved, fast_path=fast_flag)
+                for p_fl in prev_workflow_flags:
+                    if p_fl not in enriched_res['review_flags']:
+                        enriched_res['review_flags'].append(p_fl)
+                risk_flags = list(enriched_res.get('review_flags') or [])
+            else:
+                enriched_res, es_resolved = enrich_repo_result_with_fuzzy_entities(
+                    final_res, message=eff_msg, fuzzy_service=eff_fuzzy,
+                    previous_collaterals=(req.state or {}).get('collateral_records'),
+                    prev_deals=prev_deals, prev_deal_seq=prev_deal_seq,
+                    deal_condition_rule=self.deal_condition_rule or eff_msg.get('deal_condition_rule'),
+                )
+                final_state = enriched_res.get('state') if isinstance(enriched_res.get('state'), dict) else final_state
+                risk_flags = money_review_flags(eff_msg, enriched_res, es_resolved, risk_flags)
+            for es_w in es_resolved.get('es_warnings') or []:
                 if isinstance(es_w, dict):
-                    w_code = str(es_w.get('code') or 'ES_DEGRADED')
-                    fb_tag = f'es_fuzzy:{w_code}'
+                    fb_tag = 'es_fuzzy:' + str(es_w.get('code') or 'ES_DEGRADED')
                     if fb_tag not in fallbacks:
                         fallbacks.append(fb_tag)
-                    rf_item = {'source': 'es_fuzzy', 'code': w_code, 'reason': str(es_w.get('reason') or es_w.get('message') or w_code)}
-                    if rf_item not in risk_flags:
-                        risk_flags.append(rf_item)
-            # 逐券身份冲突已经是具体待核依据，避免再追加一条泛化的重复风险。
-            identity_conflict = any(f.get('code') == 'BOND_IDENTITY_CONFLICT' for f in risk_flags)
-            if enriched_res.get('processing_status') == 'needs_clarification' and not identity_conflict:
-                risk_flags.append({'source': 'repo-rules', 'code': 'NEEDS_CLARIFICATION',
-                                   'reason': '资金解析存在待核对项', 'target_ref': req.message['message_id']})
-            for record in enriched_res.get('collateral_results') or []:
-                if (record.get('source_message_id') == req.message['message_id'] and record.get('inquiry_id')
-                        and record.get('kind') == 'COLLATERAL_REQUEST'
-                        and record.get('request_kind', 'request') == 'request' and not record.get('reply_complete')
-                        and not record.get('issues')):
-                    risk_flags.append({'source': 'repo-rules', 'code': 'COLLATERAL_REPLY_PENDING',
-                                       'reason': '已关联资金询价，待对方答复是否可押',
-                                       'target_ref': record.get('record_id')})
             fz_ms = (time.perf_counter() - t_fz0) * 1000.0
 
             total_ms = (time.perf_counter() - t0) * 1000.0
@@ -688,13 +759,15 @@ class RepoPipeline:
             if shadow_res is not None and req.options.trace_level == 'full':
                 trace['shadow_result'] = shadow_res
 
-            b_rows = build_repo_business_rows(
-                enriched_res,
-                message=eff_msg,
-                parser_trace=trace,
-                review_flags=risk_flags,
-                es_resolved=es_resolved,
-            )
+            if use_dify_direct:
+                trace.update(workflow_run_id=run_id, workflow_id=proof.get('workflow_id'),
+                             total_tokens=proof.get('total_tokens'))
+                b_rows = enriched_res.get('business_rows', [])
+            else:
+                b_rows = build_repo_business_rows(
+                    enriched_res, message=eff_msg, parser_trace=trace, review_flags=risk_flags,
+                    es_resolved=es_resolved,
+                )
 
             # 核心强制步骤 2：在 repo_parser 解析动作内一次性构造并锁定资金四路业务 Kafka 报文（严禁进入现券森浦三队列）
             if prev_mq_ledger and isinstance(enriched_res.get('state'), dict) and '_repo_mq_ledger' not in enriched_res['state']:
@@ -707,8 +780,9 @@ class RepoPipeline:
                 session_id=session_id,
                 session_epoch=session_epoch,
                 es_resolved=es_resolved,
-                fuzzy_service=eff_fuzzy,
+                fuzzy_service=eff_fuzzy if needs_post_ocr_es else (None if use_dify_direct else eff_fuzzy),
                 business_rows=b_rows,
+                workflow_authoritative=use_dify_direct,
             )
             final_state = enriched_res.get('state') if isinstance(enriched_res.get('state'), dict) else final_state
             enriched_res['repo_mq_messages'] = [copy.deepcopy(m['payload']) for m in mq_messages]

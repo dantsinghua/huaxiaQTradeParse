@@ -20,7 +20,8 @@ _WIRE_COLUMNS = frozenset((*_WIRE_IDS, 'status', 'entity_type', 'active', 'versi
 _WIRE_ROWS = frozenset(('inquiries', 'quotes', 'deals', 'fuzzy_inquiries', 'current_results',
                         'final_results', 'quote_results', 'business_records', 'message_items',
                         'fuzzy_inquiry_results', 'deal_results', 'collateral_results',
-                        'amendment_results', 'collateral_records'))
+                        'amendment_results', 'collateral_records', 'business_rows', 'money_rows',
+                        'money_row_links', 'review_flags'))
 
 
 def _wire_json(value):
@@ -214,23 +215,215 @@ def _wire_compact_dict(value, limit):
         return None
 
 
+_COLLATERAL_KEEP_KEYS = (
+    'record_id', 'kind', 'status', 'extraction_status', 'verification_status',
+    'source_message_id', 'source_message_ids', 'borrower_account_raw',
+    'lender_account_raw', 'tenor', 'counterparty_grade_raw', 'diagnostic_only',
+)
+_GENERIC_HEAVY_KEYS = frozenset(('before_fields', 'after_fields', 'history', 'raw_snapshot', 'field_sources'))
+
+
+def _wire_truncate_list(items, limit, *, total_orig=None):
+    """按首尾保留 + 显式截断摘要标记将超长列表收敛到字符预算内。"""
+    total = len(items) if total_orig is None else int(total_orig)
+    if not items:
+        return '[]' if len('[]') <= limit else None
+
+    def _build(kept):
+        omitted = max(0, total - kept)
+        marker = {
+            '_side_truncated': True,
+            'total_items': total,
+            'kept_items': kept,
+            'omitted_items': omitted,
+        }
+        if kept <= 0:
+            return [marker]
+        if kept == 1:
+            return [items[0], marker]
+        head = (kept + 1) // 2
+        tail = kept - head
+        return [*items[:head], marker, *items[-tail:]]
+
+    min_candidate = _wire_json(_build(0))
+    if len(min_candidate) > limit:
+        return None
+    lo, hi = 0, len(items) - 1
+    while lo < hi:
+        mid = (lo + hi + 1) // 2
+        if len(_wire_json(_build(mid))) <= limit:
+            lo = mid
+        else:
+            hi = mid - 1
+    return _wire_json(_build(lo))
+
+
+def _wire_compact_bond_item(item, str_cap=120):
+    if not isinstance(item, dict):
+        if isinstance(item, str) and len(item) > str_cap:
+            return item[:str_cap]
+        return item
+    out = {}
+    for k, v in item.items():
+        if v is None or v == '' or v == []:
+            continue
+        if isinstance(v, str) and len(v) > str_cap:
+            out[k] = v[:str_cap]
+        elif isinstance(v, (str, int, float, bool)):
+            out[k] = v
+    return out
+
+
+def _wire_compact_collateral_list(items, limit):
+    """押券列表超限时保留核心字段与显式截断计数，严禁静默裁剪成空壳对象。"""
+    prepared = []
+    max_bonds = 0
+    for row in items:
+        if not isinstance(row, dict):
+            prepared.append((row, None, None))
+            continue
+        base = {k: row[k] for k in _COLLATERAL_KEEP_KEYS if k in row and row[k] is not None}
+        for sk in ('borrower_account_raw', 'lender_account_raw', 'counterparty_grade_raw'):
+            if isinstance(base.get(sk), str) and len(base[sk]) > 120:
+                base[sk] = base[sk][:120]
+        raw_bonds = row.get('bond_items')
+        compact_bonds = [_wire_compact_bond_item(b) for b in raw_bonds] if isinstance(raw_bonds, list) else None
+        if compact_bonds is not None and len(compact_bonds) > max_bonds:
+            max_bonds = len(compact_bonds)
+        issues = row.get('issues') if isinstance(row.get('issues'), list) and row.get('issues') else None
+        prepared.append((base, compact_bonds, issues))
+
+    def _materialize(bond_cap, *, include_issues=True):
+        out = []
+        for base, compact_bonds, issues in prepared:
+            if not isinstance(base, dict):
+                out.append(base)
+                continue
+            rec = dict(base)
+            if include_issues and issues is not None:
+                rec['issues'] = issues[:10]
+            if compact_bonds is not None:
+                total_bonds = len(compact_bonds)
+                if bond_cap is None or total_bonds <= bond_cap:
+                    rec['bond_items'] = compact_bonds
+                else:
+                    if bond_cap <= 0:
+                        kept = []
+                    elif bond_cap == 1:
+                        kept = compact_bonds[:1]
+                    else:
+                        head = (bond_cap + 1) // 2
+                        tail = bond_cap - head
+                        kept = [*compact_bonds[:head], *compact_bonds[-tail:]]
+                    rec['bond_items'] = kept
+                    rec['bond_items_total'] = total_bonds
+                    rec['bond_items_omitted'] = total_bonds - len(kept)
+                    rec['_side_truncated'] = True
+            out.append(rec)
+        return out
+
+    full_slim = _wire_json(_materialize(None, include_issues=True))
+    if len(full_slim) <= limit:
+        return full_slim
+    for include_issues in (True, False):
+        zero_recs = _materialize(0, include_issues=include_issues)
+        if len(_wire_json(zero_recs)) <= limit:
+            lo, hi = 0, max_bonds
+            while lo < hi:
+                mid = (lo + hi + 1) // 2
+                if len(_wire_json(_materialize(mid, include_issues=include_issues))) <= limit:
+                    lo = mid
+                else:
+                    hi = mid - 1
+            return _wire_json(_materialize(lo, include_issues=include_issues))
+    return _wire_truncate_list(_materialize(0, include_issues=False), limit, total_orig=len(items))
+
+
+def _wire_compact_generic_item(row, str_cap, op_cap):
+    if not isinstance(row, dict):
+        if isinstance(row, str) and len(row) > str_cap:
+            return row[:str_cap]
+        return row
+    out = {}
+    compacted = False
+    for k, v in row.items():
+        if k in _GENERIC_HEAVY_KEYS:
+            compacted = True
+            continue
+        if v is None:
+            continue
+        if isinstance(v, str):
+            if len(v) > str_cap:
+                out[k] = v[:str_cap]
+                compacted = True
+            else:
+                out[k] = v
+        elif isinstance(v, (int, float, bool)):
+            out[k] = v
+        elif isinstance(v, list):
+            if len(v) > op_cap:
+                out[k] = [_wire_compact_bond_item(x, min(str_cap, 96)) for x in v[:op_cap]]
+                out[k + '_total'] = len(v)
+                compacted = True
+            else:
+                out[k] = [_wire_compact_bond_item(x, min(str_cap, 96)) for x in v]
+        elif isinstance(v, dict):
+            slim_d = _wire_compact_bond_item(v, min(str_cap, 96))
+            if len(_wire_json(slim_d)) <= max(256, str_cap * 2):
+                out[k] = slim_d
+            else:
+                compacted = True
+    if compacted:
+        out['_side_compacted'] = True
+    return out
+
+
+def _wire_compact_generic_list(items, limit):
+    """非标准 _WIRE_COLUMNS 列表（如 amendment_results）及超长列表的渐进瘦身与带标记截断。"""
+    last_slim = items
+    for str_cap, op_cap in ((256, 8), (96, 3), (48, 1)):
+        slim = [_wire_compact_generic_item(row, str_cap, op_cap) for row in items]
+        last_slim = slim
+        candidate = _wire_json(slim)
+        if len(candidate) <= limit:
+            return candidate
+    truncated = _wire_truncate_list(last_slim, limit, total_orig=len(items))
+    if truncated is not None:
+        return truncated
+    try:
+        return pack_workflow_object({'value': items}, 'side', limit, field_only=True)
+    except ValueError:
+        return None
+
+
 def workflow_side_json(value, *, limit=74999):
-    """旁路列表保留条数和编号，优先保留实值；超大字典优先瘦身或归档。完整记录由 result_json 还原。"""
+    """旁路列表保留条数和编号，优先保留实值；超大字典/押券/非标准列表优先瘦身、带标记截断或归档。完整记录由 result_json 还原。"""
     raw = _wire_json(value)
     if len(raw) <= limit:
         return raw
     if isinstance(value, list):
-        for level in (1, 2):
-            items = [_wire_record(row, level) for row in value]
-            if any(not item for item in items):
-                break
-            brief = _wire_json(items)
-            if len(brief) <= limit:
-                return brief
+        if value and any(isinstance(r, dict) and 'bond_items' in r for r in value):
+            compact = _wire_compact_collateral_list(value, limit)
+            if compact is not None:
+                return compact
+        is_amendment_list = bool(
+            value and any(isinstance(r, dict) and ('amendment_id' in r or 'operations' in r) for r in value)
+        )
+        if not is_amendment_list:
+            for level in (1, 2):
+                items = [_wire_record(row, level) for row in value]
+                if any(not item for item in items):
+                    break
+                brief = _wire_json(items)
+                if len(brief) <= limit:
+                    return brief
         if value and all(isinstance(r, dict) and ('role' in r or 'entity_types' in r) for r in value):
             compact = _wire_compact_lookup_list(value, limit)
             if compact is not None:
                 return compact
+        compact = _wire_compact_generic_list(value, limit)
+        if compact is not None:
+            return compact
     elif isinstance(value, dict):
         compact = _wire_compact_dict(value, limit)
         if compact is not None:
@@ -238,7 +431,7 @@ def workflow_side_json(value, *, limit=74999):
     raise ValueError('WORKFLOW_SIDE_OUTPUT_TOO_LARGE')
 
 
-def pack_workflow_object(value, kind, limit, *, keep_ids=(), keep_sources=(), active_sources=(), field_only=False):
+def pack_workflow_object(value, kind, limit, *, keep_ids=(), keep_sources=(), active_sources=(), field_only=False, allow_bare_index=True):
     """按字符预算返回 JSON。完整快照与只读索引一起传递，不依赖进程内缓存。"""
     value = restore_workflow_object(value, kind)
     raw = _wire_json(value)
@@ -292,6 +485,11 @@ def pack_workflow_object(value, kind, limit, *, keep_ids=(), keep_sources=(), ac
                     k: a for k, a in data.items()
                     if a.get('last_inquiry_id') in pinned or a.get('last_quote_id') in pinned
                 }
+            elif level >= 1 and key in (
+                'es_entity_recognitions', 'fuzzy_entity_recognitions', 'money_price_memory',
+            ):
+                # 展示和主数据明细不重复塞进压缩包外的只读索引，解包后仍全量可用。
+                continue
             elif level >= 2 and key in ('issues', 'amendment_messages', 'ack_proposals', 'entity_lookup_requests'):
                 continue
             else:
@@ -299,6 +497,12 @@ def pack_workflow_object(value, kind, limit, *, keep_ids=(), keep_sources=(), ac
         if kind == 'state' and level == 3:
             _wire_visible_links(view)
         packed = _wire_json(view)
+        if len(packed) <= limit:
+            return packed
+    if kind == 'result' or (kind == 'state' and allow_bare_index):
+        # 最后只保留身份索引和无损正文，不能把被截断的数组误当成有效结果或状态。
+        index = {k: v for k, v in value.items() if k in _WIRE_SCOPE}
+        packed = _wire_json({**index, _WIRE_ARCHIVE: encoded})
         if len(packed) <= limit:
             return packed
     raise ValueError(error)

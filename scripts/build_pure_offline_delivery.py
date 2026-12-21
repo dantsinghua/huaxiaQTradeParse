@@ -13,9 +13,7 @@ Deliverable layout (`outputs/huaxia-corpus-parser-offline-bundle` & `.tar.gz`):
 from __future__ import annotations
 
 import ast
-import csv
 import hashlib
-import io
 import json
 import os
 from pathlib import Path
@@ -31,7 +29,7 @@ ROOT = Path(__file__).resolve().parents[1]
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
-from huaxia.msg_tester_web import TEMPLATE_SAMPLE_ROWS, build_template_xlsx_bytes
+from huaxia.corpus_io import build_template_csv_bytes, build_template_xlsx_bytes
 
 SKIP_STDLIB_DIRS = {
     '__pycache__',
@@ -419,6 +417,15 @@ def build_module_01_backend(bundle_root: Path, portable_py: Path) -> dict:
     # OCR 同义词归一化库（HUAXIA_OCR_SYNONYMS_PATH 缺省读取此文件；缺失时退回代码内置词表）
     if (ROOT / 'datasets/ocr/ocr_synonyms.json').is_file():
         copy_file(ROOT / 'datasets/ocr/ocr_synonyms.json', d / 'datasets/ocr/ocr_synonyms.json')
+    # msg_parser LLM 提示词输出 JSON Schema（F-A~F-E）
+    msg_parser_schemas = ROOT / 'huaxia/msg_parser/llm/prompts/schemas'
+    if msg_parser_schemas.is_dir():
+        for schema_file in sorted(msg_parser_schemas.glob('*.json')):
+            if schema_file.is_file():
+                copy_file(schema_file, d / 'huaxia/msg_parser/llm/prompts/schemas' / schema_file.name)
+    # 终端八列及旧六列命令行跑批入口
+    if (ROOT / 'scripts/run_terminal_batch.py').is_file():
+        copy_file(ROOT / 'scripts/run_terminal_batch.py', d / 'scripts/run_terminal_batch.py')
     for sch_rel in ('schemas/spot-bond-contract.json', 'schemas/contract.json', 'schemas/context-contract.json', 'schemas/quote-conditions.json'):
         copy_file(ROOT / sch_rel, d / sch_rel)
 
@@ -674,6 +681,8 @@ def build_module_02_tester_web(bundle_root: Path, portable_py: Path) -> dict:
             copy_file(ROOT / rel, d / rel)
         elif rel == 'scripts/__init__.py':
             write_text_file(d / rel, '')
+    if (ROOT / 'scripts/run_terminal_batch.py').is_file():
+        copy_file(ROOT / 'scripts/run_terminal_batch.py', d / 'scripts/run_terminal_batch.py')
 
     copy_file(ROOT / 'msg_tester_web.env.example', d / 'msg_tester_web.env.example')
     if (ROOT / 'frontend').is_dir():
@@ -704,13 +713,8 @@ exec "$PY_BIN" -I -S -B -m http.server "$PORT" --bind "$HOST" --directory "$BASE
     if (ROOT / 'datasets/es_sync_samples').is_dir():
         copy_tree_clean(ROOT / 'datasets/es_sync_samples', d / 'datasets/es_sync_samples')
 
-    (d / 'chat_corpus_import_template.xlsx').write_bytes(build_template_xlsx_bytes())
-    csv_buf = io.StringIO()
-    writer = csv.writer(csv_buf)
-    writer.writerow(['消息角色', '我方', '对方', '消息内容'])
-    for row in TEMPLATE_SAMPLE_ROWS:
-        writer.writerow([row['role'], row['our_party'], row['counterparty'], row['content']])
-    (d / 'chat_corpus_import_template.csv').write_bytes(b'\xef\xbb\xbf' + csv_buf.getvalue().encode('utf-8'))
+    (d / 'chat_corpus_import_template.xlsx').write_bytes(build_template_xlsx_bytes(layout='terminal'))
+    (d / 'chat_corpus_import_template.csv').write_bytes(build_template_csv_bytes(layout='terminal'))
 
     service_ctl = """#!/bin/sh
 # 100% pure-offline zero-dependency testing platform launcher (built-in python3.12 -I -S -B, zero external CDN)
@@ -892,7 +896,7 @@ esac
   2. **资金语料解析**：多轮回购询价要素归约、验券/对券清单与自动 ES 实体（理财产品/资管计划/质押债券/对手机构）识别；
   3. **ES 模糊匹配测试**：支持四类 `.txt`/`.ok`/`.zip` 文件导入同步与实时分词识别（`机构 / 债券 / 资管计划 / 产品` 全称、简称、代码）。
 - **在线灵活切换工作流**：支持通过 `msg_tester_web.env` 与页面顶部「⚙️ 工作流配置」在线切换并持久化现券/资金 Dify 工作流。
-- **独立跑批测试**。现券使用 `/batch`，资金使用 `/batch#money`。资金原始表 5 列、标注表 23 列。支持解析后追加标注、差异核对和结果导出。详见 `README-money-batch.md`。断网时请将 `MSG_TESTER_BATCH_MODE` 改为 `dsl`，资金可单独指定 `MSG_TESTER_MONEY_BATCH_MODE`。
+- 从 `/batch` 进入现券，`/batch#money` 进入资金。原始消息采用终端八列，现券带标注 21 列，资金带标注 26 列。模拟、跑批和联网共用当前业务域的真实 Dify 流程。旧模板的后补标注及下载仍兼容。详见 `README-money-batch.md`。
 
 ## 2. 内网离线部署与启动
 

@@ -525,6 +525,7 @@ class SpotBusinessSheetBuilder:
 
         # S7：成交最新状态（state.deals 与本轮 deal_supplements）里的本方户名/分配，供成交行回填
         supplements = [d for d in (res.get('deal_supplements') or []) if isinstance(d, dict)]
+        allocated_ids = {str(d['deal_id']) for d in supplements if d.get('deal_id')}
         for dd in [*(st.get('deals') or []), *deals, *supplements]:
             if not isinstance(dd, dict) or not dd.get('deal_id'):
                 continue
@@ -569,6 +570,12 @@ class SpotBusinessSheetBuilder:
         # 改成交：有 deal 修改记录但成交未出现在本轮 deal_results 时，以成交最新状态补一行
         for did, ams in deal_amends.items():
             if did in row_ids:
+                continue
+            if did in allocated_ids and all(
+                op.get('field') in ('our_account_raw', 'account_allocations')
+                for amendment in ams for op in amendment.get('operations') or ()
+            ):
+                # 分配变更已登记在本轮补充明细，原成交按编号回填，不能再追加一行重复核量。
                 continue
             latest = self._latest_deal_obj.get((skey, did))
             after: dict[str, Any] = {}
@@ -1033,6 +1040,12 @@ class SpotBusinessSheetBuilder:
         iid = str(d.get('inquiry_id') or (lrow or {}).get('inquiry_id') or '')
         acct = df.get('our_account_raw') or ''
         allocs = _fmt_allocations(df.get('account_allocations'))
+        if df.get('counterparty_account_allocations'):
+            peer_allocs = _fmt_allocations(df['counterparty_account_allocations'])
+            allocs = ' / '.join(x for x in (allocs, '对方　' + peer_allocs) if x)
+        if df.get('unassigned_account_allocations'):
+            pending = _fmt_allocations(df['unassigned_account_allocations'])
+            allocs = ' / '.join(x for x in (allocs, '待核　' + pending) if x)
         acct_src = ''
         if acct or allocs:
             src_mid = df.get('account_allocation_message_id')

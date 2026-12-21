@@ -78,8 +78,112 @@ def _counter_from_sent_only(messages, item):
     return True
 
 
+def _legacy_undirected_kind(case, expect):
+    """仅识别旧基准中没有买卖依据的单券询价。只看输入、历史和原标注。"""
+    item = expect.get('inquiry') or {}
+    fields = item.get('fields') or {}
+    bond = item.get('bond')
+    if (not bond or fields.get('our_direction') != 'bid'
+            or set(fields) != {'our_direction', 'yield_pct', 'volume_wan', 'counter_yield_pct', 'counter_volume_wan'}
+            or fields['yield_pct'] is None):
+        return None
+    if case.get('bench_id'):
+        segment, turn = S.locate_turn(case['bench_id'])
+        rows = S.benchmark_segments()[segment][:turn + 1]
+        turns = [(row['direction'], row['raw_text']) for row in rows]
+    elif case.get('turns'):
+        turns = case['turns']
+    else:
+        return None
+
+    role, text = turns[-1]
+    side = re.compile(r'买|卖|出|收|给|要|拿|接|点|转|借|付|成交|拍板|bid|ofr|offer|tkn|gvn|done|(?<![a-z])[bo](?![a-z])', re.I)
+    if side.search(text):
+        return None
+    anchors = [i for i, (_, body) in enumerate(turns[:-1]) if bond in body]
+    if role == 'sent' and fields['counter_yield_pct'] is None and fields['counter_volume_wan'] is None:
+        # 首笔只报本方价，或转发双边盘后仅追问、补本方量，均未选择买卖方向。
+        if bond in text and not anchors and fields['volume_wan'] is None:
+            return 'inquiry'
+        if not anchors or bond in text:
+            return None
+        start = anchors[-1]
+        if turns[start][0] != 'sent' or not re.search(r'\d\s*[/／]\s*\d', turns[start][1]):
+            return None
+        if any(side.search(body) for _, body in turns[start:]):
+            return None
+        size = fields['volume_wan']
+        if size is None and re.search(r'[?？吗么]|多少|几|问|有无|有没有', text):
+            return 'inquiry'
+        if size is not None and re.search(r'(?<![\d.])' + re.escape(str(size)) + r'(?![\d.])', text):
+            return 'inquiry'
+        return None
+
+    # 旧标注将双边盘卖腿直接填入对手栏。仅在原价、标注卖价与输入两腿逐一相符时迁移。
+    if (role != 'received' or bond not in text or fields['volume_wan'] is not None
+            or fields['counter_volume_wan'] is None or fields['counter_yield_pct'] is None
+            or len(anchors) != 1):
+        return None
+    start = anchors[0]
+    if turns[start][0] != 'sent' or side.search(turns[start][1]):
+        return None
+    if any(side.search(body) for actor, body in turns[start + 1:-1] if actor == 'sent'):
+        return None
+    bid, ofr = fields['yield_pct'], fields['counter_yield_pct']
+    if bid == ofr:
+        return None
+    pair = rf'(?<![\d.]){re.escape(str(bid))}0*[^\d\n]*[/／][^\d\n]*{re.escape(str(ofr))}0*(?![\d.])'
+    if len(re.findall(pair, text)) == 1:
+        return 'book'
+    return None
+
+
+def _check_undirected_inquiry(tc, case, expect, prev_state, resp):
+    kind = _legacy_undirected_kind(case, expect)
+    if kind is None:
+        return expect
+    item = expect['inquiry']
+    original = item['fields']
+    state = resp['state']
+    current = S.find_inquiry(state, item['bond'])
+    tc.assertIsNotNone(current)
+    # 压缩状态允许省略值为 None 的字段，空串或默认方向均不接受。
+    tc.assertIsNone(current['fields'].get('our_direction'))
+    updated = {**original, 'our_direction': None}
+    if kind == 'book':
+        previous = S.find_inquiry(prev_state, item['bond'])
+        tc.assertIsNotNone(previous)
+        tc.assertEqual(current['inquiry_id'], previous['inquiry_id'])
+        tc.assertIsNone(previous['fields'].get('our_direction'))
+        for key in ('yield_pct', 'volume_wan'):
+            tc.assertEqual(previous['fields'].get(key), original[key])
+            tc.assertEqual(current['fields'].get(key), original[key])
+        for key in ('counter_yield_pct', 'counter_volume_wan'):
+            tc.assertIsNone(previous['fields'].get(key))
+            tc.assertIsNone(current['fields'].get(key))
+            updated[key] = None
+
+        # 以原标注和输入上的两腿为准，独立核对当轮报价、状态留存和同一询价上的关联。
+        quotes = resp['result']['quote_results']
+        tc.assertEqual(len(quotes), 1)
+        quote_id = quotes[0]['quote_id']
+        tc.assertTrue(quote_id)
+        tc.assertIn(quote_id, current['related_quote_ids'])
+        saved = [q for q in state['quotes'] if q['quote_id'] == quote_id]
+        tc.assertEqual(len(saved), 1)
+        for quote in (quotes[0], saved[0]):
+            leg = quote['fields']
+            tc.assertEqual(leg['bond_name'], item['bond'])
+            tc.assertEqual(leg['bond_code'], current['fields']['bond_code'])
+            tc.assertEqual(leg['bid_yield_pct'], original['yield_pct'])
+            tc.assertEqual(leg['ofr_yield_pct'], original['counter_yield_pct'])
+            tc.assertIsNone(leg.get('bid_volume_wan'))
+            tc.assertEqual(leg['ofr_volume_wan'], original['counter_volume_wan'])
+    return {**expect, 'inquiry': {**item, 'fields': updated}}
+
+
 def _replay_expectations(tc, case, prev_state, resp):
-    expect = case["expect"]
+    expect = _check_undirected_inquiry(tc, case, case['expect'], prev_state, resp)
     if case.get("bench_id"):
         message = S.bench_turn_message(case["bench_id"])
         if expect.get("inquiries"):

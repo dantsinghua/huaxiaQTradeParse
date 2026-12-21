@@ -38,6 +38,11 @@ AM_NUM = r'\d+(?:\.\d+)?'
 AM_UNIT = r'kw|万元|亿元|万|亿|元|k|w|e'
 AM_ASSIGN = r'(?:改成|改为|改到|调整为|调整到|变成|总共|总计|合计|减到|增至|改)'
 AM_NUMERIC_ASSIGN = re.compile(AM_ASSIGN + r'\s*(?=\d|(?:[A-Za-z]\s*)?[+\-]\s*\d)')
+AM_PLEDGE_TYPES = re.compile(
+    r'(?:^|[，,；;。\s])\s*(?:只|仅)?(?:质押品|抵押品|押品|质押券|押券|压券|质押|押|压)'
+    r'(?:类型|要求|类别)?\s*[:：]?\s*(?:只限|仅限|限制为|限定为|要求|只收|仅收|限|改为|改成|为|用)?\s*'
+    r'((?:AAA|AA\+?)?\s*(?:国债|国开债|政金债|政策性金融债|金融债|利率债?|同业存单|存单|CD|信用债?|'
+    r'地方政府债|地方债|商金债?|城投债|企业债|公司债|二级资本债|永续债|PPN))(?=\s*[。！!，,；;]?\s*$)', re.I)
 AM_VALUE = re.compile(r'(?P<amount>' + AM_NUM + r'\s*(?:' + AM_UNIT + r')(?![A-Za-z0-9_]))|'
                       r'[1-9]\d*\s*(?:个月|[dDmM天日月])|' + AM_NUM + r'(?:\s*(?:%|bp))?', re.I)
 
@@ -68,6 +73,22 @@ def am_sync(state):
                     values=links.setdefault(mid,[])
                     if qid not in values:values.append(qid)
     return registry
+
+
+def am_link_inquiry_views(items, registry):
+    """只为匹配既有登记的询价展示副本补编号和版本。没有变更时也能追到原报价。"""
+    for item in items or []:
+        qid, iid = item.get('business_quote_id'), item.get('inquiry_id')
+        record = registry.get(qid) if qid and iid else None
+        if (not record or record.get('entity_type') != 'inquiry' or record.get('entity_id') != iid
+                or record.get('quote_id') != qid or not record.get('version')):
+            continue
+        if (item.get('quote_id') not in (None, qid)
+                or item.get('quote_version') not in (None, record['version'])
+                or item.get('version') not in (None, record['version'])):
+            continue
+        item['quote_id'] = qid
+        item['quote_version'] = record['version']
 
 
 def am_reference(message):
@@ -363,6 +384,12 @@ def am_operations(message, e):
         if stated and (stated[2] or '.' in stated[1]) and len(e['_rates'](rate_raw)) == 1:
             ops.append({'field': 'rate_pct', 'operation': 'set', 'value': float(stated[1]),
                         'unit': '%', 'source_text': stated[0]})
+    # 同一条定向改量中的押品限制是该笔条件，不能创建对券、验券或折扣结论。
+    if any(op['field'] == 'amount_wan' for op in ops) and not any(op['field'] == 'collateral_conditions' for op in ops):
+        pledge = AM_PLEDGE_TYPES.search(raw)
+        if pledge:
+            ops.append({'field': 'collateral_types', 'operation': 'set', 'value': [pledge[1].strip()],
+                        'unit': '押品类型', 'source_text': pledge[0].strip()})
     return ops
 
 
@@ -542,7 +569,7 @@ def am_new_inquiry_accounts(message, direction, *, is_local=None):
 
 
 AM_DIRECT_RESOLUTIONS = ('unique_context', 'explicit_quote_id', 'quoted_message')
-AM_DIRECT_FIELDS = ('amount_wan', 'rate_pct', 'tenor', 'settlement_speed')
+AM_DIRECT_FIELDS = ('amount_wan', 'rate_pct', 'tenor', 'settlement_speed', 'collateral_types')
 # M4 (用户裁决 2026-12-11): an explicit account correction with a unique target applies directly.
 AM_ACCOUNT_DIRECT_FIELDS = ('our_account_raw', 'counterparty_account_raw')
 AM_ACCOUNT_CORRECTION = re.compile(r'更正|改为|改成|换成|换为|改用|应为|写错|以.{0,16}为准')
@@ -557,6 +584,23 @@ def am_explicit_account_op(op, message):
         and isinstance(value, str) and value.strip() and value in raw
         and value != op.get('old_value') and AM_ACCOUNT_CORRECTION.search(raw)
     )
+
+
+def am_account_assignment(message, record, state):
+    """单个明确角色和完整新户名可直接核对。多条并列指令仍由原有逐字段流程处理。"""
+    raw = _am_guard('cg_strip_broker')(message['raw_text']).strip()
+    match = re.fullmatch(
+        r'(?:(?:这笔|那笔|本笔|上笔|上一笔)\s*[,，]?\s*)?'
+        r'(?:本方|我方|我们|我|你方|你们|你|对方|对手方|对手|融资方|借入方|出资方|出借方)(?:的)?\s*'
+        r'(?:账户|帐户|户名|产品户|户)\s*(?:更正为|改为|改成|换成|换为|改用|应为)\s*[:：]?\s*'
+        r'([\w（）()—－-]{2,60})\s*[。！!]*', raw)
+    if not match or not _am_guard('cg_account_shape_ok')(match[1], state):
+        return None
+    value = match[1]
+    roles = [field for field in AM_ACCOUNT_DIRECT_FIELDS if am_account_role_supported(field, value, message, record)]
+    if len(roles) != 1 or value in (record['fields'].get(k) for k in AM_ACCOUNT_DIRECT_FIELDS):
+        return None
+    return {'field': roles[0], 'operation': 'set', 'value': value, 'unit': '字段值', 'source_text': raw}
 
 
 def am_direct_apply(state, record, computed, message, e, *, proposal_id=None):
@@ -756,10 +800,14 @@ def am_special(message, state, e, model_events=None, *, ordinal_target=None):
                 if held_ops:
                     ops = [dict(op, source_text=held_src.get('raw_text'), source_message_id=held_by) for op in held_ops]
                     pending_mid = held_by
-        if record and model_events is None and (not ops or entity_change):
+        assignment = (am_account_assignment(message, record, state)
+                      if record and record['entity_type'] == 'inquiry' and not ops else None)
+        if assignment:
+            ops.append(assignment)
+        if not assignment and record and model_events is None and (not ops or entity_change):
             return None
         errors = [] if record else [resolution]
-        if record and model_events is not None and (entity_change or not ops):
+        if not assignment and record and model_events is not None and (entity_change or not ops):
             proposed, proposal_errors = am_model_operations(model_events, record, message, e, ops, state)
             ops.extend(proposed)
             errors.extend(proposal_errors)
@@ -986,21 +1034,25 @@ def am_ack_resolution(out, message, state, registry, engine):
 
     deal_intent   -> out['ack_resolution'] marks the deal confirmation (repo deal ledger reads it);
     modification  -> a modification still held for review on a unique target takes effect;
+                     with an explicit deal word ("好的，成交"/"可以，done"), it also confirms the deal;
     other / none  -> no business effect.
     """
     raw = message.get('raw_text') or ''
     if _am_guard('cg_is_single_term_ack')(raw):
         return None  # 单要素应答（利率OK/金额没问题）: never a confirmation, never a review release
+    ack_deal = False
     if not _am_guard('cg_is_ack')(raw):
-        # "好的，成交" / "done" also accepts a pending proposal (it is not a pure acknowledgement otherwise).
+        # "好的，成交" / "可以，done" / "done" also accepts a pending proposal or modification.
         context = state.get('last_content') or {}
-        if not (context.get('kind') == 'proposal' and _am_guard('cg_is_ack_deal')(raw)):
+        if not (context.get('kind') in ('proposal', 'modification') and _am_guard('cg_is_ack_deal')(raw)):
             return None
-        iid = context.get('inquiry_id')
-        if any(isinstance(c, dict) and c.get('event_type') in ('open', 'update', 'cancel') and c.get('inquiry_id') in (None, iid) for c in out.get('changes', [])):
-            return None
-        resolution = {'kind': 'proposal', 'context_message_id': context.get('message_id'), 'effect': 'none', 'accepted_by': 'ack_deal'}
-        return am_accept_proposal(out, message, state, registry if registry is not None else am_sync(state), engine, context, resolution)
+        ack_deal = True
+        if context.get('kind') == 'proposal':
+            iid = context.get('inquiry_id')
+            if any(isinstance(c, dict) and c.get('event_type') in ('open', 'update', 'cancel') and c.get('inquiry_id') in (None, iid) for c in out.get('changes', [])):
+                return None
+            resolution = {'kind': 'proposal', 'context_message_id': context.get('message_id'), 'effect': 'none', 'accepted_by': 'ack_deal'}
+            return am_accept_proposal(out, message, state, registry if registry is not None else am_sync(state), engine, context, resolution)
     if any(c.get('event_type') in ('open', 'update', 'cancel', 'quote') for c in out.get('changes', []) if isinstance(c, dict)):
         return None  # the message carried business content after all (e.g. an answered amount question)
     context = state.get('last_content') or {}
@@ -1008,6 +1060,8 @@ def am_ack_resolution(out, message, state, registry, engine):
         registry = am_sync(state)
     kind = context.get('kind') or 'none'
     resolution = {'kind': kind, 'context_message_id': context.get('message_id'), 'effect': 'none'}
+    if ack_deal:
+        resolution['accepted_by'] = 'ack_deal'
     if kind == 'deal_intent':
         src = (state.get('sources') or {}).get(context.get('message_id')) or {}
         prop_dir = context.get('proposer_direction') or src.get('message_direction')
@@ -1026,7 +1080,32 @@ def am_ack_resolution(out, message, state, registry, engine):
     record = registry.get(context.get('quote_id'))
     if not record or record.get('entity_type') != 'inquiry' or record.get('review_status') != 'needs_clarification':
         resolution['effect'] = 'already_applied' if record else 'none'
+        # 明确修改已在提议轮直接生效。对方纯应答时只确认修改不生新成交；若同时带明确成交词则一并确认成交。
+        if record and record.get('entity_type') == 'inquiry':
+            source = (state.get('sources') or {}).get(context.get('message_id')) or {}
+            inquiry = next((i for i in state.get('inquiries') or []
+                            if i.get('inquiry_id') == record.get('entity_id') and i.get('status') != 'cancelled'), None)
+            if (inquiry and inquiry.get('updated_message_id') == context.get('message_id')
+                    and source.get('message_direction') != message.get('message_direction')
+                    and source.get('sender_id') != message.get('sender_id')
+                    and am_response_allowed(message, state, context, inquiry)):
+                resolution.update(inquiry_id=inquiry['inquiry_id'], quote_id=record['quote_id'])
+                if ack_deal:
+                    resolution['effect'] = 'deal_confirmed'
+            elif ack_deal and source and (
+                source.get('message_direction') == message.get('message_direction')
+                or (source.get('sender_id') and source.get('sender_id') == message.get('sender_id'))
+            ):
+                resolution['effect'] = 'proposer_self_ack'
         return resolution
+    if ack_deal:
+        source = (state.get('sources') or {}).get(context.get('message_id')) or {}
+        if source and (
+            source.get('message_direction') == message.get('message_direction')
+            or (source.get('sender_id') and source.get('sender_id') == message.get('sender_id'))
+        ):
+            resolution['effect'] = 'proposer_self_ack'
+            return resolution
     blocked = state.setdefault('blocked_inquiries', {})
     iid = record['entity_id']
     inq = next((i for i in state.get('inquiries', []) if i.get('inquiry_id') == iid), None)
@@ -1073,7 +1152,8 @@ def am_ack_resolution(out, message, state, registry, engine):
         if cur_item.get('inquiry_id') == iid:
             cur_item.update({k: copy.deepcopy(inq[k]) for k in ('fields', 'status', 'issues', 'missing_fields') if k in inq})
             cur_item.pop('review_status', None)
-    resolution.update(effect='modification_applied', inquiry_id=iid, quote_id=record['quote_id'])
+    resolution.update(effect='deal_confirmed' if ack_deal else 'modification_applied',
+                      inquiry_id=iid, quote_id=record['quote_id'])
     if out.get('processing_status') == 'needs_clarification' and not any(
             i.get('inquiry_id') in blocked for i in state.get('inquiries', []) if i.get('status') != 'cancelled'):
         out['processing_status'] = 'ok'

@@ -6,6 +6,8 @@
 import __future__
 import ast
 import base64
+import importlib
+import importlib.util
 import json
 import os
 from pathlib import Path
@@ -241,13 +243,75 @@ class WorkflowCompatibilityTests(unittest.TestCase):
 
 @unittest.skipUnless(DIFY_API.is_dir(), '本机 Dify 源码不可用，未核验源码契约')
 class LocalDifySourceContractTests(unittest.TestCase):
+    def graphon_module(self, name):
+        """1.18 将节点移到 Graphon。按 API 依赖选契约，拒绝错配的源码副本。"""
+        transformer = DIFY_API / 'core/helper/code_executor/template_transformer.py'
+        imports = ast.parse(transformer.read_text()).body
+        if not any(isinstance(n, ast.ImportFrom) and n.module == 'graphon.variables.utils'
+                   and any(alias.name == 'dumps_with_segments' for alias in n.names) for n in imports):
+            return None
+
+        if 'DIFY_GRAPHON_DIR' in os.environ:
+            root = Path(os.environ['DIFY_GRAPHON_DIR'])
+        else:
+            roots = list(DIFY_API.glob('.venv/lib/python*/site-packages/graphon'))
+            self.assertEqual(len(roots), 1, '请用 DIFY_GRAPHON_DIR 指明同版本的 graphon 包目录')
+            root = roots[0]
+        expected = root.joinpath(*name.split('.')).with_suffix('.py')
+        self.assertTrue(expected.is_file(), f'缺少 Dify Graphon 源码 {expected}')
+        if importlib.util.find_spec('graphon') is None:
+            self.skipTest('需在该 Dify 版本的 Python 环境内运行 Graphon 源码契约')
+        module = importlib.import_module('graphon.' + name)
+        self.assertEqual(Path(module.__file__).resolve(), expected.resolve())
+        return module
+
+    @staticmethod
+    def image_file():
+        from graphon.file.enums import FileTransferMethod, FileType
+        from graphon.file.models import File
+
+        return File(file_type=FileType.IMAGE, transfer_method=FileTransferMethod.LOCAL_FILE,
+                    reference='test-local')
+
     def test_native_thinking_tag_matches_reviewed_source(self):
+        reasoning = self.graphon_module('nodes.llm.reasoning')
+        if reasoning is not None:
+            entities = self.graphon_module('nodes.llm.entities')
+            self.assertEqual(entities.LLMNodeData.model_fields['reasoning_format'].default, 'tagged')
+            wrapped = '<think>probe</think>{}'
+            self.assertEqual(reasoning.split_reasoning(wrapped), (wrapped, ''))
+            for mode, expected in (('tagged', (wrapped, '')), ('separated', ('{}', 'probe'))):
+                with self.subTest(mode=mode):
+                    self.assertEqual(reasoning.split_reasoning(wrapped, mode), expected)
+                    self.assertEqual(reasoning.extract_stream_reasoning(
+                        full_text=wrapped, reasoning_format=mode), expected)
+            return
         tree = ast.parse((DIFY_API / 'core/model_runtime/model_providers/__base/large_language_model.py').read_text())
         value = next(n.value for n in tree.body if isinstance(n, ast.Assign)
                      and any(isinstance(t, ast.Name) and t.id == 'HTML_THINKING_TAG' for t in n.targets))
         self.assertEqual(ast.literal_eval(value), THINKING)
 
     def test_actual_if_else_run_outputs_and_false_handle(self):
+        node = self.graphon_module('nodes.if_else.if_else_node')
+        if node is not None:
+            from graphon.variables.segments import ArrayFileSegment
+
+            data = node.IfElseNodeData(cases=[dict(case_id='true', logical_operator='and', conditions=[
+                dict(variable_selector=['sys', 'files'], comparison_operator='not empty'),
+            ])])
+            for files, expected, handle in (([], False, 'false'), ([self.image_file()], True, 'true')):
+                with self.subTest(present=expected):
+                    segment = ArrayFileSegment(value=files)
+                    pool = SimpleNamespace(get=lambda key, value=segment: value if key == ['sys', 'files'] else None)
+                    instance = SimpleNamespace(node_data=data, runtime_state=SimpleNamespace(variable_pool=pool))
+                    instance._evaluate_cases = node.IfElseNode._evaluate_cases.__get__(instance)
+                    result = node.IfElseNode._run(instance)
+                    self.assertEqual(result.status, 'succeeded')
+                    self.assertEqual(set(result.outputs), {'result', 'selected_case_id'})
+                    self.assertIs(result.outputs['result'], expected)
+                    self.assertEqual(result.outputs['selected_case_id'], handle)
+                    self.assertEqual(result.edge_source_handle, handle)
+            return
         not_empty = source_function(DIFY_API / 'core/workflow/utils/condition/processor.py', '_assert_not_empty')
         for files, expected in ((None, False), ([], False), ([object()], True)):
             with self.subTest(present=expected):
@@ -268,8 +332,18 @@ class LocalDifySourceContractTests(unittest.TestCase):
                 self.assertEqual(result.edge_source_handle, 'true' if expected else 'false')
 
     def test_actual_code_serializer_rejects_file_object_accepts_boolean(self):
+        utils = self.graphon_module('variables.utils')
+        codec = {'json': json} if utils is None else {'dumps_with_segments': utils.dumps_with_segments}
         serialize = source_function(DIFY_API / 'core/helper/code_executor/template_transformer.py',
-                                    'serialize_inputs', 'TemplateTransformer', json=json, b64encode=base64.b64encode)
+                                    'serialize_inputs', 'TemplateTransformer', b64encode=base64.b64encode, **codec)
+        if utils is not None:
+            from graphon.variables.segments import ArrayFileSegment
+
+            image = self.image_file()
+            with self.assertRaises(TypeError):
+                serialize(None, {'images': [image]})
+            encoded = serialize(None, {'images': ArrayFileSegment(value=[image])})
+            self.assertEqual(json.loads(base64.b64decode(encoded)), {'images': [image.model_dump(mode='json')]})
         # 非 JSON 对象模拟 File 边界，绝不冒称加载了真实上传文件。
         with self.assertRaises(TypeError):
             serialize(None, {'images': [object()]})

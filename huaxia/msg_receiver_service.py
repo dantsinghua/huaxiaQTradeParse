@@ -59,7 +59,7 @@ from huaxia.bond_parser import BondPipeline, format_epoch_ms
 from huaxia.bond_parser.business_view import build_bond_business_rows
 from huaxia.bond_parser.extractors import parse_message_datetime
 from huaxia.bond_parser.quebee import build_quebee_mq_messages, enrich_spot_result_with_quebee_fields
-from huaxia.context_client import DifyContextClient, workflow_used_model
+from huaxia.context_client import DIFY_QUOTA_EXHAUSTED, DifyContextClient, is_dify_quota_exhausted, workflow_used_model
 from huaxia.workflow_wire import loads_workflow_field, loads_workflow_object, workflow_state_input
 from huaxia.context_engine import _instant, _scope_date
 from huaxia.corpus_io import (
@@ -219,6 +219,9 @@ from huaxia.integrations import (
 from huaxia.master_db_source import MasterDataDbSource
 from huaxia.money_brokers import broker_label_id, broker_name
 from huaxia.spot_reference import add_reference_risk, prepare_reference
+from huaxia.terminal_messages import history_message, terminal_session_id, terminal_timestamp
+from huaxia.tester_replay import ReplayRegistry, validate_tester_result
+from huaxia.workflow_candidates import workflow_candidates
 from huaxia.mq_publisher import MqQueuePublisher
 from huaxia.parser_router import (
     DOMAIN_TO_PARSER,
@@ -241,9 +244,13 @@ from huaxia.persistence import (
 from huaxia.repo_parser import RepoPipeline
 from huaxia.repo_parser.business_view import build_repo_business_rows
 from huaxia.money_fields import money_view_rows
-from huaxia.repo_parser.money_rows import collateral_turn_records, displayed_bond, project_money_rows
+from huaxia.repo_parser.money_rows import collateral_turn_records, displayed_bond, project_money_rows, project_money_workflow_rows
 from huaxia.repo_parser.collateral_binding import collateral_inquiry_id, collateral_warnings
-from huaxia.repo_parser.fuzzy_enrichment import account_binding, enrich_repo_result_with_fuzzy_entities
+from huaxia.repo_parser.fuzzy_enrichment import (
+    account_binding,
+    enrich_authoritative_ocr_result,
+    enrich_repo_result_with_fuzzy_entities,
+)
 from huaxia.repo_parser.targets import inquiry_targets, reconcile_money_target
 from huaxia.repo_parser.mq_format import build_repo_mq_messages, build_repo_raw_message_mq_item
 from huaxia.session_dispatcher import SessionParallelDispatcher, build_session_pair_id
@@ -251,6 +258,75 @@ from huaxia.spot_bond_context import SPOT_INTENT_LABELS_CN, is_market_quote_inte
 from huaxia.ws_hub import MqWebSocketStreamHub
 
 CST_TZ = timezone(timedelta(hours=8))
+
+
+def apply_turn_review(turn: dict, flags: list[dict], status: str) -> None:
+    """只更新复核标签，按 target_ref 精确作用于对应业务行，并在清空时同步移除旧行标签。"""
+    clean_flags = [f for f in (flags or []) if isinstance(f, dict)]
+    turn.update(risk_flags=clean_flags, review_flags=clean_flags, review_status=status)
+    if isinstance(turn.get('parser'), dict):
+        turn['parser'].update(risk_flags=clean_flags, review_status=status)
+
+    def _flag_label(item: dict) -> str:
+        code = str(item.get('code') or '').strip()
+        if not code:
+            return ''
+        field = str(item.get('field') or '').strip()
+        return f'{code}({field})' if field else code
+
+    def _row_refs(row: dict) -> set[str]:
+        refs: set[str] = set()
+        for key in ('target_ref', 'deal_id', 'inquiry_id', 'quote_id', 'business_quote_id', 'record_id', 'row_id', 'id'):
+            val = row.get(key)
+            if isinstance(val, str) and val.strip():
+                refs.add(val.strip())
+        return refs
+
+    global_codes: list[str] = []
+    scoped_codes: dict[str, list[str]] = {}
+    for item in clean_flags:
+        lbl = _flag_label(item)
+        if not lbl:
+            continue
+        tref = str(item.get('target_ref') or '').strip()
+        if tref:
+            bucket = scoped_codes.setdefault(tref, [])
+            if lbl not in bucket:
+                bucket.append(lbl)
+        elif lbl not in global_codes:
+            global_codes.append(lbl)
+
+    rows = turn.get('business_rows')
+    if isinstance(rows, list):
+        has_any_row_match = any(
+            isinstance(row, dict) and bool(_row_refs(row) & scoped_codes.keys())
+            for row in rows
+        )
+        updated_rows = []
+        for row in rows:
+            if not isinstance(row, dict):
+                updated_rows.append(row)
+                continue
+            r_codes = list(global_codes)
+            if scoped_codes:
+                refs = _row_refs(row)
+                matched_refs = [ref for ref in scoped_codes if ref in refs]
+                if matched_refs:
+                    for ref in matched_refs:
+                        for lbl in scoped_codes[ref]:
+                            if lbl not in r_codes:
+                                r_codes.append(lbl)
+                elif not has_any_row_match:
+                    for lbls in scoped_codes.values():
+                        for lbl in lbls:
+                            if lbl not in r_codes:
+                                r_codes.append(lbl)
+            updated_rows.append({
+                **row,
+                'risk_flags': r_codes,
+                'risk_flags_text': ' / '.join(r_codes),
+            })
+        turn['business_rows'] = updated_rows
 
 _FORBIDDEN_DSL_PREFIXES: tuple[str, ...] = ('/etc', '/proc', '/sys', '/dev', '/boot', '/root', '/var/spool')
 _INITIAL_ENV_DSL_DIRS: set[Path] = set()
@@ -332,7 +408,7 @@ class LiveDify118Client(DifyContextClient):
         api_key: str,
         *,
         workflow_name: str | None = None,
-        timeout: int = 120,
+        timeout: int = 300,
         ca_file: str | None = None,
         require_run_id: bool = True,
         circuit_breaker: bool = True,
@@ -834,7 +910,6 @@ def _build_grounded_money_dsl_events(message: dict, state: dict, *, collateral_m
     from huaxia.context_guards import (
         cg_account_shape_ok, cg_is_single_term_ack, cg_lender_slot, cg_nonassertive_instruction, cg_strip_broker,
     )
-    from huaxia.repo_parser.targets import inquiry_targets
 
     mid = message['message_id']
     raw = cg_strip_broker(message.get('raw_text'))
@@ -1678,6 +1753,23 @@ def load_env_file(path: Path | None, *, override: bool = False) -> Path | None:
     return resolved
 
 
+def _replace_env_file(path: Path, content: bytes):
+    # 同目录原子替换。任何失败都保留完整的上一版配置，临时文件只属于本次写入。
+    path = path.resolve()
+    path.parent.mkdir(parents=True, exist_ok=True)
+    fd, name = tempfile.mkstemp(dir=path.parent, prefix='.hx-env-', suffix='.tmp')
+    try:
+        with os.fdopen(fd, 'wb') as out:
+            out.write(content)
+            out.flush()
+            os.fsync(out.fileno())
+        if path.is_file():
+            os.chmod(name, stat.S_IMODE(path.stat().st_mode))
+        os.replace(name, path)
+    finally:
+        Path(name).unlink(missing_ok=True)
+
+
 def persist_env_updates(env_path: Path, updates: dict[str, str]) -> None:
     """将工作流配置变更无损写回 `.env` 文件（保留原有注释与顺序，严格拦截键名非法与换行注入）。"""
     formatted_updates: dict[str, str] = {}
@@ -1704,8 +1796,7 @@ def persist_env_updates(env_path: Path, updates: dict[str, str]) -> None:
         out_lines.append(ln)
     for k, fv in remaining.items():
         out_lines.append(f'{k}={fv}')
-    env_path.parent.mkdir(parents=True, exist_ok=True)
-    env_path.write_text('\n'.join(out_lines) + '\n', encoding='utf-8')
+    _replace_env_file(env_path, ('\n'.join(out_lines) + '\n').encode('utf-8'))
 
 
 def setup_receiver_logger(log_dir: Path) -> logging.Logger:
@@ -1838,21 +1929,19 @@ def _format_spot_deal_info(
     deal_obj: dict,
     message: dict,
     *,
-    fallback_inquiry_id: str = '',
-    fallback_code: str = '',
-    fallback_market: str = '',
-    fallback_name: str = '',
-    fallback_dir: str = '',
     es_entities: dict | None = None,
 ) -> dict:
     df = deal_obj.get('fields') if isinstance(deal_obj.get('fields'), dict) else {}
     stage_code = deal_obj.get('confirmation_stage') or df.get('confirmation_stage') or 'broker_ticket'
-    ex_flag = df.get('exercise_flag')
-    eff_dir = df.get('our_direction') or fallback_dir or 'bid'
-    b_code = df.get('bond_code') or fallback_code
-    b_mkt = df.get('market') or fallback_market
+    ex_flag = df.get('exercise_flag') or df.get('exercise_type')
+    eff_dir = df.get('our_direction') or None
+    b_code = df.get('bond_code') or ''
+    b_mkt = df.get('market') or ''
     sec_id = df.get('security_id') or (f'{b_code}.{b_mkt}' if (b_code and b_mkt and '.' not in str(b_code)) else b_code)
-    p_type = str(df.get('price_type') or ('1' if (df.get('net_price') is not None and df.get('yield_pct') is None) else '3'))
+    p_type = str(df.get('price_type') or (
+        '3' if df.get('yield_pct') is not None else '1' if df.get('net_price') is not None else
+        '2' if df.get('full_price') is not None else ''
+    ))
     y_pct = df.get('yield_pct')
     n_prc = df.get('net_price')
     f_prc = df.get('full_price')
@@ -1869,9 +1958,12 @@ def _format_spot_deal_info(
     else:
         price_display = '—'
 
-    y_type = df.get('yield_type') or ('EXERCISE' if (ex_flag == '行权' or df.get('is_exercise') is True) else 'MATURITY')
-    is_ex = True if y_type == 'EXERCISE' else (df.get('is_exercise') if df.get('is_exercise') is not None else False)
-    cp_raw = df.get('counter_party_name') or df.get('counterparty_name') or message.get('counterparty_name') or '待成交单确认'
+    # 报文的收益率类型可按协议默认到期。交易明细只显示本笔已有的行权证据。
+    is_ex = {'行权': True, '到期': False}.get(ex_flag, df.get('is_exercise'))
+    y_type = df.get('yield_type') or {True: 'EXERCISE', False: 'MATURITY'}.get(is_ex, '')
+    cp_raw = df.get('counterparty_name') or (
+        df.get('counter_party_name') if not df.get('counterparty_account_raw') else ''
+    ) or message.get('counterparty_name') or '待成交单确认'
     if broker_label_id(cp_raw):
         cp_raw = '待成交单确认'
 
@@ -1885,13 +1977,20 @@ def _format_spot_deal_info(
 
     return {
         'deal_id': deal_obj.get('deal_id') or '',
-        'inquiry_id': deal_obj.get('inquiry_id') or fallback_inquiry_id,
+        'agreement_no': df.get('agreement_no') or '',
+        'version': deal_obj.get('version'),
+        'status': deal_obj.get('status'),
+        'our_account_raw': df.get('our_account_raw') or '',
+        'counterparty_account_raw': df.get('counterparty_account_raw') or '',
+        'buyer_raw': df.get('buyer_raw') or '',
+        'seller_raw': df.get('seller_raw') or '',
+        'inquiry_id': deal_obj.get('inquiry_id') or '',
         'confirmation_stage': stage_code,
         'confirmation_stage_cn': DEAL_STAGE_LABELS_CN.get(stage_code, stage_code),
         'security_id': sec_id or '',
         'bond_code': b_code,
         'market': b_mkt,
-        'bond_name': df.get('symbol') or df.get('bond_name') or fallback_name,
+        'bond_name': df.get('symbol') or df.get('bond_name') or '',
         'yield_pct': y_pct,
         'net_price': n_prc,
         'full_price': f_prc,
@@ -1903,16 +2002,16 @@ def _format_spot_deal_info(
         'broker_name': broker_name(df, deal_obj.get('evidence_text'), message.get('raw_text')),
         'risk_flags_text': bond_risk_text((es_entities or {}).get('risk_flags') or [], deal_obj.get('deal_id') or 'deal-1'),
         'remaining_tenor': df.get('tenor_raw') or '未注明',
-        'exercise_flag': ex_flag or ('行权' if is_ex else '未注明(非行权/到期)'),
+        'exercise_flag': ex_flag or {True: '行权', False: '到期'}.get(is_ex, ''),
         'is_exercise': is_ex,
-        'is_exercise_cn': '行权 (EXERCISE)' if is_ex else '到期 (MATURITY)',
+        'is_exercise_cn': {True: '行权 (EXERCISE)', False: '到期 (MATURITY)'}.get(is_ex, '未注明'),
         'our_direction': eff_dir,
-        'our_direction_cn': '我方买入 (收券 / Bid)' if eff_dir == 'bid' else '我方卖出 (出券 / Ofr)',
-        'side_code': df.get('side_code') or ('1' if eff_dir == 'bid' else '2'),
+        'our_direction_cn': {'bid': '我方买入 (收券 / Bid)', 'ofr': '我方卖出 (出券 / Ofr)'}.get(eff_dir, '方向待核'),
+        'side_code': df.get('side_code') or {'bid': '1', 'ofr': '2'}.get(eff_dir, ''),
         'party_name': df.get('party_name') or '',
         'counterparty': cp_raw,
         'counterparty_entity': cp_ent,
-        'clearing_time': df.get('clearing_time') or df.get('settlement_raw') or '待确认(默认T+0/T+1)',
+        'clearing_time': df.get('clearing_time') or df.get('settlement_raw') or '未注明',
         'settl_type': df.get('settl_type') or '',
         'settl_date': df.get('settl_date') or '',
         'trade_date': df.get('trade_date') or '',
@@ -2015,9 +2114,9 @@ def build_spot_ui_view(message: dict, result: dict, elapsed_ms: float, *, es_ent
         ff = focus_fz.get('fields') if isinstance(focus_fz.get('fields'), dict) else {}
         inquiry_id = focus_fz.get('fuzzy_inquiry_id') or ''
         bond_name = f"[模糊询盘] 品种: {ff.get('category')}" + (f" ({ff.get('tenor_filter')})" if ff.get('tenor_filter') else '')
-        our_dir = ff.get('our_direction') or 'bid'
-        our_dir_cn = '我方买入 (寻Ofr卖盘)' if our_dir == 'bid' else '我方卖出 (寻Bid买盘)'
-        highlight_side = ff.get('seeking_side') or ('ofr' if our_dir == 'bid' else 'bid')
+        our_dir = ff.get('our_direction') or ''
+        our_dir_cn = {'bid': '我方买入 (寻Ofr卖盘)', 'ofr': '我方卖出 (寻Bid买盘)'}.get(our_dir, '方向待核')
+        highlight_side = ff.get('seeking_side') or {'bid': 'ofr', 'ofr': 'bid'}.get(our_dir, '')
         highlight_note = f"品种级模糊询盘：正在寻 {ff.get('category')} 类别 {highlight_side.upper()} 候选盘口"
         inquiry_status = focus_fz.get('status') or 'open'
     elif q_list:
@@ -2042,10 +2141,10 @@ def build_spot_ui_view(message: dict, result: dict, elapsed_ms: float, *, es_ent
         q_side = qf.get('quote_side') or ''
         if parent_fuzzy_id and focus_fz:
             fzf = focus_fz.get('fields') if isinstance(focus_fz.get('fields'), dict) else {}
-            our_dir = fzf.get('our_direction') or 'bid'
-            our_dir_cn = '候选卖盘 (响应我方收券询盘)' if our_dir == 'bid' else '候选买盘 (响应我方出券询盘)'
-            highlight_side = 'ofr' if our_dir == 'bid' else 'bid'
-            highlight_yield = ofr_y if highlight_side == 'ofr' else bid_y
+            our_dir = fzf.get('our_direction') or ''
+            our_dir_cn = {'bid': '候选卖盘 (响应我方收券询盘)', 'ofr': '候选买盘 (响应我方出券询盘)'}.get(our_dir, '方向待核')
+            highlight_side = {'bid': 'ofr', 'ofr': 'bid'}.get(our_dir, '')
+            highlight_yield = {'ofr': ofr_y, 'bid': bid_y}.get(highlight_side)
             highlight_note = f'响应模糊询盘 {parent_fuzzy_id} 的候选报价'
         else:
             our_dir_cn = '对手双边盘口' if q_side == 'bilateral' else (f'对手单边 {q_side.upper()} 盘口' if q_side else '私域行情报价')
@@ -2056,17 +2155,13 @@ def build_spot_ui_view(message: dict, result: dict, elapsed_ms: float, *, es_ent
         bond_code = df.get('bond_code') or ''
         market = df.get('market') or ''
         bond_name = df.get('bond_name') or ''
-        our_dir = df.get('our_direction') or 'bid'
-        our_dir_cn = '我方买入 (收券 / Bid)' if our_dir == 'bid' else '我方卖出 (出券 / Ofr)'
-        if our_dir == 'bid':
+        our_dir = df.get('our_direction') or ''
+        our_dir_cn = {'bid': '我方买入 (收券 / Bid)', 'ofr': '我方卖出 (出券 / Ofr)'}.get(our_dir, '方向待核')
+        highlight_side = {'bid': 'ofr', 'ofr': 'bid'}.get(our_dir, '')
+        if highlight_side:
             bid_y, bid_v = df.get('yield_pct'), df.get('volume_wan')
-            ofr_y, ofr_v = df.get('yield_pct'), df.get('volume_wan')
-            highlight_side = 'ofr'
-        else:
-            ofr_y, ofr_v = df.get('yield_pct'), df.get('volume_wan')
-            bid_y, bid_v = df.get('yield_pct'), df.get('volume_wan')
-            highlight_side = 'bid'
-        highlight_yield = df.get('yield_pct')
+            ofr_y, ofr_v = bid_y, bid_v
+            highlight_yield = df.get('yield_pct')
         inquiry_status = 'filled'
         settlement_raw = df.get('settlement_raw') or df.get('clearing_time') or ''
         exercise_flag = df.get('exercise_flag') or ''
@@ -2081,21 +2176,21 @@ def build_spot_ui_view(message: dict, result: dict, elapsed_ms: float, *, es_ent
         if len(mentions) > 1:
             bond_name = f'{bond_name or bond_code} 等 {len(mentions)} 只现券'
 
-    is_deal = bool(dl_list) or inquiry_status in ('partial_filled', 'filled')
+    is_deal = bool(dl_list)
     is_match_pending = (not is_deal) and (inquiry_status == 'matched' or 'MATCH_CONFIRM' in intents)
     deal_list_view = [
         _format_spot_deal_info(
             d_item,
             message,
-            fallback_inquiry_id=inquiry_id,
-            fallback_code=bond_code,
-            fallback_market=market,
-            fallback_name=bond_name,
-            fallback_dir=our_dir,
             es_entities=es_entities,
         )
         for d_item in dl_list
     ]
+    by_deal = {row['deal_id']: row.get('risk_flags_text') for row in result.get('business_rows') or []
+               if row.get('deal_id') and row.get('intent_category') == '成交'}
+    for item in deal_list_view:
+        if by_deal.get(item['deal_id']):
+            item['risk_flags_text'] = by_deal[item['deal_id']]
     deal_info = deal_list_view[-1] if deal_list_view else None
 
     batch_quotes_view = []
@@ -2115,7 +2210,7 @@ def build_spot_ui_view(message: dict, result: dict, elapsed_ms: float, *, es_ent
                 'bond_name': qf.get('symbol') or qf.get('bond_name') or '',
                 'tenor_raw': qf.get('tenor_raw') or '',
                 'exercise_flag': qf.get('exercise_flag') or '',
-                'yield_type': qf.get('yield_type') or 'MATURITY',
+                'yield_type': qf.get('yield_type') or '',
                 'price_type': qf.get('price_type') if qf.get('market_prices') else (qf.get('price_type') or '3'),
                 'market_prices': qf.get('market_prices') or {},
                 'net_price': qf.get('net_price'),
@@ -2177,7 +2272,7 @@ def build_spot_ui_view(message: dict, result: dict, elapsed_ms: float, *, es_ent
             'counter_full_price': inf.get('counter_full_price'),
             'our_price_form': inf.get('our_price_form') or '',
             'counter_price_form': inf.get('counter_price_form') or '',
-            'yield_type': inf.get('yield_type') or 'MATURITY',
+            'yield_type': inf.get('yield_type') or '',
             'bargain_flag': inf.get('bargain_flag', '0'),
             'quote_divided_flag': inf.get('quote_divided_flag', 'N'),
             'oco_flag': inf.get('oco_flag', '0'),
@@ -2394,10 +2489,12 @@ def build_money_ui_view(message: dict, result: dict, elapsed_ms: float, *, es_en
     intents_cn = list(
         dict.fromkeys(MONEY_INTENT_LABELS_CN.get(str(it).upper(), str(it)) for it in raw_intents if str(it).upper() != 'NOOP')
     ) or ['日常沟通']
-    if raw_intents == ['OTHER'] and re.search(r'[?？]|多少|啥价|什么价|发哪', (message.get('raw_text') or '')):
-        intents_cn = ['要素追问']
-    elif raw_intents == ['OTHER'] and this_turn:
-        intents_cn = ['质押债券清单']
+    projected = isinstance(result.get('money_rows'), list)
+    if raw_intents == ['OTHER']:
+        if projected:
+            intents_cn = list(dict.fromkeys(r['intent'] for r in result['money_rows'] if r.get('intent'))) or intents_cn
+        elif this_turn:
+            intents_cn = ['质押债券清单']
 
     # 定位本轮焦点资金询价单（兼容 inquiry_id i-... 与 business_quote_id qi-... 映射）
     focus_inq = None
@@ -2463,10 +2560,6 @@ def build_money_ui_view(message: dict, result: dict, elapsed_ms: float, *, es_en
         wf_hints = analysis.get('collateral_type_hints')
         if isinstance(wf_hints, list) and wf_hints:
             collateral_types = list(dict.fromkeys(str(h) for h in wf_hints if h))
-        else:
-            col_hints = re.findall(r'(?:AAA|AA\+?)\s*(?:存单|CD|信用债?)?|(?:利率债|存单|信用债?|国股存单|二永|次永|PPN)', raw_text, re.I)
-            if col_hints:
-                collateral_types = list(dict.fromkeys(col_hints))
 
     # 格式化会话内全部资金询价单列表（支持双单/多单并行展示）
     money_inquiries_view = []
@@ -2532,11 +2625,12 @@ def build_money_ui_view(message: dict, result: dict, elapsed_ms: float, *, es_en
         })
 
     # 格式化验券/对券与质押债券清单（附加模糊匹配的交易对手与本方/对手产品户识别结果）
-    es_slots = (es_entities or {}).get('slots') or {}
-    our_acc_ent = es_slots.get('our_account') or (es_entities or {}).get('our_account_entity')
-    cp_acc_ent = es_slots.get('counterparty_account') or (es_entities or {}).get('counterparty_account_entity')
-    cp_inst_ent = es_slots.get('counterparty_institution') or (es_entities or {}).get('counterparty_institution_entity')
+    focus_entities = _money_party_entities(ff, es_entities, standalone=focus_obj is None)
 
+    projected_inquiries = {}
+    for link in result.get('money_row_links') or []:
+        if link.get('collateral_id') and link.get('inquiry_id'):
+            projected_inquiries.setdefault(link['collateral_id'], set()).add(link['inquiry_id'])
     money_collaterals_view = []
     for c_idx, c_rec in enumerate(collaterals, 1):
         kind_code = c_rec.get('kind') or 'COLLATERAL'
@@ -2563,7 +2657,11 @@ def build_money_ui_view(message: dict, result: dict, elapsed_ms: float, *, es_en
                 'reason_raw': b.get('reason_raw') or '',
                 'es_entity': b_es,
             })
-        if c_rec.get('source_message_id') in (None, current_mid):
+        if projected:
+            record_id = c_rec.get('record_id') or c_rec.get('collateral_id')
+            candidates = projected_inquiries.get(record_id, ())
+            linked_id = next(iter(candidates)) if len(candidates) == 1 else c_rec.get('inquiry_id') or ''
+        elif c_rec.get('source_message_id') in (None, current_mid):
             linked_id = collateral_inquiry_id(message, result.get('state') or {}, result, c_rec)
         else:
             linked_id = c_rec.get('inquiry_id') or ''
@@ -2700,9 +2798,13 @@ def build_money_ui_view(message: dict, result: dict, elapsed_ms: float, *, es_en
 
     send_time_ms = int(message.get('send_time_ms') or format_epoch_ms(message.get('message_time')))
 
-    links = []
-    records = project_money_rows(message, result, es_resolved=es_entities, business_rows=business_rows,
-                                 price_memory=price_memory, row_links=links)
+    if projected:
+        records = result['money_rows']
+        links = result.get('money_row_links') or []
+    else:
+        links = []
+        records = project_money_rows(message, result, es_resolved=es_entities, business_rows=business_rows,
+                                     price_memory=price_memory, row_links=links)
     if analysis.get('observation_only'):
         intents_cn = list(dict.fromkeys(r['intent'] for r in records if r.get('intent'))) or ['待核对']
         if analysis.get('allocation'):
@@ -2767,9 +2869,7 @@ def build_money_ui_view(message: dict, result: dict, elapsed_ms: float, *, es_en
         'money_amendments': money_amendments_view,
         'repo_deals': repo_deals_view,
         'fuzzy_recognitions': result.get('fuzzy_entity_recognitions') or {},
-        'our_account_entity': our_acc_ent,
-        'counterparty_account_entity': cp_acc_ent,
-        'counterparty_institution_entity': cp_inst_ent,
+        **focus_entities,
         'es_entities': {
             'driver': (es_entities or {}).get('driver', 'es-local-index'),
             'es_index': (es_entities or {}).get('es_index', ''),
@@ -3087,21 +3187,8 @@ class ThreeRouteDownstreamPusher:
 
         # 路由 2：成交接口（支持单消息含多笔成交单时逐笔独立推送，单笔保持 100% 原 delivery_id 与报文契约）
         if dl_list and ui_view.get('deal_info'):
-            if len(dl_list) > 1:
-                deal_infos = [
-                    _format_spot_deal_info(
-                        d_obj,
-                        message,
-                        fallback_inquiry_id=ui_view.get('inquiry_id') or '',
-                        fallback_code=ui_view.get('bond_code') or '',
-                        fallback_market=ui_view.get('market') or '',
-                        fallback_name=ui_view.get('bond_name') or '',
-                        fallback_dir=ui_view.get('our_direction') or '',
-                    )
-                    for d_obj in dl_list
-                ]
-            else:
-                deal_infos = [ui_view['deal_info']]
+            # 成交接口与逐笔卡片同源。缺项不能由最后一笔或焦点询价补齐。
+            deal_infos = ui_view.get('deal_list') or [_format_spot_deal_info(d, message) for d in dl_list]
 
             for idx, d_info in enumerate(deal_infos):
                 item_k = str(d_info['deal_id'] or idx) if len(deal_infos) > 1 else None
@@ -3464,13 +3551,13 @@ class SessionEngineHub:
         spot_dify_key: str | None = None,
         spot_workflow_name: str | None = None,
         spot_dsl_path: str | Path | None = None,
-        spot_timeout: int = 120,
+        spot_timeout: int = 300,
         money_mode: str | None = None,
         money_dify_url: str | None = None,
         money_dify_key: str | None = None,
         money_workflow_name: str | None = None,
         money_dsl_path: str | Path | None = None,
-        money_timeout: int = 120,
+        money_timeout: int = 300,
         ca_file: str | None = None,
         env_file_path: Path | None = None,
         max_workers: int = 8,
@@ -3499,9 +3586,25 @@ class SessionEngineHub:
         parser_router: ParserMasterRouter | None = None,
         tester_sandbox: bool = False,
         workflow_source: SessionEngineHub | None = None,
+        tester_settings_snapshot: dict | None = None,
+        production_identity_defaults: bool = False,
+        replay_mode: bool = False,
     ) -> None:
         self.tester_sandbox = tester_sandbox
         self.workflow_source = workflow_source
+        self.workflow_revision = {'spot_bond': 0, 'money_market': 0}
+        self.replay_scope = None
+        self._replay_mode = bool(replay_mode)
+        self._managed_tester = tester_sandbox and tester_settings_snapshot is not None
+        self._require_tester_dify = bool(tester_sandbox and (
+            bool(workflow_source and workflow_source.require_tester_dify)
+            or (tester_settings_snapshot is not None and (
+                engine_mode == 'dify' or spot_mode == 'dify' or money_mode == 'dify'
+                or (engine_mode == 'auto' and (
+                    (spot_dify_url and spot_dify_key) or (money_dify_url and money_dify_key)
+                ))
+            ))
+        ))
         self.logger = logger or logging.getLogger('huaxia.msg_receiver')
         self.max_workers = max(1, int(max_workers))
         self._max_sessions = max(16, int(max_sessions))
@@ -3541,8 +3644,13 @@ class SessionEngineHub:
             self.mq_publisher.db_store = self.db_store
         if getattr(self.mq_publisher, 'ws_hub', None) is None and hasattr(self.mq_publisher, 'ws_hub'):
             self.mq_publisher.ws_hub = self.ws_hub
-        self.bond_pipeline = self._init_domain_pipeline(BondPipeline, self.es_service)
-        self.repo_pipeline = self._init_domain_pipeline(RepoPipeline, self.es_service)
+        if self._replay_mode:
+            # 隔离回放引擎只经共享工作流执行，不建 BondPipeline/RepoPipeline（防止泄漏 hx-review-0 后台线程）。
+            self.bond_pipeline = None
+            self.repo_pipeline = None
+        else:
+            self.bond_pipeline = self._init_domain_pipeline(BondPipeline, self.es_service)
+            self.repo_pipeline = self._init_domain_pipeline(RepoPipeline, self.es_service)
         self._llm_policy: dict[str, str] = {
             k: 'assist' if True else 'off'
             for k in ('residual_slots', 'speech_act', 'quote_residual', 'vision', 'review')
@@ -3582,7 +3690,9 @@ class SessionEngineHub:
         self._journal_lock = threading.Lock()
         self._config_lock = threading.RLock()
         self._tls = threading.local()
-        self._own_identity = build_identity_profile_from_env(os.environ)
+        settings = (tester_settings_snapshot or {}) if tester_sandbox else os.environ
+        self._own_identity = build_identity_profile_from_env(settings, production_default_masks=production_identity_defaults)
+        self.deal_condition_rule = (settings.get('REPO_DEAL_CONDITION_RULE') or '').strip()
 
         clean_spot_url = validate_outbound_http_url(spot_dify_url, allow_empty=True).rstrip('/')
         clean_money_url = validate_outbound_http_url(money_dify_url, allow_empty=True).rstrip('/')
@@ -3627,7 +3737,7 @@ class SessionEngineHub:
                 'api_key': (spot_dify_key or '').strip(),
                 'workflow_name': (spot_workflow_name or '华夏现券多券上下文识别').strip(),
                 'dsl_path': str(spot_dsl_path or 'dify/huaxia-spot-bond-context.yml'),
-                'timeout': int(spot_timeout or 120),
+                'timeout': int(spot_timeout or 300),
             },
             'money_market': {
                 'mode': _normalize_mode(money_mode, self.engine_mode) if money_mode else self.engine_mode,
@@ -3635,7 +3745,7 @@ class SessionEngineHub:
                 'api_key': (money_dify_key or '').strip(),
                 'workflow_name': (money_workflow_name or '华夏资金上下文识别').strip(),
                 'dsl_path': str(money_dsl_path or 'dify/huaxia-context.yml'),
-                'timeout': int(money_timeout or 120),
+                'timeout': int(money_timeout or 300),
             },
         }
         self._dify_clients: dict[str, LiveDify118Client | None] = {'spot_bond': None, 'money_market': None}
@@ -3661,6 +3771,9 @@ class SessionEngineHub:
         self._repo_raw_msg_inflight: set[tuple[str, str]] = set()
         self._repo_raw_msg_emitted: OrderedDict[tuple[str, str], bool] = OrderedDict()
         self._metrics_lock = threading.Lock()
+        self._quota_pause_lock = threading.Lock()
+        self._quota_paused_until: float = 0.0
+        self._quota_pause_seconds: float = max(1.0, float(os.environ.get('DIFY_QUOTA_PAUSE_SECONDS') or 60.0))
         self._active_sessions = 0
         self._peak_parallel_sessions = 0
         self._total_parsed = 0
@@ -3682,6 +3795,11 @@ class SessionEngineHub:
         self.pusher.on_retry_queued = self._bg_coordinator.deliver_wakeup.notify_all
         if not tester_sandbox:
             self._restore_persisted_runtime_configs()
+        elif workflow_source is None and self.db_store is not None:
+            # 测试台仅恢复本地维护的身份，绝不恢复业务推送、路由或生产数据源。
+            saved_identity = self.db_store.load_config('own_identity')
+            if isinstance(saved_identity, dict):
+                self._own_identity = normalize_identity_profile(saved_identity)
         if self.db_store is not None and start_background_workers:
             self._bg_coordinator.start()
         # MQ outbox 后台自动补投（MQ_OUTBOX_RETRY_INTERVAL_S，默认 5 秒，0 关闭）
@@ -3740,6 +3858,8 @@ class SessionEngineHub:
             return {'llm_enabled': self.llm_enabled, 'flows': dict(self._llm_policy)}
 
     def close(self) -> None:
+        if getattr(self, 'test_replays', None) is not None:
+            self.test_replays.close()
         if hasattr(getattr(self, 'mq_publisher', None), 'stop_background_drain'):
             self.mq_publisher.stop_background_drain()
         self._bg_coordinator.stop()
@@ -3821,10 +3941,27 @@ class SessionEngineHub:
         with src._config_lock:
             return copy.deepcopy(src._own_identity)
 
+    @staticmethod
+    def _for_workflow(profile):
+        # 管理页保留全量清单。下发时只提供生效条目，避免停用/在测交易员再次从兼容的 UIN 列命中。
+        include_test = profile.get('treat_active_test_traders_as_own', True)
+        traders = profile.get('own_traders') or []
+        if not traders:
+            return profile
+        active = [
+            {k: v for k, v in trader.items() if k != 'note'} for trader in traders
+            if trader.get('enabled', True) and (include_test or not trader.get('is_test'))
+        ]
+        return {**profile, 'own_traders': active, 'own_trader_uins': [r['uin'] for r in active]}
+
+    def active_identity_snapshot(self):
+        return self._for_workflow(self._own_identity_profile())
+
     def own_identity_snapshot(self) -> dict:
         prof = self._own_identity_profile()
         traders = prof.get('own_traders') or []
         treat_test = bool(prof.get('treat_active_test_traders_as_own', True))
+        prof['own_trader_uins'] = self._for_workflow(prof)['own_trader_uins']
         prof['active_trader_count'] = sum(
             1 for t in traders
             if isinstance(t, dict) and t.get('enabled', True) and (treat_test or not t.get('is_test'))
@@ -3851,6 +3988,8 @@ class SessionEngineHub:
             raise ValueError('OWN_IDENTITY_PAYLOAD_INVALID')
         with self._config_lock:
             backup = copy.deepcopy(self._own_identity)
+            env_before = None
+            env_changed = False
             try:
                 merged = copy.deepcopy(self._own_identity)
 
@@ -3970,10 +4109,12 @@ class SessionEngineHub:
                 for t in normalized.get('own_traders') or []:
                     self._validate_trader_uin(t.get('uin'))
 
+                if len(json.dumps(self._for_workflow(normalized), ensure_ascii=False)) > 100_000:
+                    raise ValueError('OWN_IDENTITY_DIFY_INPUT_TOO_LARGE')
                 self._own_identity = normalized
-                if self.db_store is not None:
-                    self.db_store.save_config('own_identity', copy.deepcopy(self._own_identity))
                 if payload.get('persist_env') and self.env_file_path:
+                    if self.env_file_path.is_file():
+                        env_before = self.env_file_path.read_bytes()
                     persist_env_updates(
                         self.env_file_path,
                         {
@@ -3986,8 +4127,16 @@ class SessionEngineHub:
                             'OWN_TREAT_ACTIVE_TEST_TRADERS_AS_OWN': 'true' if self._own_identity.get('treat_active_test_traders_as_own') else 'false',
                         },
                     )
+                    env_changed = True
+                if self.db_store is not None:
+                    self.db_store.save_config('own_identity', copy.deepcopy(self._own_identity))
             except Exception:
                 self._own_identity = backup
+                if env_changed:
+                    if env_before is None:
+                        self.env_file_path.unlink(missing_ok=True)
+                    else:
+                        _replace_env_file(self.env_file_path, env_before)
                 raise
             return self.own_identity_snapshot()
 
@@ -4204,7 +4353,7 @@ class SessionEngineHub:
             return 422, {'error': 'MESSAGE_OBJECT_REQUIRED'}
         if body.get('post_type') in ('meta_event', 'heartbeat', 'lifecycle', 'notice', 'request'):
             return 200, {'accepted': True, 'ignored': True, 'post_type': body['post_type']}
-        own_id = self.own_identity_snapshot()
+        own_id = self.active_identity_snapshot()
         event = legacy_event(body, epoch_ms_now(), identity_profile=own_id)
         ev = normalize_event(event, identity_profile=own_id)
         if authed_source_id and ev.get('collector_id') and authed_source_id != ev['collector_id']:
@@ -4284,7 +4433,7 @@ class SessionEngineHub:
             ack.update(duplicate=False, raw_message_emitted=bool(raw_deliveries),
                        raw_mq_published=len(raw_deliveries))
             if parse and ev['content_type'] != 'file':
-                payload = build_dispatch_payload(ev, domain, identity_profile=self.own_identity_snapshot())
+                payload = build_dispatch_payload(ev, domain, identity_profile=self.active_identity_snapshot())
                 payload.update(session_id=sid, conversation_id=sid, message_id=mid, time=stamp or None,
                                our_party=ev['self_id'], counterparty=ev['peer_name'])
                 if ev.get('reply'):
@@ -4305,6 +4454,11 @@ class SessionEngineHub:
 
     def _bg_claim_and_parse_one(self, lock: threading.Lock, active_sessions: set[str]) -> bool:
         if self.db_store is None:
+            return False
+        now_mono = time.monotonic()
+        with self._quota_pause_lock:
+            paused_until = self._quota_paused_until
+        if now_mono < paused_until:
             return False
         with lock:
             claim = self.db_store.claim_next_queued_qidian_message(
@@ -4345,6 +4499,30 @@ class SessionEngineHub:
             return True
         except Exception as exc:
             err_s = f'{type(exc).__name__}:{exc}'
+            if is_dify_quota_exhausted(exc) or str(exc).strip() == DIFY_QUOTA_EXHAUSTED:
+                pause_s = self._quota_pause_seconds
+                with self._quota_pause_lock:
+                    self._quota_paused_until = max(self._quota_paused_until, time.monotonic() + pause_s)
+                self.logger.error(
+                    '[ASYNC-PARSE-QUOTA] message_id=%s attempt=%s quota exhausted; requeuing with backoff and pausing consumer %.1fs: %s',
+                    claim.get('message_id'),
+                    claim.get('attempts'),
+                    pause_s,
+                    err_s,
+                )
+                requeue_limit = max(int(claim.get('attempts') or 1) + 1, 1_000_000)
+                backoff_ms = max(60_000, int(pause_s * 1000))
+                quota_err = f'{DIFY_QUOTA_EXHAUSTED}:{err_s}'
+                try:
+                    self.db_store.finish_queued_qidian_message(
+                        claim,
+                        error=quota_err,
+                        max_attempts=requeue_limit,
+                        retry_base_ms=backoff_ms,
+                    )
+                except TypeError:
+                    self.db_store.finish_queued_qidian_message(claim, error=quota_err)
+                return False
             self.logger.warning('[ASYNC-PARSE] message_id=%s attempt=%s failed: %s', claim.get('message_id'), claim.get('attempts'), err_s)
             self.db_store.finish_queued_qidian_message(claim, error=err_s)
             return True
@@ -4459,17 +4637,78 @@ class SessionEngineHub:
                 }
             return {
                 'engine_mode': self.engine_mode,
+                'shared_dify': self.require_tester_dify,
                 'llm_enabled': self.llm_enabled,
                 'env_file': str(self.env_file_path) if self.env_file_path else '',
                 'workflows': workflows,
                 'spot_downstream_endpoints': self.pusher.stats_snapshot()['endpoints'],
             }
 
-    def update_workflows_config(self, payload: dict) -> dict:
+    @property
+    def require_tester_dify(self):
+        return (self.workflow_source or self)._require_tester_dify
+
+    def _check_tester_switch(self, payload):
+        """在锁外验证新应用。探测失败时保留原有客户端，且不向其他域转移配置。"""
+        # 独立嵌入引擎不拥有测试台工作流管理权。仅对读取 tester.env 的私有实例执行联网探测。
+        if not self._managed_tester:
+            return None
+        patches = payload.get('workflows') or {}
+        if not isinstance(patches, dict):
+            raise ValueError('TESTER_WORKFLOW_CONFIG_INVALID')
+        if not self.require_tester_dify and not any(
+            isinstance(patch, dict) and (patch.get('mode') == 'dify' or patch.get('api_key'))
+            for patch in patches.values()
+        ):
+            return None
+        if not _parse_bool_flag(payload.get('llm_enabled'), True):
+            raise ValueError('TESTER_DIFY_REQUIRED')
+        if payload.get('engine_mode') and _normalize_mode(str(payload.get('engine_mode')), self.engine_mode) == 'dsl':
+            raise ValueError('TESTER_DIFY_REQUIRED')
         with self._config_lock:
+            revisions = dict(self.workflow_revision)
+            current = copy.deepcopy(self._workflow_cfg)
+        for domain, cfg in current.items():
+            patch = patches.get(domain)
+            if not isinstance(patch, dict):
+                continue
+            new_url = str(patch.get('base_url', cfg['base_url']) or '').strip().rstrip('/')
+            token = patch.get('api_key')
+            if not new_url and not cfg['base_url'] and not token:
+                continue
+            if _normalize_mode(patch.get('mode'), cfg['mode']) == 'dsl':
+                raise ValueError('TESTER_DIFY_REQUIRED')
+            if (new_url == cfg['base_url'] and token is None
+                    and patch.get('workflow_name', cfg['workflow_name']) == cfg['workflow_name']):
+                continue
+            if not new_url or (token is not None and not str(token).strip()):
+                raise ValueError('TESTER_DIFY_REQUIRED')
+            if (new_url == current['money_market' if domain == 'spot_bond' else 'spot_bond']['base_url']
+                    and token and token == current['money_market' if domain == 'spot_bond' else 'spot_bond']['api_key']):
+                raise ValueError('TESTER_WORKFLOW_DOMAIN_MISMATCH')
+            try:
+                probe = self.probe_workflow({**patch, 'domain': domain})
+                if not probe.get('ok') or not probe.get('dify_http_configured'):
+                    raise ValueError('TESTER_WORKFLOW_PROBE_FAILED')
+            except (RuntimeError, OSError, ValueError, http.client.HTTPException):
+                raise ValueError('TESTER_WORKFLOW_PROBE_FAILED') from None
+            # 流程允许在同一正式名称后添加版本说明，但不得误选其他域的应用。
+            expected = str(probe.get('expected_workflow_name') or cfg.get('workflow_name') or '').strip()
+            actual = str(probe.get('actual_workflow_name') or '').strip()
+            if not probe.get('name_matched') and not (expected and actual.startswith(expected + ' ')):
+                raise ValueError('TESTER_WORKFLOW_DOMAIN_MISMATCH')
+        return revisions
+
+    def update_workflows_config(self, payload: dict) -> dict:
+        revisions = self._check_tester_switch(payload)
+        with self._config_lock:
+            if revisions is not None and revisions != self.workflow_revision:
+                raise ValueError('TESTER_WORKFLOW_CONFIG_CHANGED')
             backup_mode = self.engine_mode
             backup_llm = self.llm_enabled
             backup_cfg = copy.deepcopy(self._workflow_cfg)
+            env_before = None
+            env_changed = False
             try:
                 if 'llm_enabled' in payload and payload['llm_enabled'] is not None:
                     self.llm_enabled = _parse_bool_flag(payload['llm_enabled'], self.llm_enabled)
@@ -4510,6 +4749,8 @@ class SessionEngineHub:
                 self._rebuild_workflow_runtimes(sync_drivers=True)
 
                 if payload.get('persist_env') and self.env_file_path:
+                    if self.env_file_path.is_file():
+                        env_before = self.env_file_path.read_bytes()
                     sc = self._workflow_cfg['spot_bond']
                     mc = self._workflow_cfg['money_market']
                     persist_env_updates(
@@ -4531,23 +4772,34 @@ class SessionEngineHub:
                             'DIFY_MONEY_TIMEOUT_SECONDS': str(mc['timeout']),
                         },
                     )
+                    env_changed = True
+                if self.db_store is not None:
+                    self.db_store.save_config('workflows_meta', {
+                        'llm_enabled': self.llm_enabled,
+                        'engine_mode': self.engine_mode,
+                        'spot_mode': self._workflow_cfg['spot_bond']['mode'],
+                        'money_mode': self._workflow_cfg['money_market']['mode'],
+                        'updated_at': utc_now_iso(),
+                    })
             except Exception:
                 self.engine_mode = backup_mode
                 self.llm_enabled = backup_llm
                 self._workflow_cfg = backup_cfg
                 self._rebuild_workflow_runtimes(sync_drivers=True)
+                if env_changed:
+                    if env_before is None:
+                        self.env_file_path.unlink(missing_ok=True)
+                    else:
+                        _replace_env_file(self.env_file_path, env_before)
                 raise
 
+            if revisions is not None:
+                self._require_tester_dify = True
+            for domain, config in self._workflow_cfg.items():
+                if backup_llm != self.llm_enabled or backup_cfg[domain] != config:
+                    self.workflow_revision[domain] += 1
             self.logger.info('[CONFIG] workflows updated: %s', json.dumps(self.workflows_config_snapshot()['workflows'], ensure_ascii=False))
             snap_out = self.workflows_config_snapshot()
-            if self.db_store is not None:
-                self.db_store.save_config('workflows_meta', {
-                    'llm_enabled': self.llm_enabled,
-                    'engine_mode': self.engine_mode,
-                    'spot_mode': self._workflow_cfg['spot_bond']['mode'],
-                    'money_mode': self._workflow_cfg['money_market']['mode'],
-                    'updated_at': utc_now_iso(),
-                })
             return snap_out
 
     def probe_workflow(self, payload: dict) -> dict:
@@ -4924,15 +5176,30 @@ class SessionEngineHub:
         raw_sid = str(payload.get('session_id') or '').strip()
         raw_cid = str(payload.get('conversation_id') or '').strip()
         session_id = raw_sid or raw_cid
+        if not session_id and self is not None and self.tester_sandbox:
+            session_id = terminal_session_id(
+                our_party, counterparty, str(payload.get('counterparty_institution') or '').strip(),
+                str(payload.get('counterparty_type') or '').strip(),
+            )
         if not session_id:
             session_id = build_session_pair_id(our_party, counterparty)
         conversation_id = raw_cid or session_id
 
-        hub_own_id = self._own_identity_profile() if self is not None else DEFAULT_OWN_IDENTITY_PROFILE
-        if payload.get('identity_profile') is not None:
-            own_id = normalize_identity_profile(payload.get('identity_profile'))
+        if self is not None and self.tester_sandbox:
+            own_id = self.active_identity_snapshot()
+        elif payload.get('identity_profile') is not None:
+            own_id = SessionEngineHub._for_workflow(normalize_identity_profile(payload.get('identity_profile')))
         else:
-            own_id = hub_own_id
+            own_id = self.active_identity_snapshot() if self is not None else DEFAULT_OWN_IDENTITY_PROFILE
+        # 明示了方向时先校验枚举，再使用交易员与机构配置确定身份。
+        for key in ('role', 'message_role', 'message_direction'):
+            if key not in payload or payload[key] is None:
+                continue
+            value = payload[key]
+            if not isinstance(value, str) or (value.strip() and resolve_sender_party(
+                    raw_role=value, our_party=our_party, counterparty=counterparty, profile=own_id,
+            )[0] == 'unknown'):
+                raise ValueError(f'MESSAGE_DIRECTION_INVALID:{str(value).strip()}')
 
         raw_role = str(
             payload.get('role')
@@ -4975,7 +5242,10 @@ class SessionEngineHub:
         if raw_ctype not in ('text', 'image', 'mixed', 'file'):
             raise ValueError(f'MESSAGE_CONTENT_TYPE_INVALID:{raw_ctype}')
         orig_imgs = payload.get('original_images') if isinstance(payload.get('original_images'), list) else []
-        raw_text = str(payload.get('raw_text') if payload.get('raw_text') is not None else (payload.get('content') or '')).strip()
+        raw_text = str(payload.get('raw_text') if payload.get('raw_text') is not None else (payload.get('content') or ''))
+        # 原始消息不做首尾裁剪。仅对全空白文本执行缺失校验。
+        if not raw_text.strip():
+            raw_text = ''
         if orig_imgs and raw_ctype == 'text':
             raw_ctype = 'mixed' if raw_text else 'image'
         if not raw_text and raw_ctype not in ('image', 'mixed', 'file'):
@@ -5001,6 +5271,12 @@ class SessionEngineHub:
             msg_time = dt_send.isoformat(timespec='milliseconds')
         else:
             msg_time = cst_now_iso()
+        if self is not None and self.tester_sandbox:
+            # 手填带时区的空格分隔时间和导入的 ISO 时间必须使用相同的北京时间交易日。
+            try:
+                msg_time = terminal_timestamp(msg_time)
+            except (ValueError, OverflowError):
+                raise ValueError('MESSAGE_TIME_INVALID') from None
         send_time_ms = format_epoch_ms(raw_send_ts if (raw_send_ts is not None and not payload.get('message_time')) else msg_time)
         conv_type = str(payload.get('conversation_type') or 'single')
         explicit_sender_name = str(payload.get('sender_name') or '').strip()
@@ -5029,11 +5305,15 @@ class SessionEngineHub:
         }
         if own_id != DEFAULT_OWN_IDENTITY_PROFILE:
             msg['identity_profile'] = own_id
-        if domain == 'spot_bond':
-            for key in ('source_account_id', 'counterparty_id', 'counterparty_institution', 'counterparty_type'):
-                value = payload.get(key)
-                if isinstance(value, (str, int)) and not isinstance(value, bool) and str(value).strip():
-                    msg[key] = str(value).strip()
+        for key in ('source_account_id', 'counterparty_id', 'counterparty_institution', 'counterparty_type',
+                    'counterparty_remark', 'our_institution', 'sender_org', 'receiver_org'):
+            value = payload.get(key)
+            if isinstance(value, (str, int)) and not isinstance(value, bool) and str(value).strip():
+                msg[key] = str(value).strip()
+        if domain == 'money_market' and self is not None:
+            rule = (self.workflow_source or self).deal_condition_rule
+            if rule:
+                msg['deal_condition_rule'] = rule
         if imgs_present or raw_ctype in ('image', 'mixed') or 'images_present' in payload:
             msg['images_present'] = bool(imgs_present)
         if payload.get('ocr_output'):
@@ -5154,11 +5434,58 @@ class SessionEngineHub:
             'transcription': ocr_norm,
         }
 
-    def _record_workflow_path(self, parsed: dict, proof: dict) -> None:
+    def release_replay_session(self, domain: str, session_id: str) -> None:
+        if self.replay_scope is None:
+            return
+        with self._registry_lock:
+            key = (domain, session_id)
+            session = self._sessions.get(key)
+            if session is not None and not session.get('active_refs'):
+                del self._sessions[key]
+
+    def new_replay_engine(self):
+        if not self.tester_sandbox:
+            raise RuntimeError('PRIVATE_TESTER_REQUIRED')
+        # 每批持有独立会话和状态。共享只读实体服务、当前工作流与本方身份，不建业务库、后台线程或下游。
+        return SessionEngineHub(
+            tester_sandbox=True, workflow_source=self, es_service=self.es_service,
+            max_sessions=50_000, max_turns_per_session=8, media_store=self.media_store,
+            source_auth=SourceAuthRegistry(), parser_router=ParserMasterRouter(),
+            kafka_bootstrap_servers='', spot_engine_driver='auto', repo_engine_driver='auto',
+            logger=self.logger, llm_enabled=True,
+            start_background_workers=False, replay_mode=True,
+        )
+
+    def _workflow_inputs(self, domain, client, message, history):
+        if not isinstance(client, LiveDify118Client):
+            return {}
+        master = workflow_candidates(self.es_service, domain, message, history)
+        return {'master_data': master} if master else {}
+
+    def _record_workflow_path(self, domain: str, message: dict, parsed: dict, proof: dict) -> None:
+        if self.replay_scope is not None:
+            self.replay_scope.accept(proof)
+        if self.require_tester_dify or self.replay_scope is not None:
+            try:
+                validate_tester_result(domain, message, parsed, proof)
+            except RuntimeError as exc:
+                exc.workflow_id = proof.get('workflow_id')
+                exc.run_id = proof.get('workflow_run_id')
+                raise
         fast = not workflow_used_model(parsed, proof)
         self._tls.last_parser_meta = {
             'fast_path': fast,
-            'parser_trace': {'driver': 'dify-http', 'fast_path': fast, 'total_tokens': proof.get('total_tokens')},
+            'business_rows': parsed.get('business_rows'),
+            'review_flags': parsed.get('review_flags') or [],
+            'authoritative': self.require_tester_dify or bool(proof.get('workflow_id')) or 'business_rows' in parsed,
+            'parser_trace': {
+                'driver': 'dify-http', 'fast_path': fast, 'total_tokens': proof.get('total_tokens'),
+                'workflow_run_id': proof.get('workflow_run_id'), 'workflow_id': proof.get('workflow_id'),
+                'workflow_attempts': [
+                    {k: entry.get(k) for k in ('attempt', 'status', 'workflow_run_id') if k in entry}
+                    for entry in proof.get('attempts') or [] if isinstance(entry, dict)
+                ],
+            },
         }
 
     def _run_spot_engine(
@@ -5176,6 +5503,10 @@ class SessionEngineHub:
             eff_llm = src.llm_enabled if llm_enabled_override is None else (src.llm_enabled and bool(llm_enabled_override))
             spot_mode = src._workflow_cfg['spot_bond']['mode']
             client = src._dify_clients.get('spot_bond') if eff_llm else None
+            if self.replay_scope is not None:
+                self.replay_scope.check_config(src, 'spot_bond')
+            if self.require_tester_dify and client is None:
+                raise RuntimeError('TESTER_DIFY_REQUIRED')
             dsl_exec = src._dsl_executors['spot_bond']
             spot_drv = self.spot_engine_driver
             sp_driver = self.spot_parser_driver
@@ -5226,12 +5557,15 @@ class SessionEngineHub:
         if spot_drv != 'dsl' and client is not None:
             try:
                 self.tester_jobs.phase('dify')
-                parsed, proof = client.parse(message, prev_state or {}, history[-16:], image_paths=image_paths)
+                parsed, proof = client.parse(
+                    message, prev_state or {}, history[-16:], image_paths=image_paths,
+                    **self._workflow_inputs('spot_bond', client, message, history[-16:]),
+                )
                 self.tester_jobs.phase('engine')
-                self._record_workflow_path(parsed, proof)
+                self._record_workflow_path('spot_bond', message, parsed, proof)
                 return parsed, f"dify-http:{proof.get('workflow_run_id', '')}"
             except (urllib.error.URLError, http.client.HTTPException, TimeoutError, ConnectionError, RuntimeError) as exc:
-                if spot_mode == 'dify' or spot_drv == 'dify_legacy':
+                if self.tester_sandbox or spot_mode == 'dify' or spot_drv == 'dify_legacy':
                     raise
                 self.logger.warning('[SPOT-FALLBACK] Dify HTTP failed (%s), falling back to deterministic DSL rules', exc)
         return dsl_exec.execute_spot_bond(message, prev_state, history)
@@ -5251,6 +5585,10 @@ class SessionEngineHub:
             eff_llm = src.llm_enabled if llm_enabled_override is None else (src.llm_enabled and bool(llm_enabled_override))
             money_mode = src._workflow_cfg['money_market']['mode']
             client = src._dify_clients.get('money_market') if eff_llm else None
+            if self.replay_scope is not None:
+                self.replay_scope.check_config(src, 'money_market')
+            if self.require_tester_dify and client is None:
+                raise RuntimeError('TESTER_DIFY_REQUIRED')
             dsl_exec = src._dsl_executors['money_market']
             repo_drv = self.repo_engine_driver
             rp_driver = self.repo_parser_driver
@@ -5300,17 +5638,16 @@ class SessionEngineHub:
         if repo_drv != 'dsl' and client is not None:
             try:
                 self.tester_jobs.phase('dify')
-                parsed, proof = client.parse(message, dify_prev_state, history[-16:], image_paths=image_paths)
+                parsed, proof = client.parse(
+                    message, dify_prev_state, history[-16:], image_paths=image_paths,
+                    **self._workflow_inputs('money_market', client, message, history[-16:]),
+                )
                 self.tester_jobs.phase('engine')
-                eff_parsed_msg = self._effective_ocr_message(message, parsed)
-                parsed = reconcile_money_target(eff_parsed_msg, prev_state, parsed)
-                if isinstance(parsed.get('state'), dict):
-                    from huaxia.repo_parser.rules import sync_repo_deals
-                    sync_repo_deals(parsed['state'], parsed, eff_parsed_msg, prev_deals=prev_deals, prev_deal_seq=prev_deal_seq)
-                self._record_workflow_path(parsed, proof)
+                # 正式工作流已决定目标和成交状态。换版后不再用宿主里旧规则重新归约。
+                self._record_workflow_path('money_market', message, parsed, proof)
                 return parsed, f"dify-http:{proof.get('workflow_run_id', '')}"
             except (urllib.error.URLError, http.client.HTTPException, TimeoutError, ConnectionError, RuntimeError) as exc:
-                if money_mode == 'dify' or repo_drv == 'dify_legacy':
+                if self.tester_sandbox or money_mode == 'dify' or repo_drv == 'dify_legacy':
                     raise
                 self.logger.warning('[MONEY-FALLBACK] Dify HTTP failed (%s), falling back to deterministic DSL rules', exc)
         out_res, out_tag = dsl_exec.execute_money_market(message, prev_state, history)
@@ -5455,7 +5792,8 @@ class SessionEngineHub:
                     b_rows_pre: list[dict] | None = None
                     es_resolved: dict = {}
 
-                    if domain == 'money_market':
+                    is_replay = (self.replay_scope is not None) or self._replay_mode
+                    if domain == 'money_market' and not is_replay:
                         # 资金消息：确保原始消息与消息引用先行写入 `huaxia.repo.message`（同一会话同一 message_id 幂等只发一次）
                         raw_in_for_mq = {**payload, **message}
                         im_sub = payload.get('im') if isinstance(payload.get('im'), dict) else None
@@ -5487,8 +5825,9 @@ class SessionEngineHub:
                         src = self.workflow_source or self
                         with src._config_lock:
                             eff_llm = src.llm_enabled if req_llm_override is None else (src.llm_enabled and req_llm_override)
+                            spot_dify_client = src._dify_clients.get('spot_bond')
                             using_dify = bool(eff_llm and (
-                                src._dify_clients.get('spot_bond') is not None
+                                spot_dify_client is not None
                                 or self.spot_engine_driver in ('msg_parser', 'bond_parser')
                                 or (self.spot_engine_driver == 'auto' and not self.tester_sandbox
                                     and (os.environ.get('BOND_PARSER_URL') or os.environ.get('BOND_PARSER_DRIVER') or '').strip())
@@ -5501,9 +5840,12 @@ class SessionEngineHub:
                         reply_ctx = self._build_reply_context(domain, session_id, sess, message)
                         if reply_ctx is not None:
                             message['reply_context'] = reply_ctx
-                        effective_state, reference_risk = prepare_reference(
-                            message, prev_state, self.es_service, active_history
-                        )
+                        if using_dify and spot_dify_client is not None:
+                            effective_state, reference_risk = prev_state, None
+                        else:
+                            effective_state, reference_risk = prepare_reference(
+                                message, prev_state, self.es_service, active_history
+                            )
                         engine_out, exec_tag = self._run_spot_engine(
                             message,
                             effective_state,
@@ -5519,6 +5861,13 @@ class SessionEngineHub:
                         p_meta_spot = getattr(self._tls, 'last_parser_meta', None)
                         is_sec_blocked_spot = engine_out.get('processing_status') == 'security_blocked'
                         already_bond_parser = isinstance(p_meta_spot, dict) and p_meta_spot.get('service') == 'bond_parser'
+                        # 旧离线适配器只返回 OCR 文字，无业务行或工作流版本。正式流程产物禁止本地补判。
+                        if (not is_sec_blocked_spot and not (p_meta_spot or {}).get('authoritative')
+                                and eff_msg.get('raw_text') != message.get('raw_text')):
+                            from huaxia.spot_bond_context import _current_text_exercise_flag, _current_text_settlement_raw
+                            analysis = engine_out.setdefault('message_analysis', {})
+                            analysis.setdefault('stated_exercise_flag', _current_text_exercise_flag(eff_msg.get('raw_text')))
+                            analysis.setdefault('stated_settlement_raw', _current_text_settlement_raw(eff_msg.get('raw_text')))
                         if is_sec_blocked_spot:
                             es_resolved = {
                                 'driver': 'security-blocked-skipped',
@@ -5533,7 +5882,8 @@ class SessionEngineHub:
                             es_resolved = p_meta_spot['es_resolved']
                         else:
                             es_resolved = self.es_service.resolve_corpus_entities('spot_bond', eff_msg, engine_out)
-                        if self.spot_engine_driver == 'auto':
+                        # 正式工作流的 state 原样进入下一轮，ES 补全只在出站副本中进行。
+                        if self.spot_engine_driver == 'auto' and not (p_meta_spot or {}).get('authoritative'):
                             if not is_sec_blocked_spot and not already_bond_parser:
                                 engine_out = enrich_spot_result_with_quebee_fields(
                                     engine_out,
@@ -5542,7 +5892,7 @@ class SessionEngineHub:
                                     es_resolved=es_resolved,
                                 )
                             engine_out['es_entity_recognitions'] = {k: v for k, v in es_resolved.items() if k != 'bond_lookup'}
-                            if not is_sec_blocked_spot:
+                            if not is_sec_blocked_spot and not is_replay:
                                 if isinstance(p_meta_spot, dict) and p_meta_spot.get('mq_messages') is not None:
                                     prebuilt_mq_msgs = list(p_meta_spot['mq_messages'])
                                 else:
@@ -5555,7 +5905,7 @@ class SessionEngineHub:
                                 engine_out['quebee_messages'] = [copy.deepcopy(m['payload']) for m in prebuilt_mq_msgs]
                         else:
                             engine_out['es_entity_recognitions'] = {k: v for k, v in es_resolved.items() if k != 'bond_lookup'}
-                            if not is_sec_blocked_spot:
+                            if not is_sec_blocked_spot and not is_replay:
                                 if isinstance(p_meta_spot, dict) and p_meta_spot.get('mq_messages') is not None:
                                     prebuilt_mq_msgs = list(p_meta_spot['mq_messages'])
                                 else:
@@ -5571,8 +5921,10 @@ class SessionEngineHub:
                                         session_id=session_id,
                                         session_epoch=sess_epoch,
                                     )
+                        if not is_sec_blocked_spot and not is_replay and (p_meta_spot or {}).get('authoritative'):
+                            engine_out['quebee_messages'] = [copy.deepcopy(m['payload']) for m in prebuilt_mq_msgs]
                         elapsed_ms = (time.perf_counter() - t0) * 1000.0
-                        if reference_risk:
+                        if reference_risk or engine_out.get('quebee_fields_canonical'):
                             for flag in engine_out.get('issues') or []:
                                 if flag.get('source') == 'bond_identity' and flag not in es_resolved.setdefault('risk_flags', []):
                                     es_resolved['risk_flags'].append(flag)
@@ -5616,44 +5968,113 @@ class SessionEngineHub:
                             if p_meta_repo.get('business_rows') is not None:
                                 b_rows_pre = list(p_meta_repo['business_rows'])
                         else:
-                            engine_out, es_resolved = enrich_repo_result_with_fuzzy_entities(
-                                engine_out,
-                                message=eff_msg,
-                                fuzzy_service=self.es_service,
-                                previous_collaterals=(prev_state or {}).get('collateral_records'),
-                                prev_deals=prev_deals_snap,
-                                prev_deal_seq=prev_deal_seq_snap,
+                            remote = bool((p_meta_repo or {}).get('authoritative'))
+                            has_post_ocr = bool(
+                                eff_msg is not message
+                                and eff_msg.get('ocr_text_normalized')
+                                and eff_msg.get('raw_text') != message.get('raw_text')
                             )
+                            if remote:
+                                es_resolved = engine_out.get('es_entity_recognitions') or {}
+                                if has_post_ocr and self.es_service is not None:
+                                    if hasattr(self.es_service, 'fuzzy_match') or hasattr(self.es_service, 'fuzzy_match_cached'):
+                                        engine_out, ocr_es = enrich_authoritative_ocr_result(
+                                            engine_out,
+                                            message=eff_msg,
+                                            fuzzy_service=self.es_service,
+                                            previous_collaterals=(prev_state or {}).get('collateral_records'),
+                                            prev_deals=prev_deals_snap,
+                                            prev_deal_seq=prev_deal_seq_snap,
+                                        )
+                                        es_resolved = ocr_es
+                                        engine_out['es_entity_recognitions'] = {
+                                            k: v for k, v in es_resolved.items() if k != 'bond_lookup'
+                                        }
+                                        project_money_workflow_rows(
+                                            eff_msg,
+                                            engine_out,
+                                            es_resolved=es_resolved,
+                                            fast_path=bool((p_meta_repo or {}).get('fast_path', False)),
+                                        )
+                                    else:
+                                        ocr_es = self.es_service.resolve_corpus_entities('money_market', eff_msg, engine_out)
+                                        if isinstance(ocr_es, dict):
+                                            merged_slots = dict(ocr_es.get('slots') or {})
+                                            for sk, sv in (es_resolved.get('slots') or {}).items():
+                                                if sv:
+                                                    merged_slots[sk] = sv
+                                            merged_lookup = dict(ocr_es.get('bond_lookup') or {})
+                                            for bk, bv in (es_resolved.get('bond_lookup') or {}).items():
+                                                if bv:
+                                                    merged_lookup[bk] = bv
+                                            merged_items = list(es_resolved.get('items') or [])
+                                            seen_eids = {
+                                                (it.get('entity_type'), it.get('entity_id') or it.get('code'))
+                                                for it in merged_items if isinstance(it, dict)
+                                            }
+                                            for it in ocr_es.get('items') or []:
+                                                if isinstance(it, dict):
+                                                    ek = (it.get('entity_type'), it.get('entity_id') or it.get('code'))
+                                                    if ek not in seen_eids:
+                                                        seen_eids.add(ek)
+                                                        merged_items.append(it)
+                                            merged_risks = list(es_resolved.get('risk_flags') or [])
+                                            for rf in ocr_es.get('risk_flags') or []:
+                                                if rf not in merged_risks:
+                                                    merged_risks.append(rf)
+                                            es_resolved = {
+                                                **ocr_es,
+                                                **es_resolved,
+                                                'slots': merged_slots,
+                                                'bond_lookup': merged_lookup,
+                                                'items': merged_items,
+                                                'risk_flags': merged_risks,
+                                            }
+                                            engine_out['es_entity_recognitions'] = {k: v for k, v in es_resolved.items() if k != 'bond_lookup'}
+                            else:
+                                engine_out, es_resolved = enrich_repo_result_with_fuzzy_entities(
+                                    engine_out,
+                                    message=eff_msg,
+                                    fuzzy_service=self.es_service,
+                                    previous_collaterals=(prev_state or {}).get('collateral_records'),
+                                    prev_deals=prev_deals_snap,
+                                    prev_deal_seq=prev_deal_seq_snap,
+                                )
                             if prev_mq_ledger_snap and isinstance(engine_out.get('state'), dict) and '_repo_mq_ledger' not in engine_out['state']:
                                 engine_out['state']['_repo_mq_ledger'] = prev_mq_ledger_snap
                             p_trace_tmp = p_meta_repo.get('parser_trace') if isinstance(p_meta_repo, dict) else None
                             p_flags_tmp = p_meta_repo.get('review_flags') if isinstance(p_meta_repo, dict) else None
                             fast_tmp = bool(p_meta_repo.get('fast_path', True)) if isinstance(p_meta_repo, dict) else (not str(exec_tag).startswith('dify-http:'))
-                            try:
-                                b_rows_pre = build_repo_business_rows(
+                            if isinstance(engine_out.get('business_rows'), list):
+                                b_rows_pre = list(engine_out['business_rows'])
+                            else:
+                                try:
+                                    b_rows_pre = build_repo_business_rows(
+                                        engine_out,
+                                        message=eff_msg,
+                                        parser_trace=p_trace_tmp or {'fast_path': fast_tmp},
+                                        review_flags=p_flags_tmp,
+                                        es_resolved=es_resolved,
+                                    )
+                                except TypeError:
+                                    b_rows_pre = build_repo_business_rows(
+                                        engine_out,
+                                        message=eff_msg,
+                                        parser_trace=p_trace_tmp or {'fast_path': fast_tmp},
+                                        review_flags=p_flags_tmp,
+                                    )
+                            if not is_replay:
+                                prebuilt_mq_msgs = build_repo_mq_messages(
                                     engine_out,
                                     message=eff_msg,
-                                    parser_trace=p_trace_tmp or {'fast_path': fast_tmp},
-                                    review_flags=p_flags_tmp,
+                                    session_id=session_id,
+                                    session_epoch=sess_epoch,
                                     es_resolved=es_resolved,
+                                    fuzzy_service=(self.es_service if (not remote or has_post_ocr) else None),
+                                    workflow_authoritative=remote,
+                                    business_rows=b_rows_pre,
                                 )
-                            except TypeError:
-                                b_rows_pre = build_repo_business_rows(
-                                    engine_out,
-                                    message=eff_msg,
-                                    parser_trace=p_trace_tmp or {'fast_path': fast_tmp},
-                                    review_flags=p_flags_tmp,
-                                )
-                            prebuilt_mq_msgs = build_repo_mq_messages(
-                                engine_out,
-                                message=eff_msg,
-                                session_id=session_id,
-                                session_epoch=sess_epoch,
-                                es_resolved=es_resolved,
-                                fuzzy_service=self.es_service,
-                                business_rows=b_rows_pre,
-                            )
-                            engine_out['repo_mq_messages'] = [copy.deepcopy(m['payload']) for m in prebuilt_mq_msgs]
+                                engine_out['repo_mq_messages'] = [copy.deepcopy(m['payload']) for m in prebuilt_mq_msgs]
                         elapsed_ms = (time.perf_counter() - t0) * 1000.0
                         original_text = payload.get('raw_text')
                         if original_text is None:
@@ -5672,20 +6093,7 @@ class SessionEngineHub:
                     is_security_blocked = engine_out.get('processing_status') == 'security_blocked'
                     if not is_security_blocked:
                         new_state = engine_out.get('state')
-                        hist_item = {
-                            'message_id': message['message_id'],
-                            'source_account_id': message['source_account_id'],
-                            'conversation_id': message['conversation_id'],
-                            'conversation_type': message['conversation_type'],
-                            'sender_id': message['sender_id'],
-                            'message_direction': message['message_direction'],
-                            'message_time': message['message_time'],
-                            'content_type': message['content_type'],
-                            'raw_text': message['raw_text'],
-                            'source_text_complete': bool(message.get('source_text_complete', True)),
-                        }
-                        if message.get('reply_to_message_id'):
-                            hist_item['reply_to_message_id'] = message['reply_to_message_id']
+                        hist_item = history_message(message)
                         if domain == 'money_market':
                             states_by_date = sess['states_by_date']
                             histories_by_date = sess['histories_by_date']
@@ -5784,19 +6192,23 @@ class SessionEngineHub:
                                 review_flags=p_flags,
                             )
 
-                    route_payloads = self.pusher.build_route_payloads(
-                        domain,
-                        session_id,
-                        message,
-                        engine_out,
-                        ui_view,
-                        session_epoch=sess_epoch or None,
+                    route_payloads = (
+                        []
+                        if is_replay
+                        else self.pusher.build_route_payloads(
+                            domain,
+                            session_id,
+                            message,
+                            engine_out,
+                            ui_view,
+                            session_epoch=sess_epoch or None,
+                        )
                     )
 
                     transactional_mq = self.db_store is not None and isinstance(self.mq_publisher, MqQueuePublisher)
                     self.tester_jobs.phase('mq')
                     mq_rec = None
-                    if self.mq_publisher is not None and not is_security_blocked:
+                    if not is_replay and self.mq_publisher is not None and not is_security_blocked:
                         mq_rec = self.mq_publisher.stage_parsed_turn(
                             domain=domain,
                             session_id=session_id,
@@ -5859,7 +6271,8 @@ class SessionEngineHub:
                             execution_engine=exec_tag,
                             message=self.tester_jobs.for_storage(message),
                             ui_view=ui_view,
-                            engine_result=public_engine,
+                            # 保存本轮实际展示的业务快照，避免重启后以另一版代码重算或丢失复核标签。
+                            engine_result={**public_engine, 'business_rows': b_rows},
                             occurred_at_ms=occ_ms,
                             outbox_drafts=outbox_drafts,
                             images=image_meta,
@@ -5887,6 +6300,10 @@ class SessionEngineHub:
                         'session_id': session_id,
                         'session_epoch': sess_epoch,
                         'execution_engine': exec_tag,
+                        'workflow_id': (p_trace or {}).get('workflow_id') or '',
+                        'workflow_run_id': (p_trace or {}).get('workflow_run_id') or '',
+                        'workflow_attempts': (p_trace or {}).get('workflow_attempts') or [],
+                        'used_llm': not fast_flag,
                         'message': message,
                         'ui_view': ui_view,
                         'business_rows': b_rows,
@@ -5912,6 +6329,8 @@ class SessionEngineHub:
                         self._total_parsed += 1
 
         # PERF-P0-3: 状态提交后立即释放 live_session['lock']，下游 HTTP 推送、MQ 外发与磁盘日志在锁外完成。
+        if is_replay:
+            return turn_record
         self.tester_jobs.phase('delivery')
         deliveries = self.pusher.push_for_message(
             domain,
@@ -6182,6 +6601,7 @@ class SessionEngineHub:
             raise ValueError('BATCH_MESSAGES_EMPTY')
         prepared = []
         touched_sessions = set()
+        imported_ids = {}
         for idx, item in enumerate(messages, 1):
             if not isinstance(item, dict):
                 raise ValueError(f'INVALID_MESSAGE_AT_{idx}')
@@ -6192,6 +6612,17 @@ class SessionEngineHub:
             dom, sid, _ = self.normalize_inbound_message(merged)
             merged['domain'] = dom
             merged['session_id'] = sid
+            if merged.get('legacy_batch_import'):
+                seq = merged.get('source_sequence')
+                if type(seq) is not int or (dom, sid, seq) in imported_ids:
+                    raise ValueError('BATCH_SEQUENCE_INVALID')
+                ref = merged.pop('reply_source_sequence', None)
+                if ref is not None:
+                    if type(ref) is not int or (dom, sid, ref) not in imported_ids:
+                        raise ValueError('BATCH_REPLY_INVALID')
+                    merged['reply_to_message_id'] = imported_ids[dom, sid, ref]
+                merged['message_id'] = 'import-' + uuid.uuid4().hex
+                imported_ids[dom, sid, seq] = merged['message_id']
             touched_sessions.add((dom, sid))
             prepared.append(merged)
 
@@ -6322,7 +6753,7 @@ class SessionEngineHub:
         header_collector_id: str | None = None,
     ) -> dict:
         """POST /v1/messages：多外部 IM 采集端并发推送单条消息事件（go-cqhttp / OneBot v11 风格），经总控路由裁决分发至 bond_parser 或 repo_parser。"""
-        ev = normalize_event(event, identity_profile=self.own_identity_snapshot())
+        ev = normalize_event(event, identity_profile=self.active_identity_snapshot())
         if ev['ignored']:
             return {'accepted': True, 'ignored': True, 'post_type': ev['post_type']}
         body_cid = ev.get('collector_id')
@@ -6413,7 +6844,7 @@ class SessionEngineHub:
             ev,
             domain,
             route_decision=route_dec_dict,
-            identity_profile=self.own_identity_snapshot(),
+            identity_profile=self.active_identity_snapshot(),
         )
         self.normalize_inbound_message(payload)
         ack = {
@@ -6752,7 +7183,7 @@ class SessionEngineHub:
             return 422, {'error': 'ASYNC_INGEST_REQUIRES_DATABASE'}, {}
 
         db_src_dom = self.db_store.get_collector_source_domain(source_id) if self.db_store is not None else None
-        own_id_prof = self._own_identity_profile()
+        own_id_prof = self.active_identity_snapshot()
         msg_entries: list[dict] = []
         for m, (mid, msha) in zip(normalized_msgs, msg_hashes):
             eff_ct = m['_eff_content_type']
@@ -6919,7 +7350,7 @@ class SessionEngineHub:
                         break
 
             if wait_ev is not None:
-                wait_ev.wait(timeout=120.0)
+                wait_ev.wait(timeout=360.0)
 
         # PERF-P0-2: 释放 self._qidian_lock 后再执行数据库事务、原始 MQ/Kafka 发布与解析，避免慢 I/O 阻塞其他批次。
         try:
@@ -7434,7 +7865,7 @@ class MsgReceiverHTTPServer(http.server.HTTPServer):
     daemon_threads = True
     allow_reuse_address = True
     request_queue_size = 256
-    request_timeout = 60
+    request_timeout = 900
     # 仅供进程内显式装配的纯内存演示使用。不能跨进程写入部署中的接收器。
     embedded_pushers = weakref.WeakValueDictionary()
 
@@ -7504,6 +7935,8 @@ def make_receiver_handler(hub: SessionEngineHub, api_token: str | None = None, *
                           live: LiveChannel | None = None, tester_private: bool = False):
     preset_catalog = build_preset_catalog()
     preset_map = build_presets()
+    if tester_private and isinstance(hub, SessionEngineHub):
+        hub.test_replays = ReplayRegistry(hub, hub.new_replay_engine)
 
     def public_only():
         return not tester_private and public_routes_only()
@@ -7777,14 +8210,14 @@ def make_receiver_handler(hub: SessionEngineHub, api_token: str | None = None, *
                     return self._send_bytes(
                         200,
                         'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',
-                        build_template_xlsx_bytes(),
+                        build_template_xlsx_bytes(layout=qs.get('layout', ['legacy'])[0]),
                         {'Content-Disposition': 'attachment; filename="huaxia_chat_import_template.xlsx"'},
                     )
                 if path == '/v1/templates/import.csv':
                     return self._send_bytes(
                         200,
                         'text/csv; charset=utf-8',
-                        build_template_csv_bytes(),
+                        build_template_csv_bytes(layout=qs.get('layout', ['legacy'])[0]),
                         {'Content-Disposition': 'attachment; filename="huaxia_chat_import_template.csv"'},
                     )
                 kind = path[len('/v1/entities/es-samples/'):].strip().lower()
@@ -7855,7 +8288,8 @@ def make_receiver_handler(hub: SessionEngineHub, api_token: str | None = None, *
             if path == '/v1/workflows/config':
                 return self._send_json(200, hub.workflows_config_snapshot())
             if path in ('/v1/identity/config', '/v1/config/own-identity'):
-                return self._send_json(200, hub.own_identity_snapshot())
+                headers = {'X-Huaxia-Tester-Replay': '1'} if tester_private and getattr(hub, 'require_tester_dify', False) else None
+                return self._send_json(200, hub.own_identity_snapshot(), headers)
             if path == '/v1/entities/es-status':
                 try:
                     preview = int((qs.get('preview') or ['8'])[0])
@@ -7881,10 +8315,26 @@ def make_receiver_handler(hub: SessionEngineHub, api_token: str | None = None, *
                 return self._send_json(200, {'sessions': hub.list_sessions(domain=dom_f, limit=lim, offset=off)})
             if path.startswith('/v1/sessions/'):
                 parts = [urllib.parse.unquote(p) for p in path[len('/v1/sessions/'):].split('/') if p]
+                if len(parts) == 5 and parts[2] == 'before':
+                    domain, sid, _, cursor, epoch = parts
+                    if (domain not in ('spot_bond', 'money_market')
+                            or not re.fullmatch(r'[1-9][0-9]{0,14}', cursor)
+                            or not re.fullmatch(r'[A-Za-z0-9_-]{1,64}', epoch)):
+                        return self._send_json(422, {'error': 'INVALID_HISTORY_CURSOR'})
+                    if hub.db_store is None:
+                        return self._send_json(409, {'error': 'HISTORY_NOT_STORED'})
+                    page = hub.db_store.load_earlier_turns(domain, sid, '' if epoch == '-' else epoch, int(cursor))
+                    if page is None:
+                        return self._send_json(409, {'error': 'SESSION_HISTORY_CHANGED'})
+                    return self._send_json(200, page, {'Cache-Control': 'no-store'})
                 if len(parts) == 2:
                     detail = hub.get_session_detail(parts[0], parts[1])
                     if detail is None:
                         return self._send_json(404, {'error': 'SESSION_NOT_FOUND'})
+                    turns = detail.get('turns') or []
+                    detail['has_earlier'] = bool(
+                        turns and getattr(hub, 'db_store', None) is not None and turns[0].get('turn_no', 1) > 1
+                    )
                     return self._send_json(200, detail)
             if path == '/v1/messages':
                 if hub.db_store is None:
@@ -7982,6 +8432,11 @@ def make_receiver_handler(hub: SessionEngineHub, api_token: str | None = None, *
             if tester_private:
                 if not self._check_auth():
                     return self._send_json(401, {'error': 'UNAUTHORIZED'})
+                if path == '/v1/tester/replay' and getattr(hub, 'test_replays', None):
+                    body = self._read_json()
+                    if body is not None:
+                        return self._send_json(*hub.test_replays.handle(body))
+                    return
                 if path in ('/v1/tester/live/mode', '/v1/tester/live/resolve'):
                     if not live:
                         return self._send_json(503, {'error': 'LIVE_NOT_CONFIGURED'})
@@ -8039,10 +8494,12 @@ def make_receiver_handler(hub: SessionEngineHub, api_token: str | None = None, *
                 with hub._hold_existing_session_ref(dom_rf, sid_rf) as mem_sess:
                     if mem_sess is not None:
                         with mem_sess['lock']:
+                            replace_rf = bool(body_rf.get('replace')) or (not flags_rf and st_rf in ('cleared', 'clean', 'resolved'))
                             for tr in mem_sess.get('turns') or []:
                                 if (tr.get('message') or {}).get('message_id') == mid_rf:
+                                    base_flags = [] if replace_rf else list(tr.get('risk_flags') or [])
                                     merged_flags: OrderedDict[tuple[str, str, str, str], dict] = OrderedDict()
-                                    for item in [*(tr.get('risk_flags') or []), *flags_rf]:
+                                    for item in [*base_flags, *flags_rf]:
                                         if not isinstance(item, dict):
                                             continue
                                         sig = (
@@ -8053,23 +8510,7 @@ def make_receiver_handler(hub: SessionEngineHub, api_token: str | None = None, *
                                         )
                                         merged_flags[sig] = item
                                     final_flags = list(merged_flags.values())
-                                    tr['risk_flags'] = final_flags
-                                    tr['review_flags'] = final_flags
-                                    tr['review_status'] = st_rf
-                                    if isinstance(tr.get('parser'), dict):
-                                        tr['parser']['risk_flags'] = final_flags
-                                        tr['parser']['review_status'] = st_rf
-                                    seen_codes: list[str] = []
-                                    for fl in final_flags:
-                                        if fl.get('code'):
-                                            cs = f"{fl['code']}({fl['field']})" if fl.get('field') else str(fl['code'])
-                                            if cs not in seen_codes:
-                                                seen_codes.append(cs)
-                                    r_txt = '; '.join(seen_codes)
-                                    for br in tr.get('business_rows') or []:
-                                        if isinstance(br, dict):
-                                            br['risk_flags'] = list(seen_codes)
-                                            br['risk_flags_text'] = r_txt
+                                    apply_turn_review(tr, final_flags, st_rf)
                                     ok_upd = True
                 return self._send_json(200 if ok_upd else 404, {'updated': ok_upd, 'message_id': mid_rf})
 
@@ -8269,10 +8710,10 @@ def make_receiver_handler(hub: SessionEngineHub, api_token: str | None = None, *
                     return
                 fname = (qs.get('filename') or [''])[0]
                 try:
-                    msgs = decode_uploaded_messages(fname, raw_file)
+                    dom = ((qs.get('domain') or ['spot_bond'])[0]).strip() or 'spot_bond'
+                    msgs = decode_uploaded_messages(fname, raw_file, domain=dom, identity_profile=hub._own_identity_profile)
                     if path == '/v1/imports/parse-file':
                         return self._send_json(200, {'messages': msgs, 'count': len(msgs)})
-                    dom = ((qs.get('domain') or ['spot_bond'])[0]).strip() or 'spot_bond'
                     reset_before = ((qs.get('reset') or ['1'])[0]) == '1'
                     out = hub.parse_batch(msgs, default_domain=dom, reset_before=reset_before)
                     return self._send_json(200, out)
@@ -8340,11 +8781,11 @@ def make_receiver_handler(hub: SessionEngineHub, api_token: str | None = None, *
                         fallback_domain=body.get('fallback_domain'),
                     )
                     return self._send_json(200, dec.to_dict())
-                if path == '/v1/imports/parse-text':
-                    msgs = parse_four_column_text(body.get('text') or '')
-                    return self._send_json(200, {'messages': msgs, 'count': len(msgs)})
-                if path == '/v1/imports/batch-text':
-                    msgs = parse_four_column_text(body.get('text') or '')
+                if path in ('/v1/imports/parse-text', '/v1/imports/batch-text'):
+                    msgs = parse_four_column_text(body.get('text') or '', domain=body.get('domain') or 'spot_bond',
+                                                  identity_profile=hub._own_identity_profile)
+                    if path == '/v1/imports/parse-text':
+                        return self._send_json(200, {'messages': msgs, 'count': len(msgs)})
                     out = hub.parse_batch(
                         msgs,
                         default_domain=str(body.get('domain') or 'spot_bond'),
@@ -8598,19 +9039,20 @@ def build_hub_from_env(logger: logging.Logger, env_file_path: Path | None = None
     es_srv = EsFuzzyService(**es_kwargs)
     global_mode = os.environ.get('ENGINE_MODE', 'auto').strip().lower()
     return SessionEngineHub(
+        production_identity_defaults=True,
         engine_mode=global_mode,
         spot_mode=os.environ.get('DIFY_SPOT_BOND_MODE') or global_mode,
         spot_dify_url=os.environ.get('DIFY_SPOT_BOND_BASE_URL'),
         spot_dify_key=os.environ.get('DIFY_SPOT_BOND_API_KEY'),
         spot_workflow_name=os.environ.get('DIFY_SPOT_BOND_WORKFLOW_NAME', '华夏现券多券上下文识别'),
         spot_dsl_path=os.environ.get('DIFY_SPOT_BOND_DSL_PATH', 'dify/huaxia-spot-bond-context.yml'),
-        spot_timeout=int(os.environ.get('DIFY_SPOT_BOND_TIMEOUT_SECONDS', '120')),
+        spot_timeout=int(os.environ.get('DIFY_SPOT_BOND_TIMEOUT_SECONDS', '300')),
         money_mode=os.environ.get('DIFY_MONEY_MODE') or global_mode,
         money_dify_url=os.environ.get('DIFY_MONEY_BASE_URL') or os.environ.get('DIFY_BASE_URL'),
         money_dify_key=os.environ.get('DIFY_MONEY_API_KEY') or os.environ.get('DIFY_API_KEY'),
         money_workflow_name=os.environ.get('DIFY_MONEY_WORKFLOW_NAME', '华夏资金上下文识别'),
         money_dsl_path=os.environ.get('DIFY_MONEY_DSL_PATH', 'dify/huaxia-context.yml'),
-        money_timeout=int(os.environ.get('DIFY_MONEY_TIMEOUT_SECONDS', '120')),
+        money_timeout=int(os.environ.get('DIFY_MONEY_TIMEOUT_SECONDS', '300')),
         ca_file=os.environ.get('HTTP_CA_FILE'),
         env_file_path=env_file_path,
         max_workers=int(os.environ.get('PARSE_WORKERS', '8')),
@@ -8655,7 +9097,7 @@ def _build_test_engine(directory: Path, cfg_path: Path, cfg: dict,
     store = UnifiedRelationalStore.from_sqlite(directory / 'huaxia_parse.sqlite3')
     try:
         return SessionEngineHub(
-            tester_sandbox=True, workflow_source=local, env_file_path=cfg_path,
+            tester_sandbox=True, workflow_source=local, env_file_path=cfg_path, tester_settings_snapshot=cfg,
             engine_mode=cfg.get('ENGINE_MODE') or 'auto', llm_enabled=_parse_bool_flag(cfg.get('LLM_ENABLED'), True),
             spot_mode=cfg.get('DIFY_SPOT_BOND_MODE'), money_mode=cfg.get('DIFY_MONEY_MODE'),
             spot_engine_driver='auto', repo_engine_driver='auto',
@@ -8664,8 +9106,8 @@ def _build_test_engine(directory: Path, cfg_path: Path, cfg: dict,
             spot_workflow_name=cfg.get('DIFY_SPOT_BOND_WORKFLOW_NAME'),
             money_workflow_name=cfg.get('DIFY_MONEY_WORKFLOW_NAME'),
             spot_dsl_path=cfg.get('DIFY_SPOT_BOND_DSL_PATH'), money_dsl_path=cfg.get('DIFY_MONEY_DSL_PATH'),
-            spot_timeout=int(cfg.get('DIFY_SPOT_BOND_TIMEOUT_SECONDS', '120')),
-            money_timeout=int(cfg.get('DIFY_MONEY_TIMEOUT_SECONDS', '120')),
+            spot_timeout=int(cfg.get('DIFY_SPOT_BOND_TIMEOUT_SECONDS', '300')),
+            money_timeout=int(cfg.get('DIFY_MONEY_TIMEOUT_SECONDS', '300')),
             logger=logger, db_store=store, max_workers=4, es_service=service, im_atomic_file_check=True,
             media_store=MediaStore(directory / 'media', db_store=store),
             ca_file=cfg.get('HTTP_CA_FILE'), kafka_bootstrap_servers='',

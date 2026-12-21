@@ -33,15 +33,12 @@ from huaxia.bond_parser.extractors import (
     format_transact_time_ms,
 )
 from huaxia.money_brokers import broker_id as broker_for_row, broker_label_id
-from huaxia.spot_bond_parser import parse_volume_expr, split_code_market
+from huaxia.spot_bond_parser import parse_volume_expr
+from huaxia.spot_bond_workflow import _resolve_our_direction_for_quote
 
 QUEBEE_TOPIC_INQUIRY_DEFAULT = 'quebee.inquiry'
 QUEBEE_TOPIC_QUOTE_DEFAULT = 'quebee.quote_new'
 QUEBEE_TOPIC_DEAL_DEFAULT = 'quebee.deal_details'
-
-
-def _norm_bname_key(name: str | None) -> str:
-    return re.sub(r'\s+|\([^()]*\)|【[^【】]*】|BC$', '', str(name or '')).strip().upper()
 
 
 _P_VOL_CLEAN_RE = re.compile(r'(?<=[0-9万亿千万kwKWeeEdD])[Pp]+(?=$|[\s*+/])')
@@ -166,7 +163,7 @@ def _resolve_our_and_counter_party_on_deal(df: dict[str, Any], message: dict[str
     else:
         party_name = ''
         counter_name = cp_fallback or buyer or seller
-    return party_name, counter_name
+    return df.get('our_account_raw') or party_name, df.get('counterparty_account_raw') or counter_name
 
 
 def enrich_spot_result_with_quebee_fields(
@@ -287,12 +284,11 @@ def enrich_spot_result_with_quebee_fields(
             qf.get('bond_name'),
             qf.get('market'),
         )
-        if is_canonical and 'price_type' in qf and 'bargain_flag' in qf:
+        if is_canonical:
             qf['security_id'] = sec_id or ''
             qf['symbol'] = sym or str(qf.get('bond_name') or '')
-            qf['security_type'] = qf.get('security_type') or extract_security_type(
-                sec_id or qf.get('bond_code'), sym or qf.get('bond_name'), raw_text=ev_text, counterparty_name=cp_name,
-            )
+            if 'security_type' not in qf:
+                qf['security_type'] = extract_security_type(sec_id or qf.get('bond_code'), sym or qf.get('bond_name'))
             continue
         side_flags = extract_bilateral_side_flags(ev_text, quote_side=qf.get('quote_side'))
         p_bid_vol, p_ofr_vol, p_single_vol = _extract_p_divided_volumes(
@@ -383,7 +379,7 @@ def enrich_spot_result_with_quebee_fields(
     mid = str(message.get('message_id') or '')
     t_inqs = set((res.get('message_analysis') or {}).get('target_inquiry_ids') or [])
 
-    def _enrich_inquiry_dict(inq_obj: dict[str, Any], *, recompute_derived: bool = False) -> None:
+    def _enrich_inquiry_dict(inq_obj: dict[str, Any]) -> None:
         iid = str(inq_obj.get('inquiry_id') or '')
         inf = inq_obj.setdefault('fields', {})
         is_touched = (
@@ -396,14 +392,12 @@ def enrich_spot_result_with_quebee_fields(
             inf.get('bond_name'),
             inf.get('market'),
         )
-        # 只对本轮触及的询价强制重算派生字段。未触及的历史询价不能拿当前轮时间/方向改写旧方向、日期、清算。
-        if is_canonical and not (recompute_derived and is_touched) and 'price_type' in inf and 'side_code' in inf:
+        # Dify 会精简历史询价字段，空值不能触发宿主拿本轮聊天重算价格、方向或清算。
+        if is_canonical:
             inf['security_id'] = sec_id or ''
             inf['symbol'] = sym or str(inf.get('bond_name') or '')
-            inf['security_type'] = inf.get('security_type') or extract_security_type(
-                sec_id or inf.get('bond_code'), sym or inf.get('bond_name'),
-                raw_text=(raw_text if is_touched else ''), counterparty_name=cp_name,
-            )
+            if 'security_type' not in inf:
+                inf['security_type'] = extract_security_type(sec_id or inf.get('bond_code'), sym or inf.get('bond_name'))
             return
         src_text = raw_text if is_touched else ''
         if is_touched and inf.get('volume_wan') is None:
@@ -494,14 +488,27 @@ def enrich_spot_result_with_quebee_fields(
         inf['settl_date'] = settl['settl_date']
         inf['clear_speed'] = settl['clear_speed']
 
+    # Dify 对 state 做过精简。用同一编号、同一版本的完整结果补齐协议列，不从原消息推断。
+    canonical_inquiries = {}
     for lst_key in ('current_results', 'final_results'):
         for inq in res.get(lst_key) or []:
             if isinstance(inq, dict) and inq.get('inquiry_id'):
                 _enrich_inquiry_dict(inq)
+                if is_canonical:
+                    canonical_inquiries[(inq['inquiry_id'], inq.get('version'))] = inq.get('fields') or {}
     if isinstance(state.get('inquiries'), list):
         for inq in state['inquiries']:
             if isinstance(inq, dict) and inq.get('inquiry_id'):
-                _enrich_inquiry_dict(inq, recompute_derived=not is_canonical)
+                complete = canonical_inquiries.get((inq['inquiry_id'], inq.get('version')))
+                if complete:
+                    compact = inq.setdefault('fields', {})
+                    for key, value in complete.items():
+                        if key.startswith('quebee_') or key in (
+                            'price_type', 'our_price_str', 'side_code', 'trade_date', 'settl_type',
+                            'settl_date', 'clear_speed', 'security_type',
+                        ):
+                            compact.setdefault(key, value)
+                _enrich_inquiry_dict(inq)
 
     # 3. 丰富成交单 deal_results
     for d in res.get('deal_results') or []:
@@ -514,12 +521,14 @@ def enrich_spot_result_with_quebee_fields(
             df.get('bond_name'),
             df.get('market'),
         )
-        if is_canonical and 'price_type' in df and 'side_code' in df:
-            party_name, counter_name = _resolve_our_and_counter_party_on_deal(df, message)
+        if is_canonical:
+            if 'party_name' not in df and 'counter_party_name' not in df:
+                # 兼容旧版工作流仅有买卖方、没有已归属名称的结果。新版空值保持不动。
+                df['party_name'], df['counter_party_name'] = _resolve_our_and_counter_party_on_deal(df, message)
+            party_name = df.get('party_name') or ''
+            counter_name = df.get('counter_party_name') or ''
             df['security_id'] = sec_id or ''
             df['symbol'] = sym or str(df.get('bond_name') or '')
-            df['party_name'] = party_name
-            df['counter_party_name'] = counter_name
             df['party_id'] = _lookup_inst_cached(party_name)
             df['counter_party_id'] = _lookup_inst_cached(counter_name)
             continue
@@ -561,73 +570,6 @@ def enrich_spot_result_with_quebee_fields(
         df['private_quote'] = extract_private_quote_flag(ev_text)
 
     return res
-
-
-def _resolve_our_direction_for_quote(
-    qf: dict[str, Any],
-    quote_obj: dict[str, Any],
-    *,
-    state: dict[str, Any],
-    message: dict[str, Any],
-) -> str:
-    """为批量行情匹配我方已确立的交易方向（不从对手盘口买/卖边反向伪造我方方向）：
-    1. 同券在谈询价单（按代码或规范化简称匹配）的 `our_direction`；
-    2. 关联父模糊询盘 `parent_fuzzy_inquiry_id` 的 `our_direction`；
-    3. 会话内所有活跃询价/模糊询盘方向一致时的唯一我方方向；
-    若我方尚无方向，返回 ""，遵循《14-森浦Quebee三接口适配.md》“我方还没有方向时，行情不发，只在内部保留盘口”。
-    """
-    q_security = str(qf.get('security_id') or qf.get('bond_code') or '')
-    q_code, q_suffix = split_code_market(q_security)
-    q_market = qf.get('market') or (q_suffix if '.' in q_security else None)
-    q_nk = _norm_bname_key(qf.get('symbol') or qf.get('bond_name'))
-
-    active_dirs: set[str] = set()
-    previous_dirs: set[str] = set()
-    previous_bond = ''
-    for inq in state.get('inquiries') or []:
-        if not isinstance(inq, dict) or inq.get('status') in ('cancelled', 'expired'):
-            continue
-        inf = inq.get('fields') or {}
-        od = str(inf.get('our_direction') or '').strip().lower()
-        if od not in ('bid', 'ofr'):
-            continue
-        security = str(inf.get('security_id') or inf.get('bond_code') or '')
-        ic, suffix = split_code_market(security)
-        market = inf.get('market') or (suffix if '.' in security else None)
-        ink = _norm_bname_key(inf.get('symbol') or inf.get('bond_name'))
-        same = (q_code == ic) if q_code and ic else bool(q_nk and ink and q_nk == ink)
-        if same and q_market and market and q_market != market:
-            continue
-        if inq.get('status') == 'filled':
-            previous_dirs.add(od)
-            if same and not previous_bond:
-                previous_bond = od
-            continue
-        active_dirs.add(od)
-        if same:
-            return od
-
-    pfid = str(quote_obj.get('parent_fuzzy_inquiry_id') or '').strip()
-    for fz in state.get('fuzzy_inquiries') or []:
-        if not isinstance(fz, dict) or fz.get('status') in ('cancelled', 'expired'):
-            continue
-        f_od = str((fz.get('fields') or {}).get('our_direction') or '').strip().lower()
-        if f_od in ('bid', 'ofr'):
-            active_dirs.add(f_od)
-            if pfid and str(fz.get('fuzzy_inquiry_id') or '') == pfid:
-                return f_od
-
-    # 存在在谈业务时，已成交记录不能改变当前方向；已结案的其他券方向也不外溢给无关新券（仅保留同券历史）。
-    if not active_dirs:
-        if previous_bond:
-            return previous_bond
-    if len(active_dirs) == 1:
-        return next(iter(active_dirs))
-
-    explicit_our = str(message.get('our_direction') or '').strip().lower()
-    if explicit_our in ('bid', 'ofr'):
-        return explicit_our
-    return ''
 
 
 def _make_mq_item(
@@ -817,17 +759,12 @@ def build_quebee_mq_messages(
         if not sec_id:
             continue
 
-        our_dir = _resolve_our_direction_for_quote(qf, q, state=state, message=message)
-        if not our_dir:
-            # 规范第 24 行：“我方还没有方向时，行情不发，只在内部保留盘口。”
-            continue
-        side_code = extract_quebee_side(
-            our_dir,
-            raw_text,
-            intents=intents,
-            message_direction=str(message.get('message_direction') or 'received'),
-            is_market_quote=True,
-        )
+        # 新版工作流明确输出空方向时也不补猜。旧版结果才调用同一个方向函数。
+        if enriched_result.get('quebee_fields_canonical') and 'side_code' in qf:
+            side_code = qf['side_code']
+        else:
+            our_dir = _resolve_our_direction_for_quote(qf, q, state=state, message=message)
+            side_code = extract_quebee_side(our_dir, raw_text, is_market_quote=True)
         if not side_code:
             continue
 

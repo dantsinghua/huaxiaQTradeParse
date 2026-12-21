@@ -78,7 +78,9 @@ class LiveChannel:
         if self.accounts and account not in self.accounts:
             raise PermissionError('LIVE_ACCOUNT_FORBIDDEN')
         store = self.inbox.media(self.engine.media_store, cid, account)
-        message = normalize_live_message(prepare_live_media(body, store), collector_id=cid, parse=parse)
+        snapshot = getattr(self.engine, 'active_identity_snapshot', None) or getattr(self.engine, 'own_identity_snapshot', None)
+        message = normalize_live_message(prepare_live_media(body, store), collector_id=cid, parse=parse,
+                                         identity_profile=snapshot() if snapshot else None)
         if message.get('ignored'):
             return 200, {'accepted': True, **message}
         failed = []
@@ -192,7 +194,12 @@ class LiveChannel:
                 finish('skipped', error='NO_SEARCHABLE_TEXT', stage='es')
                 return
             try:
-                result = self.engine.es_service.fuzzy_match({'text': task['raw_text'], 'size': 10})
+                es = self.engine.es_service
+                payload_fm = {'text': task['raw_text'], 'size': 10}
+                if callable(getattr(es, 'fuzzy_match_cached', None)):
+                    result = es.fuzzy_match_cached(payload_fm, respect_circuit_breaker=True)
+                else:
+                    result = es.fuzzy_match(payload_fm)
             except Exception as exc:
                 _, detail = match_error_response(exc)
                 log_fuzzy_error(self.log, exc, detail)
@@ -204,6 +211,11 @@ class LiveChannel:
                                  matched_layer='L1_EXPLICIT', collector_id=task['collector_id'],
                                  reason=f"联测手动模式 v{task['version']}").to_dict()
         payload = build_dispatch_payload({**task['event'], 'session_id': sid}, mode, route_decision=decision)
+        payload['source_account_id'] = task['account_id']
+        for key in ('counterparty_id', 'counterparty_institution', 'counterparty_type',
+                    'counterparty_remark', 'sender_name', 'identity_profile'):
+            if key in task['event']:
+                payload[key] = task['event'][key]
         jobs = self.engine.tester_jobs
         code, result = jobs.submit(payload)
         stage = None
@@ -284,8 +296,9 @@ def tester_settings(path, parse_value):
                 continue
             key, value = line.split('=', 1)
             key = key.strip().removeprefix('export ').strip()
-            if key.startswith(('DIFY_', 'ES_', 'MASTER_DB_')) or key in (
+            if key.startswith(('DIFY_', 'ES_', 'MASTER_DB_', 'OWN_')) or key in (
                 'LLM_ENABLED', 'ENGINE_MODE', 'MASTER_DATA_SOURCE_MODE', 'HTTP_CA_FILE',
+                'REPO_DEAL_CONDITION_RULE',
             ):
                 values[key] = parse_value(value)
     return values

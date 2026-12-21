@@ -333,7 +333,7 @@ class Phase2SpotRulesTests(unittest.TestCase):
         self.assertEqual(len(out_sub['state']['deals']), 1)
         self.assertEqual(out_sub['state']['deals'][0]['confirmation_stage'], 'broker_ticket')
 
-    def test_rule_p1_2_amended_broker_ticket_promotes_stage_and_blocks_second_absorb(self) -> None:
+    def test_rule_p1_2_amended_broker_ticket_promotes_stage_and_counts_fill_once(self) -> None:
         m1 = _msg('p12-1', '250205.IB 25国开05 1.85 bid 3000', 'sent', conv='p12')
         st = process_spot_message(m1)['state']
         m2 = _msg('p12-2', 'done 2000', 'received', conv='p12', minute=1)
@@ -356,11 +356,14 @@ class Phase2SpotRulesTests(unittest.TestCase):
         self.assertEqual(out3['state']['inquiries'][0]['fields']['filled_volume_wan'], 3000.0)
         self.assertEqual(out3['state']['inquiries'][0]['status'], 'filled')
 
-        # 再来一张无改口无引用的同要素标准化成交单 -> 已被中介单确认过，必须新开第 2 笔成交编号
+        # 相同回执再次到达仍是同一笔，不得再核销询价。
         m4 = _msg('p12-4', tk_amend, 'received', conv='p12', minute=3)
         out4 = process_spot_message(m4, out3['state'])
-        self.assertEqual(len(out4['state']['deals']), 2)
-        self.assertNotEqual(out4['state']['deals'][0]['deal_id'], out4['state']['deals'][1]['deal_id'])
+        self.assertEqual(len(out4['state']['deals']), 1)
+        self.assertEqual(out4['state']['deals'], [d3])
+        self.assertEqual(out4['state']['inquiries'][0]['fields']['filled_volume_wan'], 3000.0)
+        self.assertEqual(out4['state']['inquiries'][0]['status'], 'filled')
+        self.assertFalse(out4['deal_results'])
 
     def test_rule_p1_3_standalone_broker_deal_amend_and_immutability(self) -> None:
         tk = '【国利】1) 5Y 250205 25国开05 1.85 2000 12.19+0 兴银理财 出给 华夏理财'
@@ -558,11 +561,14 @@ class QuebeeP13AndWorkflowV03Tests(unittest.TestCase):
         engine_nodes = [
             n['data']['code']
             for n in doc['workflow']['graph']['nodes']
-            if n['id'] in ('pre', 'textprompt', 'imageprompt', 'textmerge', 'imagemerge')
+            if n['id'] in ('pre', 'preimg', 'textmerge', 'imagemerge')
         ]
-        self.assertEqual(len(engine_nodes), 5)
+        self.assertEqual(len(engine_nodes), 4)
         for code in engine_nodes:
             self.assertIn('def classify_institution_tier', code)
+        for pid in ('textprompt', 'imageprompt'):
+            pcode = next(n['data']['code'] for n in doc['workflow']['graph']['nodes'] if n['id'] == pid)
+            self.assertLess(len(pcode.encode('utf-8')), 250_000, f'{pid} should remain slim')
 
 
 if __name__ == '__main__':

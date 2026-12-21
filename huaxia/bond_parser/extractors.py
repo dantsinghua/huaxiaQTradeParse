@@ -29,6 +29,7 @@ if 'norm_spot_text' not in globals():
         SETTLEMENT_DATE_TOKEN_RE,
         SETTLEMENT_TOKEN_RE,
         TENOR_TOKEN_RE,
+        _SPOT_MARKED_CASH_RE,
         norm_spot_text,
         resolve_delivery_date,
         split_code_market,
@@ -77,12 +78,6 @@ _GVN_NEG_OR_3P_RE = re.compile(
 _SENT_TAKE_PHRASE_RE = re.compile(r'我要(?:了|这只|这个)?(?=$|[\s,，。!！~～0-9])|这(?:只|个|笔)?要了|收了')
 _SENT_GIVE_PHRASE_RE = re.compile(r'(?:出)?给你[吧了呀~～!]*(?=$|[\s,，。!！~～0-9])')
 
-_NET_PRICE_RE = re.compile(
-    r'净价\s*[:：]?\s*(\d{2,3}(?:\.\d+)?)|(\d{2,3}\.\d+)\s*净价',
-)
-_FULL_PRICE_RE = re.compile(
-    r'全价\s*[:：]?\s*(\d{2,3}(?:\.\d+)?)|(\d{2,3}\.\d+)\s*全价',
-)
 _SPREAD_PRICE_RE = re.compile(
     r'利差\s*[:：]?\s*([+\-]?\d+(?:\.\d+)?)\s*(?:bp|BP|%)?|([+\-]?\d+(?:\.\d+)?)\s*(?:bp|BP)?\s*利差',
 )
@@ -340,37 +335,24 @@ def extract_price_type_and_value(
         y_str = format_quebee_number(yield_pct) if yield_pct is not None else ''
         return '4', p_str, y_str
 
-    # 2. 原文显式全价
-    fp_m = _FULL_PRICE_RE.search(s)
-    if pf in ('全价', 'FULL_PRICE') or full_price is not None or (fp_m and yield_pct is None):
-        val = full_price if full_price is not None else (fp_m.group(1) or fp_m.group(2) if fp_m else None)
+    # 与成交单共用净全价边界，防止把四位数量截成三位价格。
+    marked = {}
+    for m in _SPOT_MARKED_CASH_RE.finditer(s):
+        marked.setdefault(m['before'] or m['after'], m['num'] or m['val'])
+    if pf in ('全价', 'FULL_PRICE') or full_price is not None or ('全价' in marked and yield_pct is None):
+        val = full_price if full_price is not None else marked.get('全价')
         if val is not None:
             p_str = format_quebee_number(val)
             y_str = format_quebee_number(yield_pct) if yield_pct is not None else ''
             return '2', p_str, y_str
-    if fp_m and '全价' in s and yield_pct is None:
-        return '2', format_quebee_number(fp_m.group(1) or fp_m.group(2)), ''
-
-    # 3. 净价（当主报价为净价，或无收益率但识别出净价，或原文仅报净价）
-    np_m = _NET_PRICE_RE.search(s)
-    if pf in ('净价', 'NET_PRICE') or (net_price is not None and yield_pct is None):
-        val = net_price if net_price is not None else (np_m.group(1) or np_m.group(2) if np_m else None)
+    if pf in ('净价', 'NET_PRICE') or (yield_pct is None and (net_price is not None or '净价' in marked)):
+        val = net_price if net_price is not None else marked.get('净价')
         p_str = format_quebee_number(val) if val is not None else ''
         y_str = format_quebee_number(yield_pct) if yield_pct is not None else ''
         return '1', p_str, y_str
-    if np_m and yield_pct is None:
-        return '1', format_quebee_number(np_m.group(1) or np_m.group(2)), ''
-
-    # 4. 收益率主路径
     if yield_pct is not None:
         p_str = format_quebee_number(yield_pct)
         return '3', p_str, p_str
-
-    # 若原文显式写了全价/净价同时无 yield_pct
-    if fp_m:
-        return '2', format_quebee_number(fp_m.group(1) or fp_m.group(2)), ''
-    if np_m:
-        return '1', format_quebee_number(np_m.group(1) or np_m.group(2)), ''
 
     return '3', '', ''
 

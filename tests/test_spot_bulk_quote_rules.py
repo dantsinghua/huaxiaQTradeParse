@@ -32,7 +32,7 @@ class BulkQuoteRulesTest(unittest.TestCase):
                 self.assertEqual(fields['counter_volume_wan'], 3000)
                 self.assertFalse(out.result['deal_results'])
 
-    def test_header_keeps_unspecified_yuan_and_declared_price_forms_separate(self):
+    def test_header_defaults_unlabeled_yuan_to_net_and_preserves_explicit_labels(self):
         for label, token, field in (
             ('ofr(元)', '99.25', 'ofr_price_yuan'),
             ('净价(元)', '99.25元', 'net_price'),
@@ -45,10 +45,12 @@ class BulkQuoteRulesTest(unittest.TestCase):
                 self.assertEqual(len(rows), 1)
                 if field == 'ofr_price_yuan':
                     self.assertIsNone(rows[0].get(field))
-                    self.assertIsNone(rows[0].get('net_price'))
+                    self.assertEqual(rows[0]['net_price'], 99.25)
                     self.assertIsNone(rows[0].get('full_price'))
                     self.assertIsNone(rows[0].get('yield_pct'))
-                    self.assertEqual(rows[0]['market_prices']['ofr']['risk'], 'QUOTE_PRICE_FORM_UNKNOWN')
+                    leg = rows[0]['market_prices']['ofr']
+                    self.assertEqual((leg['kind'], leg['value']), ('N', 99.25))
+                    self.assertIsNone(leg.get('risk'))
                 else:
                     self.assertEqual(rows[0].get(field), 99.25)
                 self.assertIsNone(rows[0]['ofr_yield_pct'])
@@ -427,7 +429,7 @@ class BulkQuoteRulesTest(unittest.TestCase):
         self.assertEqual([(q['bid_yield_pct'], q['ofr_yield_pct']) for q in rows],
                          [(None, 2.4), (2.6, None)])
 
-    def test_ambiguous_yuan_is_flagged_without_hiding_the_opposite_yield(self):
+    def test_unlabeled_yuan_keeps_the_opposite_yield_and_emits_both_legs(self):
         driver = build_bond_parser_driver({'LLM_POLICY_ALL': 'off'})
         self.addCleanup(driver.close)
         msg = {
@@ -440,11 +442,20 @@ class BulkQuoteRulesTest(unittest.TestCase):
         builder.add_message(msg, out.result, state=out.state, session_key='bulk-isolation', session_seq=1)
         self.assertEqual(len(builder.quote_rows), 1)
         row = builder.quote_rows[0]
-        self.assertEqual((row['bid_price'], row['ofr_price']), (2.5, None))
-        self.assertEqual(row['price_form'], '买收益率')
-        self.assertIn('卖价', row['risk_flags_text'])
-        self.assertEqual(len(out.mq_messages), 1)
-        self.assertEqual(float(out.mq_messages[0]['payload']['data']['price']), 2.5)
-        self.assertIsNone(out.result['quote_results'][0]['fields'].get('ofr_yield_pct'))
-        for message in out.mq_messages:
-            self.assertNotEqual(message['payload']['data']['price'], '99.3')
+        self.assertEqual((row['bid_price'], row['ofr_price']), (2.5, 99.3))
+        self.assertEqual(row['price_form'], '买收益率、卖净价')
+        self.assertEqual((row['bid_price_form'], row['ofr_price_form']), ('收益率', '净价'))
+        self.assertNotIn('卖价', row['risk_flags_text'])
+        self.assertIsNone(row.get('full_price'))
+        fields = out.result['quote_results'][0]['fields']
+        self.assertEqual(fields['bid_yield_pct'], 2.5)
+        self.assertIsNone(fields.get('ofr_yield_pct'))
+        self.assertIsNone(fields.get('full_price'))
+        sell = fields['market_prices']['ofr']
+        self.assertEqual((sell['kind'], sell['value']), ('N', 99.3))
+        self.assertIsNone(sell.get('risk'))
+        messages = [m['payload']['data'] for m in out.mq_messages]
+        self.assertEqual(
+            [(m['quoteID'], m['priceType'], m['price']) for m in messages],
+            [(row['quote_id'] + '-b', '3', '2.5'), (row['quote_id'] + '-o', '1', '99.3')],
+        )

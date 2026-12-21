@@ -13,7 +13,7 @@ from collections import Counter, OrderedDict
 from contextlib import contextmanager
 from dataclasses import dataclass, field
 
-from huaxia.context_client import DifyRunError
+from huaxia.context_client import DIFY_QUOTA_EXHAUSTED, DifyRunError, is_dify_quota_exhausted
 
 
 class SessionBusy(RuntimeError):
@@ -32,7 +32,7 @@ def _storage_call(method, *args):
         raise ParseStoreUnavailable('PARSE_STATUS_UNAVAILABLE') from exc
 
 
-_DEFAULT_WAIT_TIMEOUT_S = 300.0
+_DEFAULT_WAIT_TIMEOUT_S = 900.0
 
 
 def _wait_timeout_seconds() -> float:
@@ -212,6 +212,7 @@ class TesterJobs:
         wait_timeout = _wait_timeout_seconds() if wait else 0.0
         payload = {**body, 'session_id': key[1], 'message_id': key[2]}
         digest = hashlib.sha256(json.dumps(payload, sort_keys=True, ensure_ascii=False).encode()).hexdigest()
+        future = None
         with self._lookup(key) as job:
             if job is not None and job.digest != digest:
                 return 409, {'error': 'MESSAGE_ID_CONFLICT'}
@@ -228,7 +229,7 @@ class TesterJobs:
                         'conversation_id': str(payload.get('conversation_id') or key[1]).strip(),
                         'body': payload,
                     }
-                    self.hub._dispatcher.submit(
+                    future = self.hub._dispatcher.submit(
                         wrapper,
                         session_key=f'tester::{key[0]}::{key[1]}',
                     )
@@ -236,7 +237,12 @@ class TesterJobs:
                     del self._active[key]
                     raise
             if not wait:
-                return job.response()
+                response = job.response()
+        # 已结束的 Future 会在注册线程同步执行回调，须先退出持锁的 _lookup。
+        if future is not None:
+            future.add_done_callback(lambda _: self._dispatch_done(job))
+        if not wait:
+            return response
         if not job.done.wait(timeout=wait_timeout):
             with self._lock:
                 if not job.done.is_set():
@@ -246,6 +252,26 @@ class TesterJobs:
                         'status': job.state, 'stage': job.stage, 'error': 'PARSE_WAIT_TIMEOUT',
                     }
         return job.response(sync=True)
+
+    def _dispatch_done(self, job: _Job) -> None:
+        """重投失败或队列取消时，任务没有进入 dispatch，也要唤醒等待和回查方。"""
+        if job.done.is_set():
+            return
+        with self._lock:
+            if self._active.get(job.key) is job:
+                self._finish_locked(job, 'failed', 503, 'PARSE_DISPATCH_FAILED', None)
+
+    def _finish_locked(self, job, state, code, error, turn) -> None:
+        job.advance('done' if state == 'succeeded' else job.stage)
+        job.state, job.code, job.error, job.turn = state, code, error, turn
+        job.done.set()
+        del self._active[job.key]
+        cache = self._finished if state == 'succeeded' else self._failed
+        cache[job.key] = job
+        limit = 256 if state == 'succeeded' and self.hub.db_store is not None else self.hub._max_sessions
+        while len(cache) > limit:
+            cache.popitem(last=False)
+        self._state_cv.notify_all()
 
     def dispatch(self, item: dict, _prev: str) -> tuple[dict, str]:
         job = item.get('_tester_job')
@@ -268,7 +294,10 @@ class TesterJobs:
         except Exception as exc:
             if isinstance(exc, ValueError):
                 code, error = 422, 'PARSE_INPUT_INVALID'
-            if (isinstance(exc, (TimeoutError, ConnectionError, http.client.HTTPException, DifyRunError))
+            if (is_dify_quota_exhausted(exc)
+                    and not any(a.get('server_outcome') == 'unknown' for a in getattr(exc, 'attempts', ()))):
+                state, code, error = 'failed', 429, DIFY_QUOTA_EXHAUSTED
+            elif (isinstance(exc, (TimeoutError, ConnectionError, http.client.HTTPException, DifyRunError))
                     or (isinstance(exc, urllib.error.HTTPError) and exc.code in (408, 429, 500, 502, 503, 504))
                     or (isinstance(exc, urllib.error.URLError) and not isinstance(exc, urllib.error.HTTPError))):
                 state, code, error = 'unknown', 504, 'PARSE_OUTCOME_UNKNOWN'
@@ -289,16 +318,7 @@ class TesterJobs:
         finally:
             del self._local.job
             with self._lock:
-                job.advance('done' if state == 'succeeded' else job.stage)
-                job.state, job.code, job.error, job.turn = state, code, error, turn
-                job.done.set()
-                del self._active[job.key]
-                cache = self._finished if state == 'succeeded' else self._failed
-                cache[job.key] = job
-                limit = 256 if state == 'succeeded' and self.hub.db_store is not None else self.hub._max_sessions
-                while len(cache) > limit:
-                    cache.popitem(last=False)
-                self._state_cv.notify_all()
+                self._finish_locked(job, state, code, error, turn)
             if getattr(self.hub, 'tester_sandbox', False):
                 logging.getLogger('huaxia.msg_receiver').info(
                     '[TESTER-PARSE] task=%s domain=%s status=%s http=%d ms=%s',

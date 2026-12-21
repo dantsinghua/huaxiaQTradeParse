@@ -1,37 +1,34 @@
 """现券业务可感知输出提取、债券代码/简称双向模糊补全与跑批表样标准化。"""
 from __future__ import annotations
 
-import json
-from pathlib import Path
 import re
-import threading
 from typing import Any
 
-from huaxia.bond_identity import (
-    bond_code_display,
-    bond_code_parts,
-    bond_hit_matches,
-    bond_name_key as _norm_short_name,
-    bond_risk_text,
-    resolve_bond_identity,
-)
-from huaxia.money_brokers import broker_name
-from huaxia.spot_bond_parser import (
-    BOND_CODE_FULL_RE,
-    SETTLEMENT_DATE_TOKEN_RE,
-    SETTLEMENT_TOKEN_RE,
-    TENOR_TOKEN_RE,
-    format_deal_price_display,
-    format_yield_tick,
-    infer_market,
-    norm_spot_text,
-    parse_deal_tickets,
-    resolve_delivery_date,
-    round_half_up_2,
-    strip_placeholder_noise,
-)
+if 'bond_name_key' in globals() and 'load_spot_state' in globals():
+    _norm_short_name = globals()['bond_name_key']
+else:
+    import json
+    from pathlib import Path
+    import threading
 
-ROOT = Path(__file__).resolve().parents[2]
+    from huaxia.bond_identity import (
+        bond_code_display,
+        bond_code_parts,
+        bond_hit_matches,
+        bond_name_key as _norm_short_name,
+        bond_risk_text,
+        resolve_bond_identity,
+    )
+    from huaxia.money_brokers import broker_name
+    from huaxia.spot_bond_parser import (
+        format_deal_price_display,
+        format_yield_tick,
+        infer_market,
+        resolve_delivery_date,
+        round_half_up_2,
+    )
+
+    ROOT = Path(__file__).resolve().parents[2]
 
 BOND_BUSINESS_COLUMNS: tuple[tuple[str, str], ...] = (
     ('intent_category', '意图大类'),
@@ -69,49 +66,18 @@ def format_business_price(val: float | int | None, *, price_notation: str | None
     return format_yield_tick(val)
 
 
-def classify_settlement_form(settlement_raw: str | None) -> str:
-    s = re.sub(r'\s+', '', str(settlement_raw or '')).upper()
-    if not s:
-        return ''
-    if '交易所' in s:
-        return '交易所竞价/固收平台'
-    if s in ('+0', 'T+0', '今天+0') or s.endswith('+0'):
-        return 'T+0'
-    if s in ('+1', 'T+1', '今天+1', '明天+0') or s.endswith('+1'):
-        return 'T+1'
-    return s
-
-
-def _current_text_exercise_flag(raw_text: str | None) -> str:
-    """严格检查当前消息文本自身的报价/格式化成交要素是否含『行权』字样（done/tkn/gvn/给你/点了/好 等无行权字样时返回空）。"""
-    if not raw_text:
-        return ''
-    s = strip_placeholder_noise(norm_spot_text(raw_text))
-    if '行权' not in s:
-        return ''
-    s = re.sub(r'(?:到期日|行权日)\s*[:：]?\s*\d{4}[-/.]\d{1,2}[-/.]\d{1,2}', ' ', s)
-    s = re.sub(r'行权\s*/\s*到期|\(\s*行\s*/\s*到\s*\)', ' ', s)
-    s = re.sub(r'--\s*\(\s*\*?\s*[,，]?\s*(?:行权|到期)\s*\)', ' ', s)
-    if re.search(r'\d+(?:\.\d+)?\s*(?:kw|k|ed|e|w|千万|亿元|万元|亿|万)?\s*\*?%?\s*(?:\(\s*\*?\s*[,，]?\s*)?行权|行权\s*\)?\s*\d+(?:\.\d+)?', s, re.I):
-        return '行权'
-    return ''
-
-
-def _current_text_settlement_raw(raw_text: str | None) -> str | None:
-    """仅从当前消息原文自身提取清算日期/T+x 表达式（done/tkn/gvn/好 等原文无日期信息时返回 None，绝不继承前文日期）。"""
-    if not raw_text:
-        return None
-    s = strip_placeholder_noise(norm_spot_text(raw_text))
-    if not s.strip():
-        return None
-    s = re.sub(r'(?:到期日|行权日)\s*[:：]?\s*\d{4}[-/.]\d{1,2}[-/.]\d{1,2}', ' ', s)
-    s = re.sub(r'(?<![0-9])\d{1,2}:\d{2}(?::\d{2})?(?![0-9])', ' ', s)
-    s = TENOR_TOKEN_RE.sub(' ', s)
-    s = BOND_CODE_FULL_RE.sub(' ', s)
-    m = SETTLEMENT_DATE_TOKEN_RE.search(s) or SETTLEMENT_TOKEN_RE.search(s)
-    if not m:
-        return None
-    return re.sub(r'\s+', '', m.group(0)).upper()
+if 'classify_settlement_form' not in globals():
+    def classify_settlement_form(settlement_raw: str | None) -> str:
+        s = re.sub(r'\s+', '', str(settlement_raw or '')).upper()
+        if not s:
+            return ''
+        if '交易所' in s:
+            return '交易所竞价/固收平台'
+        if s in ('+0', 'T+0', '今天+0') or s.endswith('+0'):
+            return 'T+0'
+        if s in ('+1', 'T+1', '今天+1', '明天+0') or s.endswith('+1'):
+            return 'T+1'
+        return s
 
 
 class BondIdentityResolver:
@@ -120,7 +86,10 @@ class BondIdentityResolver:
     def __init__(self, *, fuzzy_service: Any | None = None, entity_index_path: Path | None = None) -> None:
         self.fuzzy_service = fuzzy_service
         self._index: dict[str, set[tuple[str, str]]] = {}
-        self._loaded = False
+        # 内联工作流仅使用输入快照和本会话，沙箱不加载宿主文件或锁。
+        self._loaded = 'load_spot_state' in globals()
+        if self._loaded:
+            return
         self._lock = threading.Lock()
         self._index_path = Path(entity_index_path) if entity_index_path else (ROOT / 'deploy' / 'intranet' / 'runtime' / 'entity_index.json')
 
@@ -267,6 +236,23 @@ def _extract_price_and_form(fields: dict[str, Any], side: str) -> tuple[float | 
     return None, None
 
 
+def _allocation_summary(fields):
+    lines = []
+    for key, label in (('account_allocations', '本方'), ('counterparty_account_allocations', '对方'),
+                       ('unassigned_account_allocations', '待核')):
+        parts = []
+        for item in fields.get(key) or ():
+            if not isinstance(item, dict) or not item.get('account'):
+                continue
+            amount = item.get('volume_wan')
+            if isinstance(amount, float) and amount.is_integer():
+                amount = int(amount)
+            parts.append(f"{item['account']} {amount}万" if amount is not None else str(item['account']))
+        if parts:
+            lines.append(label + '　' + ' / '.join(parts))
+    return '\n'.join(lines)
+
+
 def _format_settlement_date(settlement_raw: str | None, message_time: str | None = None) -> str | None:
     """将清算表达式（T+0 / T+1 / T+x / +0 / +1 / 明天+0 / 12.13+1 / 12.03交易所）结合消息日期或当天日期统一换算为『M月D日』。"""
     if not settlement_raw:
@@ -288,6 +274,66 @@ def _same_display_bond(row: dict, code: str | None, name: str | None) -> bool:
     if left and right:
         return left == right and (not left_market or not right_market or left_market == right_market)
     return bool(name and _norm_short_name(name) == _norm_short_name(row.get('bond_name')))
+
+
+def _business_market_legs(fields, *, counter=False):
+    # 同一份 Dify 盘口供模拟卡片、联网详情与跑批导出。每侧独立保留价格形式。
+    prefix = 'counter_market_' if counter else ''
+    prices = fields.get('counter_market_prices' if counter else 'market_prices') or {}
+    outputs = {}
+    for side in ('bid', 'ofr'):
+        key = prefix + side
+        leg = prices.get(side) or {}
+        value = fields.get(key + '_yield_pct')
+        form = '收益率' if value is not None else ''
+        if prices:
+            value = leg.get('value')
+            form = {'N': '净价', 'F': '全价', 'Y': '收益率'}.get(leg.get('kind'), '')
+        elif value is None and fields.get(key + '_price_yuan') is not None:
+            value = fields[key + '_price_yuan']
+            form = fields.get(key + '_price_form')
+            if not form:
+                form = '全价' if fields.get('price_form') == '全价' else '净价'
+        elif value is None and not counter and fields.get('quote_side') == side:
+            form, value, _ = format_deal_price_display(
+                fields.get('yield_pct'), net_price=fields.get('net_price'), full_price=fields.get('full_price'),
+                price_form=fields.get('price_form'),
+            )
+        volume = fields.get(key + '_volume_wan')
+        if volume is None and not counter and fields.get('quote_side') == side:
+            volume = fields.get('volume_wan')
+        outputs[key + '_price'] = value
+        outputs[key + ('_type' if counter else '_price_form')] = form if value is not None else ''
+        outputs[key + '_volume_wan'] = volume
+    return outputs
+
+
+def _inquiry_market_legs(inquiry, quotes, message_id):
+    """同轮行情与询价合为一行时，把唯一关联的单侧现金价留在盘口，不写入协商条件。"""
+    fields = inquiry.get('fields') or {}
+    legs = _business_market_legs(fields, counter=True)
+    qid = fields.get('counter_market_quote_id')
+    side = fields.get('counter_market_quote_side')
+    if (not message_id or fields.get('counter_market_source_message_id') != message_id
+            or not qid or qid not in (inquiry.get('related_quote_ids') or ())
+            or side not in ('bid', 'ofr') or fields.get('counter_market_prices')
+            or legs[f'counter_market_{side}_price'] is not None):
+        return legs
+    matches = [q for q in quotes if q.get('quote_id') == qid]
+    if len(matches) != 1:
+        return legs
+    quote = matches[0]
+    qf = quote.get('fields') or {}
+    code = bond_code_display(qf.get('bond_code'), qf.get('market'))
+    if (quote.get('message_direction') != 'received' or quote.get('status') in ('cancelled', 'withdrawn')
+            or qf.get('quote_side') != side or not _same_display_bond(fields, code, qf.get('bond_name'))
+            or qf.get('market_prices') or any(qf.get(k) is not None for k in ('yield_pct', 'bid_yield_pct', 'ofr_yield_pct'))
+            or (qf.get('net_price') is None) == (qf.get('full_price') is None)):
+        return legs
+    source = _business_market_legs(qf)
+    legs[f'counter_market_{side}_price'] = source[f'{side}_price']
+    legs[f'counter_market_{side}_type'] = source[f'{side}_price_form']
+    return legs
 
 
 def build_bond_business_rows(
@@ -314,7 +360,11 @@ def build_bond_business_rows(
 
     all_flags = list(review_flags or []) + list(trace.get('risk_flags') or [])
     seen_fcodes: list[str] = []
+    deal_warnings = {}
     for f in all_flags:
+        if isinstance(f, dict) and f.get('source') == 'deal_terms' and f.get('target_ref'):
+            deal_warnings.setdefault(f['target_ref'], []).append(f.get('reason') or f.get('code'))
+            continue
         if isinstance(f, dict) and f.get('source') in ('quote_price', 'bond_identity'):
             continue
         if isinstance(f, dict):
@@ -350,7 +400,9 @@ def build_bond_business_rows(
             c_full, c_short, c_flags = row_id_cache[ckey]
             return c_full, c_short, list(c_flags)
         if isinstance(resolved_bond_lookup, dict) and resolved_bond_lookup:
-            from huaxia.bond_identity import bound_bond_entity as _bound_bond_entity
+            _bound_bond_entity = globals().get('bound_bond_entity')
+            if _bound_bond_entity is None:
+                from huaxia.bond_identity import bound_bond_entity as _bound_bond_entity
             hit = _bound_bond_entity({'bond_code': code, 'market': market, 'bond_name': name}, resolved_bond_lookup)
             if isinstance(hit, dict):
                 h_code = hit.get('code') or hit.get('bond_code') or hit.get('entity_code')
@@ -386,10 +438,10 @@ def build_bond_business_rows(
     raw_msg_text = str(msg.get('raw_text') or engine_result.get('raw_text') or '')
     if raw_msg_text.lstrip().lower().startswith('[withdraw msg]'):
         return []
-    cur_msg_ex = _current_text_exercise_flag(raw_msg_text)
-    cur_msg_settle_tok = _current_text_settlement_raw(raw_msg_text)
-    parsed_tickets = parse_deal_tickets(raw_msg_text)[0] if raw_msg_text.strip() else []
-    has_formal_ticket_in_msg = bool(parsed_tickets)
+    analysis = engine_result.get('message_analysis') or {}
+    cur_msg_ex = analysis.get('stated_exercise_flag') or ''
+    cur_msg_settle_tok = analysis.get('stated_settlement_raw')
+    has_formal_ticket_in_msg = bool(analysis.get('formal_ticket_in_message'))
     quote_results_list = [q for q in (engine_result.get('quote_results') or []) if isinstance(q, dict)]
     rows: list[dict[str, Any]] = []
     # 明示成交价但尚不能唯一归单时，展示已知事实。没有成交编号，不计入成交账本。
@@ -413,6 +465,7 @@ def build_bond_business_rows(
             continue
         df = d.get('fields') or {}
         bcode, bname, row_flags = row_identity(df, d.get('deal_id') or '')
+        row_flags = list(dict.fromkeys([*row_flags, *deal_warnings.get(d.get('deal_id'), [])]))
         d_status = str(d.get('status') or 'confirmed')
         d_ver = int(d.get('version') or 1)
         if d_status == 'cancelled':
@@ -428,18 +481,14 @@ def build_bond_business_rows(
             full_price=df.get('full_price'),
             price_form=df.get('price_form'),
         )
-        if not raw_msg_text.strip():
-            s_date = _format_settlement_date(df.get('settlement_raw') or df.get('clearing_time'), msg_time)
-            ex_type = '行权' if (df.get('exercise_flag') == '行权' or df.get('exercise_type') == '行权') else ''
-        elif has_formal_ticket_in_msg:
-            s_date = _format_settlement_date(df.get('settlement_raw') or df.get('clearing_time') or cur_msg_settle_tok, msg_time)
-            if len(parsed_tickets) >= 2 and d.get('evidence_text'):
-                ex_type = _current_text_exercise_flag(str(d.get('evidence_text')))
-            else:
-                ex_type = cur_msg_ex
-        else:
+        if raw_msg_text.strip() and not has_formal_ticket_in_msg and 'DEAL_AMEND' not in intents:
             s_date = _format_settlement_date(cur_msg_settle_tok, msg_time)
             ex_type = cur_msg_ex
+        else:
+            s_date = df.get('settlement_date_display') or _format_settlement_date(
+                df.get('settlement_raw') or df.get('clearing_time'), msg_time,
+            )
+            ex_type = df.get('exercise_flag') or df.get('exercise_type') or ''
         our_dir = df.get('our_direction') or ''
 
         rows.append({
@@ -455,10 +504,23 @@ def build_bond_business_rows(
             'counter_price_form': p_form if p_val is not None else '',
             'counter_volume_wan': df.get('volume_wan'),
             'deal_id': d.get('deal_id') or '',
+            'agreement_no': df.get('agreement_no') or '',
+            'account_allocations_text': _allocation_summary(df),
+            'deal_version': d_ver,
+            'deal_status': d_status,
+            'deal_price_form': p_form,
+            'settlement_raw': df.get('settlement_raw') or df.get('clearing_time') or '',
             'inquiry_id': d.get('inquiry_id') or '',
             'deal_volume_wan': df.get('volume_wan'),
             'deal_price_display': df.get('price_display') or p_disp or '',
-            'counterparty_name': df.get('counterparty_name') or df.get('seller_raw') or df.get('buyer_raw') or '',
+            'yield_pct': df.get('yield_pct'),
+            'net_price': df.get('net_price'),
+            'full_price': df.get('full_price'),
+            'our_account_raw': df.get('our_account_raw') or '',
+            'counterparty_account_raw': df.get('counterparty_account_raw') or '',
+            'buyer_raw': df.get('buyer_raw') or '',
+            'seller_raw': df.get('seller_raw') or '',
+            'counterparty_name': df.get('counterparty_name') or '',
             'exercise_type': ex_type,
             'settlement_date': s_date or '',
             'fast_path': fast_path,
@@ -499,7 +561,7 @@ def build_bond_business_rows(
             inq_items.append(full_inq)
             seen_iids.add(iid)
 
-    has_deal_this_turn = bool(engine_result.get('deal_results'))
+    turn_deals = [d for d in engine_result.get('deal_results') or [] if isinstance(d, dict)]
     is_pure_ack_or_chat = set(intents) <= {'CHAT', 'ACK', 'IGNORE', 'DUPLICATE_IGNORED', 'BOND_INFO'} and not amended_iids
     for inq in inq_items:
         iid_cur = str(inq.get('inquiry_id') or '')
@@ -510,17 +572,19 @@ def build_bond_business_rows(
             and iid_cur not in amended_iids
         ):
             continue
-        if has_deal_this_turn and (
-            has_formal_ticket_in_msg
-            or (
-                inq.get('status') in ('filled', 'matched', 'partial_filled')
-                and 'NEW_INQUIRY' not in intents
-                and 'MODIFY' not in intents
-                and 'CANCEL' not in intents
-            )
-        ):
-            continue
         inf = inq.get('fields') or {}
+        if turn_deals and has_formal_ticket_in_msg:
+            # 只省略成交附带的询价核销。同条中的其他券须按自己的报价与询价独立展示。
+            if (any(d.get('inquiry_id') == iid_cur for d in turn_deals)
+                    or not (inf.get('bond_code') or inf.get('bond_name'))
+                    or any(_same_display_bond(d.get('fields') or {}, inf.get('bond_code'), inf.get('bond_name'))
+                           for d in turn_deals)
+                    or (iid_cur not in amended_iids
+                        and mid not in (inq.get('created_message_id'), inq.get('updated_message_id')))):
+                continue
+        elif (turn_deals and inq.get('status') in ('filled', 'matched', 'partial_filled')
+              and not {'NEW_INQUIRY', 'MODIFY', 'CANCEL'}.intersection(intents)):
+            continue
         st_val = str(inq.get('status') or '')
         actor_lbl = '我方' if is_sent else '对方'
         if st_val == 'cancelled' or 'CANCEL' in intents or 'WITHDRAW' in intents:
@@ -543,7 +607,9 @@ def build_bond_business_rows(
                 # 我方一条消息内「结构化行情报价 + 非标准短语」只更新我方量价方向，业务输出不填对手方报价/报量
                 cnt_p, cnt_pf, cnt_vol = None, '', None
         s_date = _format_settlement_date(cur_msg_settle_tok if raw_msg_text else inf.get('settlement_raw'), msg_time)
-        if not raw_msg_text:
+        if len(inq_items) > 1 or has_formal_ticket_in_msg:
+            s_date = _format_settlement_date(inf.get('settlement_raw'), msg_time) if cur_msg_settle_tok else ''
+        if not raw_msg_text or has_formal_ticket_in_msg:
             ex_inq = '行权' if inf.get('exercise_flag') == '行权' else ''
         elif not cur_msg_ex:
             ex_inq = ''
@@ -555,11 +621,13 @@ def build_bond_business_rows(
             if matched_qs:
                 ex_inq = '行权' if any(
                     (mq.get('fields') or {}).get('exercise_flag') == '行权'
-                    and _current_text_exercise_flag(str(mq.get('evidence_text') or '')) == '行权'
+                    and mq.get('stated_exercise_flag', cur_msg_ex) == '行权'
                     for mq in matched_qs
                 ) else ''
             else:
-                ex_inq = cur_msg_ex
+                ex_inq = '行权' if inf.get('exercise_flag') == '行权' else ''
+        elif len(inq_items) > 1:
+            ex_inq = '行权' if inf.get('exercise_flag') == '行权' else ''
         else:
             ex_inq = cur_msg_ex
 
@@ -577,6 +645,9 @@ def build_bond_business_rows(
             'counter_volume_wan': cnt_vol,
             'deal_id': '',
             'inquiry_id': inq.get('inquiry_id') or '',
+            'inquiry_status': inq.get('status') or '',
+            'counter_market_quote_id': inf.get('counter_market_quote_id') or '',
+            **_inquiry_market_legs(inq, quote_results_list, mid),
             'deal_volume_wan': None,
             'deal_price_display': '',
             'counterparty_name': inf.get('counterparty_institution_raw') or '',
@@ -646,7 +717,7 @@ def build_bond_business_rows(
             cnt_p, cnt_v = None, None
             our_dir_q = ''
 
-        q_ev_ex = _current_text_exercise_flag(str(q.get('evidence_text') or raw_msg_text))
+        q_ev_ex = q.get('stated_exercise_flag', cur_msg_ex)
         leg_flags = row_flags
         for sd, decision in (qf.get('market_prices') or {}).items():
             if decision.get('risk'):
@@ -669,6 +740,10 @@ def build_bond_business_rows(
             {
                 'intent_category': intent_cls,
                 'quote_id': q.get('quote_id') or '',
+                'settlement_raw': qf.get('settlement_raw') or '',
+                'price_form': qf.get('price_form') or q_form,
+                'has_trailing_phrase': has_trailing_phrase,
+                **_business_market_legs(qf),
                 'sub_intent': sub,
                 'bond_name': bname or '',
                 'bond_code': bcode or '',

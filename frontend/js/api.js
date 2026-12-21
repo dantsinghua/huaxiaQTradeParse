@@ -84,7 +84,7 @@ export class BackendApiClient {
     const route = path.split('?')[0].replace(/^(\/v1\/(?:inquiries|deliveries|sessions))\/.+$/, '$1/:id');
     const started = performance.now();
     const controller = new AbortController();
-    const timer = externalSignal ? null : setTimeout(() => controller.abort(), method === 'GET' ? 15000 : 150000);
+    const timer = externalSignal ? null : setTimeout(() => controller.abort(), method === 'GET' ? 60000 : 600000);
     const signal = externalSignal || controller.signal;
     let status = 0;
     let requestId = null;
@@ -168,20 +168,22 @@ export class BackendApiClient {
     return this.requestJson('GET', `/v1/sessions?${params.toString()}`);
   }
 
-  getSessionDetail(domain, sessionId) {
-    return this.requestJson('GET', `/v1/sessions/${encodeURIComponent(domain)}/${encodeURIComponent(sessionId)}`);
+  getSessionDetail(domain, sessionId, before, epoch) {
+    const path = [domain, sessionId];
+    if (before != null) path.push('before', before, epoch || '-');
+    return this.requestJson('GET', '/v1/sessions/' + path.map(encodeURIComponent).join('/'));
   }
 
   resetSession(domain, sessionId, purge = false) {
     return this.requestJson('POST', '/v1/sessions/reset', { domain, session_id: sessionId, purge });
   }
 
-  parseImportText(text) {
-    return this.requestJson('POST', '/v1/imports/parse-text', { text });
+  parseImportText(text, domain = 'spot_bond') {
+    return this.requestJson('POST', '/v1/imports/parse-text', { text, domain });
   }
 
-  parseImportFile(filename, arrayBuffer) {
-    return this.requestBinary('POST', `/v1/imports/parse-file?filename=${encodeURIComponent(filename)}`, arrayBuffer);
+  parseImportFile(filename, arrayBuffer, domain = 'spot_bond') {
+    return this.requestBinary('POST', `/v1/imports/parse-file?filename=${encodeURIComponent(filename)}&domain=${encodeURIComponent(domain)}`, arrayBuffer);
   }
 
   // 数据库结构化台账查询 (询价单/成交单 & 版本修订历史 & 消息检索)

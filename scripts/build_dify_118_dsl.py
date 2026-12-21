@@ -41,6 +41,7 @@ SOURCE_ORDER = (
     "imagecollateralmerge",
     "textprompt",
     "imageprompt",
+    "prejoin",
     "pre",
 )
 OCR_CODE = '''def main(message_json: str) -> dict:

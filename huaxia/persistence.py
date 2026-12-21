@@ -60,6 +60,75 @@ class MessageIdConflictError(StorageConflictError):
     """同一 message_id 提交了被篡改的不可变业务字段。"""
 
 
+def apply_turn_review(turn: dict, flags: list[dict], status: str) -> None:
+    """只更新复核标签，按 target_ref 精确作用于对应业务行，并在清空时同步移除旧行标签。"""
+    clean_flags = [f for f in (flags or []) if isinstance(f, dict)]
+    turn.update(risk_flags=clean_flags, review_flags=clean_flags, review_status=status)
+    if isinstance(turn.get('parser'), dict):
+        turn['parser'].update(risk_flags=clean_flags, review_status=status)
+
+    def _flag_label(item: dict) -> str:
+        code = str(item.get('code') or '').strip()
+        if not code:
+            return ''
+        field = str(item.get('field') or '').strip()
+        return f'{code}({field})' if field else code
+
+    def _row_refs(row: dict) -> set[str]:
+        refs: set[str] = set()
+        for key in ('target_ref', 'deal_id', 'inquiry_id', 'quote_id', 'business_quote_id', 'record_id', 'row_id', 'id'):
+            val = row.get(key)
+            if isinstance(val, str) and val.strip():
+                refs.add(val.strip())
+        return refs
+
+    global_codes: list[str] = []
+    scoped_codes: dict[str, list[str]] = {}
+    for item in clean_flags:
+        lbl = _flag_label(item)
+        if not lbl:
+            continue
+        tref = str(item.get('target_ref') or '').strip()
+        if tref:
+            bucket = scoped_codes.setdefault(tref, [])
+            if lbl not in bucket:
+                bucket.append(lbl)
+        elif lbl not in global_codes:
+            global_codes.append(lbl)
+
+    rows = turn.get('business_rows')
+    if isinstance(rows, list):
+        has_any_row_match = any(
+            isinstance(row, dict) and bool(_row_refs(row) & scoped_codes.keys())
+            for row in rows
+        )
+        updated_rows = []
+        for row in rows:
+            if not isinstance(row, dict):
+                updated_rows.append(row)
+                continue
+            r_codes = list(global_codes)
+            if scoped_codes:
+                refs = _row_refs(row)
+                matched_refs = [ref for ref in scoped_codes if ref in refs]
+                if matched_refs:
+                    for ref in matched_refs:
+                        for lbl in scoped_codes[ref]:
+                            if lbl not in r_codes:
+                                r_codes.append(lbl)
+                elif not has_any_row_match:
+                    for lbls in scoped_codes.values():
+                        for lbl in lbls:
+                            if lbl not in r_codes:
+                                r_codes.append(lbl)
+            updated_rows.append({
+                **row,
+                'risk_flags': r_codes,
+                'risk_flags_text': ' / '.join(r_codes),
+            })
+        turn['business_rows'] = updated_rows
+
+
 def utc_now_iso() -> str:
     return datetime.now(timezone.utc).strftime('%Y-%m-%dT%H:%M:%S.%f')[:-3] + 'Z'
 
@@ -534,6 +603,78 @@ SCHEMA_COLUMN_MIGRATIONS: tuple[tuple[str, str, str, str], ...] = (
     ),
     (
         'hx_sessions',
+        'scope_key',
+        "ALTER TABLE hx_sessions ADD COLUMN scope_key TEXT NOT NULL DEFAULT ''",
+        "ALTER TABLE hx_sessions ADD COLUMN scope_key CHAR(64) CHARACTER SET ascii COLLATE ascii_bin NOT NULL DEFAULT ''",
+    ),
+    (
+        'hx_sessions',
+        'our_party',
+        "ALTER TABLE hx_sessions ADD COLUMN our_party TEXT NOT NULL DEFAULT ''",
+        "ALTER TABLE hx_sessions ADD COLUMN our_party VARCHAR(255) NOT NULL DEFAULT ''",
+    ),
+    (
+        'hx_sessions',
+        'counterparty',
+        "ALTER TABLE hx_sessions ADD COLUMN counterparty TEXT NOT NULL DEFAULT ''",
+        "ALTER TABLE hx_sessions ADD COLUMN counterparty VARCHAR(255) NOT NULL DEFAULT ''",
+    ),
+    (
+        'hx_sessions',
+        'session_epoch',
+        "ALTER TABLE hx_sessions ADD COLUMN session_epoch TEXT NOT NULL DEFAULT ''",
+        "ALTER TABLE hx_sessions ADD COLUMN session_epoch VARCHAR(32) CHARACTER SET ascii COLLATE ascii_bin NOT NULL DEFAULT ''",
+    ),
+    (
+        'hx_sessions',
+        'version',
+        'ALTER TABLE hx_sessions ADD COLUMN version INTEGER NOT NULL DEFAULT 0',
+        'ALTER TABLE hx_sessions ADD COLUMN version BIGINT UNSIGNED NOT NULL DEFAULT 0',
+    ),
+    (
+        'hx_sessions',
+        'total_turns',
+        'ALTER TABLE hx_sessions ADD COLUMN total_turns INTEGER NOT NULL DEFAULT 0',
+        'ALTER TABLE hx_sessions ADD COLUMN total_turns BIGINT UNSIGNED NOT NULL DEFAULT 0',
+    ),
+    (
+        'hx_sessions',
+        'state_json',
+        'ALTER TABLE hx_sessions ADD COLUMN state_json TEXT NULL',
+        'ALTER TABLE hx_sessions ADD COLUMN state_json LONGTEXT NULL',
+    ),
+    (
+        'hx_sessions',
+        'history_json',
+        "ALTER TABLE hx_sessions ADD COLUMN history_json TEXT NOT NULL DEFAULT '[]'",
+        'ALTER TABLE hx_sessions ADD COLUMN history_json LONGTEXT NULL',
+    ),
+    (
+        'hx_sessions',
+        'states_by_date_json',
+        "ALTER TABLE hx_sessions ADD COLUMN states_by_date_json TEXT NOT NULL DEFAULT '{}'",
+        'ALTER TABLE hx_sessions ADD COLUMN states_by_date_json LONGTEXT NULL',
+    ),
+    (
+        'hx_sessions',
+        'histories_by_date_json',
+        "ALTER TABLE hx_sessions ADD COLUMN histories_by_date_json TEXT NOT NULL DEFAULT '{}'",
+        'ALTER TABLE hx_sessions ADD COLUMN histories_by_date_json LONGTEXT NULL',
+    ),
+    (
+        'hx_sessions',
+        'lease_id',
+        'ALTER TABLE hx_sessions ADD COLUMN lease_id TEXT NULL',
+        'ALTER TABLE hx_sessions ADD COLUMN lease_id VARCHAR(64) CHARACTER SET ascii COLLATE ascii_bin NULL',
+    ),
+    (
+        'hx_sessions',
+        'lease_until_ms',
+        'ALTER TABLE hx_sessions ADD COLUMN lease_until_ms INTEGER NOT NULL DEFAULT 0',
+        'ALTER TABLE hx_sessions ADD COLUMN lease_until_ms BIGINT NOT NULL DEFAULT 0',
+    ),
+    (
+        'hx_sessions',
         'im_last_order_json',
         'ALTER TABLE hx_sessions ADD COLUMN im_last_order_json TEXT NULL',
         'ALTER TABLE hx_sessions ADD COLUMN im_last_order_json TEXT NULL',
@@ -596,6 +737,86 @@ ALL_UNIFIED_TABLES: tuple[str, ...] = (
     'hx_review_flags',
     'hx_mq_outbox',
 )
+
+# 统一库各表必选列清单（含全部 SCHEMA_COLUMN_MIGRATIONS 迁移列），供 check_schema() 在 SQLite/MySQL 上零权限依赖校验。
+REQUIRED_TABLE_COLUMNS: dict[str, tuple[str, ...]] = {
+    'hx_sessions': (
+        'domain', 'session_id', 'scope_key', 'our_party', 'counterparty',
+        'session_epoch', 'version', 'total_turns', 'state_json', 'history_json',
+        'states_by_date_json', 'histories_by_date_json', 'lease_id',
+        'lease_until_ms', 'im_last_order_json', 'created_at', 'updated_at',
+    ),
+    'hx_messages': (
+        'message_key', 'domain', 'session_id', 'session_epoch', 'turn_no',
+        'message_id', 'conversation_id', 'conversation_type', 'source_account_id',
+        'sender_id', 'message_direction', 'message_time', 'occurred_at_ms',
+        'source_sequence', 'content_type', 'raw_text', 'immutable_sha256',
+        'source_text_complete', 'processing_status', 'execution_engine',
+        'elapsed_ms', 'message_json', 'ui_view_json', 'engine_result_json',
+        'created_at', 'reply_to_message_id', 'reply_snapshot_json',
+        'parser_trace_json', 'review_flags_json', 'review_status',
+    ),
+    'hx_inquiries': (
+        'domain', 'session_id', 'inquiry_id', 'session_epoch', 'inquiry_status',
+        'direction', 'bond_code', 'market', 'bond_name', 'tenor',
+        'rate_or_yield', 'volume_or_amount_wan', 'our_account',
+        'counterparty_account', 'counterparty_institution', 'is_deal',
+        'version', 'last_message_id', 'payload_json', 'created_at', 'updated_at',
+    ),
+    'hx_inquiry_revisions': (
+        'revision_key', 'domain', 'session_id', 'inquiry_id', 'session_epoch',
+        'version', 'turn_no', 'message_id', 'summary', 'operations_json',
+        'created_at',
+    ),
+    'hx_qidian_batches': (
+        'source_id', 'batch_id', 'payload_sha256', 'ingest_mode',
+        'message_count', 'status', 'last_error', 'received_at', 'updated_at',
+    ),
+    'hx_qidian_messages': (
+        'message_id', 'source_id', 'batch_id', 'domain', 'session_id',
+        'immutable_sha256', 'occurred_at_ms', 'source_sequence', 'dispatch_json',
+        'status', 'attempts', 'available_at_ms', 'lease_id', 'last_error',
+        'required_files_json', 'created_at', 'updated_at',
+    ),
+    'hx_collector_sources': (
+        'source_id', 'default_domain', 'account_id', 'client_running',
+        'logged_in', 'online', 'capture_status', 'observed_at', 'status_json',
+        'updated_at',
+    ),
+    'hx_downstream_outbox': (
+        'delivery_id', 'route', 'route_cn', 'domain', 'session_id',
+        'session_epoch', 'turn_no', 'message_id', 'target_url', 'payload_json',
+        'status', 'http_status', 'attempts', 'max_attempts', 'next_retry_at_ms',
+        'lease_id', 'last_error', 'ack_json', 'elapsed_ms', 'pushed_at',
+        'delivered_at', 'created_at', 'updated_at',
+    ),
+    'hx_runtime_configs': ('config_key', 'config_json', 'updated_at'),
+    'hx_message_images': (
+        'image_key', 'domain', 'session_id', 'session_epoch', 'message_id',
+        'role', 'image_index', 'source_message_id', 'sha256', 'size_bytes',
+        'media_type', 'status', 'storage', 'image_bytes', 'created_at',
+        'updated_at',
+    ),
+    'hx_files': (
+        'file_id', 'sha256', 'size_bytes', 'mime', 'file_type', 'file_name',
+        'storage_path', 'self_id', 'message_id', 'created_at', 'updated_at',
+    ),
+    'hx_review_flags': (
+        'flag_key', 'message_key', 'domain', 'session_id', 'session_epoch',
+        'message_id', 'source', 'code', 'field', 'target_ref', 'rule_value_json',
+        'suspected_value_json', 'reason', 'review_run_id', 'rule_version',
+        'status', 'handled_by', 'created_at', 'updated_at',
+    ),
+    'hx_mq_outbox': (
+        'mq_message_id', 'event_id', 'topic', 'route', 'parser_service',
+        'domain', 'session_id', 'session_epoch', 'turn_no', 'message_id',
+        'partition_key', 'send_time_ms', 'kafka_partition', 'kafka_offset',
+        'fast_path', 'has_deal', 'has_risk_conflict', 'payload_json',
+        'payload_sha256', 'status', 'attempts', 'max_attempts',
+        'next_retry_at_ms', 'last_error', 'created_at', 'published_at',
+        'updated_at', 'lease_until_ms', 'claim_token',
+    ),
+}
 
 
 class _SQLiteCursorAdapter:
@@ -687,30 +908,30 @@ class _SQLiteDriver:
             pass
 
     def _checkout_reader(self) -> sqlite3.Connection:
-        if self._closed:
-            raise sqlite3.ProgrammingError('Cannot operate on a closed database.')
-        try:
-            return self._reader_pool.get_nowait()
-        except queue.Empty:
-            conn = self._open_reader_conn()
-            with self._readers_lock:
-                if self._closed:
-                    try:
-                        conn.close()
-                    except Exception:
-                        pass
-                    raise sqlite3.ProgrammingError('Cannot operate on a closed database.')
+        with self._readers_lock:
+            if self._closed:
+                raise sqlite3.ProgrammingError('Cannot operate on a closed database.')
+            try:
+                return self._reader_pool.get_nowait()
+            except queue.Empty:
+                pass
+        conn = self._open_reader_conn()
+        with self._readers_lock:
+            if not self._closed:
                 self._reader_conns.add(conn)
-            return conn
+                return conn
+        conn.close()
+        raise sqlite3.ProgrammingError('Cannot operate on a closed database.')
 
     def _checkin_reader(self, conn: sqlite3.Connection) -> None:
-        if self._closed:
-            self._discard_reader(conn)
-            return
-        try:
-            self._reader_pool.put_nowait(conn)
-        except queue.Full:
-            self._discard_reader(conn)
+        with self._readers_lock:
+            if not self._closed:
+                try:
+                    self._reader_pool.put_nowait(conn)
+                    return
+                except queue.Full:
+                    pass
+        self._discard_reader(conn)
 
     def init_schema(self) -> None:
         with self._lock:
@@ -828,24 +1049,17 @@ class _SQLiteDriver:
         return f'sqlite:///{self.target}'
 
     def close(self) -> None:
-        self._closed = True
-        if not self.is_memory:
+        # 只从空闲池摘取连接。使用中的连接归借用它的线程，归还时再关闭。
+        idle = []
+        with self._readers_lock:
+            self._closed = True
             while True:
                 try:
-                    c = self._reader_pool.get_nowait()
-                    try:
-                        c.close()
-                    except Exception:
-                        pass
+                    idle.append(self._reader_pool.get_nowait())
                 except queue.Empty:
                     break
-            with self._readers_lock:
-                for c in list(self._reader_conns):
-                    try:
-                        c.close()
-                    except Exception:
-                        pass
-                self._reader_conns.clear()
+        for conn in idle:
+            self._discard_reader(conn)
         with self._lock:
             try:
                 self._conn.close()
@@ -1055,15 +1269,28 @@ class _MySQLDriver:
 
     def _checkout(self):
         while True:
-            try:
-                conn = self._pool.get_nowait()
-            except queue.Empty:
+            with self._lock:
+                if self._closed:
+                    raise RuntimeError('MYSQL_POOL_CLOSED')
+                try:
+                    conn = self._pool.get_nowait()
+                except queue.Empty:
+                    conn = None
+            if conn is None:
                 conn = self._factory()
-                now = time.monotonic()
                 with self._lock:
-                    self._all_conns.append(conn)
-                    self._conn_last_used[id(conn)] = now
-                self._probe_version_once(conn)
+                    closed = self._closed
+                    if not closed:
+                        self._all_conns.append(conn)
+                        self._conn_last_used[id(conn)] = time.monotonic()
+                if closed:
+                    conn.close()
+                    raise RuntimeError('MYSQL_POOL_CLOSED')
+                try:
+                    self._probe_version_once(conn)
+                except BaseException:
+                    self._discard_conn(conn)
+                    raise
                 return conn
             if getattr(conn, 'open', True) is False or bool(getattr(conn, 'closed', False)):
                 self._discard_conn(conn)
@@ -1082,15 +1309,15 @@ class _MySQLDriver:
             return conn
 
     def _checkin(self, conn) -> None:
-        if self._closed:
-            self._discard_conn(conn)
-            return
         with self._lock:
-            self._conn_last_used[id(conn)] = time.monotonic()
-        try:
-            self._pool.put_nowait(conn)
-        except queue.Full:
-            self._discard_conn(conn)
+            if not self._closed:
+                self._conn_last_used[id(conn)] = time.monotonic()
+                try:
+                    self._pool.put_nowait(conn)
+                    return
+                except queue.Full:
+                    pass
+        self._discard_conn(conn)
 
     def init_schema(self) -> None:
         ddl_text = MYSQL_SCHEMA_PATH.read_text(encoding='utf-8')
@@ -1189,10 +1416,14 @@ class _MySQLDriver:
     @contextmanager
     def transaction(self, *, write: bool = True):
         conn = self._checkout()
-        begin_fn = getattr(conn, 'begin', None)
-        if callable(begin_fn):
-            begin_fn()
-        cur = conn.cursor()
+        try:
+            begin_fn = getattr(conn, 'begin', None)
+            if callable(begin_fn):
+                begin_fn()
+            cur = conn.cursor()
+        except BaseException:
+            self._discard_conn(conn)
+            raise
         try:
             yield _MySQLCursorAdapter(cur)
             conn.commit()
@@ -1260,21 +1491,17 @@ class _MySQLDriver:
         return f'mysql://{user}@{host}:{port}/{db}'
 
     def close(self) -> None:
-        self._closed = True
-        while True:
-            try:
-                c = self._pool.get_nowait()
-                c.close()
-            except Exception:
-                break
+        # 已借出的连接先完成提交或回滚，避免业务事务中途被关闭。
+        idle = []
         with self._lock:
-            for c in self._all_conns:
+            self._closed = True
+            while True:
                 try:
-                    c.close()
-                except Exception:
-                    pass
-            self._all_conns.clear()
-            self._conn_last_used.clear()
+                    idle.append(self._pool.get_nowait())
+                except queue.Empty:
+                    break
+        for conn in idle:
+            self._discard_conn(conn)
 
 
 def merge_inquiry_results(*groups) -> dict[str, dict]:
@@ -1577,9 +1804,17 @@ class UnifiedRelationalStore:
         self._driver.init_schema()
 
     def check_schema(self) -> dict:
+        migrated_by_table: dict[str, list[str]] = {}
+        for tbl, col, _sq, _my in SCHEMA_COLUMN_MIGRATIONS:
+            migrated_by_table.setdefault(tbl, []).append(col)
         with self._driver.transaction(write=False) as cur:
             for tbl in ALL_UNIFIED_TABLES:
-                cur.execute(f'SELECT 1 FROM {tbl} LIMIT 1')
+                cols = list(REQUIRED_TABLE_COLUMNS.get(tbl, ()))
+                for col in migrated_by_table.get(tbl, ()):
+                    if col not in cols:
+                        cols.append(col)
+                col_expr = ', '.join(cols) if cols else '1'
+                cur.execute(f'SELECT {col_expr} FROM {tbl} LIMIT 0')
                 cur.fetchall()
         return {'ok': True, 'dialect': self.dialect, 'tables': list(ALL_UNIFIED_TABLES)}
 
@@ -2158,6 +2393,20 @@ class UnifiedRelationalStore:
         meta = self.peek_session_sticky_meta(domain, session_id)
         return None if meta is None else bool(meta['has_open'])
 
+    def _session_deliveries(self, cur, domain, session_id, epoch, first, limit, *, before=None):
+        sql = ('SELECT * FROM hx_downstream_outbox WHERE domain=? AND session_id=? AND session_epoch=? '
+               'AND turn_no>=? ')
+        params = [domain, session_id, epoch, first]
+        if before is not None:
+            sql += 'AND turn_no<? '
+            params.append(before)
+        sql += 'ORDER BY turn_no DESC, created_at DESC'
+        if self.dialect == 'sqlite':
+            # 测试台同轮的多份草稿共享时间戳。倒取最近记录后还要反转，平局时也须按写入顺序倒取。
+            sql += ', rowid DESC'
+        cur.execute(sql + ' LIMIT ?', (*params, max(1, int(limit))))
+        return list(reversed(cur.fetchall()))
+
     def load_session(
         self,
         domain: str,
@@ -2183,12 +2432,7 @@ class UnifiedRelationalStore:
             mrows = list(reversed(cur.fetchall()))
             if mrows:
                 min_turn = int(mrows[0]['turn_no'] or 0)
-                cur.execute(
-                    'SELECT * FROM hx_downstream_outbox WHERE domain=? AND session_id=? AND session_epoch=? '
-                    'AND turn_no>=? ORDER BY turn_no DESC, created_at DESC LIMIT ?',
-                    (domain, session_id, epoch, min_turn, max(1, int(max_outbox))),
-                )
-                orows = list(reversed(cur.fetchall()))
+                orows = self._session_deliveries(cur, domain, session_id, epoch, min_turn, max_outbox)
             else:
                 orows = []
 
@@ -2224,18 +2468,46 @@ class UnifiedRelationalStore:
             session['im_last_order'] = im_order
         return session
 
+    def load_earlier_turns(self, domain: str, session_id: str, epoch: str, before_turn: int) -> dict | None:
+        """只读当前会话段中锚点之前的回执，不扩容解析器的热历史。"""
+        size = 100
+        with self._driver.transaction(write=False) as cur:
+            # 首条必须仍为页面所持有的锚点。尾部多取一条判断是否还有上一页。
+            cur.execute(
+                'SELECT m.* FROM hx_messages m JOIN hx_sessions s ON s.domain=m.domain '
+                'AND s.session_id=m.session_id AND s.session_epoch=m.session_epoch '
+                'WHERE m.domain=? AND m.session_id=? AND m.session_epoch=? AND s.scope_key=? '
+                'AND m.turn_no<=? ORDER BY m.turn_no DESC LIMIT ?',
+                (domain, session_id, epoch, make_scope_key(domain, session_id), before_turn, size + 2),
+            )
+            found = cur.fetchall()
+            if not found or found[0]['turn_no'] != before_turn:
+                return None
+            messages = list(reversed(found[1:size + 1]))
+            deliveries = []
+            if messages:
+                deliveries = self._session_deliveries(
+                    cur, domain, session_id, epoch, messages[0]['turn_no'], 500, before=before_turn,
+                )
+        return {
+            'domain': domain, 'session_id': session_id, 'session_epoch': epoch,
+            'turns': self._restore_turns(domain, session_id, messages, deliveries),
+            'has_earlier': len(found) > size + 1,
+        }
+
     def save_tester_reply(self, turn: dict, digest: str) -> None:
         """把提交后才产生的回执写入测试台消息的扩展信息，不触发第二次入库或投递。"""
         message = turn['message']
         key = make_message_key(turn['domain'], turn['session_id'], turn['session_epoch'], message['message_id'])
         extra = {k: turn[k] for k in (
             'target_parser', 'route_decision', 'business_rows', 'parser', 'risk_flags',
-            'mq_deliveries', 'mq_event_id',
+            'mq_deliveries', 'mq_event_id', 'workflow_id', 'workflow_run_id', 'workflow_attempts', 'used_llm',
         ) if k in turn}
         saved = {k: v for k, v in message.items() if k not in ('original_images', 'verified_files')}
         saved.update(_tester_request_sha256=digest, _tester_reply=extra)
+        saved_json = _json_dumps(saved)
         with self._driver.transaction(write=True) as cur:
-            cur.execute('UPDATE hx_messages SET message_json=? WHERE message_key=?', (_json_dumps(saved), key))
+            cur.execute('UPDATE hx_messages SET message_json=? WHERE message_key=?', (saved_json, key))
 
     def load_tester_turn(self, domain: str, session_id: str, message_id: str) -> tuple[str, dict] | None:
         """只回读当前会话代次下的指定消息，不受历史列表截断或接收端重启影响。"""
@@ -2252,7 +2524,7 @@ class UnifiedRelationalStore:
             epoch = row['session_epoch'] or ''
             cur.execute(
                 'SELECT * FROM hx_downstream_outbox WHERE domain=? AND session_id=? AND session_epoch=? '
-                'AND message_id=? ORDER BY created_at ASC',
+                'AND message_id=? ORDER BY created_at ASC' + (', rowid ASC' if self.dialect == 'sqlite' else ''),
                 (domain, session_id, epoch, message_id),
             )
             deliveries = cur.fetchall()
@@ -2300,7 +2572,11 @@ class UnifiedRelationalStore:
             else:
                 fast_flag = not str(exec_eng).startswith('dify-http:')
 
-            if domain == 'spot_bond':
+            # 快照中的空列表同样是有效的当时结果。仅旧库缺少快照的历史才走兼容投影。
+            recorded = (tester_reply or {}).get('business_rows', eng_obj.get('business_rows'))
+            if isinstance(recorded, list):
+                b_rows = recorded
+            elif domain == 'spot_bond':
                 from huaxia.bond_parser.business_view import build_bond_business_rows
                 b_rows = build_bond_business_rows(
                     eng_obj,
@@ -2323,6 +2599,12 @@ class UnifiedRelationalStore:
                 'session_id': session_id,
                 'session_epoch': mr.get('session_epoch') or '',
                 'execution_engine': exec_eng,
+                'workflow_id': (p_trace or {}).get('workflow_id') or '',
+                'workflow_run_id': (p_trace or {}).get('workflow_run_id') or (
+                    exec_eng.split(':', 1)[1] if exec_eng.startswith('dify-http:') else ''
+                ),
+                'workflow_attempts': (p_trace or {}).get('workflow_attempts') or [],
+                'used_llm': not fast_flag if 'fast_path' in (p_trace or {}) else None,
                 'message': msg_obj,
                 'ui_view': _json_loads(mr['ui_view_json'], {}),
                 'downstream_deliveries': dlv_by_msg_turn.get((t_no, mid), []),
@@ -2346,6 +2628,8 @@ class UnifiedRelationalStore:
                 turn_item['review_flags'] = r_flags
             if rev_st:
                 turn_item['review_status'] = rev_st
+                if combined_flags and (not tester_reply or combined_flags != tester_reply.get('risk_flags')):
+                    apply_turn_review(turn_item, combined_flags, rev_st)
             turns.append(turn_item)
         return turns
 

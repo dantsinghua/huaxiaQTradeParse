@@ -7,6 +7,12 @@ import copy
 import re
 from decimal import Decimal
 
+if 'extract_identity_profile' not in globals():
+    from huaxia.identity import (
+        _TEST_MASK_SHORT_RE, _TEST_MASK_STRONG_EXACT, extract_identity_profile,
+        has_explicit_own_institution_evidence, is_external_lookalike,
+    )
+
 QC_NUM = r'(?:\d{1,3}(?:,\d{3})+|\d+)(?:\.\d+)?'
 QC_AMOUNT = QC_NUM + r'\s*(?:kw|k|w|e|亿元|万元|亿|万|元)?'
 QC_PREFIX = r'(小于等于|大于等于|不高于|不超过|不低于|不少于|低于|小于|高于|大于|超过|至多|至少|<=|>=|≤|≥|<|>)'
@@ -115,11 +121,37 @@ def qc_additional(item,raw):
     return out
 
 
-def qc_items(raw):
+def _qc_subject(name, profile):
+    """仅按本条行情动词前的具名主体判向。转述中的自称仍指发言方。"""
+    name = name.strip('【】[]（）()') or name
+    if name.endswith(('不', '没', '未', '非')):
+        return None
+    if name.startswith(('发给', '转给', '发到', '给', '对', '向', '@')):
+        return None
+    if name in ('我方', '本方'):
+        return 'sender'
+    if name in profile['external_lookalikes'] or name in profile['peer_wealth_managers']:
+        return 'counterparty'
+    if not re.search(r'[0-9一二三四五六七八九十]+号|户|计划|产品', name):
+        if is_external_lookalike(name, profile) or any(
+            peer and name.startswith(peer) for peer in profile.get('peer_wealth_managers') or ()
+        ):
+            return 'counterparty'
+    # 产品户虽然能证明归属，仍须保留给询价的账户字段，不能按机构行情吞掉。
+    if name in profile['org_aliases'] and has_explicit_own_institution_evidence(name, profile):
+        return 'huaxia'
+    if name in _TEST_MASK_STRONG_EXACT or _TEST_MASK_SHORT_RE.fullmatch(name):
+        return 'huaxia' if profile['enable_test_mask_aliases'] else 'counterparty'
+    if name + '银行' in profile['external_lookalikes']:
+        return 'counterparty'
+    return None
+
+
+def qc_items(raw, *, subject_for=None):
     parser=globals().get('_CONTEXT_REPO_PARSE')
     if parser is None:
         from huaxia.repo_rules import parse_repo as parser
-    rules,canonical=qc_rules(raw);parsed=parser(canonical)
+    rules,canonical=qc_rules(raw);parsed=parser(canonical, subject_for=subject_for)
     if not parsed:
         remainder=QC_RULE.sub('',raw)
         if rules and not re.sub(r'[\s，,；;。!！~～]','',remainder):
@@ -160,7 +192,14 @@ def qc_items(raw):
 
 
 def structured_quote_events(message,engine,state=None):
-    items=qc_items(message['raw_text'])
+    strip_broker = globals().get('cg_strip_broker')
+    question = globals().get('CG_INSTRUCTION_QUESTION')
+    if strip_broker is None:
+        from huaxia.context_guards import CG_INSTRUCTION_QUESTION as question, cg_strip_broker as strip_broker
+    raw = strip_broker(message['raw_text'])
+    profile = extract_identity_profile(message, state)
+    asking = question.search(raw)
+    items = qc_items(raw, subject_for=lambda name: None if asking else _qc_subject(name, profile))
     if items is None:return None
     state=state or {};events=[];parent=None
     if state.get('inquiries') and len(items)==1:

@@ -60,7 +60,7 @@ class DifyFlowClient:
             handlers.append(urllib.request.HTTPSHandler(context=ctx))
         self._opener = urllib.request.build_opener(*handlers)
 
-    def upload_image(self, raw: bytes, sha256: str, *, mime_type: str = 'image/png', timeout_s: float = 10.0) -> dict[str, Any]:
+    def upload_image(self, raw: bytes, sha256: str, *, mime_type: str = 'image/png', timeout_s: float = 60.0) -> dict[str, Any]:
         boundary = f'----HuaxiaBoundary{uuid.uuid4().hex}'
         low_mime = str(mime_type or 'image/png').lower()
         if 'jpeg' in low_mime or 'jpg' in low_mime:
@@ -108,7 +108,7 @@ class DifyFlowClient:
         self,
         inputs: dict[str, Any],
         *,
-        timeout_s: float | None = 8.0,
+        timeout_s: float | None = 180.0,
         files: list[dict[str, Any]] | None = None,
     ) -> FlowRawResult:
         t0 = time.perf_counter()
@@ -130,7 +130,7 @@ class DifyFlowClient:
             },
         )
         try:
-            with self._opener.open(req, timeout=timeout_s or 8.0) as resp:
+            with self._opener.open(req, timeout=timeout_s or 180.0) as resp:
                 status_code = int(getattr(resp, 'status', 200))
                 doc = json.loads(resp.read().decode('utf-8'))
         except urllib.error.HTTPError as exc:

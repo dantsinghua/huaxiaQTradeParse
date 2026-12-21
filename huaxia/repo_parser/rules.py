@@ -419,22 +419,24 @@ def sync_repo_deals(
     non_assertive = cg_nonassertive_instruction(orig_raw_text)
     raw_text = ' '.join(cg_action_clauses(orig_raw_text))
     is_explicit_withdraw = bool(_REPO_WITHDRAW_DEAL_RE.search(raw_text) and not non_assertive and not has_conditional)
-    is_oral_deal = bool(
-        _ORAL_REPO_DEAL_RE.search(raw_text)
-        and not has_conditional
-        and not non_assertive
-        and not _REPO_DEAL_NEG_GUARD_RE.search(raw_text)
+    # 保持某个要素的分句可能同时含有整笔交易的前提、否定或问句。
+    # 先在原句核对口头确认，再从有效动作分句中找成交词，避免裁剪后丢失前提。
+    allow_oral = not (
+        has_conditional or non_assertive
+        or _REPO_DEAL_NEG_GUARD_RE.search(orig_raw_text)
+        or _REPO_DEAL_NEG_GUARD_RE.search(raw_text)
     )
+    is_oral_deal = allow_oral and bool(_ORAL_REPO_DEAL_RE.search(raw_text))
     # 应答语通用口径：纯应答语确认最近上文的成交意向时，等同口头成交确认（只作用于该询价）。
     ack_res = (result.get('message_analysis') or {}).get('ack_resolution') or {}
-    ack_deal_iid = str(ack_res.get('inquiry_id') or '') if ack_res.get('effect') == 'deal_confirmed' else ''
+    ack_deal_iid = str(ack_res.get('inquiry_id') or '') if allow_oral and ack_res.get('effect') == 'deal_confirmed' else ''
     if ack_deal_iid:
         is_oral_deal = True
     oral_iid = ack_deal_iid
     if analysis.get('target_resolution') == 'anchored':
         targets = analysis.get('target_inquiry_ids') or []
         oral_iid = targets[0] if len(targets) == 1 else ''
-        if not has_conditional and not non_assertive and not _REPO_DEAL_NEG_GUARD_RE.search(raw_text) and re.search(
+        if allow_oral and re.search(
             r'(?:成交(?:了)?|done)[!！。\s]*$', raw_text, re.I
         ):
             is_oral_deal = bool(oral_iid)

@@ -4,6 +4,7 @@ from __future__ import annotations
 import copy
 import dataclasses
 import http.client
+import inspect
 import os
 from pathlib import Path
 import threading
@@ -16,7 +17,7 @@ from huaxia.bond_parser.quebee import (
     build_quebee_mq_messages,
     enrich_spot_result_with_quebee_fields,
 )
-from huaxia.context_client import workflow_used_model
+from huaxia.context_client import DifyContextClient, workflow_used_model
 from huaxia.es_sync_fuzzy import EsFuzzyService
 from huaxia.master_db_source import MasterDataDbSource
 from huaxia.msg_parser.config import ParserConfig
@@ -29,9 +30,39 @@ from huaxia.msg_parser.review import ReviewQueue
 from huaxia.msg_parser.rules.engine import RuleEngine
 from huaxia.parser_images import decode_images
 from huaxia.spot_reference import add_reference_risk, prepare_reference
+from huaxia.workflow_candidates import workflow_candidates
 
 ROOT = Path(__file__).resolve().parents[2]
 BOND_PARSER_SCHEMA_VERSION = 'bond-parser-2.0-quebee'
+
+
+def parse_spot_workflow(client, service, message, state, history, image_paths):
+    """真实工作流只接收原前态和客观候选。按旧适配器的签名传参，绝不重试已提交的一轮。"""
+    params = inspect.signature(client.parse).parameters
+    accepts_kwargs = any(p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values())
+    options = {}
+    if 'images' in params and 'image_paths' not in params:
+        options['images'] = image_paths
+    elif image_paths or accepts_kwargs or 'image_paths' in params:
+        options['image_paths'] = image_paths
+    if accepts_kwargs or 'master_data' in params:
+        master = workflow_candidates(service, 'spot_bond', message, history)
+        if master:
+            options['master_data'] = master
+    result, proof = client.parse(message, state, history, **options)
+    official = isinstance(client, DifyContextClient)
+    if official:
+        if not isinstance(result, dict) or not isinstance(result.get('state'), dict):
+            raise RuntimeError('SPOT_WORKFLOW_STATE_INVALID')
+        if not isinstance(proof, dict) or not all(
+            isinstance(proof.get(k), str) and proof[k].strip() for k in ('workflow_id', 'workflow_run_id')
+        ):
+            raise RuntimeError('WORKFLOW_EVIDENCE_REQUIRED')
+    if official or 'business_rows' in result:
+        rows = result.get('business_rows')
+        if not isinstance(rows, list) or not all(isinstance(row, dict) for row in rows):
+            raise RuntimeError('DIFY_BUSINESS_ROWS_REQUIRED')
+    return result, proof
 
 
 class BondParserError(MsgParserError):
@@ -42,6 +73,164 @@ class BondParserError(MsgParserError):
 
     def to_dict(self) -> dict[str, Any]:
         return self.to_error_body()
+
+
+class _InvalidDirectionError(BondParserError, ValueError):
+    """非法显式方向/角色错误：既满足 HTTP 422 BondParserError 契约，又兼容 ValueError 断言。"""
+
+
+_SENT_DIR_TOKENS = frozenset({
+    'sent', 'our', 'self', 'own', 'own_trader', 'own_colleague', 'own_bot',
+    '我方', '本方', '发送', '发送方', 'out', 'outgoing',
+})
+_RECV_DIR_TOKENS = frozenset({
+    'received', 'recv', 'peer', 'counterparty', 'broker', '中介', '经纪', '经纪商', '货币中介',
+    '对方', '对手', '对手方', '接收', '接收方', 'in', 'incoming',
+})
+
+
+def _normalize_payload_direction(item: Mapping[str, Any], *, label: str) -> str:
+    raw_dir = item.get('message_direction')
+    raw_role = item.get('role')
+    has_dir = raw_dir is not None and str(raw_dir).strip() != ''
+    has_role = raw_role is not None and str(raw_role).strip() != ''
+    dir_mapped: str | None = None
+    role_mapped: str | None = None
+    if has_dir:
+        tok = str(raw_dir).strip().lower()
+        if tok in _SENT_DIR_TOKENS:
+            dir_mapped = 'sent'
+        elif tok in _RECV_DIR_TOKENS:
+            dir_mapped = 'received'
+        else:
+            raise _InvalidDirectionError(
+                'INVALID_DIRECTION',
+                f'{label}.message_direction must be sent or received',
+                status=422,
+            )
+    if has_role:
+        rtok = str(raw_role).strip().lower()
+        if rtok in _SENT_DIR_TOKENS:
+            role_mapped = 'sent'
+        elif rtok in _RECV_DIR_TOKENS:
+            role_mapped = 'received'
+        else:
+            raise _InvalidDirectionError(
+                'INVALID_DIRECTION',
+                f'{label}.role is unrecognized: {raw_role!r}',
+                status=422,
+            )
+    if dir_mapped is not None:
+        return dir_mapped
+    if role_mapped is not None:
+        return role_mapped
+    return 'sent'
+
+
+def _overlay_es_onto_workflow_rows(
+    workflow_rows: list[dict[str, Any]],
+    *,
+    es_resolved: dict[str, Any] | None,
+    review_flags: list[dict[str, Any]],
+    trace: Mapping[str, Any],
+    fuzzy_service: Any | None,
+    state: dict[str, Any] | None,
+) -> list[dict[str, Any]]:
+    """宿主侧把 ES 补全后的债券代码/简称与风险标记叠加到工作流业务行，与 mq_messages/review_flags 保持一致。"""
+    from huaxia.bond_identity import bond_code_display, bond_code_parts, bond_risk_text, bound_bond_entity
+    from huaxia.bond_parser.business_view import complete_bond_identity
+    from huaxia.spot_bond_parser import infer_market
+
+    rows = copy.deepcopy(workflow_rows)
+    if not rows:
+        return rows
+    all_flags = list(review_flags or []) + list(trace.get('risk_flags') or [])
+    global_flag_labels: list[str] = []
+    for f in all_flags:
+        if isinstance(f, dict) and f.get('source') in ('deal_terms', 'quote_price', 'bond_identity'):
+            continue
+        if isinstance(f, dict):
+            code = str(f.get('code') or f.get('flag') or '').strip()
+            fld = str(f.get('field') or '').strip()
+            lbl = f'{code}({fld})' if (code and fld) else code
+            if lbl and lbl not in global_flag_labels:
+                global_flag_labels.append(lbl)
+        elif f:
+            c_str = str(f).strip()
+            if c_str and c_str not in global_flag_labels:
+                global_flag_labels.append(c_str)
+
+    bond_lookup = (es_resolved or {}).get('bond_lookup') if isinstance(es_resolved, dict) else None
+    shared_cache = (es_resolved or {}).get('_bond_id_cache') if isinstance(es_resolved, dict) else None
+    es_degraded = bool(isinstance(es_resolved, dict) and (es_resolved.get('es_warnings') or []))
+    es_risks = [f for f in ((es_resolved or {}).get('risk_flags') or []) if isinstance(f, dict)]
+
+    for row in rows:
+        if not isinstance(row, dict):
+            continue
+        raw_code = str(row.get('bond_code') or '').strip()
+        raw_name = str(row.get('bond_name') or '').strip()
+        digits, mkt = bond_code_parts(raw_code, row.get('market'))
+        ref = str(row.get('deal_id') or row.get('inquiry_id') or row.get('quote_id') or '')
+
+        extra_flags: list[str] = []
+        saved_risk = bond_risk_text([f for f in all_flags if isinstance(f, dict)], ref)
+        if saved_risk:
+            extra_flags.append(saved_risk)
+        for rf in es_risks:
+            if rf.get('source') != 'bond_identity':
+                continue
+            tref = str(rf.get('target_ref') or '')
+            if (ref and tref == ref) or (not tref and (raw_name or raw_code)):
+                reason = str(rf.get('reason') or rf.get('code') or '').strip()
+                if reason and reason not in extra_flags:
+                    extra_flags.append(reason)
+
+        resolved_code: str | None = None
+        resolved_name: str | None = None
+        if isinstance(bond_lookup, dict) and bond_lookup and (raw_code or raw_name):
+            hit = bound_bond_entity({'bond_code': digits or raw_code, 'market': mkt, 'bond_name': raw_name}, bond_lookup)
+            if isinstance(hit, dict):
+                h_code = hit.get('code') or hit.get('bond_code') or hit.get('entity_code')
+                h_short = hit.get('short_name') or hit.get('name') or hit.get('bond_name') or hit.get('full_name')
+                parts = bond_code_parts(h_code)
+                resolved_code = bond_code_display(h_code, parts[1] or infer_market(parts[0]))
+                resolved_name = raw_name or h_short or None
+        if not resolved_code and isinstance(shared_cache, dict) and (raw_code or raw_name):
+            for c_mkt in (mkt, ''):
+                skey = f'{digits or raw_code}\x1f{c_mkt}\x1f{raw_name}'
+                cached = shared_cache.get(skey)
+                if isinstance(cached, (list, tuple)) and len(cached) >= 4 and cached[2] is True:
+                    resolved_code, resolved_name = cached[0], cached[1]
+                    for r_txt in (cached[3] or []):
+                        if r_txt and str(r_txt) not in extra_flags:
+                            extra_flags.append(str(r_txt))
+                    break
+        if (not resolved_code or ('.' not in resolved_code and raw_name)) and fuzzy_service is not None and not es_degraded and (raw_code or raw_name):
+            c_risks: list[str] = []
+            c_full, c_short = complete_bond_identity(
+                digits or raw_code or None, raw_name or None,
+                market=mkt or None, state=state, fuzzy_service=fuzzy_service, risks=c_risks,
+            )
+            if c_full:
+                resolved_code = c_full
+            if c_short and not resolved_name:
+                resolved_name = c_short
+            for r_txt in c_risks:
+                if r_txt and r_txt not in extra_flags:
+                    extra_flags.append(r_txt)
+
+        if resolved_code and (not raw_code or ('.' not in raw_code and '.' in resolved_code)):
+            row['bond_code'] = resolved_code
+        if resolved_name and not raw_name:
+            row['bond_name'] = resolved_name
+
+        existing = [str(x) for x in (row.get('risk_flags') or []) if x]
+        merged = list(dict.fromkeys([*existing, *extra_flags, *global_flag_labels]))
+        if merged or 'risk_flags' in row:
+            row['risk_flags'] = merged
+            row['risk_flags_text'] = ' / '.join(merged)
+    return rows
 
 
 class BondTraceDict(dict):
@@ -284,10 +473,7 @@ class BondPipeline(SpotPipeline):
             raise BondParserError('INVALID_OPTIONS', 'options.llm_enabled must be a boolean')
 
         norm_msg = copy.deepcopy(dict(msg))
-        raw_dir = norm_msg.get('message_direction')
-        direction = 'sent' if raw_dir is None or str(raw_dir).strip() == '' else str(raw_dir).strip().lower()
-        if direction not in ('sent', 'received'):
-            raise BondParserError('INVALID_DIRECTION', 'message_direction must be sent or received', status=422)
+        direction = _normalize_payload_direction(norm_msg, label='message')
         norm_msg['message_direction'] = direction
 
         our_party = str(norm_msg.get('our_trader_name') or norm_msg.get('source_account_id') or '我方交易员').strip()
@@ -316,8 +502,7 @@ class BondPipeline(SpotPipeline):
             if not isinstance(h_item, Mapping):
                 raise BondParserError('INVALID_HISTORY_ITEM', f'history[{idx}] must be an object', status=422)
             hm = copy.deepcopy(dict(h_item))
-            h_dir = str(hm.get('message_direction') or 'sent').strip().lower()
-            hm['message_direction'] = h_dir if h_dir in ('sent', 'received') else 'sent'
+            hm['message_direction'] = _normalize_payload_direction(hm, label=f'history[{idx}]')
             hm.setdefault('message_id', f'hist-{idx + 1}')
             hm.setdefault('source_account_id', str(hm.get('our_trader_name') or our_party))
             hm.setdefault('our_trader_name', our_party)
@@ -373,14 +558,6 @@ class BondPipeline(SpotPipeline):
             if isinstance(prepared, ParseRequest):
                 prepared = dataclasses.replace(prepared, message=msg)
         eff_fuzzy = fuzzy_service or self._get_fuzzy_service()
-        if opts.get('_reference_prepared'):
-            enriched_state, reference_risk = prev_state, None
-        else:
-            enriched_state, reference_risk = prepare_reference(msg, prev_state, eff_fuzzy, history)
-        if enriched_state is not prev_state:
-            prev_state = enriched_state
-            prepared = (dataclasses.replace(prepared, state=prev_state) if isinstance(prepared, ParseRequest)
-                        else {**prepared, 'state': prev_state})
         driver = driver_override or self.driver_mode
         eff_mode = str(spot_mode_override or self.spot_mode or 'auto').strip().lower()
         client = dify_client_override if dify_client_override is not None else self.dify_client
@@ -414,15 +591,23 @@ class BondPipeline(SpotPipeline):
 
         if eff_mode not in ('dsl', 'msg_parser') and client is not None:
             try:
-                raw_out, proof = client.parse(msg, prev_state or {}, history[-16:], image_paths=image_paths)
+                raw_out, proof = parse_spot_workflow(client, eff_fuzzy, msg, prev_state or {}, history[-16:], image_paths)
                 exec_tag = f"dify-http:{(proof or {}).get('workflow_run_id', '')}"
             except (urllib.error.URLError, http.client.HTTPException, TimeoutError, ConnectionError, RuntimeError) as exc:
-                if eff_mode == 'dify':
+                if eff_mode == 'dify' or isinstance(client, DifyContextClient):
                     raise
                 dify_fallbacks.append(f'dify_client:{type(exc).__name__}')
                 raw_out = None
 
+        workflow_rows = raw_out.get('business_rows') if raw_out is not None else None
         if raw_out is None:
+            reference_risk = None
+            if not opts.get('_reference_prepared'):
+                enriched_state, reference_risk = prepare_reference(msg, prev_state, eff_fuzzy, history)
+                if enriched_state is not prev_state:
+                    prev_state = enriched_state
+                    prepared = (dataclasses.replace(prepared, state=prev_state) if isinstance(prepared, ParseRequest)
+                                else {**prepared, 'state': prev_state})
             if self._dsl_executor is not None:
                 raw_out, exec_tag = self._dsl_executor.execute_spot_bond(msg, prev_state or None, history)
             else:
@@ -438,8 +623,8 @@ class BondPipeline(SpotPipeline):
                     raise BondParserError(exc.code, exc.message, status=exc.status, details=exc.details) from exc
                 raw_out = spot_resp.result
                 exec_tag = spot_resp.execution_engine
+            add_reference_risk(raw_out, reference_risk)
         eng_ms = (time.perf_counter() - t_eng0) * 1000.0
-        add_reference_risk(raw_out, reference_risk)
 
         # 若 Dify 视觉 OCR 已在工作流内完成转录，将归一化 OCR 文本回传给宿主消息副本，供后续 ES/Quebee/业务行识别
         eff_msg = msg
@@ -476,12 +661,14 @@ class BondPipeline(SpotPipeline):
             es_resolved = eff_fuzzy.resolve_corpus_entities('spot_bond', eff_msg, raw_out)
 
         # 2. 在 bond_parser 解析动作内完成森浦 Quebee 全部字段补齐（直接复用 es_resolved，零重复 ES 查询）
-        enriched = enrich_spot_result_with_quebee_fields(
+        mq_source = enrich_spot_result_with_quebee_fields(
             raw_out,
             message=eff_msg,
             fuzzy_service=eff_fuzzy,
             es_resolved=es_resolved,
         )
+        # 工作流状态原样交给下一轮。主数据补齐限于出站副本，空业务行也必须保留。
+        enriched = dict(raw_out) if workflow_rows is not None else mq_source
         if es_resolved:
             enriched['es_entity_recognitions'] = {k: v for k, v in es_resolved.items() if k not in ('bond_lookup', '_bond_id_cache')}
 
@@ -490,7 +677,7 @@ class BondPipeline(SpotPipeline):
         session_epoch = str(opts.get('session_epoch') or '')
         quote_source = str(opts.get('quote_source') or 'nlp')
         mq_messages = build_quebee_mq_messages(
-            enriched,
+            mq_source,
             message=eff_msg,
             session_id=session_id,
             session_epoch=session_epoch,
@@ -548,6 +735,8 @@ class BondPipeline(SpotPipeline):
             review_flags = []
             review_pending = False
             req_id = str((req_or_payload.get('request_id') if isinstance(req_or_payload, Mapping) else '') or '')
+            if proof:
+                trace.update({k: proof[k] for k in ('workflow_id', 'workflow_run_id') if proof.get(k)})
 
         for risk in [*(enriched.get('issues') or []), *(es_resolved.get('risk_flags') or [])]:
             if isinstance(risk, dict) and risk.get('source') in ('quote_price', 'bond_identity'):
@@ -566,13 +755,24 @@ class BondPipeline(SpotPipeline):
                     review_flags.append(rf_item)
                 if rf_item not in trace.setdefault('risk_flags', []):
                     trace['risk_flags'].append(rf_item)
-        b_rows = build_bond_business_rows(
-            enriched,
-            message=eff_msg,
-            parser_trace=trace,
-            review_flags=review_flags,
-            fuzzy_service=eff_fuzzy,
-            es_resolved=es_resolved,
+        b_rows = (
+            _overlay_es_onto_workflow_rows(
+                workflow_rows,
+                es_resolved=es_resolved,
+                review_flags=review_flags,
+                trace=trace,
+                fuzzy_service=eff_fuzzy,
+                state=state_after,
+            )
+            if workflow_rows is not None
+            else build_bond_business_rows(
+                enriched,
+                message=eff_msg,
+                parser_trace=trace,
+                review_flags=review_flags,
+                fuzzy_service=eff_fuzzy,
+                es_resolved=es_resolved,
+            )
         )
         # 券身份共享缓存只服务本轮 Quebee 与业务视图，不进入任何对外输出。
         es_resolved.pop('_bond_id_cache', None)

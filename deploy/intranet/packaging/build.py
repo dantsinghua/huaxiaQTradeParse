@@ -121,6 +121,7 @@ def _copy_python_sources(d, pinned, spot_pinned):
         "huaxia/session_dispatcher.py", "huaxia/context_workflow.py",
         "huaxia/spot_bond_workflow.py", "scripts/run_spot_bond_batch.py",
         "scripts/run_money_batch.py", "scripts/test_context_dify.py",
+        "scripts/run_terminal_batch.py",
     )
     modules, scripts = trace_ast_closure([PROJECT / rel for rel in entries])
     for rel in sorted(set(entries) | set(modules) | set(scripts)):
@@ -185,12 +186,19 @@ def linux(d, prefix, deps, sync_deps=None, manifest_path=None, allow_missing_syn
             copy(PROJECT / ex_rel, d / ex_rel)
     # Bundle spot-bond & money-market structured test datasets and batch runner scripts.
     folder(PROJECT / "datasets/spot_bond", d / "datasets/spot_bond", {"__pycache__"})
+    if (PROJECT / "datasets/ocr/ocr_synonyms.json").is_file():
+        copy(PROJECT / "datasets/ocr/ocr_synonyms.json", d / "datasets/ocr/ocr_synonyms.json")
     for ctx_rel in ("datasets/context/cases.jsonl", "datasets/context/manifest.json", "datasets/context/README.md", "datasets/collateral-context-20261116.jsonl"):
         if (PROJECT / ctx_rel).is_file():
             copy(PROJECT / ctx_rel, d / ctx_rel)
     for schema_rel in ("schemas/spot-bond-contract.json", "schemas/contract.json", "schemas/context-contract.json", "schemas/quote-conditions.json"):
         if (PROJECT / schema_rel).is_file():
             copy(PROJECT / schema_rel, d / schema_rel)
+    msg_parser_schemas = PROJECT / "huaxia/msg_parser/llm/prompts/schemas"
+    if msg_parser_schemas.is_dir():
+        for schema_file in sorted(msg_parser_schemas.glob("*.json")):
+            if schema_file.is_file():
+                copy(schema_file, d / "huaxia/msg_parser/llm/prompts/schemas" / schema_file.name)
     for path in (INTRANET / "runtime").iterdir():
         if path.suffix in {".py", ".sql", ".json"}:
             copy(path, d / "runtime" / path.name)

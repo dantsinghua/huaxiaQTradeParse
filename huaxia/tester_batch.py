@@ -3,12 +3,15 @@
 from __future__ import annotations
 
 import http.client
+import json
 import logging
 import os
 import re
 import secrets
 import threading
 import time
+import zlib
+from bisect import bisect_left, insort
 from collections import Counter, OrderedDict, deque
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import nullcontext
@@ -17,17 +20,20 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 from huaxia.bond_parser.business_sheets import SpotBusinessSheetBuilder
-from huaxia.context_client import DifyContextClient, DifyRunError, workflow_used_model
+from huaxia.context_client import (
+    DIFY_QUOTA_EXHAUSTED, DifyContextClient, DifyRunError, is_dify_quota_exhausted, workflow_used_model,
+)
 from huaxia.context_engine import _scope_date
 from huaxia.es_sync_fuzzy import EsFuzzyService, discover_sync_txt_files, validate_es_sync_dir
 from huaxia.fuzzy_errors import fuzzy_error_response
-from huaxia.money_fields import MONEY_DOMAIN, money_detail
+from huaxia.money_fields import MONEY_DOMAIN, MONEY_LABELS, money_detail
 from huaxia.money_scoring import money_compare
 from huaxia.repo_parser.fuzzy_enrichment import enrich_repo_result_with_fuzzy_entities
 from huaxia.repo_parser.money_rows import project_money_rows
 from huaxia.repo_parser.rules import sync_repo_deals
 from huaxia.repo_parser.targets import reconcile_money_target
 from huaxia.spot_reference import add_reference_risk, prepare_reference
+from huaxia.terminal_messages import SPOT_DEAL_FIELDS, legacy_playback_message, playback_message
 from huaxia.tester_batch_io import HEADERS, KEYS, associate, import_workbook
 from scripts.spot_eval.bank_review import adjudicate, is_bank_feedback
 from scripts.spot_eval.fields import filled, message, quote_parts
@@ -42,6 +48,10 @@ from scripts.spot_eval.scoring import score_message
 from scripts.spot_eval.original import business_rows, pair_details, projection_context
 
 _LABELS = dict(zip(KEYS[4:], HEADERS[4:], strict=True))
+_DEFAULT_TURN_SNAPSHOTS_MAX_BYTES = max(
+    1024,
+    int(os.environ.get('BATCH_TURN_SNAPSHOTS_MAX_BYTES') or (64 * 1024 * 1024)),
+)
 _FIELDS = {**_LABELS, 'code': '证券代码或简称'}
 
 # 日志里可能带出凭证片段，一律脱敏；批次错误日志仅记录白名单分类与运行号，不落盘原始响应正文。
@@ -201,12 +211,130 @@ def money_local_fuzzy_service(root=None):
         return _MONEY_LOCAL_CACHE[key]
 
 
+_QUOTA_NOTICE = '模型额度已耗尽，本批已停止，已完成的结果仍可查看。请在额度恢复后重新导入。'
+
+
 class BatchError(Exception):
     """只把固定的业务提示返回给测试人员。"""
 
     def __init__(self, status, hint):
         super().__init__(hint)
         self.status = status
+
+
+def _workflow_records(turn):
+    """字段换名供现有核对器使用。没有源消息解析、价格推断或跨轮补值。"""
+    engine = turn.get('engine_result') or {}
+    if turn['domain'] == MONEY_DOMAIN:
+        if isinstance(engine.get('money_rows'), list):
+            return engine['money_rows']
+        return [
+            {k: row.get(label) for k, label in MONEY_LABELS.items()}
+            for row in (turn.get('ui_view') or {}).get('money_rows') or []
+        ]
+    records = []
+    for row in turn.get('business_rows') or []:
+        kind = row.get('intent_category')
+        rec = convert({
+            **row,
+            'deal_yield_pct': row.get('yield_pct'), 'deal_net_price': row.get('net_price'),
+            'deal_full_price': row.get('full_price'),
+        }, kind)
+        if kind == '成交':
+            rec.update(
+                deal_id=row.get('deal_id'), agreement_no=row.get('agreement_no'), deal_price_form=row.get('deal_price_form'),
+                deal_yield_pct=row.get('yield_pct'), deal_net_price=row.get('net_price'),
+                deal_full_price=row.get('full_price'), deal_volume_wan=row.get('deal_volume_wan'),
+                our_account=row.get('our_account_raw'), counter_account=row.get('counterparty_account_raw'),
+                deal_version=row.get('deal_version'), deal_status=row.get('deal_status'),
+                account_allocations_text=row.get('account_allocations_text'),
+                exercise_type=row.get('exercise_type'), seller_raw=row.get('seller_raw'),
+                buyer_raw=row.get('buyer_raw'),
+            )
+        if row.get('inquiry_id') and kind == '询价':
+            rec['verified_inquiry'] = True
+        if row.get('broker_name'):
+            rec['broker_name'] = row['broker_name']
+        if row.get('risk_flags_text'):
+            rec['risk'] = row['risk_flags_text']
+        records.append(rec)
+    return records
+
+
+class ReceiverReplayParser:
+    """每批在私有接收器中独立执行，页面进程不持有工作流密钥或第二套解析配置。"""
+
+    def __init__(self, gateway, domain):
+        self.gateway = gateway
+        self.domain = domain
+        self.local = threading.local()
+        self.handle = ''
+        self.timeout = 0
+        self.last_messages = {}
+
+    def begin(self, items):
+        self.last_messages = {item['session']: item['mid'] for item in items}
+        status, out = self.gateway.call('POST', '/v1/tester/replay', {'action': 'begin', 'domain': self.domain})
+        if status != 200 or not out.get('handle'):
+            raise BatchError(503, '当前业务没有可用的真实 Dify 工作流，请检查测试台工作流配置。')
+        self.handle = out['handle']
+        self.timeout = max(float(getattr(self.gateway, 'timeout', 0)), float(out['timeout']) + 60.0,
+                           float(out.get('wait_seconds') or 0))
+
+    def close(self):
+        if self.handle:
+            try:
+                self.gateway.call('POST', '/v1/tester/replay', {'action': 'close', 'handle': self.handle}, timeout=10)
+            except (OSError, ValueError, http.client.HTTPException):
+                logging.getLogger(__name__).warning('Replay cleanup deferred to receiver expiry')
+
+    @property
+    def turn(self):
+        return getattr(self.local, 'turn', None)
+
+    @property
+    def last_used_llm(self):
+        return (self.turn or {}).get('used_llm')
+
+    @property
+    def last_workflow_id(self):
+        return (self.turn or {}).get('workflow_id') or ''
+
+    def __call__(self, payload):
+        self.local.turn = None
+        code, response = self.gateway.call(
+            'POST', '/v1/tester/replay',
+            {'action': 'turn', 'handle': self.handle, 'message': payload,
+             'last_message': payload['message_id'].endswith('-' + self.last_messages[payload['session_id']])},
+            timeout=self.timeout,
+        )
+        if code != 200 and response.get('error') == DIFY_QUOTA_EXHAUSTED:
+            exc = BatchError(429, _QUOTA_NOTICE)
+            exc.run_id = response.get('run_id') or ''
+            exc.workflow_id = response.get('workflow_id') or ''
+            raise exc
+        if code == 409:
+            if response.get('error') == 'REPLAY_MESSAGE_DUPLICATE':
+                raise BatchError(409, '同一源编号的消息已受理，本批停止。请核对首次运行记录。')
+            exc = BatchError(409, '工作流版本、身份配置或回放会话已变化。本批已停止，请重新导入。')
+            exc.run_id = response.get('run_id') or ''
+            exc.workflow_id = response.get('workflow_id') or ''
+            raise exc
+        if code != 200:
+            exc = DifyRunError('workflow_failed', run_id=response.get('run_id'))
+            exc.workflow_id = response.get('workflow_id') or ''
+            raise exc
+        turn = response['turn']
+        if (turn.get('domain') != self.domain or turn.get('session_id') != payload['session_id']
+                or (turn.get('message') or {}).get('message_id') != payload['message_id']):
+            raise ValueError('workflow_identity')
+        if not turn.get('workflow_id') or not turn.get('workflow_run_id'):
+            raise DifyRunError('DIFY_RUN_ID_MISSING')
+        if (turn.get('engine_result') or {}).get('processing_status') == 'security_blocked':
+            raise DifyRunError('workflow_blocked', run_id=turn['workflow_run_id'])
+        records = _workflow_records(turn)
+        self.local.turn = turn
+        return records, turn['workflow_run_id']
 
 
 class WorkflowParser:
@@ -638,7 +766,10 @@ class _TesterBondLookup:
 
 
 def configured_parser(*, tester_gateway=None, domain='spot_bond'):
-    """跑批测试统一要求真实 Dify 工作流（禁用本地 DSL 降级，保障与模拟/联网评测口径完全一致）。"""
+    """部署在私有测试端时始终走与模拟及联网相同的接收器。独立开发工具兼容显式 HTTP 客户端。"""
+    # 新版接收器会在读取测试配置时声明共享回放能力。旧版带独立地址的工具仅兼容旧表。
+    if tester_gateway is not None and getattr(tester_gateway, 'supports_replay', False) is True:
+        return ReceiverReplayParser(tester_gateway, domain)
     if domain == MONEY_DOMAIN:
         mode = _batch_mode(domain)
         if mode != 'dify':
@@ -651,9 +782,9 @@ def configured_parser(*, tester_gateway=None, domain='spot_bond'):
             raise BatchError(503, '请配置资金跑批专用的 Dify 地址和密钥文件。')
         try:
             client = (
-                DifyContextClient(url, api_key=api_key, timeout=210, require_run_id=True)
+                DifyContextClient(url, api_key=api_key, timeout=900, require_run_id=True)
                 if api_key
-                else DifyContextClient(url, key_file, timeout=210, require_run_id=True)
+                else DifyContextClient(url, key_file, timeout=900, require_run_id=True)
             )
         except (OSError, ValueError):
             raise BatchError(503, '资金跑批密钥文件不可读或为空。') from None
@@ -675,9 +806,9 @@ def configured_parser(*, tester_gateway=None, domain='spot_bond'):
         raise BatchError(503, '未配置跑批专用的 Dify 地址和密钥文件，请检查测试服务配置。')
     try:
         client = (
-            DifyContextClient(url, api_key=api_key, timeout=210, require_run_id=True)
+            DifyContextClient(url, api_key=api_key, timeout=900, require_run_id=True)
             if api_key
-            else DifyContextClient(url, key_file, timeout=210, require_run_id=True)
+            else DifyContextClient(url, key_file, timeout=900, require_run_id=True)
         )
     except (OSError, ValueError):
         raise BatchError(503, '现券跑批密钥文件不可读或为空。') from None
@@ -688,6 +819,8 @@ def _fields(record):
     if not record:
         return {}
     result = {name: record.get(key) for key, name in _LABELS.items()}
+    if 'deal_version' in record:
+        result.update({name: record[key] for key, name in SPOT_DEAL_FIELDS.items() if key in record})
     if record.get('broker_name'):
         result['经纪商'] = record['broker_name']
     if record.get('risk'):
@@ -695,11 +828,11 @@ def _fields(record):
     return result
 
 
-def _compare(item, gold, records, fuzzy_service=None):
+def _compare(item, gold, records, fuzzy_service=None, *, allow_local_parts=True):
     check = {k: item[k] for k in ('mid', 'tab', 'text', 'direction')}
     check['gold'] = gold
     review = {f'{item["mid"]}/{i}': g['reason'] for i, g in enumerate(gold, 1) if filled(g.get('reason'))}
-    parts = local_parts(item, fuzzy_service) if records and any(g.get('intent') == '行情' for g in gold) else None
+    parts = local_parts(item, fuzzy_service) if allow_local_parts and records and any(g.get('intent') == '行情' for g in gold) else None
     # 行方口径另取包含上下文的整句业务快照，不使用拆段补测或逐档候选。
     scored = score_message(check, {'records': records}, parts=parts, review=review, include_bank=False)
     return [
@@ -817,6 +950,9 @@ def _row(item, key, state='pending'):
         **{k: item[k] for k in (
             'group', 'reply_seq', 'reply_slot', 'sender_role', 'receiver_role', 'sender_org', 'receiver_org',
         ) if k in item},
+        **({k: item.get(k, '') for k in (
+            'terminal', 'our', 'peer', 'peer_type', 'peer_remark', 'peer_org', 'message_role', 'session', 'direction',
+        )} if item.get('terminal') else {}),
         'key': key,
         'state': state,
         'verdict': 'unparsed' if state == 'missing' else '',
@@ -828,7 +964,7 @@ def _row(item, key, state='pending'):
 class BatchJob:
     """支持跨会话并行、同会话严格 FIFO 串行，以及逐行评分容错与可选同会话错误阻断。"""
 
-    def __init__(self, mode, items, *, domain='spot_bond', halt_session_on_error=None):
+    def __init__(self, mode, items, *, domain='spot_bond', halt_session_on_error=None, max_snapshot_bytes=None):
         self.id = secrets.token_hex(16)
         self.phase, self.mode, self.error = 'ready', mode, ''
         self.domain = domain
@@ -844,6 +980,16 @@ class BatchJob:
         self.items = items
         self.rows = {item['mid']: _row(item, item['mid']) for item in items}
         self.details = {}
+        self.turn_snapshots = OrderedDict()
+        self._turn_snapshots_bytes = 0
+        self._turn_snapshots_max_bytes = (
+            max(1, int(max_snapshot_bytes))
+            if max_snapshot_bytes is not None
+            else _DEFAULT_TURN_SNAPSHOTS_MAX_BYTES
+        )
+        self._money_detail_index = {}
+        self.receiver_replay = False
+        self.session_count = len({item['session'] for item in items})
         if domain == MONEY_DOMAIN and mode == 'gold':
             for item in items:
                 pending = _plain(item['gold'], missing=True, fields=self.fields)
@@ -853,6 +999,8 @@ class BatchJob:
         self.results = {}
         self.business = {}
         self.run_ids = {}
+        self.workflow_ids = {}
+        self.skipped = 0
         self.used_llm = {}
         self.fuzzy_service = None
         self.totals = Counter(matched=len(items) if mode == 'gold' else 0)
@@ -872,17 +1020,20 @@ class BatchJob:
     def _grade(self, item, gold, records):
         if self.domain == MONEY_DOMAIN:
             return money_compare(gold, records)
-        return _compare(item, gold, records, self.fuzzy_service)
+        return _compare(item, gold, records, self.fuzzy_service, allow_local_parts=not self.receiver_replay)
 
     def _metrics(self):
         n = self.finished + self.failed
         m = self.totals
         return {
             'total': len(self.items),
+            'sessions': self.session_count,
             'completed': self.finished,
             'failed': self.failed,
+            'skipped': self.skipped,
+            'execution_failures': self.failed - self.skipped,
             'elapsed_ms': round(self.elapsed * 1000, 3),
-            'average_ms': round(1000 * self.duration / n, 3) if n else None,
+            'average_ms': round(1000 * self.duration / (n - self.skipped), 3) if n > self.skipped else None,
             'accuracy': m['passed'] / m['graded'] if m['graded'] else None,
             'message_accuracy': m['passed_messages'] / m['graded_messages'] if m['graded_messages'] else None,
             'original_accuracy': m['original_passed'] / m['original_counted'] if m['original_counted'] else None,
@@ -1011,21 +1162,103 @@ class BatchJob:
                 rows={k: dict(v) for k, v in self.rows.items()},
                 details={k: list(v) for k, v in self.details.items()},
                 version=self.version,
+                workflow_id=self.workflow_id,
+                run_ids=dict(self.run_ids),
+                workflow_ids=dict(self.workflow_ids),
             )
 
     def detail(self, key):
+        return self.detail_with_version(key)[0]
+
+    def detail_with_version(self, key):
         with self.lock:
             self.last_access = time.monotonic()
             if key not in self.rows:
                 raise BatchError(404, '找不到这条消息。')
-            return {
+            version = self.version
+            data = self.turn_snapshots.get(key)
+            result = {
                 'row': dict(self.rows[key]),
                 'details': self.details.get(key, []),
                 'run_id': self.run_ids.get(key, ''),
                 'used_llm': self.used_llm.get(key),
-                'workflow_id': self.workflow_id,
+                'workflow_id': self.workflow_ids.get(key, '') if self.receiver_replay else self.workflow_id,
                 'error': self.rows[key]['error'],
             }
+        if data:
+            result['turn'] = json.loads(zlib.decompress(data))
+            if self.domain == MONEY_DOMAIN:
+                result['inquiry_history'] = self._money_history(result['turn'])
+        return result, version
+
+    def _store_turn(self, key, turn, packed):
+        """在提交这一轮的锁内登记明细引用，并按总字节预算淘汰最旧快照，防止超大跑批 OOM。"""
+        old = self.turn_snapshots.pop(key, None)
+        if old is not None:
+            old_size = len(old) if isinstance(old, (bytes, bytearray, memoryview)) else len(str(old).encode('utf-8'))
+            self._turn_snapshots_bytes = max(0, self._turn_snapshots_bytes - old_size)
+        size = len(packed) if isinstance(packed, (bytes, bytearray, memoryview)) else len(str(packed).encode('utf-8'))
+        if size <= self._turn_snapshots_max_bytes:
+            while self.turn_snapshots and self._turn_snapshots_bytes + size > self._turn_snapshots_max_bytes:
+                _, evicted = self.turn_snapshots.popitem(last=False)
+                ev_size = len(evicted) if isinstance(evicted, (bytes, bytearray, memoryview)) else len(str(evicted).encode('utf-8'))
+                self._turn_snapshots_bytes = max(0, self._turn_snapshots_bytes - ev_size)
+            self.turn_snapshots[key] = packed
+            self._turn_snapshots_bytes += size
+        if self.domain != MONEY_DOMAIN or turn.get('domain') != MONEY_DOMAIN:
+            return
+        view = turn.get('ui_view') or {}
+        links = view.get('money_row_links') or ()
+        if not links or len(links) != len(view.get('money_rows') or ()) or type(turn.get('turn_no')) is not int:
+            return
+        scope = turn.get('session_id'), turn.get('session_epoch')
+        refs = set()
+        for link in links:
+            if not isinstance(link, dict):
+                continue
+            kind = 'inquiry_id' if link.get('inquiry_id') else 'quote_id'
+            if isinstance(link.get(kind), str) and link[kind]:
+                refs.add((kind, link[kind]))
+        for ref in refs:
+            insort(self._money_detail_index.setdefault((scope, ref), []), (turn['turn_no'], key))
+
+    def _money_history(self, turn):
+        """只回读当前可见询价的来源快照。明细选择和版本校验仍复用模拟对话的控件。"""
+        view = turn.get('ui_view') or {}
+        sources, refs = set(), set()
+        for inquiry in view.get('money_inquiries') or ():
+            sources.update(inquiry.get('source_message_ids') or ())
+            sources.update((inquiry.get('created_message_id'), inquiry.get('updated_message_id')))
+            refs.add(('inquiry_id', inquiry.get('inquiry_id')))
+            refs.update(('quote_id', ref) for ref in (
+                inquiry.get('quote_id'), inquiry.get('business_quote_id'), *(inquiry.get('related_quote_ids') or ()),
+            ) if ref)
+        sources.discard(view.get('message_id'))
+        scope = turn.get('session_id'), turn.get('session_epoch')
+        keys = {mid.removeprefix(self.id + '-') for mid in sources if isinstance(mid, str) and mid}
+        linked = set()
+        with self.lock:
+            for ref in refs:
+                records = self._money_detail_index.get((scope, ref), ())
+                pos = bisect_left(records, (turn.get('turn_no') or 0,))
+                if pos:
+                    linked.add(records[pos - 1][1])
+            snapshots = {k: self.turn_snapshots.get(k) for k in keys | linked}
+        history = []
+        for key, data in snapshots.items():
+            if not data:
+                continue
+            prior = json.loads(zlib.decompress(data))
+            if (prior.get('domain') != MONEY_DOMAIN or prior.get('session_id') != turn.get('session_id')
+                    or prior.get('session_epoch') != turn.get('session_epoch')
+                    or (key not in linked and (prior.get('ui_view') or {}).get('message_id') not in sources)
+                    or not 0 < (prior.get('turn_no') or 0) < (turn.get('turn_no') or 0)):
+                continue
+            history.append({k: prior[k] for k in (
+                'domain', 'session_id', 'session_epoch', 'turn_no', 'ui_view', 'business_rows',
+                'parser', 'risk_flags', 'review_flags',
+            ) if k in prior})
+        return sorted(history, key=lambda t: t['turn_no'])
 
     def start(self, factory, serial):
         # get() 返回后任务可能已被其他上传淘汰。按预算锁、任务锁的固定顺序
@@ -1047,6 +1280,9 @@ class BatchJob:
         # 若并发执行信号量有空位则立即置为 running，否则先置为 queued，避免排队批次阻塞 BatchService.load。
         acquired_now = serial.acquire(blocking=False)
         with self.lock:
+            self.receiver_replay = isinstance(parser, ReceiverReplayParser)
+            if self.receiver_replay:
+                self.halt_session_on_error = True
             self.fuzzy_service = getattr(parser, 'fuzzy_service', None)
             self.local_dsl = isinstance(getattr(parser, 'client', None), _LocalDslClient)
             self.engine = 'dsl' if self.local_dsl else 'dify'
@@ -1110,6 +1346,7 @@ class BatchJob:
                 row.update(skip_row_patch)
                 self.totals.update(skip_totals)
                 self.failed += 1
+                self.skipped += 1
                 self.elapsed = time.monotonic() - start_t
                 self._update(key)
             return
@@ -1117,17 +1354,23 @@ class BatchJob:
             self.rows[key]['state'] = 'running'
             self._update(key)
         # 原文与标注分开构造，解析器只能接触白名单中的对话元数据。
-        msg = message(
-            self.id + '-' + key,
-            self.id + '-' + sess_key,
-            item['sender'],
-            item['our'],
-            item['peer'],
-            item['direction'],
-            item['time'],
-            item['text'],
-            item['seq'],
-        )
+        if item.get('terminal'):
+            msg = playback_message(item)
+            msg['message_id'] = self.id + '-' + key
+            if not self.receiver_replay:
+                msg.update(message(
+                    msg['message_id'], self.id + '-' + sess_key, item['sender'], item['our'], item['peer'],
+                    item['direction'], item['time'], item['text'], item['seq'],
+                    peer_type=item['peer_type'], peer_org=item['peer_org'],
+                ))
+        elif self.receiver_replay:
+            msg = legacy_playback_message(item, self.started_day)
+            msg.update(session_id=sess_key, message_id=self.id + '-' + key)
+        else:
+            msg = message(
+                self.id + '-' + key, self.id + '-' + sess_key, item['sender'], item['our'], item['peer'],
+                item['direction'], item['time'], item['text'], item['seq'],
+            )
         if self.domain == MONEY_DOMAIN and 'reply_mid' in item:
             msg['reply_to_message_id'] = self.id + '-' + item['reply_mid']
             if 'reply_slot' in item:
@@ -1135,13 +1378,14 @@ class BatchJob:
         then = time.monotonic()
         error = ''
         fatal = None
+        rejected_workflow = ''
         try:
             if isinstance(parser, WorkflowParser) and item.get('prior_ticket'):
                 records, rid = parser(msg, prior_ticket=item['prior_ticket'])
             else:
                 records, rid = parser(msg)
         except BatchError as exc:
-            if self.domain != MONEY_DOMAIN:
+            if self.domain != MONEY_DOMAIN and not self.receiver_replay:
                 with self.lock:
                     if fatal_holder[0] is None:
                         fatal_holder[0] = exc
@@ -1149,8 +1393,10 @@ class BatchJob:
                 return
             # 资金跑批结算已发起消息的耗时和缺失标注，之后终止整个批次。
             fatal, error = exc, str(exc)
-            records, rid = [], ''
+            rejected_workflow = getattr(exc, 'workflow_id', '')
+            records, rid = [], getattr(exc, 'run_id', '')
         except (OSError, http.client.HTTPException, DifyRunError, ValueError, KeyError, TypeError) as exc:
+            rejected_workflow = getattr(exc, 'workflow_id', '')
             http_status, dify_code, run_id, category, diag_tag = _classify_batch_exception(exc)
             logging.getLogger(__name__).warning(
                 '[BATCH] id=%s domain=%s row=%d run_id=%s exception=%s http_status=%s dify_code=%s category=%s ms=%.1f',
@@ -1163,6 +1409,15 @@ class BatchJob:
             )
             records, rid = [], ('' if run_id == '-' else run_id)
             broken_sessions.add(sess_key)
+            if is_dify_quota_exhausted(exc):
+                error = _QUOTA_NOTICE
+                fatal = BatchError(429, error)
+        if fatal is not None:
+            # 先通知其他会话停止取新消息，再做失败行的评分和展示。已在途的消息照常结算。
+            with self.lock:
+                if fatal_holder[0] is None:
+                    fatal_holder[0] = fatal
+            abort_event.set()
         seconds = time.monotonic() - then
         try:
             details = (
@@ -1179,7 +1434,11 @@ class BatchJob:
         used_llm = getattr(parser, 'last_used_llm', None)
         wf_id = str(getattr(parser, 'last_workflow_id', '') or '')
         biz_rows = getattr(parser, 'last_business_rows', None) if self.domain == 'spot_bond' else None
-        actual_biz = (biz_rows or business_rows({'records': records})) if self.domain == 'spot_bond' else None
+        actual_biz = (records if self.receiver_replay else (biz_rows or business_rows({'records': records}))) if self.domain == 'spot_bond' else None
+        # 只在详情请求时展开该轮，不把整个批次的业务快照加入每次轮询。
+        packed = None
+        if self.receiver_replay and parser.turn is not None:
+            packed = zlib.compress(json.dumps(parser.turn, ensure_ascii=False, separators=(',', ':')).encode(), 1)
         match_unavail = bool(getattr(self.fuzzy_service, 'unavailable', False))
         match_warn = getattr(self.fuzzy_service, 'match_warning', '') if match_unavail else ''
         # 评分与行方复核在锁外执行，避免大消息评分阻塞其他并发会话与状态轮询
@@ -1197,9 +1456,13 @@ class BatchJob:
         with self.lock:
             row = self.rows[key]
             self.results[key], self.run_ids[key], self.details[key] = records, rid, details
+            if packed:
+                self._store_turn(key, parser.turn, packed)
             if used_llm is not None:
                 self.used_llm[key] = bool(used_llm)
                 row['used_llm'] = bool(used_llm)
+            if rid and (wf_id or rejected_workflow):
+                self.workflow_ids[key] = wf_id or rejected_workflow
             if wf_id and not self.workflow_id:
                 self.workflow_id = wf_id
             if self.domain == 'spot_bond':
@@ -1213,11 +1476,6 @@ class BatchJob:
             self.elapsed = time.monotonic() - start_t
             self.totals.update(local_totals)
             self._update(key)
-        if fatal is not None:
-            with self.lock:
-                if fatal_holder[0] is None:
-                    fatal_holder[0] = fatal
-            abort_event.set()
 
     def _run_session_items(self, parser, session_entries, start_t, abort_event, fatal_holder):
         broken_sessions: set[str] = set()
@@ -1243,6 +1501,9 @@ class BatchJob:
                     self._update(None)
                 self.last_access = time.monotonic()
             start = time.monotonic()
+            self.started_day = datetime.now(timezone(timedelta(hours=8))).date().isoformat()
+            if self.receiver_replay:
+                parser.begin(self.items)
             # 仅在使用真实 Dify HTTP 客户端且存在多个独立会话时启用跨会话并发；单会话或测试桩严格按原表顺序串行。
             session_groups: OrderedDict[str, list[tuple[int, dict]]] = OrderedDict()
             for ordinal, item in enumerate(self.items, 1):
@@ -1256,7 +1517,11 @@ class BatchJob:
                 and isinstance(raw_client, DifyContextClient)
                 and not hasattr(raw_client, 'assert_called')
             )
-            parallel_safe = isinstance(parser, (WorkflowParser, MoneyWorkflowParser)) and is_real_dify and len(session_groups) > 1 and max_workers > 1
+            # 终端八列必须按全局业务时间发起，不能把整段会话移到其他更早的消息之前。
+            terminal = bool(self.items and self.items[0].get('terminal'))
+            parallel_safe = (not terminal and len(session_groups) > 1 and max_workers > 1
+                             and (self.receiver_replay or
+                                  (isinstance(parser, (WorkflowParser, MoneyWorkflowParser)) and is_real_dify)))
             if parallel_safe:
                 with ThreadPoolExecutor(max_workers=min(max_workers, len(session_groups)), thread_name_prefix=f'{self.domain}-sess') as pool:
                     futures = [
@@ -1303,6 +1568,8 @@ class BatchJob:
                         self._update(key)
                 self._update(None)
         finally:
+            if self.receiver_replay:
+                parser.close()
             if held:
                 serial.release()
             self.finished_event.set()
@@ -1319,7 +1586,10 @@ class BatchJob:
             business_snap = {k: self.business[k] for k in self.business}
         # 关联与评分全部在锁外完成，避免大表补标阻塞状态轮询与其他请求
         bank = self.domain == 'spot_bond' and any(_bank_label(label) for label in labels)
-        partial = set() if self.domain == MONEY_DOMAIN or bank else None
+        terminal = bool(items_snap and items_snap[0].get('terminal'))
+        if any(bool(label.get('terminal')) != terminal for label in labels):
+            raise BatchError(400, '原始消息和补充标注必须使用同一版本的输入列。')
+        partial = set() if terminal or self.domain == MONEY_DOMAIN or bank else None
         links, missing = associate(items_snap, labels, partial_repeats=partial)
         if bank:
             _check_bank_links(items_snap, links, partial)
@@ -1347,6 +1617,9 @@ class BatchJob:
                 details[key] = _plain(results_snap[key], fields=self.fields)
                 if self.domain == 'spot_bond':
                     _count_original(totals, [], results_snap[key], failed=bool(rows[key].get('error')))
+        if terminal:
+            # 是否已对照不影响业务顺序。仅标注中存在的消息始终追加在原消息之后。
+            rows = {item['mid']: rows[item['mid']] for item in items_snap}
         for i, item in enumerate(missing):
             key = f'u{i + 1}'
             rows[key] = _row(item, key, 'missing')
@@ -1493,8 +1766,10 @@ class BatchService:
         halt_session_on_error=None,
         row_budget: BatchRowBudget | None = None,
         max_total_rows: int | None = None,
+        replay_gateway=None,
     ):
         self.domain = domain
+        self.replay_gateway = replay_gateway
         self.factory = parser_factory or (lambda: configured_parser(domain=domain))
         self.limit = limit
         self.halt_session_on_error = halt_session_on_error
@@ -1544,12 +1819,13 @@ class BatchService:
         if len(self.jobs) >= self.limit:
             raise BatchError(409, '现有测试批次都在执行，请稍后再试。')
 
-    def load(self, filename, data, mode='auto', trader=''):
-        job = BatchJob(
-            *import_workbook(filename, data, mode=mode, trader=trader, domain=self.domain),
-            domain=self.domain,
-            halt_session_on_error=self.halt_session_on_error,
-        )
+    def load(self, filename, data, mode='auto', trader='', *, identity_profile=None):
+        return self.register(*import_workbook(
+            filename, data, mode=mode, trader=trader, domain=self.domain, identity_profile=identity_profile,
+        ))
+
+    def register(self, mode, items):
+        job = BatchJob(mode, items, domain=self.domain, halt_session_on_error=self.halt_session_on_error)
         job._row_budget = self._row_budget
         with self.lock:
             self._evict_for_capacity_locked(len(job.rows))
@@ -1569,4 +1845,8 @@ class BatchService:
             return job
 
     def start(self, ident):
-        return self.get(ident).start(self.factory, self.serial)
+        job = self.get(ident)
+        gateway = self.replay_gateway
+        if gateway is not None and (job.items[0].get('terminal') or gateway.supports_replay):
+            return job.start(lambda: ReceiverReplayParser(gateway, self.domain), self.serial)
+        return job.start(self.factory, self.serial)

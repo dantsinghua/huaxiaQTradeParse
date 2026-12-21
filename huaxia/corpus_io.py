@@ -1,4 +1,4 @@
-"""华夏理财 4 列语料导入模板（XLSX/CSV）、安全反序列化及原始演示语料目录公共模块。
+"""华夏理财终端八列与旧版四列语料导入模板（XLSX/CSV）、安全反序列化及原始演示语料目录公共模块。
 
 下沉至纯后端公共层后，独立前端（Nginx 静态托管）可直接调用 `msg_receiver` 的 `/v1/*` 接口完成
 模板下载、XLSX/CSV 批量导入拆解与演示场景获取，彻底摆脱对有状态 Python BFF (`msg_tester_web`) 的依赖。
@@ -102,7 +102,10 @@ TEMPLATE_SAMPLE_ROWS = [
 ]
 
 
-def build_template_xlsx_bytes() -> bytes:
+def build_template_xlsx_bytes(*, layout: str = 'legacy') -> bytes:
+    if layout == 'terminal':
+        from huaxia.tester_batch_io import template_bytes
+        return template_bytes('raw', layout='terminal')
     wb = Workbook('会话语料批量导入模板')
     wb.sheet(
         '会话导入语料',
@@ -123,9 +126,13 @@ def build_template_xlsx_bytes() -> bytes:
         return tmp_path.read_bytes()
 
 
-def build_template_csv_bytes() -> bytes:
+def build_template_csv_bytes(*, layout: str = 'legacy') -> bytes:
     buf = io.StringIO()
     writer = csv.writer(buf)
+    if layout == 'terminal':
+        from huaxia.terminal_messages import TERMINAL_HEADERS
+        writer.writerow(TERMINAL_HEADERS)
+        return ('\ufeff' + buf.getvalue()).encode('utf-8')
     writer.writerow(['消息角色', '我方', '对方', '消息内容'])
     for r in TEMPLATE_SAMPLE_ROWS:
         writer.writerow([r['role'], r['our_party'], r['counterparty'], r['content']])
@@ -145,8 +152,24 @@ def _col_index_from_ref(cell_ref: str) -> int:
     return col
 
 
-def rows_to_batch_messages(raw_rows: list[list[str]]) -> list[dict]:
-    """将 4 列原始行（消息角色、我方、对方、消息内容）清洗转换为有序原始消息列表。"""
+def rows_to_batch_messages(raw_rows: list[list[str]], *, domain='spot_bond', identity_profile=None) -> list[dict]:
+    """带八列表头时与页面跑批共用校验、排序和双方映射。"""
+    from huaxia.terminal_messages import is_terminal_header
+    from huaxia.tester_batch_io import is_legacy_batch_header, legacy_text_messages
+    for idx, row in enumerate(raw_rows):
+        if not any(str(v or '').strip() for v in row):
+            continue
+        if is_terminal_header(row):
+            from huaxia.tester_batch_io import terminal_text_messages
+            return terminal_text_messages(raw_rows[idx+1:])
+        if is_legacy_batch_header(row):
+            return legacy_text_messages(raw_rows[idx:], domain=domain, identity_profile=identity_profile)
+        trimmed_row = list(row)
+        while trimmed_row and not str(trimmed_row[-1] or '').strip():
+            trimmed_row.pop()
+        if str(row[0]).strip() == '消息角色' and (len(trimmed_row) >= 8 or '对方用户类型' in trimmed_row):
+            raise ValueError('八列表头或列次序错误')
+        break
     cleaned_rows = []
     for row in raw_rows:
         cols = [str(c or '').strip() for c in row]
@@ -247,31 +270,31 @@ def _xlsx_sheet_entry(target: str) -> str:
     return entry
 
 
-def _xlsx_matrix(raw_bytes: bytes) -> list[list[str]]:
+def _xlsx_matrix(raw_bytes: bytes, *, sheet_ids=None) -> list[list[str]]:
     if len(raw_bytes) > MAX_XLSX_UNCOMPRESSED_BYTES:
         raise ValueError('XLSX_ZIP_SIZE_LIMIT_EXCEEDED')
     try:
-        return _xlsx_matrix_stream(raw_bytes)
+        return _xlsx_matrix_stream(raw_bytes, sheet_ids=sheet_ids)
     except (zlib.error, EOFError):
         raise ValueError('XLSX_CORRUPT') from None
 
 
-def _xlsx_matrix_stream(raw_bytes: bytes) -> list[list[str]]:
+def _xlsx_matrix_stream(raw_bytes: bytes, *, sheet_ids=None) -> list[list[str]]:
     budget = _XlsxBudget()
     with zipfile.ZipFile(io.BytesIO(raw_bytes)) as zf:
         total_declared = sum(zi.file_size for zi in zf.infolist() if not zi.is_dir())
         if total_declared > MAX_XLSX_UNCOMPRESSED_BYTES:
             raise ValueError('XLSX_ZIP_SIZE_LIMIT_EXCEEDED')
 
-        first_rid: list[str] = []
+        sheets = [] if sheet_ids is None else sheet_ids
 
         def on_workbook(elem, stack):
-            if elem.tag == _M + 'sheet' and not first_rid:
-                first_rid.append(elem.attrib.get(_REL_NS + 'id') or '')
+            if elem.tag == _M + 'sheet' and len(sheets) < 2:
+                sheets.append(elem.attrib.get(_REL_NS + 'id') or '')
             return True
 
         _stream_xml(zf, 'xl/workbook.xml', budget, on_workbook)
-        if not first_rid:
+        if not sheets:
             raise ValueError('XLSX_NO_WORKSHEET')
 
         rels: dict[str, str] = {}
@@ -302,7 +325,7 @@ def _xlsx_matrix_stream(raw_bytes: bytes) -> list[list[str]]:
 
             _stream_xml(zf, 'xl/sharedStrings.xml', budget, on_sst)
 
-        rid = first_rid[0]
+        rid = sheets[0]
         if rid not in rels:
             raise ValueError('XLSX_WORKSHEET_REL_NOT_FOUND')
         sheet_entry = _xlsx_sheet_entry(rels[rid])
@@ -352,17 +375,39 @@ def _xlsx_matrix_stream(raw_bytes: bytes) -> list[list[str]]:
     return matrix
 
 
-def parse_four_column_xlsx(raw_bytes: bytes) -> list[dict]:
-    return rows_to_batch_messages(_xlsx_matrix(raw_bytes))
+def parse_four_column_xlsx(raw_bytes: bytes, *, domain='spot_bond', identity_profile=None) -> list[dict]:
+    from huaxia.tester_batch_io import is_legacy_batch_header, terminal_workbook_messages
+    def batch_messages():
+        return terminal_workbook_messages('terminal.xlsx', raw_bytes, domain=domain, identity_profile=identity_profile)
+
+    sheets = []
+    try:
+        rows = _xlsx_matrix(raw_bytes, sheet_ids=sheets)
+    except ValueError as exc:
+        # 旧模板的列数/记录上限较小。八列工作簿由与跑批相同的读取器独立执行全部预算校验。
+        if str(exc) in ('XLSX_COLUMN_LIMIT_EXCEEDED', 'XLSX_ROW_LIMIT_EXCEEDED', 'XLSX_TEXT_LIMIT_EXCEEDED',
+                        'XLSX_COLUMN_INVALID'):
+            messages = batch_messages()
+            if messages is not None:
+                return messages
+        raise
+    from huaxia.terminal_messages import is_terminal_header
+    header = next((row for row in rows if any(x.strip() for x in row)), ())
+    if (len(sheets) > 1 or not header or is_terminal_header(header)
+            or is_legacy_batch_header(header) or '对方用户类型' in header):
+        messages = batch_messages()
+        if messages is not None:
+            return messages
+    return rows_to_batch_messages(rows)
 
 
-def parse_four_column_text(raw_text: str) -> list[dict]:
+def parse_four_column_text(raw_text: str, *, domain='spot_bond', identity_profile=None) -> list[dict]:
     if len(raw_text) > MAX_IMPORT_TEXT_CHARS:
         raise ValueError('CSV_SIZE_LIMIT_EXCEEDED')
-    s = raw_text.lstrip('\ufeff').strip()
-    if not s:
+    s = raw_text.lstrip('\ufeff')
+    if not s.strip():
         raise ValueError('EMPTY_IMPORT_TEXT')
-    first_line = s.splitlines()[0]
+    first_line = next(line for line in s.splitlines() if line.strip())
     delimiter = '\t' if '\t' in first_line else ','
     reader = csv.reader(io.StringIO(s), delimiter=delimiter)
     rows: list[list[str]] = []
@@ -373,12 +418,16 @@ def parse_four_column_text(raw_text: str) -> list[dict]:
             rows.append(r)
     except csv.Error:
         raise ValueError('CSV_FORMAT_INVALID') from None
-    return rows_to_batch_messages(rows)
+    return rows_to_batch_messages(rows, domain=domain, identity_profile=identity_profile)
 
 
-def decode_uploaded_messages(filename: str, raw: bytes) -> list[dict]:
+def decode_uploaded_messages(filename: str, raw: bytes, *, domain='spot_bond', identity_profile=None) -> list[dict]:
+    options = dict(domain=domain, identity_profile=identity_profile)
     if filename.lower().endswith('.xlsx') or raw[:4] == b'PK\x03\x04':
-        return parse_four_column_xlsx(raw)
+        return parse_four_column_xlsx(raw, **options)
+    if filename.lower().endswith('.xls'):
+        from huaxia.tester_batch_io import terminal_workbook_messages
+        return terminal_workbook_messages(filename, raw, **options) or rows_to_batch_messages([])
     if len(raw) > MAX_CSV_IMPORT_BYTES:
         raise ValueError('CSV_SIZE_LIMIT_EXCEEDED')
     text = None
@@ -390,7 +439,7 @@ def decode_uploaded_messages(filename: str, raw: bytes) -> list[dict]:
             continue
     if text is None:
         raise ValueError('无法解码导入文件，请使用 UTF-8 或 GBK 编码的 CSV 或标准 XLSX')
-    return parse_four_column_text(text)
+    return parse_four_column_text(text, **options)
 
 
 def build_preset_catalog() -> list[dict]:

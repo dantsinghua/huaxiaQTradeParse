@@ -294,6 +294,16 @@ def context_fast_events(message, state, engine) -> list[dict] | None:
     raw = fast_unicode.normalize('NFKC', original).strip().rstrip('。!').strip()
     if not raw:
         return None
+    # 只处理同一会话唯一、尚未成交的明确撤询指令。拒绝条件、疑问和取消撤销。
+    if (not any(message.get(k) for k in ('reply_to_message_id', 'reply_reference', 'target_quote_id',
+                                         'target_ordinal', 'reply_snapshot'))
+            and fast_match(r'(?:老板|麻烦|请|帮忙|那|先|我这边|今天|这笔|这单|上面这笔|这个|[，,\s]){0,12}'
+                           r'(?:取消|撤单|撤了|作废|不用了|不要了|不借了|不出了|算了|撤回|withdraw)'
+                           r'(?:这笔|这单|询价|了|吧|哈|啦|啊|谢谢|[，,\s])*', raw)):
+        target = fast_target('', inquiries, engine)
+        if (target and fast_can_update(target, message)
+                and not any(x.get('inquiry_id') == target.get('inquiry_id') for x in state.get('deals') or [])):
+            return [fast_event('cancel', {}, message, target)]
     if fast_match(r'(?:请)?对券(?:通过|通过了)?', raw):
         return [{'event_type': 'collateral'}]
     if fast_match(r'券清单\s*\n[0-9]{6,9}(?:\s*\n[0-9]{6,9})*', raw):

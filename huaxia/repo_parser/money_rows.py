@@ -20,12 +20,12 @@ from huaxia.guard import discount_to_ratio
 from huaxia.money_brokers import broker_label_id
 from huaxia.money_fields import MONEY_LABELS
 from huaxia.persistence import inquiry_turn_status, merge_inquiry_results
-from huaxia.repo_parser.business_view import fill_price_sides
+from huaxia.repo_parser.business_view import build_repo_business_rows, fill_price_sides
 from huaxia.repo_parser.collateral_binding import (
     UNRESOLVED, collateral_inquiry_id, collateral_warnings, is_collateral_action,
 )
 from huaxia.repo_parser.mq_format import _parse_collateral_eligibility
-from huaxia.repo_parser.targets import money_effect_blocked, pending_amendment
+from huaxia.repo_parser.targets import money_effect_blocked, pending_amendment, source_quote_id
 
 
 def _fields(record):
@@ -80,7 +80,7 @@ def _check_accounts(rows, message, es, *, allocated_slot=None):
 
 
 def _remember_prices(row, item, state, message, memory, updates, *, cancelled=False):
-    """内核只保留两版历史。展示层按询价保存最后有来源的双方价量，不回写工作流。"""
+    """按询价保存只有证据的一侧价量。历史只补展示列，不参与询价和成交条件。"""
     if memory is None:
         return
     day = state.get('business_date')
@@ -379,6 +379,10 @@ def project_money_rows(message: dict, result: dict, *, es_resolved=None,
     state = result.get('state') or {}
     current = merge_inquiry_results(result.get('current_results'), result.get('final_results'))
     inquiries = merge_inquiry_results(state.get('inquiries'), current.values())
+    quote_ids = {q.get('quote_id') for q in state.get('quotes') or []}
+    ack = analysis.get('ack_resolution') or {}
+    confirmed_change = (ack.get('inquiry_id') if ack.get('kind') == 'modification'
+                        and ack.get('effect') == 'already_applied' else None)
     rows = []
     updates = {}
     for quote in result.get('quote_results') or []:
@@ -423,7 +427,7 @@ def project_money_rows(message: dict, result: dict, *, es_resolved=None,
     for iid, item in inquiries.items():
         if iid in upgraded:
             continue
-        touched = inquiry_turn_status(item, result, mid)
+        touched = True if iid == confirmed_change else inquiry_turn_status(item, result, mid)
         if touched is False or (touched is None and (iid not in current or item.get('created_message_id'))):
             continue
         row = _row('询价', _fields(item))
@@ -436,7 +440,9 @@ def project_money_rows(message: dict, result: dict, *, es_resolved=None,
             _remember_prices(row, item, state, message, price_memory, updates)
         if item.get('status') == 'cancelled':
             row['_risk'] = '已撤销询价'
-        _link(row_links, item)
+        # 询价的 quote_id 是修订登记号。只有确实采用过行情才关联其快照编号。
+        origin = source_quote_id(item)
+        _link(row_links, {**item, 'quote_id': origin if origin in quote_ids else ''})
         rows.append(row)
     if deals and len(inquiries) > 1 and row_links:
         # 一条内既有成交又有询价时保留询价原顺序，避免把后面的一笔移到首档。
@@ -454,3 +460,70 @@ def project_money_rows(message: dict, result: dict, *, es_resolved=None,
             else:
                 price_memory[key] = snapshot
     return rows
+
+
+def validate_money_workflow_rows(result):
+    """正式工作流缺少业务视图应拒绝该轮。无业务结果由节点显式返回空列表。"""
+    keys = ('business_rows', 'money_rows', 'money_row_links')
+    if not isinstance(result, dict) or any(
+        not isinstance(result.get(key), list) or any(not isinstance(row, dict) for row in result[key])
+        for key in keys
+    ):
+        raise RuntimeError('MONEY_WORKFLOW_ROWS_INVALID')
+    if len(result['money_rows']) != len(result['money_row_links']):
+        raise RuntimeError('MONEY_ROW_LINKS_MISMATCH')
+    if (result.get('processing_status') in ('duplicate', 'security_blocked') or result.get('privacy_filtered')) and (
+        result['money_rows'] or result['business_rows']
+    ):
+        raise RuntimeError('MONEY_WORKFLOW_ROWS_BLOCKED')
+
+
+def money_review_flags(message, result, resolved, initial=()):
+    """归属和待核原因随本轮结果返回，接收端无需重新解读验券答复。"""
+    flags = [*initial, *(resolved.get('risk_flags') or [])]
+    for warning in resolved.get('es_warnings') or []:
+        if not isinstance(warning, dict):
+            continue
+        code = str(warning.get('code') or 'ES_DEGRADED')
+        flag = {'source': 'es_fuzzy', 'code': code,
+                'reason': str(warning.get('reason') or warning.get('message') or code)}
+        if flag not in flags:
+            flags.append(flag)
+    if result.get('processing_status') == 'needs_clarification' and not any(
+            f.get('code') == 'BOND_IDENTITY_CONFLICT' for f in flags):
+        flags.append({'source': 'repo-rules', 'code': 'NEEDS_CLARIFICATION',
+                      'reason': '资金解析存在待核对项', 'target_ref': message['message_id']})
+    for record in result.get('collateral_results') or []:
+        if (record.get('source_message_id') == message['message_id'] and record.get('inquiry_id')
+                and record.get('kind') == 'COLLATERAL_REQUEST' and record.get('request_kind', 'request') == 'request'
+                and not record.get('reply_complete') and not record.get('issues')):
+            flags.append({'source': 'repo-rules', 'code': 'COLLATERAL_REPLY_PENDING',
+                          'reason': '已关联资金询价，待对方答复是否可押', 'target_ref': record.get('record_id')})
+    return flags
+
+
+def project_money_workflow_rows(message, result, *, es_resolved, fast_path):
+    """在工作流中生成逐轮明细、同序主键和业务行。价量快照只随当前会话状态传递。"""
+    state = result.get('state') or {}
+    memory = state.get('money_price_memory') or {}
+    links = []
+    rows = project_money_rows(message, result, es_resolved=es_resolved, price_memory=memory, row_links=links)
+    if memory:
+        state['money_price_memory'] = memory
+    else:
+        state.pop('money_price_memory', None)
+    prices = {}
+    for row, link in zip(rows, links):
+        if row.get('intent') not in ('询价', '成交', '行情'):
+            continue
+        for key in ('inquiry_id', 'deal_id', 'quote_id'):
+            if link.get(key):
+                prices[link[key]] = row
+    result['review_flags'] = money_review_flags(message, result, es_resolved)
+    result['business_rows'] = build_repo_business_rows(
+        result, message=message, es_resolved=es_resolved, projected_prices=prices,
+        parser_trace={'fast_path': fast_path, 'risk_flags': result['review_flags']},
+    )
+    result['money_rows'] = rows
+    result['money_row_links'] = links
+    validate_money_workflow_rows(result)

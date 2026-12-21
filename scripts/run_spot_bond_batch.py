@@ -1,9 +1,10 @@
 #!/usr/bin/env python3
-"""现券（Spot Bond）结构化测试集批量解析跑批与逐消息 Excel 结果表导出工具（纯标准库）。
+"""现券（Spot Bond）结构化 JSONL 跑批与逐消息 Excel 结果表导出工具。
+
+终端八列 Excel 请用 scripts/run_terminal_batch.py，直接复用测试台的身份、会话和工作流。
 
 执行逻辑：
-1. 从生成的 Dify Workflow DSL (`dify/huaxia-spot-bond-context.yml`) 直接编译提取内嵌的 Python3 Code 节点，
-   对 `datasets/spot_bond/messages.jsonl` 全部 1,138 条消息按会话顺序逐条执行上下文解析（真实执行 Dify 节点代码）。
+1. 默认调用已发布的现券 Dify 工作流，按会话顺序执行上下文解析并采用工作流业务行。
 2. 输出落盘产物（默认目录 `outputs/现券语料跑批结果/`）：
    - `runs.jsonl`：1,138 条逐消息完整结构化输入输出与耗时证据；
    - `summary.json`：按 sheet、意图、L1-L5 上下文归属、非标数字识别、报价修改、成交明细的统计汇总；
@@ -56,12 +57,18 @@ from huaxia.bond_parser import (
     build_bond_parser_driver,
 )
 from huaxia.bond_parser.business_sheets import SpotBusinessSheetBuilder
-from huaxia.context_client import DifyContextClient, DifyRunError, workflow_used_model
+from huaxia.bond_parser.pipeline import parse_spot_workflow
+from huaxia.context_client import (
+    DIFY_QUOTA_EXHAUSTED,
+    DifyContextClient,
+    DifyRunError,
+    is_dify_quota_exhausted,
+    workflow_used_model,
+)
 from huaxia.es_sync_fuzzy import EsFuzzyService
 from huaxia.session_dispatcher import (
     SessionParallelDispatcher, bind_session_scope, derive_session_key, make_spot_bond_step_handler,
 )
-from huaxia.spot_reference import add_reference_risk, prepare_reference
 from huaxia.workflow_wire import validate_workflow_identity
 from scripts.batch_checkpoint import (
     BatchWorkflowVersion, ReportRows, append_row, bind_checkpoint_version, digest, exclusive_batch_output, iter_rows, parser_identity,
@@ -762,6 +769,7 @@ def run_spot_bond_sessions(
     retain_state_json: bool = False,
     on_session_done=None,
     collect_outputs: bool = True,
+    stop_event: threading.Event | None = None,
 ) -> tuple[list[dict], dict]:
     """有界提交与消费的现券会话并行调度器：跨会话并行、同会话串行、不留存逐轮大状态并在会话结束时立即淘汰。"""
     if not messages:
@@ -831,19 +839,31 @@ def run_spot_bond_sessions(
                         return True
             return False
 
-        while pending_sessions and len(in_flight) < max_active_sessions:
+        while pending_sessions and len(in_flight) < max_active_sessions and not (stop_event is not None and stop_event.is_set()):
             _submit_next(pending_sessions.popleft())
 
+        quota_aborted = bool(stop_event is not None and stop_event.is_set())
         try:
             while in_flight:
                 done, _ = futures_wait(in_flight, return_when=FIRST_COMPLETED)
                 for fut in done:
                     orig_idx, skey = in_flight.pop(fut)
+                    if fut.cancelled():
+                        continue
                     step_payload = fut.result()
                     if collect_outputs:
                         outputs[orig_idx] = step_payload
                     if step_payload.get('execution') == 'failed':
-                        faulted_sessions[skey] = step_payload.get('error') or 'FAILED'
+                        err_msg = step_payload.get('error') or 'FAILED'
+                        faulted_sessions[skey] = err_msg
+                        if DIFY_QUOTA_EXHAUSTED in str(err_msg):
+                            quota_aborted = True
+                            if stop_event is not None:
+                                stop_event.set()
+                    if stop_event is not None and stop_event.is_set():
+                        quota_aborted = True
+                    if quota_aborted:
+                        continue
                     if session_queues[skey]:
                         _submit_next(skey)
                     else:
@@ -854,6 +874,10 @@ def run_spot_bond_sessions(
                             pending_evict.add(skey)
                         if pending_sessions:
                             _submit_next(pending_sessions.popleft())
+                if quota_aborted:
+                    for pending_fut in in_flight:
+                        pending_fut.cancel()
+                    break
                 if pending_evict:
                     for ev_key in list(pending_evict):
                         if _try_evict(ev_key, wait_briefly=False):
@@ -873,6 +897,9 @@ def run_spot_bond_sessions(
             merged_faults = dict(report.get('faulted_sessions') or {})
             merged_faults.update(faulted_sessions)
             report['faulted_sessions'] = merged_faults
+        if quota_aborted:
+            report['quota_exhausted'] = True
+            report['abort_reason'] = DIFY_QUOTA_EXHAUSTED
 
     return [o for o in outputs if o is not None], report
 
@@ -1158,6 +1185,7 @@ def run_batch(
                 timeout=dify_timeout,
                 ca_file=ca_file,
             )
+            resources.callback(_close_quietly, dify_client)
             dify_app_info = dify_client.verify_app()
             if dify_app_info.get('_workflow_name_notice'):
                 logger.warning('workflow_name_differs_non_strict | %s (使用已配置 API Key 指向的工作流继续运行)', dify_app_info['_workflow_name_notice'])
@@ -1221,7 +1249,8 @@ def run_batch(
         workflow_version = BatchWorkflowVersion(configured_workflow_id, app_workflow_id)
         if effective_mode == 'dify':
             # /info 可能只含同名应用，连接凭据仅参与摘要计算。
-            options_digest = digest([options_digest, resolved_key])
+            # 旧检查点可能包含宿主补过引用的前态，不能沿用到工作流直接返回业务行的批次。
+            options_digest = digest([options_digest, resolved_key, 'spot_workflow_rows_v1'])
 
         messages = []
         with messages_path.open(encoding='utf-8') as fp:
@@ -1271,6 +1300,7 @@ def run_batch(
             storage_path=output_dir / '.batch_es_master_cache.json',
             preserve_existing=True,
         )
+        resources.callback(_close_quietly, es_fuzzy_svc)
         try:
             if (es_fuzzy_svc.status_snapshot().get('total_entities') or 0) == 0 and (ROOT / 'datasets/es_sync_samples').is_dir():
                 es_fuzzy_svc.sync_from_directory(replace_type=False, push_remote=False)
@@ -1340,6 +1370,21 @@ def run_batch(
         step_seq_tracker: dict[str, int] = {}
         on_done_seq_tracker: dict[str, int] = {}
         fresh_session_failed: set[str] = set()
+        quota_exhausted_event = threading.Event()
+        quota_error_detail: list[str] = []
+        quota_lock = threading.Lock()
+
+        def _record_quota_abort(exc: Exception, *, message_id: str, session_key: str) -> None:
+            with quota_lock:
+                if not quota_error_detail:
+                    quota_error_detail.append(f'{type(exc).__name__}: {str(exc)[:240]}')
+                quota_exhausted_event.set()
+            logger.error(
+                'spot_batch_quota_exhausted_abort | session=%s msg=%s code=%s',
+                session_key,
+                message_id,
+                DIFY_QUOTA_EXHAUSTED,
+            )
 
         def _on_step_done(step_payload: dict) -> None:
             res_obj = step_payload.get('result') or {}
@@ -1347,6 +1392,10 @@ def run_batch(
             skey = str(step_payload.get('session_key') or '')
             mid_s = str(step_payload.get('message_id') or '')
             exec_val = step_payload.get('execution', 'succeeded')
+            if quota_exhausted_event.is_set() and exec_val != 'succeeded':
+                if skey:
+                    fresh_session_failed.add(skey)
+                return
             proj_state: dict | None = None
             end_state_obj: dict | None = None
             seq_idx: int | None = None
@@ -1436,28 +1485,26 @@ def run_batch(
                     step_payload.get('elapsed_ms', 0.0),
                 )
 
-        # 现券 --mode dify 同样启用 prepare_reference / add_reference_risk，保证与 Web 跑批口径完全一致
+        # 真实工作流直接接收前一轮状态及客观候选，宿主不预先选择引用目标。
         eff_step_handler = bond_step_handler
         if effective_mode == 'dify' and dify_client is not None and eff_step_handler is None:
             dify_hist_map = {}
             dify_hist_lock = threading.Lock()
 
-            def _dify_ref_step(message: dict, prev_state_json: str) -> tuple[dict, str]:
+            def _dify_step(message: dict, prev_state_json: str) -> tuple[dict, str]:
                 conv_key = derive_session_key(message)
                 assert dify_hist_lock is not None and dify_hist_map is not None
                 with dify_hist_lock:
                     hist_slice = list(dify_hist_map.get(conv_key, ()))
                 prev_state = json.loads(prev_state_json) if prev_state_json and prev_state_json != '{}' else {}
                 wire_msg = {k: v for k, v in message.items() if k != 'original_images'}
-                before_st, ref_risk = prepare_reference(wire_msg, prev_state, es_fuzzy_svc, hist_slice)
-                res, proof = dify_client.parse(wire_msg, before_st, hist_slice, [])
+                res, proof = parse_spot_workflow(dify_client, es_fuzzy_svc, wire_msg, prev_state, hist_slice, [])
                 validate_workflow_identity(message, res, res.get('state') or {})
                 workflow_version.check(proof)
                 is_blocked = res.get('processing_status') == 'security_blocked'
                 if is_blocked:
                     next_st = prev_state_json or '{}'
                 else:
-                    add_reference_risk(res, ref_risk)
                     next_st = json.dumps(res.get('state', {}), ensure_ascii=False, allow_nan=False)
                     with dify_hist_lock:
                         arr = dify_hist_map.setdefault(conv_key, [])
@@ -1477,7 +1524,7 @@ def run_batch(
                     clean_res['_dify_proof']['used_llm'] = proof.get('used_llm')
                 return clean_res, next_st
 
-            eff_step_handler = _dify_ref_step
+            eff_step_handler = _dify_step
 
         base_step_handler = eff_step_handler or make_spot_bond_step_handler(
             dsl_pre_fn=dify_pre_main,
@@ -1485,9 +1532,18 @@ def run_batch(
         )
 
         def _tracked_step_handler(message: dict, prev_state_json: str) -> tuple[dict, str]:
-            clean_res, next_st = base_step_handler(message, prev_state_json)
             skey = derive_session_key(message)
             mid_s = str(message.get('message_id') or '')
+            if quota_exhausted_event.is_set():
+                raise DifyRunError(DIFY_QUOTA_EXHAUSTED, status='failed')
+            try:
+                clean_res, next_st = base_step_handler(message, prev_state_json)
+            except Exception as exc:
+                if is_dify_quota_exhausted(exc):
+                    _record_quota_abort(exc, message_id=mid_s, session_key=skey)
+                    if DIFY_QUOTA_EXHAUSTED not in str(exc):
+                        raise DifyRunError(DIFY_QUOTA_EXHAUSTED, run_id=getattr(exc, 'run_id', None), status='failed') from exc
+                raise
             parsed_st = json.loads(next_st)
             if not isinstance(parsed_st, dict):
                 raise ValueError('INVALID_SPOT_STATE')
@@ -1525,11 +1581,12 @@ def run_batch(
                 retain_state_json=False,
                 collect_outputs=False,
                 on_session_done=_cleanup_session_history,
+                stop_event=quota_exhausted_event,
             )
             return audit
 
         concurrency_audit = dispatch(pending_messages)
-        if candidates:
+        if candidates and not quota_exhausted_event.is_set():
             if workflow_version.confirms(candidates):
                 checkpoints.update(candidates)
                 resumed_count = sum(len(slot['offsets']) for slot in candidates.values())
@@ -1547,10 +1604,20 @@ def run_batch(
         concurrency_audit['messages_per_session'] = dict(session_lengths)
         # 附加表逐行独立解析，仍由本批正在使用的驱动和版本约束处理。
         batch_rows = batch_stats = None
-        if batch_corpus_file is not None and Path(batch_corpus_file).is_file():
+        if not quota_exhausted_event.is_set() and batch_corpus_file is not None and Path(batch_corpus_file).is_file():
             def independent_step(message, state):
+                if quota_exhausted_event.is_set():
+                    raise DifyRunError(DIFY_QUOTA_EXHAUSTED, status='failed')
                 try:
                     return base_step_handler(message, state)
+                except Exception as exc:
+                    if is_dify_quota_exhausted(exc):
+                        _record_quota_abort(
+                            exc,
+                            message_id=str(message.get('message_id') or ''),
+                            session_key=derive_session_key(message),
+                        )
+                    raise
                 finally:
                     _cleanup_session_history(derive_session_key(message))
 
@@ -1567,6 +1634,55 @@ def run_batch(
             dify_hist_map.clear()
         if bp_histories is not None:
             bp_histories.clear()
+
+    if quota_exhausted_event.is_set():
+        total_elapsed_s = round(time.perf_counter() - t_batch_start, 3)
+        completed_sessions = sum(
+            1
+            for skey, expected_len in session_lengths.items()
+            if skey not in fresh_session_failed and len(checkpoints.get(skey, {}).get('offsets', ())) == expected_len
+        )
+        completed_msgs = sum(
+            len(checkpoints.get(skey, {}).get('offsets', ()))
+            for skey, expected_len in session_lengths.items()
+            if skey not in fresh_session_failed and len(checkpoints.get(skey, {}).get('offsets', ())) == expected_len
+        )
+        summary = {
+            'generated_at': datetime.now(timezone.utc).strftime('%Y-%m-%dT%H:%M:%SZ'),
+            'status': 'aborted_quota_exhausted',
+            'aborted': True,
+            'quota_exhausted': True,
+            'abort_reason': DIFY_QUOTA_EXHAUSTED,
+            'error': quota_error_detail[0] if quota_error_detail else DIFY_QUOTA_EXHAUSTED,
+            'execution_mode': effective_mode,
+            'dify_base_url': resolved_url if effective_mode == 'dify' else None,
+            'dify_app_name': dify_app_info.get('name') if dify_app_info else None,
+            'workflow_id': workflow_version.workflow_id if effective_mode == 'dify' else None,
+            'workflow_sha256': dsl_sha256,
+            'messages_file': _rel_or_name(messages_path),
+            'total_sessions': len(session_lengths),
+            'completed_sessions': completed_sessions,
+            'remaining_sessions': max(0, len(session_lengths) - completed_sessions),
+            'total_messages': total_msgs,
+            'succeeded_messages': completed_msgs,
+            'failed_messages': max(1, int(concurrency_audit.get('failed_messages') or 0)),
+            'resumed_messages': resumed_count,
+            'elapsed_seconds': total_elapsed_s,
+            'concurrency_audit': {
+                k: v for k, v in concurrency_audit.items() if k != 'execution_order_per_session'
+            },
+            'resume_hint': '--resume',
+        }
+        (output_dir / 'summary.json').write_text(json.dumps(summary, ensure_ascii=False, indent=2), encoding='utf-8')
+        logger.error(
+            'spot_batch_aborted_quota_exhausted | completed_sessions=%d/%d completed_msgs=%d/%d reason=%s',
+            completed_sessions,
+            len(session_lengths),
+            completed_msgs,
+            total_msgs,
+            DIFY_QUOTA_EXHAUSTED,
+        )
+        return summary
 
     runs_tmp_path = runs_path.with_name(runs_path.name + '.tmp')
     with contextlib.ExitStack() as proj_stack:
@@ -1621,13 +1737,19 @@ def run_batch(
 
             state_for_biz = step_out['projection_state']
 
-            biz_items = build_bond_business_rows(
-                {**result, 'state': state_for_biz},
-                message=msg,
-                parser_trace=p_trace,
-                review_flags=r_flags,
-                fuzzy_service=es_fuzzy_svc,
-            )
+            if isinstance(result.get('business_rows'), list):
+                biz_items = result['business_rows']
+            elif effective_mode == 'dify' and step_exec != 'succeeded':
+                biz_items = []
+            else:
+                # 仅旧适配器和独立解析器可能没有工作流业务行。
+                biz_items = build_bond_business_rows(
+                    {**result, 'state': state_for_biz},
+                    message=msg,
+                    parser_trace=p_trace,
+                    review_flags=r_flags,
+                    fuzzy_service=es_fuzzy_svc,
+                )
             speaker_lbl = '我方' if msg.get('message_direction') == 'sent' else '对方'
             sheet_builder.add_message(
                 msg,
@@ -2478,7 +2600,9 @@ def run_batch(
 
 
 def main(argv=None) -> int:
-    parser = argparse.ArgumentParser(description='华夏理财现券语料 Dify 1.18 跨会话并发 / 同会话串行批量解析跑批工具')
+    parser = argparse.ArgumentParser(
+        description='华夏理财现券 JSONL 跑批工具。终端八列 Excel 请用 scripts/run_terminal_batch.py --domain spot_bond。'
+    )
     parser.add_argument('--env-file', type=Path, help='可选环境变量配置文件（如 spot-bond.env 或 msg_receiver.env）')
     parser.add_argument(
         '--mode',
@@ -2492,7 +2616,7 @@ def main(argv=None) -> int:
     parser.add_argument('--dify-workflow-id', help='指定已发布工作流编号。应用信息缺少编号时，续跑需指定编号才能复用历史结果')
     parser.add_argument('--strict-workflow-name', action='store_true', help='严格要求远端 Dify 应用名称与期望名称完全一致（默认仅提示不阻断）')
     parser.add_argument('--dsl-path', type=Path, help='可选：自定义本地 Dify 1.18 工作流 YAML 路径（默认 dify/huaxia-spot-bond-context.yml）')
-    parser.add_argument('--timeout', type=int, default=None, help='单次 Dify HTTP 调用超时秒数（默认读取 DIFY_SPOT_BOND_TIMEOUT_SECONDS 或 120）')
+    parser.add_argument('--timeout', type=int, default=None, help='单次 Dify HTTP 调用超时秒数（默认读取 DIFY_SPOT_BOND_TIMEOUT_SECONDS 或 300）')
     parser.add_argument('--workers', type=int, default=None, help='跨会话并发工作线程数（默认读取 PARSE_WORKERS 或 8；同一会话内部始终严格串行）')
     parser.add_argument('--messages', type=Path, help='待跑批的结构化消息 JSONL 路径（默认 datasets/spot_bond/messages.jsonl）')
     parser.add_argument('--sheet', help='可选：仅跑批指定工作表名称（如 "全流程3.0case" 或 "case1.0-0401"）')
@@ -2517,7 +2641,7 @@ def main(argv=None) -> int:
     elif (ROOT / 'spot-bond.env').is_file():
         _load_simple_env(ROOT / 'spot-bond.env')
     eff_workers = args.workers if args.workers is not None else int(os.environ.get('PARSE_WORKERS') or '8')
-    eff_timeout = args.timeout if args.timeout is not None else int(os.environ.get('DIFY_SPOT_BOND_TIMEOUT_SECONDS') or '120')
+    eff_timeout = args.timeout if args.timeout is not None else int(os.environ.get('DIFY_SPOT_BOND_TIMEOUT_SECONDS') or '300')
     summary = run_batch(
         Path(args.output_dir),
         max_workers=max(1, min(64, eff_workers)),
@@ -2537,6 +2661,12 @@ def main(argv=None) -> int:
         batch_corpus_file=None if args.skip_batch_corpus else args.batch_corpus,
     )
     print(json.dumps(summary, ensure_ascii=False, indent=2))
+    if summary.get('quota_exhausted'):
+        print(
+            f'{DIFY_QUOTA_EXHAUSTED}: 检测到 Dify 额度耗尽，已中止剩余批次，已完成进度已保留，补充额度后请加 --resume 续跑。',
+            file=sys.stderr,
+        )
+        return 2
     return int(bool(summary.get('failed_messages') or summary.get('failed_corpus_rows')))
 
 

@@ -999,8 +999,8 @@ class Batch4ReceiverAndWebTests(unittest.TestCase):
             self.assertTrue(json.loads(resp_ok.read().decode('utf-8'))['ok'])
 
         # 5) 核验 HTTPServer 连接超时属性与 tester_ui.html XSS 转义、刷新历史加载及多会话重置契约
-        self.assertEqual(MsgReceiverHTTPServer.request_timeout, 60)
-        self.assertEqual(TesterWebHTTPServer.request_timeout, 60)
+        self.assertEqual(MsgReceiverHTTPServer.request_timeout, 900)
+        self.assertEqual(TesterWebHTTPServer.request_timeout, 900)
 
         with self._opener.open(self.web_url + '/', timeout=15) as ui_resp:
             html = ui_resp.read().decode('utf-8')

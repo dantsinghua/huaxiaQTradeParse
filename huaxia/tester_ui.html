@@ -258,6 +258,7 @@
     }
 
     [hidden] { display:none !important; }
+    #history-earlier { align-self: center; margin: 6px 0; }
     .ghost-btn {
       display: inline-flex;
       align-items: center;
@@ -362,6 +363,8 @@
       outline: none;
       font-weight: 500;
     }
+
+    .meta-chip #message-time { width: 155px; }
 
     .meta-chip.id-chip input {
       width: 145px;
@@ -608,6 +611,7 @@
     }
 
     .msg-header {
+      flex-wrap: wrap;
       display: flex;
       align-items: center;
       gap: 6px;
@@ -940,6 +944,23 @@
       gap: 14px;
       min-height: 100%;
     }
+
+    .turn-workflow { color: var(--text-secondary); font-size: 11.5px; overflow-wrap: anywhere; }
+    .turn-workflow:empty { display: none; }
+    .turn-notices {
+      flex-shrink: 0;
+      padding: 10px 14px;
+      border-left: 3px solid #fbbf24;
+      border-radius: 8px;
+      color: #fde9bd;
+      background: rgba(180, 113, 20, 0.17);
+      font-size: 13px;
+      line-height: 1.6;
+      overflow-wrap: anywhere;
+    }
+    .turn-notices div { white-space: pre-wrap; }
+    .turn-notices div + div { margin-top: 6px; }
+    .turn-notices:empty { display: none; }
 
     .inspector-card {
       border-radius: var(--radius-xl);
@@ -1840,7 +1861,11 @@
     td .broker-source { min-width:140px; max-width:210px; }
     .spot-deal-head { display:flex; align-items:center; justify-content:space-between; gap:8px; flex-wrap:wrap; }
     .deal-core-grid { display:grid; grid-template-columns:repeat(4, minmax(0, 1fr)); gap:7px; }
+    @media (max-width: 620px) {
+      .deal-core-grid { grid-template-columns:repeat(2, minmax(0, 1fr)); }
+    }
     .deal-core-cell { padding:6px 9px; border-radius:8px; background:rgba(15,23,42,0.62); border:1px solid rgba(255,255,255,0.07); }
+    .spot-deals-stack .meta-box-value { white-space: pre-wrap; overflow-wrap: anywhere; }
     .repo-party-banner { display:grid; grid-template-columns:repeat(auto-fit, minmax(205px, 1fr)); gap:8px; margin-bottom:9px; }
     .repo-party-box { padding:8px 10px; border-radius:10px; background:rgba(15,23,42,0.68); border:1px solid rgba(52,211,153,0.25); display:flex; flex-direction:column; gap:3px; }
     .repo-party-lbl { font-size:10.5px; color:#93C5FD; font-weight:600; }
@@ -1889,7 +1914,7 @@
       <button class="ghost-btn" onclick="openConfigModal()">⚙️ Dify工作流配置</button>
       <button class="ghost-btn" id="identity-config-open" onclick="openIdentityModal()">🪪 本方交易员UIN配置</button>
       <button class="ghost-btn js-action-btn" id="import-open" onclick="openImportModal()">↑ 批量导入语料</button>
-      <a class="ghost-btn" id="chat-template" href="/api/template.xlsx" download="会话语料批量导入模板.xlsx">↓ Excel 模板</a>
+      <a class="ghost-btn" id="chat-template" href="/api/template.xlsx?layout=terminal" download="会话语料批量导入模板.xlsx">↓ Excel 模板</a>
     </div>
   </header>
 
@@ -1902,6 +1927,10 @@
           <label class="meta-chip">我方 <input type="text" id="our-party" value="我方交易员" oninput="previewSessionId()" onchange="commitPartyChange()" /></label>
           <label class="meta-chip">对手 <input type="text" id="peer-party" value="平安信用债" oninput="previewSessionId()" onchange="commitPartyChange()" /></label>
           <label class="meta-chip id-chip">ID <input type="text" id="session-id" value="我方交易员-平安信用债" onchange="onManualSessionIdChange()" /></label>
+          <label class="meta-chip">对方机构 <input type="text" id="peer-org" data-message-field="counterparty_institution" onchange="commitPartyChange()" /></label>
+          <label class="meta-chip">对方用户类型 <input type="text" id="peer-type" data-message-field="counterparty_type" onchange="commitPartyChange()" /></label>
+          <label class="meta-chip">备注名 <input type="text" id="peer-remark" data-message-field="counterparty_remark" /></label>
+          <label class="meta-chip">消息时间 <input type="text" id="message-time" data-message-field="message_time" placeholder="留空取当前时间" title="本条消息的北京时间，格式为 YYYY-MM-DD HH:mm:ss，可带小数秒或时区" /></label>
         </div>
         <button class="btn-clear" id="btn-reset" onclick="resetCurrentSession()">清空会话</button>
       </div>
@@ -1929,6 +1958,7 @@
       </div>
 
       <!-- 对话消息流 -->
+      <button type="button" class="ghost-btn" id="history-earlier" hidden onclick="loadEarlierTurns()">加载更早消息</button>
       <div class="chat-stream" id="chat-list">
         <div class="empty-state">
           <div class="empty-icon">💬</div>
@@ -1980,10 +2010,13 @@
       <div class="inspector-scroll" id="result-pane">
 
         <!-- ******************** A. 现券专属看板组 (spot_bond) ******************** -->
+        <!-- turn-cards:start -->
         <div id="spot-inspector-group" class="domain-inspector-group">
+          <div class="mono turn-workflow" id="spot-workflow"></div>
+          <div class="turn-notices" id="spot-notices" role="status"></div>
           <div class="inspector-card glass-panel" id="spot-active-bonds-card" style="display:none;">
             <div class="rb-filter-bar">
-              <div class="card-title"><span class="spark"></span><span>现券询价单 · 选择查看详情</span><span class="mini-badge mono" id="spot-active-bonds-count">0 笔</span></div>
+              <div class="card-title"><span class="spark"></span><span>本轮后会话 · 现券询价单 · 选择查看详情</span><span class="mini-badge mono" id="spot-active-bonds-count">0 笔</span></div>
               <button type="button" class="rb-reset-pill active" id="btn-focus-all-bonds" aria-pressed="true">返回本轮解析</button>
             </div>
             <div class="rb-grid" id="spot-active-bonds-grid"></div>
@@ -2192,6 +2225,8 @@
 
         <!-- ******************** B. 资金专属看板组 (money_market，无现券三路推送接口) ******************** -->
         <div id="money-inspector-group" class="domain-inspector-group" style="display:none;">
+          <div class="mono turn-workflow" id="mm-workflow"></div>
+          <div class="turn-notices" id="mm-notices" role="status"></div>
           <!-- B1. 资金核心询价要素卡 -->
           <div class="inspector-card glass-panel inquiry-main" id="mm-inquiry-detail">
             <div class="card-header">
@@ -2255,7 +2290,7 @@
             <!-- 同会话资金询价快照 -->
             <div id="mm-inquiries-wrap" style="display:none;margin-top:12px;">
               <div class="rb-filter-bar">
-                <div class="card-title"><span>资金询价单 · 选择查看详情</span><span class="mini-badge mono" id="mm-inquiries-count">0 笔</span></div>
+                <div class="card-title"><span>本轮后会话 · 资金询价单 · 选择查看详情</span><span class="mini-badge mono" id="mm-inquiries-count">0 笔</span></div>
                 <button type="button" class="rb-reset-pill active" id="btn-focus-all-money" aria-pressed="true">返回本轮解析</button>
               </div>
               <div class="table-scroll">
@@ -2449,6 +2484,7 @@
             <pre class="json-viewer" id="mm-raw-json">{}</pre>
           </div>
         </div>
+        <!-- turn-cards:end -->
 
       </div>
     </section>
@@ -2697,23 +2733,25 @@
   <div class="modal-mask" id="import-modal" onclick="onMaskClick(event, 'import-modal')">
     <div class="modal-box">
       <div class="modal-head">
-        <h3>↑ 批量导入同会话测试语料（逐条发送并实时调用 Dify 解析）</h3>
+        <h3>↑ 导入消息并按会话逐条调用 Dify</h3>
         <button class="ghost-btn" onclick="closeModal('import-modal')">✕ 关闭</button>
       </div>
       <p style="font-size:12px;color:var(--text-secondary);line-height:1.6;margin-bottom:12px;">
-        标准 4 列导入格式：<strong><code>消息角色</code>、<code>我方</code>、<code>对方</code>、<code>消息内容</code></strong>（角色支持 <code>我方</code> / <code>对方</code>）。导入后将按对话先后顺序<strong>逐条发送并实时调用后端 Dify 工作流解析</strong>。
+        <strong>终端八列</strong>按顺序填写消息角色、姓名、对方用户类型、对方姓名|昵称、备注名、对方机构、消息时间、消息内容。<br>
+        消息角色填发送或接收，姓名固定为本方。对方姓名也可作表头，备注名可空。按时间从早到晚回放，同一会话按顺序接续。兼容原四列格式。
       </p>
       <div style="display:flex;gap:10px;align-items:center;flex-wrap:wrap;margin-bottom:12px;">
         <input type="file" id="import-file" accept=".xlsx,.csv,.tsv,.txt" class="dark-input" style="width:auto;flex:1;" />
         <button class="btn-primary-send" onclick="uploadTemplateFile()">上传文件并逐条实时解析</button>
-        <a class="ghost-btn" href="/api/template.xlsx" download="会话语料批量导入模板.xlsx">下载 .xlsx 模板</a>
-        <a class="ghost-btn" href="/api/template.csv" download="会话语料批量导入模板.csv">下载 .csv 模板</a>
+        <a class="ghost-btn" href="/api/template.xlsx?layout=terminal" download="会话语料批量导入模板.xlsx">下载 .xlsx 模板</a>
+        <a class="ghost-btn" href="/api/template.csv?layout=terminal" download="会话语料批量导入模板.csv">下载 .csv 模板</a>
       </div>
-      <div style="font-size:12px;color:var(--text-secondary);margin-bottom:6px;">或直接粘贴 4 列表格文本（支持 Excel 复制粘贴 Tab 分隔或逗号分隔）：</div>
+      <p style="font-size:12px;color:var(--text-secondary);margin-bottom:10px;">旧版四列模板　<a href="/api/template.xlsx">Excel</a>　<a href="/api/template.csv">CSV</a></p>
+      <div style="font-size:12px;color:var(--text-secondary);margin-bottom:6px;">也可粘贴含表头的八列表格或旧版四列，支持制表符或逗号分隔。</div>
       <textarea id="import-paste-text" class="dark-textarea"></textarea>
       <div style="display:flex;justify-content:space-between;align-items:center;margin-top:12px;flex-wrap:wrap;gap:10px;">
         <label style="font-size:12px;color:var(--text-secondary);cursor:pointer;">
-          <input type="checkbox" id="import-reset-chk" checked /> 发送前先清空该会话旧上下文
+          <input type="checkbox" id="import-reset-chk" checked /> 首次发送前分别清空各会话的旧上下文
         </label>
         <button class="btn-primary-send" onclick="submitPastedBatch()">▶ 逐条发送并实时解析以上语料</button>
       </div>
@@ -2874,7 +2912,7 @@
             <input type="text" id="id-canonical-name" class="dark-input" value="华夏理财" placeholder="华夏理财" />
           </div>
           <div class="wf-field">
-            <span>本方机构别名（逗号分隔）</span>
+            <span>本方机构全称、简称及别名（逗号分隔）</span>
             <input type="text" id="id-org-aliases" class="dark-input" value="华夏理财, 华夏理财有限责任公司, 华理" placeholder="华夏理财, 华夏理财有限责任公司, 华理" />
           </div>
           <div class="wf-field">
@@ -2895,6 +2933,7 @@
           </div>
         </div>
         <div class="wf-field">
+          <span>成交方向按买卖双方判断。独立的机构别名和已启用的本方交易员姓名可作为依据。联系人须明确属于买方或卖方。机构与联系人冲突时提示待核。</span>
           <span>外部同名近邻排除名单（逗号分隔，严防华夏银行/华夏基金等外部机构误判为本方）</span>
           <input type="text" id="id-external-lookalikes" class="dark-input" placeholder="华夏银行, 华夏基金, 华夏久盈, 华夏人寿..." />
         </div>
@@ -2982,6 +3021,7 @@
       '我方\t华夏资金交易员\t股份行资金台\t还是这笔，金额再增加650万。',
     ].join('\n');
 
+    /* turn-view:format:start */
     const FIELD_LABELS_CN = {
       yield_pct: '我方报价收益率',
       counter_yield_pct: '对手对峙收益率',
@@ -3026,15 +3066,33 @@
       return String(v) + suffix;
     }
 
+    /* turn-view:format:end */
+
     function setBusy(flag, hintText = '') {
       isBusy = flag;
       updateReadbackButtons();
-      document.querySelectorAll('.js-action-btn, #btn-reset, .preset-pill, .domain-btn, #our-party, #peer-party, #session-id, #btn-parse-check, #btn-parse-release').forEach(b => {
+      document.querySelectorAll('.js-action-btn, #btn-reset, .preset-pill, .domain-btn, #our-party, #peer-party, #session-id, [data-message-field], #btn-parse-check, #btn-parse-release').forEach(b => {
         b.disabled = flag;
       });
       if (hintText) {
         document.getElementById('send-hint').textContent = hintText;
       }
+    }
+
+    function messageMetadata(source) {
+      // 只允许原始消息字段进入下一轮，不透传导入标注、历史结果或消息编号。
+      const meta = {};
+      for (const input of document.querySelectorAll('#chat-workspace [data-message-field]')) {
+        const key = input.dataset.messageField;
+        if (source) {
+          input.value = source[key] ?? '';
+          if (source[key] != null) meta[key] = source[key];
+        } else if (input.value.trim()) meta[key] = input.value.trim();
+      }
+      if (source?.source_sequence != null) meta.source_sequence = source.source_sequence;
+      if (source?.our_institution) meta.our_institution = source.our_institution;
+      if (source?.terminal_import) meta.terminal_import = true;
+      return meta;
     }
 
     function saveCurrentPartyInputs() {
@@ -3043,25 +3101,52 @@
         our: document.getElementById('our-party').value.trim() || (currentDomain === 'spot_bond' ? '我方交易员' : '华夏资金交易员'),
         peer: document.getElementById('peer-party').value.trim() || (currentDomain === 'spot_bond' ? '平安信用债' : '股份行资金台'),
         sid: document.getElementById('session-id').value.trim(),
+        metadata: messageMetadata(),
       };
     }
 
     function previewSessionId() {
       const our = document.getElementById('our-party').value.trim() || '我方';
       const peer = document.getElementById('peer-party').value.trim() || '对手方';
-      document.getElementById('session-id').value = `${our}-${peer}`;
+      const org = document.getElementById('peer-org').value.trim();
+      const type = document.getElementById('peer-type').value.trim();
+      // 同名联系人按机构和类型区分，备注及每条消息的时间不参与会话标识。
+      const parties = org || type ? [our, peer, org, type] : [our, peer];
+      document.getElementById('session-id').value = parties.map(value => value.replace(/[~-]/g, c => '~' + c)).join('-');
       saveCurrentPartyInputs();
+      return [our, peer, org, type];
     }
 
-    function commitPartyChange() {
-      previewSessionId();
-      loadSessionHistory();
+    async function commitPartyChange() {
+      const parties = previewSessionId();
+      const input = document.getElementById('session-id');
+      input.setCustomValidity?.('');
+      // 长标识和路径保留字符由导入端的同一函数生成摘要，内网 HTTP 不依赖浏览器加密接口。
+      if ([...input.value].length > 110 || /[/#?%]/.test(input.value)) {
+        setBusy(true);
+        try {
+          const {code, data} = await parseRequest('/api/terminal/session-id', {
+            method: 'POST', headers: {'Content-Type': 'application/json'}, body: JSON.stringify({parties}),
+          });
+          if (code !== 200 || !data.session_id) {
+            input.setCustomValidity('未生成会话编号，请重新选择双方或填写会话编号。');
+            return;
+          }
+          input.value = data.session_id;
+          saveCurrentPartyInputs();
+        } finally {
+          setBusy(false);
+          input.reportValidity?.();
+        }
+      }
+      return loadSessionHistory();
     }
 
     function onManualSessionIdChange() {
       const input = document.getElementById('session-id');
       input.value = input.value.trim();
-      if (!input.value) previewSessionId();
+      if (!input.value) return commitPartyChange();
+      input.setCustomValidity?.('');
       saveCurrentPartyInputs();
       loadSessionHistory();
     }
@@ -3128,7 +3213,9 @@
         saved.sid = recoveredTurn.session_id;
         saved.our = recoveredTurn.message.our_trader_name || saved.our;
         saved.peer = recoveredTurn.message.counterparty_name || saved.peer;
+        saved.metadata = {...recoveredTurn.message, message_time: ''};
       }
+      messageMetadata(saved.metadata || {});
       document.getElementById('our-party').value = saved.our;
       document.getElementById('peer-party').value = saved.peer;
       document.getElementById('session-id').value = saved.sid || `${saved.our}-${saved.peer}`;
@@ -3257,11 +3344,68 @@
       }
     }
 
+    // 读取旧回执不重新解析，也不扩大工作流每轮历史窗口。
+    async function fetchEarlierTurns(first) {
+      const path = [first.domain, first.session_id, 'before', first.turn_no, first.session_epoch || '-']
+        .map(encodeURIComponent).join('/');
+      const response = await fetch('/api/sessions/' + path, {cache:'no-store'});
+      return {ok:response.ok, data:await response.json()};
+    }
+
+    function validHistoryPage(data, first) {
+      const rows = data?.turns;
+      const epoch = first.session_epoch || '';
+      if (data?.domain !== first.domain || data.session_id !== first.session_id ||
+          data.session_epoch !== epoch || !Array.isArray(rows) || !rows.length || rows.length > 100) return false;
+      const seen = new Set();
+      for (const [i, row] of rows.entries()) {
+        const id = row?.message?.message_id;
+        if (!id || seen.has(id) || row.domain !== first.domain || row.session_id !== first.session_id ||
+            (row.session_epoch || '') !== epoch || row.turn_no !== first.turn_no - rows.length + i) return false;
+        seen.add(id);
+      }
+      return rows[0].turn_no >= 1 && data.has_earlier === (rows[0].turn_no > 1);
+    }
+
+    async function loadEarlierTurns() {
+      const button = document.getElementById('history-earlier');
+      const first = sessionTurns[0];
+      if (!first || button.disabled || button.hidden || isBusy) return;
+      const key = loadedSessionKey;
+      const sequence = loadSeq;
+      const current = () => sequence === loadSeq && key === loadedSessionKey && sessionTurns[0] === first &&
+        currentDomain === first.domain && document.getElementById('session-id').value.trim() === first.session_id;
+      if (!key || !current()) return;
+      button.disabled = true;
+      try {
+        const {ok, data} = await fetchEarlierTurns(first);
+        if (!current()) return;
+        if (!ok || !validHistoryPage(data, first)) throw Error('HISTORY_PAGE_CHANGED');
+        const existing = new Set(sessionTurns.map(t => t.message?.message_id));
+        if (data.turns.some(t => existing.has(t.message.message_id))) throw Error('HISTORY_OVERLAP');
+        const box = document.getElementById('chat-list');
+        const top = box.scrollTop;
+        const height = box.scrollHeight;
+        sessionTurns.unshift(...data.turns);
+        if (selectedTurnIdx >= 0) selectedTurnIdx += data.turns.length;
+        renderChatList();
+        box.scrollTop = top + box.scrollHeight - height;
+        button.hidden = !data.has_earlier;
+        document.getElementById('send-hint').textContent = '已加载更早的 ' + data.turns.length + ' 条消息';
+      } catch {
+        if (current()) document.getElementById('send-hint').textContent = '历史读取失败或会话已更新，请刷新该会话后重试。';
+      } finally {
+        button.disabled = false;
+      }
+    }
+
     async function loadSessionHistory() {
       const sid = document.getElementById('session-id').value.trim();
       if (!sid || currentDomain === 'es_fuzzy') return false;
       const targetKey = `${currentDomain}::${sid}`;
       const mySeq = ++loadSeq;
+      const earlier = document.getElementById('history-earlier');
+      if (earlier) earlier.hidden = true;
       if (loadedSessionKey !== targetKey) {
         loadedSessionKey = '';
         sessionTurns = [];
@@ -3281,6 +3425,7 @@
         }
         loadedSessionKey = targetKey;
         sessionTurns = data.turns;
+        if (earlier) earlier.hidden = !data.has_earlier;
         selectedTurnIdx = sessionTurns.length - 1;
         renderChatList({ scrollToBottom: true });
         if (selectedTurnIdx >= 0) {
@@ -3379,9 +3524,11 @@
 
     async function parseRequest(url, options = {}) {
       const controller = new AbortController();
-      const timer = setTimeout(() => controller.abort(), 12000);
+      const timeoutMs = Number(options.timeoutMs) > 0 ? Number(options.timeoutMs) : 60000;
+      const timer = setTimeout(() => controller.abort(), timeoutMs);
       try {
-        const res = await fetch(url, { ...options, signal: controller.signal, cache: 'no-store' });
+        const { timeoutMs: _ignoreTimeout, ...fetchOptions } = options;
+        const res = await fetch(url, { ...fetchOptions, signal: controller.signal, cache: 'no-store' });
         return { code: res.status, data: await res.json() };
       } catch (_) {
         return { code: 503, data: {} };
@@ -3396,7 +3543,9 @@
       const started = Date.now();
       let misses = 0;
       let first = Boolean(payload);
-      while (Date.now() - started < 600000) {
+      let processing = false;
+      // 单轮 Dify 超时后后台仍可能在重试。连续播放只回查正在处理的原消息。
+      while (Date.now() - started < 600000 || (processing && playback.running && !playback.aborted)) {
         const { code, data } = first
           ? await parseRequest('/api/messages/parse?async=1', {
               method: 'POST', headers: { 'Content-Type': 'application/json' },
@@ -3416,17 +3565,29 @@
           return turn;
         }
         const stage = parseStages[data.stage] || '解析';
-        if (data.status === 'failed' || (first && [400, 401, 403, 404, 409, 422, 429].includes(code))) {
+        if (data.status === 'failed' && data.error === 'DIFY_QUOTA_EXHAUSTED') {
           rememberParse(null);
+          throw new Error('模型额度已耗尽，本条未采用。请在额度恢复后继续。');
+        }
+        if (data.status === 'failed' || (first && [400, 401, 403, 404, 409, 422, 429].includes(code))) {
+          if (!processing || !playback.running) rememberParse(null);
           throw new Error(stage + '未完成（' + (data.error || code) + '）');
         }
         if (code === 202) {
+          if (data.domain !== ticket.domain || data.session_id !== ticket.session_id ||
+              data.message_id !== ticket.message_id || !['queued', 'running'].includes(data.status)) {
+            throw new Error('无法确认原消息的处理状态，请回查结果，勿重复发送。');
+          }
+          if (playback.running && playback.aborted) {
+            throw new Error('已停止逐条播放。当前消息仍在后台处理，请回查结果，勿重复发送。');
+          }
+          processing = true;
           misses = 0;
           const seconds = Math.floor((Date.now() - started) / 1000);
           hint.textContent = stage + '中 · 已等待 ' + seconds + ' 秒';
           hint.title = '消息编号 ' + ticket.message_id;
         } else {
-          if (data.error === 'PARSE_OUTCOME_UNKNOWN' || ++misses >= 4) {
+          if (data.error === 'PARSE_OUTCOME_UNKNOWN' || ++misses >= 8) {
             throw new Error(stage + '结果尚未确认，请回查结果，勿重复发送。');
           }
           hint.textContent = '正在回查原消息，未重新发送…';
@@ -3499,9 +3660,10 @@
     async function sendChatMessage(forceDirection) {
       if (isBusy || playback.running || currentDomain === 'es_fuzzy') return;
       if (pendingGuard()) return;
+      if (document.getElementById('session-id').reportValidity?.() === false) return;
       const input = document.getElementById('msg-input');
-      const text = input.value.trim();
-      if (!text) return;
+      const text = input.value;
+      if (!text.trim()) return;
       selectComposerRole(forceDirection);
       const our = document.getElementById('our-party').value.trim() || (currentDomain === 'spot_bond' ? '我方交易员' : '华夏资金交易员');
       const peer = document.getElementById('peer-party').value.trim() || (currentDomain === 'spot_bond' ? '平安信用债' : '股份行资金台');
@@ -3520,9 +3682,10 @@
         ++loadSeq;
         const data = await submitTurn({
           domain: currentDomain, session_id: sid, our_party: our, counterparty: peer,
-          message_direction: forceDirection, raw_text: text,
+          message_direction: forceDirection, raw_text: text, ...messageMetadata(),
         });
         await displayParsedTurn(data);
+        document.getElementById('message-time').value = '';
         completeParse(data, `第 #${data.turn_no} 轮实时解析完成 · ${data.ui_view.elapsed_ms}ms · ${data.execution_engine}`);
 
         if (document.getElementById('auto-flip-role').checked) {
@@ -3613,6 +3776,7 @@
       try {
         const total = rawMessages.length;
         const resetSessionSet = new Set();
+        const importedIds = new Map();
         for (let i = 0; i < total; i++) {
           while (playback.paused && !playback.aborted) {
             await new Promise(r => setTimeout(r, 80));
@@ -3629,6 +3793,13 @@
             await resetForPlayback(currentDomain, mSid);
             resetSessionSet.add(key);
             if (loadedSessionKey === key) loadedSessionKey = '';
+          }
+          const metadata = messageMetadata(item);
+          if (item.reply_source_sequence != null) {
+            const target = importedIds.get(key)?.get(item.reply_source_sequence);
+            if (!target) throw Error('本次播放尚未取得同一会话的被引消息，已停止发送。');
+            metadata.reply_to_message_id = target;
+            if (item.target_ordinal != null) metadata.target_ordinal = item.target_ordinal;
           }
           document.getElementById('our-party').value = mOur;
           document.getElementById('peer-party').value = mPeer;
@@ -3651,9 +3822,13 @@
           ++loadSeq;
           const turnData = await submitTurn({
             domain: currentDomain, session_id: mSid, our_party: mOur, counterparty: mPeer,
-            role: item.role || dir, raw_text: item.raw_text,
+            role: item.role || dir, raw_text: item.raw_text, ...metadata,
           });
 
+          if (item.legacy_batch_import) {
+            if (!importedIds.has(key)) importedIds.set(key, new Map());
+            importedIds.get(key).set(item.source_sequence, turnData.message?.message_id);
+          }
           await displayParsedTurn(turnData);
           completed++;
 
@@ -3679,6 +3854,7 @@
       } catch (err) {
         showParseError(err);
       } finally {
+        document.getElementById('message-time').value = '';
         playback.running = false;
         playback.paused = false;
         document.getElementById('playback-bar').classList.remove('active');
@@ -3739,6 +3915,7 @@
       }
     }
 
+    /* turn-view:business:start */
     function getTurnRiskFlags(turn) {
       if (!turn) return [];
       const raw = [
@@ -3760,6 +3937,7 @@
     }
 
     function isTurnFastPath(turn) {
+      if (typeof turn?.used_llm === 'boolean') return !turn.used_llm;
       if (turn && turn.parser && typeof turn.parser.fast_path === 'boolean') {
         return turn.parser.fast_path;
       }
@@ -3831,6 +4009,13 @@
       root.getElementById('spot-biz-tbody').innerHTML = rows.map(r => {
         const ourPx = r.our_price != null ? `${r.our_price}${r.our_price_form && r.our_price_form !== '收益率' ? '(' + r.our_price_form + ')' : '%'}` : '--';
         const cntPx = r.counter_price != null ? `${r.counter_price}${r.counter_price_form && r.counter_price_form !== '收益率' ? '(' + r.counter_price_form + ')' : '%'}` : '--';
+        const market = ['bid', 'ofr'].map(side => {
+          const price = r['counter_market_' + side + '_price'];
+          const form = r['counter_market_' + side + '_type'];
+          if (price == null || !['净价', '全价'].includes(form)) return '';
+          const label = side === 'bid' ? '买盘' : '卖盘';
+          return '<div class="market-cash">' + label + escapeHtml(form) + ' ' + escapeHtml(price) + '</div>';
+        }).join('');
         const idCol = r.deal_id
           ? `<span style="color:#6EE7B7;font-weight:700;">${escapeHtml(r.deal_id)}</span>${r.inquiry_id ? '<br><span style="font-size:10px;color:var(--text-muted);">源:' + escapeHtml(r.inquiry_id) + '</span>' : ''}`
           : escapeHtml(r.inquiry_id || '—');
@@ -3846,7 +4031,7 @@
             <td><strong>${escapeHtml(r.bond_name || '—')}</strong><br><span class="mono" style="font-size:10.5px;color:var(--text-secondary);">${escapeHtml(r.bond_code || '')}</span></td>
             <td class="mono">${escapeHtml(r.our_direction || '—')}</td>
             <td class="mono">${escapeHtml(ourPx)} / ${escapeHtml(r.our_volume_wan != null ? r.our_volume_wan : '--')}</td>
-            <td class="mono">${escapeHtml(cntPx)} / ${escapeHtml(r.counter_volume_wan != null ? r.counter_volume_wan : '--')}</td>
+            <td class="mono">${escapeHtml(cntPx)} / ${escapeHtml(r.counter_volume_wan != null ? r.counter_volume_wan : '--')}${market}</td>
             <td class="mono">${idCol}</td>
             <td style="font-size:11px;">${dealSix}</td>
             <td>${riskCell}</td>
@@ -3880,7 +4065,7 @@
                 <td class="mono" style="color:#FCD34D;">${df.rate_pct != null ? escapeHtml(df.rate_pct) + '%' : '—'}</td>
                 <td class="mono">${df.amount_wan != null ? escapeHtml(df.amount_wan) : '—'}</td>
                 <td>${escapeHtml([df.our_account_raw, cp].filter(Boolean).join(' → '))}</td>
-                <td class="mono">${escapeHtml(df.settlement_speed || 'T+0')}</td>
+                <td class="mono">${escapeHtml(df.settlement_speed || '—')}</td>
               </tr>
             `;
           }).join('');
@@ -3936,6 +4121,8 @@
         `;
       }).join('');
     }
+
+    /* turn-view:business:end */
 
     /* 关键防滚底交互：点击左侧任意历史对话气泡仅原地切换 .selected 样式并刷新右侧快照，严禁重绘列表或修改 scrollTop */
     function selectTurnInPlace(idx) {
@@ -3995,6 +4182,7 @@
         <div class="msg-header">
           <span class="role-badge">${isSent ? '我方发送' : '对手接收'}</span>
           <span>#${escapeHtml(turn.turn_no)} ${escapeHtml(v.sender_name || '')}</span>
+          ${v.message_time ? `<time class="mono">${escapeHtml(v.message_time)}</time>` : ''}
           <span class="mono">${escapeHtml(v.elapsed_ms)}ms</span>
         </div>
         <div class="msg-bubble">${escapeHtml(v.raw_text)}</div>
@@ -4030,6 +4218,8 @@
       const box = document.getElementById('chat-list');
       const prevScrollTop = box.scrollTop;
       if (!sessionTurns.length) {
+        const earlier = document.getElementById('history-earlier');
+        if (earlier) earlier.hidden = true;
         box.innerHTML = `
           <div class="empty-state">
             <div class="empty-icon">💬</div>
@@ -4046,6 +4236,9 @@
     }
 
     function clearResultPane() {
+      for (const panel of document.querySelectorAll('#result-pane .turn-workflow, #result-pane .turn-notices')) {
+        panel.replaceChildren();
+      }
       window.TesterMoney?.showTurn(document, null);
       highlightInquiryTurns();
       for (const prefix of ['spot', 'mm']) setInquiryHeading(prefix);
@@ -4128,11 +4321,69 @@
       get domain() { return currentDomain; },
       get turns() { return sessionTurns; },
       get selected() { return selectedTurnIdx; },
-      get sessionKey() { return loadedSessionKey; }
+      get sessionKey() { return loadedSessionKey; },
+      renderDeliveries: renderLocalDeliveries,
     };
+
+    /* turn-view:turn:start */
+    function renderTurnNotices(turn, prefix, root) {
+      const box = root.getElementById(prefix + '-notices');
+      if (!box) return;
+      box.replaceChildren();
+      // 只展示所选消息的工作流提示，不跟随下方询价卡片切换历史轮次。
+      const result = turn.engine_result;
+      const pending = (result?.processing_status ?? turn.ui_view?.processing_status) === 'needs_clarification';
+      const issues = result?.issues ?? turn.ui_view?.issues;
+      const labels = {
+        AMBIGUOUS_BATCH_TARGET: '批量消息的目标不唯一',
+        AMBIGUOUS_INQUIRY_TARGET: '询价目标不唯一',
+        COLLATERAL_APPROVAL_WITHOUT_EVIDENCE: '缺少确认押品的依据',
+        COLLATERAL_BOND_AMBIGUOUS: '押品券种不明确',
+        COLLATERAL_REPLY_TARGET_UNRESOLVED: '未确定押品回复对象',
+        DEAL_AMEND_CONFLICT: '成交修改与原单冲突',
+        DEAL_AMEND_TARGET_CONFLICT: '成交修改目标有冲突',
+        DEAL_VOLUME_CONFLICT: '成交量有冲突',
+        IMAGE_ORIGINAL_MISSING: '缺少原图',
+        IMAGE_SKIPPED: '已跳过图片',
+        OUR_DIRECTION_CONFLICT: '本方方向有冲突',
+        TARGET_AMBIGUOUS: '目标不唯一',
+        UNASSIGNED_ACCOUNT: '产品户归属未确定',
+        UNBOUND_MARKET_RATE: '行情利率未关联',
+        UNCONFIRMED_RATE_SHORTHAND: '利率简写待确认',
+        UNSUPPORTED_MONEY_TERM: '暂不支持该资金期限',
+      };
+      const seen = new Set();
+      const lines = [];
+      const text = value => typeof value === 'string' ? value.trim() : '';
+      for (const item of Array.isArray(issues) ? issues : []) {
+        const reason = text(item?.reason) || text(item);
+        const code = text(item?.code);
+        if (!code && !reason) continue;
+        const target = text(item?.target_ref) || text(item?.deal_id) || text(item?.inquiry_id) || text(item?.quote_id);
+        const field = text(item?.field);
+        const key = JSON.stringify([target, field, code, reason]);
+        if (seen.has(key)) continue;
+        seen.add(key);
+        const line = document.createElement('div');
+        const description = reason || text(labels[code]);
+        line.textContent = [description, target && '关联 ' + target, field && '字段 ' + field, code].filter(Boolean).join(' · ');
+        lines.push(line);
+      }
+      if (!pending && !lines.length) return;
+      const title = document.createElement('strong');
+      title.textContent = pending ? '本轮待澄清' : '本轮提示';
+      box.append(title, ...lines);
+    }
 
     function renderTurnResult(turn, view = localInspector) {
       if (!turn) return;
+      const prefix = turn.domain === 'money_market' ? 'mm' : 'spot';
+      renderTurnNotices(turn, prefix, view.root);
+      const evidence = view.root.getElementById(prefix + '-workflow');
+      if (evidence) evidence.textContent = [
+        turn.workflow_id && '工作流编号 ' + turn.workflow_id,
+        turn.workflow_run_id && '运行号 ' + turn.workflow_run_id,
+      ].filter(Boolean).join(' · ');
       renderInquiryChoices(turn, view);
       if (turn.domain !== 'money_market') renderSpotTurnResult(turn, view);
     }
@@ -4248,19 +4499,54 @@
       }
     }
 
+    function spotDealViews(turn) {
+      const view = turn.ui_view;
+      const deals = view.deal_list?.length ? view.deal_list : (view.deal_info ? [view.deal_info] : []);
+      // 只关联本轮中成交编号唯一的业务行，不能拿另一笔或会话末态补缺。
+      const byId = new Map();
+      for (const row of turn.business_rows || []) {
+        if (row.deal_id) byId.set(row.deal_id, byId.has(row.deal_id) ? null : row);
+      }
+      return deals.map(deal => {
+        const row = byId.get(deal.deal_id);
+        return {
+          ...deal,
+          agreement_no: deal.agreement_no || row?.agreement_no,
+          account_allocations_text: row?.account_allocations_text || '',
+          our_account_raw: deal.our_account_raw || row?.our_account_raw,
+          counterparty_account_raw: deal.counterparty_account_raw || row?.counterparty_account_raw,
+          net_price: deal.net_price ?? row?.net_price,
+          full_price: deal.full_price ?? row?.full_price,
+          yield_pct: deal.yield_pct ?? row?.yield_pct,
+        };
+      });
+    }
+
+    function spotDealPrice(deal) {
+      const values = [];
+      if (deal.yield_pct != null) values.push('收益率 ' + deal.yield_pct + '%');
+      if (deal.net_price != null) values.push('净价 ' + deal.net_price);
+      if (deal.full_price != null) values.push('全价 ' + deal.full_price);
+      return values.join(' / ') || deal.price_display || '—';
+    }
+
     function renderSpotTurnResult(turn, view = localInspector) {
       const { root } = view;
       const v = turn.ui_view;
-      root.getElementById('spot-turn-indicator').textContent = `#${turn.turn_no} · ${v.role_label} · ${turn.execution_engine}`;
-      root.getElementById('spot-engine-tag').textContent = `${turn.execution_engine} · ${v.elapsed_ms}ms`;
+      root.getElementById('spot-turn-indicator').textContent = [
+        turn.turn_no != null ? '#' + turn.turn_no : '', v.role_label, turn.execution_engine || turn.exec_tag,
+      ].filter(Boolean).join(' · ');
+      const engineTag = root.getElementById('spot-engine-tag');
+      if (engineTag) engineTag.textContent = `${turn.execution_engine || '—'} · ${v.elapsed_ms ?? '—'}ms`;
       const dealCard = root.getElementById('deal-detail-card');
-      const rawDeals = (v.deal_list && v.deal_list.length) ? v.deal_list : (v.deal_info ? [v.deal_info] : []);
+      const rawDeals = spotDealViews(turn);
       if (v.is_deal && rawDeals.length) {
         dealCard.style.display = 'flex';
         const d = rawDeals[rawDeals.length - 1];
-        root.getElementById('deal-stage-label').textContent = `${d.deal_id} · ${d.confirmation_stage_cn}`;
+        root.getElementById('deal-stage-label').textContent = rawDeals.length > 1
+          ? '本轮共 ' + rawDeals.length + ' 笔成交' : [d.deal_id, d.confirmation_stage_cn].filter(Boolean).join(' · ');
         root.getElementById('deal-headline').textContent =
-          `${[displayBondCode(d), d.bond_name].filter(Boolean).join(' ')} ｜ 成交价: ${d.price_display || fmtNum(d.yield_pct, '%')} ｜ 成交量: ${fmtNum(d.volume_wan, ' 万元')}`;
+          `${[displayBondCode(d), d.bond_name].filter(Boolean).join(' ')} ｜ 成交价: ${spotDealPrice(d)} ｜ 成交量: ${fmtNum(d.volume_wan, ' 万元')}`;
         root.getElementById('deal-tenor').textContent = d.remaining_tenor || '未注明';
         root.getElementById('deal-exercise').textContent = d.is_exercise_cn || d.exercise_flag || '未注明';
         root.getElementById('deal-dir').textContent = d.our_direction_cn || '—';
@@ -4270,18 +4556,24 @@
           <div class="spot-deal-item">
             <div class="spot-deal-head">
               <strong style="font-size:13px;color:#ECFDF5;">第 ${di + 1} 笔成交 · ${escapeHtml(dl.bond_name || '')} <span class="mono" style="color:#93C5FD;">${escapeHtml(dl.security_id || dl.bond_code || '')}</span></strong>
-              <span class="mini-badge deal mono">${escapeHtml(dl.deal_id || '')} · ${escapeHtml(dl.confirmation_stage_cn || '')}</span>
+              <span class="mini-badge deal mono">${escapeHtml([dl.deal_id, dl.version != null ? 'v' + dl.version : '', dl.confirmation_stage_cn || dl.status].filter(Boolean).join(' · '))}</span>
             </div>
+            ${dl.agreement_no ? `<div class="mono" style="color:#93C5FD">约定号 ${escapeHtml(dl.agreement_no)}</div>` : ''}
             ${brokerSource(dl)}${bondRisk(dl)}
             <div class="deal-core-grid">
-              <div class="deal-core-cell"><div class="meta-box-label">1. 债券</div><div class="meta-box-value">${escapeHtml(dl.bond_name || '—')} <span class="mono" style="color:#93C5FD;font-size:11px;">${escapeHtml(dl.security_id || '')}</span></div></div>
+              <div class="deal-core-cell"><div class="meta-box-label">1. 债券</div><div class="meta-box-value">${escapeHtml(dl.bond_name || '—')} <span class="mono" style="color:#93C5FD;font-size:11px;">${escapeHtml(displayBondCode(dl))}</span></div></div>
               <div class="deal-core-cell"><div class="meta-box-label">2. 剩余期限</div><div class="meta-box-value mono">${escapeHtml(dl.remaining_tenor || '未注明')}</div></div>
-              <div class="deal-core-cell"><div class="meta-box-label">3. 本方交易方向</div><div class="meta-box-value">${escapeHtml(dl.our_direction_cn || '—')}</div></div>
-              <div class="deal-core-cell"><div class="meta-box-label">4. 收益率 / 净价 / 全价</div><div class="meta-box-value mono" style="color:#FDE68A;">${escapeHtml(dl.price_display || fmtNum(dl.yield_pct, '%'))}</div></div>
-              <div class="deal-core-cell"><div class="meta-box-label">5. 是否行权</div><div class="meta-box-value">${escapeHtml(dl.is_exercise ? '行权 (EXERCISE)' : '到期 (MATURITY)')}</div></div>
+              <div class="deal-core-cell"><div class="meta-box-label">3. 本方交易方向</div><div class="meta-box-value">${escapeHtml(dl.our_direction_cn || dl.our_direction || '—')}</div></div>
+              <div class="deal-core-cell"><div class="meta-box-label">4. 收益率 / 净价 / 全价</div><div class="meta-box-value mono" style="color:#FDE68A;">${escapeHtml(spotDealPrice(dl))}</div></div>
+              <div class="deal-core-cell"><div class="meta-box-label">5. 是否行权</div><div class="meta-box-value">${escapeHtml(dl.is_exercise_cn || dl.exercise_flag || '—')}</div></div>
               <div class="deal-core-cell"><div class="meta-box-label">6. 成交量</div><div class="meta-box-value mono" style="color:#6EE7B7;">${escapeHtml(fmtNum(dl.volume_wan, ' 万元'))}</div></div>
               <div class="deal-core-cell"><div class="meta-box-label">7. 清算速度</div><div class="meta-box-value mono">${escapeHtml(dl.clearing_time || '—')}</div></div>
               <div class="deal-core-cell"><div class="meta-box-label">8. 交易对手</div><div class="meta-box-value">${escapeHtml(dl.counterparty || '—')}</div></div>
+              <div class="deal-core-cell"><div class="meta-box-label">9. 本方产品</div><div class="meta-box-value">${escapeHtml(dl.our_account_raw || '—')}</div></div>
+              <div class="deal-core-cell"><div class="meta-box-label">10. 对方产品</div><div class="meta-box-value">${escapeHtml(dl.counterparty_account_raw || '—')}</div></div>
+              <div class="deal-core-cell"><div class="meta-box-label">11. 询价编号</div><div class="meta-box-value mono">${escapeHtml(dl.inquiry_id || '—')}</div></div>
+              <div class="deal-core-cell"><div class="meta-box-label">12. 清算日期</div><div class="meta-box-value mono">${escapeHtml(dl.settl_date || dl.delivery_date || dl.delivery_date_cn || '—')}</div></div>
+              ${dl.account_allocations_text ? `<div class="deal-core-cell" style="grid-column:1/-1"><div class="meta-box-label">账户分配明细</div><div class="meta-box-value" style="white-space:pre-wrap;overflow-wrap:anywhere">${escapeHtml(dl.account_allocations_text)}</div></div>` : ''}
             </div>
           </div>
         `).join('');
@@ -4333,21 +4625,7 @@
       renderSpotBusinessCard(turn, root);
       renderCorpusEsEntitiesCard(v.es_entities, 'spot-es-entities-card', 'spot-es-entities-meta', 'spot-es-entities-tbody', root);
 
-      // 联网仅展示该条消息的记录，不能混入本机模拟回调和 Kafka 缓存。
-      if (view.renderDeliveries) return view.renderDeliveries(turn);
-      const dlvs = turn.downstream_deliveries || [];
-      root.getElementById('cnt-current').textContent = dlvs.length;
-      if (deliveryTab === 'mq_ws') {
-        renderTesterMqStream();
-      } else {
-        if (deliveryTab !== 'current') {
-          deliveryTab = 'current';
-          ['mq_ws', 'current', 'inquiry', 'deal', 'batch_quote'].forEach(t => {
-            root.getElementById('rp-' + t)?.classList.toggle('active', t === 'current');
-          });
-        }
-        renderCurrentDeliveries(dlvs);
-      }
+      view.renderDeliveries?.(turn);
     }
 
     function renderMoneyInquiryDetail(v, selected, root = document) {
@@ -4443,15 +4721,20 @@
       window.TesterMoney?.showTurn(root, turn);
       const focused = !!turn.detailFor;
       const source = turn.turn_no == null ? '来源轮次未载入' : '#' + turn.turn_no;
-      const engine = turn.execution_engine || '';
+      const engine = turn.execution_engine || turn.exec_tag || '';
       root.getElementById('mm-turn-indicator').textContent = focused
         ? ['第 ' + (turn.detailFor.seq_no ?? '—') + ' 笔', '详情来源 ' + source, '本轮 #' + turn.anchorNo].join(' · ')
         : [source, v.role_label, engine].filter(Boolean).join(' · ');
-      root.getElementById('mm-engine-tag').textContent = engine ? `${engine} · ${v.elapsed_ms ?? '—'}ms` : '—';
-      root.getElementById('mm-json-title').textContent = focused
-        ? '来源消息 ' + source + ' · 完整工作流 JSON' : '本轮资金 Dify 工作流实时解析输出 JSON';
-      root.getElementById('mm-engine-summary').textContent = focused
-        ? '保留来源整轮原始输出，可能包含同轮其他单据' : '当前消息的完整工作流输出';
+      // 跑批只保存本轮增量，不显示模拟页的完整 JSON 观测卡。
+      const output = root.getElementById('mm-raw-json');
+      if (output) {
+        root.getElementById('mm-engine-tag').textContent = engine ? `${engine} · ${v.elapsed_ms ?? '—'}ms` : '—';
+        root.getElementById('mm-json-title').textContent = focused
+          ? '来源消息 ' + source + ' · 完整工作流 JSON' : '本轮资金 Dify 工作流实时解析输出 JSON';
+        root.getElementById('mm-engine-summary').textContent = focused
+          ? '保留来源整轮原始输出，可能包含同轮其他单据' : '当前消息的完整工作流输出';
+        output.innerHTML = syntaxHighlight(turn.engine_result || {});
+      }
       for (const id of ['mm-deal-tbody', 'mm-repo-deals-list', 'mm-collateral-tbody', 'mm-risk-body',
                         'mm-amend-body', 'mm-es-entities-tbody', 'mm-quotes-tbody', 'mm-collateral-party-banner']) {
         root.getElementById(id).replaceChildren();
@@ -4546,8 +4829,26 @@
         qCard.style.display = 'none';
       }
 
-      // 原始 Dify 工作流输出 JSON 展示
-      root.getElementById('mm-raw-json').innerHTML = syntaxHighlight(turn.engine_result || {});
+    }
+
+    /* turn-view:turn:end */
+
+    // 仅本地模拟使用该会话回调和 Kafka 缓存，联网与跑批各自限定数据来源。
+    function renderLocalDeliveries(turn) {
+      const root = document;
+      const dlvs = turn.downstream_deliveries || [];
+      root.getElementById('cnt-current').textContent = dlvs.length;
+      if (deliveryTab === 'mq_ws') {
+        renderTesterMqStream();
+      } else {
+        if (deliveryTab !== 'current') {
+          deliveryTab = 'current';
+          ['mq_ws', 'current', 'inquiry', 'deal', 'batch_quote'].forEach(t => {
+            root.getElementById('rp-' + t)?.classList.toggle('active', t === 'current');
+          });
+        }
+        renderCurrentDeliveries(dlvs);
+      }
     }
 
     function renderCurrentDeliveries(dlvs) {
@@ -4607,6 +4908,7 @@
     let selectedMqId = null;
     const testerMqSeen = new Set();
 
+    /* turn-view:inquiry:start */
     function inquiryStatus(item) {
       const status = item.inquiry_status || item.status;
       const labels = {
@@ -4816,6 +5118,8 @@
       }
     }
 
+    /* turn-view:inquiry:end */
+
     function _compareTesterMqEvent(a, b) {
       return (Number(a.sendTime || 0) - Number(b.sendTime || 0)) || (Number(a.seq || 0) - Number(b.seq || 0));
     }
@@ -4951,6 +5255,14 @@
         const data = await resp.json();
         const rw = data.receiver_workflows || {};
         const wfs = rw.workflows || {};
+        const shared = Boolean(rw.shared_dify);
+        for (const id of ['cfg-global-mode','cfg-spot-mode','cfg-money-mode']) {
+          const option = document.getElementById(id).querySelector('option[value="dsl"]');
+          if (option) option.disabled = shared;
+        }
+        for (const id of ['cfg-spot-dsl','cfg-money-dsl']) document.getElementById(id).readOnly = shared;
+        if (shared) document.getElementById('cfg-probe-output').textContent =
+          '模拟、跑批和联网共用所选域的 Dify 服务。切换后新消息生效，运行中批次将停止并提示重跑。';
         document.getElementById('cfg-global-mode').value = rw.engine_mode || 'auto';
         if (data.tester_web_config && data.tester_web_config.demo_step_delay_ms !== undefined) {
           document.getElementById('cfg-step-delay').value = data.tester_web_config.demo_step_delay_ms;
@@ -5065,7 +5377,13 @@
         const data = await resp.json();
         if (!resp.ok) {
           const errMsg = (data.receiver_workflows && data.receiver_workflows.error) || data.error || resp.status;
-          outEl.textContent = `❌ 保存失败: ${errMsg}`;
+          const reasons = {
+            TESTER_DIFY_REQUIRED: '请保留真实 Dify 地址、密钥和工作流模式。',
+            TESTER_WORKFLOW_PROBE_FAILED: '新工作流连接验证失败，已保留原配置。',
+            TESTER_WORKFLOW_DOMAIN_MISMATCH: '现券和资金需要分别使用对应工作流。',
+            TESTER_WORKFLOW_CONFIG_CHANGED: '配置已被更新，请重新打开后重试。',
+          };
+          outEl.textContent = reasons[errMsg] || `保存失败 ${errMsg}`;
           return;
         }
         setPlaybackDelay(data.tester_web_config.demo_step_delay_ms);
@@ -5247,29 +5565,40 @@
       renderIdentityTraders(traders);
     }
 
+    let identityRead = 0;
+    let identityReady = false;
     async function openIdentityModal() {
+      const read = ++identityRead;
+      identityReady = false;
+      document.getElementById('id-save-btn').disabled = true;
       const outEl = document.getElementById('id-save-output');
       if (outEl) outEl.textContent = '';
       const bulkEl = document.getElementById('id-bulk-uins');
       if (bulkEl) bulkEl.value = '';
-      populateIdentityForm(DEFAULT_IDENTITY_CONFIG);
       document.getElementById('identity-modal').classList.add('open');
+      outEl.textContent = '正在读取本方身份配置…';
       try {
-        const resp = await fetch('/api/identity/config', { cache: 'no-store' });
-        const data = await resp.json().catch(() => ({}));
-        if (!resp.ok) {
-          if (outEl) outEl.textContent = `⚠️ 读取当前身份配置失败（已显示默认值）: ${data.error || resp.status}`;
+        const resp = await fetch('/api/identity/config', {cache:'no-store'});
+        const data = await resp.json();
+        if (read !== identityRead) return;
+        if (!resp.ok || typeof data?.canonical_name !== 'string' || !Array.isArray(data.own_traders)) {
+          outEl.textContent = '未能读取当前配置，已禁用保存。请稍后重新打开。';
           return;
         }
         populateIdentityForm(data);
-      } catch (err) {
-        if (outEl) outEl.textContent = `⚠️ 读取身份配置异常（已显示默认值）: ${err}`;
+        identityReady = true;
+        document.getElementById('id-save-btn').disabled = false;
+        outEl.textContent = '';
+      } catch {
+        if (read === identityRead) outEl.textContent = '身份配置读取失败，已禁用保存。请重新打开。';
       }
     }
 
     async function saveIdentityConfig() {
       const outEl = document.getElementById('id-save-output');
       const saveBtn = document.getElementById('id-save-btn');
+      if (!identityReady || saveBtn.disabled) return;
+      const read = identityRead;
       const ownTraders = [];
       const seenUins = new Set();
       const rows = document.querySelectorAll('#id-traders-tbody tr.id-trader-row');
@@ -5317,22 +5646,27 @@
           body: JSON.stringify(payload),
         });
         const data = await resp.json().catch(() => ({}));
+        if (read !== identityRead) return;
         if (!resp.ok) {
           outEl.textContent = `❌ 保存失败: ${data.error || resp.status}`;
           return;
         }
         populateIdentityForm(data);
-        const activeCnt = ownTraders.filter(t => t.enabled).length;
+        const activeCnt = data.active_trader_count ?? ownTraders.filter(t => t.enabled).length;
         outEl.textContent = `✅ 本方交易员 UIN 配置已热生效并持久化（启用 ${activeCnt} 人）！`;
-        setTimeout(() => closeModal('identity-modal'), 800);
+        setTimeout(() => { if (read === identityRead) closeModal('identity-modal'); }, 800);
       } catch (err) {
         outEl.textContent = `❌ 保存异常: ${err}`;
       } finally {
-        if (saveBtn) saveBtn.disabled = false;
+        if (read === identityRead) saveBtn.disabled = !identityReady;
       }
     }
 
     function closeModal(id) {
+      if (id === 'identity-modal') {
+        ++identityRead;
+        identityReady = false;
+      }
       document.getElementById(id)?.classList.remove('open');
     }
 
@@ -5359,14 +5693,15 @@
       const resetBefore = document.getElementById('import-reset-chk').checked;
       const modal = document.getElementById('import-modal');
       const domain = currentDomain;
-      const url = file ? '/api/parse-import-file?filename=' + encodeURIComponent(file.name) : '/api/parse-import-text';
+      const url = file ? '/api/parse-import-file?filename=' + encodeURIComponent(file.name) +
+        '&domain=' + encodeURIComponent(domain) : '/api/parse-import-text';
       setBusy(true, '正在校验导入内容…');
       let messages;
       try {
         const resp = await fetch(url, {
           method: 'POST',
           headers: { 'Content-Type': file ? 'application/octet-stream' : 'application/json' },
-          body: file ? await file.arrayBuffer() : JSON.stringify({text})
+          body: file ? await file.arrayBuffer() : JSON.stringify({text, domain})
         });
         const data = await resp.json();
         if (!resp.ok || !Array.isArray(data.messages) || !data.messages.length) {
@@ -5392,6 +5727,7 @@
     }
 
     // ==================== 语料解析联动 ES 四类主数据渲染 & ES 模糊匹配测试工作台逻辑 ====================
+    /* turn-view:entities:start */
     function renderCorpusEsEntitiesCard(esObj, cardId, metaId, tbodyId, root = document) {
       const card = root.getElementById(cardId);
       if (!card) return;
@@ -5419,6 +5755,8 @@
         `;
       }).join('');
     }
+
+    /* turn-view:entities:end */
 
     const ES_QUERY_PRESETS = [
       '请问中信证券的华泰鸿利3号用华夏纯债30天A买110066.IB能做2000万吗',

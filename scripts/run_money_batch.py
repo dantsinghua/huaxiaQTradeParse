@@ -49,7 +49,12 @@ import zipfile
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
 
-from huaxia.context_client import DifyContextClient, workflow_used_model
+from huaxia.context_client import (
+    DIFY_QUOTA_EXHAUSTED,
+    DifyContextClient,
+    is_dify_quota_exhausted,
+    workflow_used_model,
+)
 from huaxia.msg_receiver_service import get_or_compile_dsl_executor
 from huaxia.repo_parser import (
     REPO_BUSINESS_COLUMNS,
@@ -59,6 +64,7 @@ from huaxia.repo_parser import (
 from huaxia.repo_parser.fuzzy_enrichment import enrich_repo_result_with_fuzzy_entities
 from huaxia.repo_parser.rules import sync_repo_deals
 from huaxia.repo_parser.targets import reconcile_money_target
+from huaxia.workflow_candidates import workflow_candidates
 from huaxia.workflow_wire import validate_workflow_identity
 from scripts.batch_checkpoint import (
     BatchWorkflowVersion, ReportRows, append_row, bind_checkpoint_version, digest, exclusive_batch_output, iter_rows, parser_identity,
@@ -97,6 +103,10 @@ BUSINESS_FIELDS = (
     'counterparty_trader_raw',
 )
 FIELDS = BUSINESS_FIELDS + ('status',)
+
+
+class _BatchQuotaExhausted(RuntimeError):
+    """Dify 额度耗尽时中止当前跑批，避免继续消耗调用并把剩余行全部标错。"""
 
 
 def _close_quietly(resource) -> None:
@@ -788,6 +798,7 @@ def run_batch(
                 timeout=dify_timeout,
                 ca_file=ca_file,
             )
+            resources.callback(_close_quietly, dify_client)
             dify_app_info = dify_client.verify_app()
             if dify_app_info.get('_workflow_name_notice'):
                 logger.warning('workflow_name_differs_non_strict | %s (使用已配置 API Key 指向的工作流继续运行)', dify_app_info['_workflow_name_notice'])
@@ -855,6 +866,25 @@ def run_batch(
             return prev_state
 
         mq_fuzzy_service = build_local_fuzzy_service() if effective_mode in ('dify', 'local') else None
+        if mq_fuzzy_service is not None:
+            resources.callback(_close_quietly, mq_fuzzy_service)
+        quota_exhausted_event = threading.Event()
+        quota_error_detail: list[str] = []
+        quota_lock = threading.Lock()
+
+        def _trigger_quota_abort(exc: Exception, *, case_id: str, turn_idx: int, total_turns: int, message_id: str) -> None:
+            with quota_lock:
+                if not quota_error_detail:
+                    quota_error_detail.append(f'{type(exc).__name__}: {str(exc)[:240]}')
+                quota_exhausted_event.set()
+            logger.error(
+                'money_batch_quota_exhausted_abort | case=%s (%d/%d) msg=%s code=%s',
+                case_id,
+                turn_idx,
+                total_turns,
+                message_id,
+                DIFY_QUOTA_EXHAUSTED,
+            )
 
         def _attach_mq(result: dict, message: dict, prev_state: dict, ev: dict) -> None:
             # 每会话已由 session_locks 保证串行且 EsFuzzyService 线程安全，移除全局 mq_lock 释放跨会话并行度
@@ -869,7 +899,12 @@ def run_batch(
             prev_deals = deepcopy((prev_state or {}).get('deals') or []) if isinstance(prev_state, dict) else []
             prev_deal_seq = int((prev_state or {}).get('deal_seq') or 0) if isinstance(prev_state, dict) else 0
             if effective_mode == 'dify' and dify_client is not None:
-                result, proof = dify_client.parse(message, state=_state_for_engine(prev_state), history=history[-16:])
+                hist_slice = history[-16:]
+                master = workflow_candidates(mq_fuzzy_service, 'money_market', message, hist_slice)
+                parse_kwargs = {'state': _state_for_engine(prev_state), 'history': hist_slice}
+                if master is not None:
+                    parse_kwargs['master_data'] = master
+                result, proof = dify_client.parse(message, **parse_kwargs)
                 validate_workflow_identity(message, result, result.get('state') or {})
                 workflow_version.check(proof)
                 is_blocked = result.get('processing_status') == 'security_blocked'
@@ -1047,6 +1082,8 @@ def run_batch(
                 blocked = False
 
                 for turn_idx, src_msg in enumerate(case['messages'], 1):
+                    if quota_exhausted_event.is_set():
+                        raise _BatchQuotaExhausted(DIFY_QUOTA_EXHAUSTED)
                     msg = _core_message(src_msg)
                     sc = _scope(msg)
                     sk = f"repo::{case['case_id']}::{msg['source_account_id']}-{msg['conversation_id']}"
@@ -1080,6 +1117,15 @@ def run_batch(
                                 turn_public = res
                             del res, next_state
                     except Exception as exc:
+                        if is_dify_quota_exhausted(exc):
+                            _trigger_quota_abort(
+                                exc,
+                                case_id=case['case_id'],
+                                turn_idx=turn_idx,
+                                total_turns=len(case['messages']),
+                                message_id=msg['message_id'],
+                            )
+                            raise _BatchQuotaExhausted(DIFY_QUOTA_EXHAUSTED) from exc
                         blocked = True
                         execution = 'failed'
                         turn_public = {}
@@ -1143,6 +1189,8 @@ def run_batch(
                 blocked = False
 
                 for step_idx, step in enumerate(case['steps'], 1):
+                    if quota_exhausted_event.is_set():
+                        raise _BatchQuotaExhausted(DIFY_QUOTA_EXHAUSTED)
                     msg = _core_message(step['input'])
                     sc = _scope(msg)
                     sk = f"collateral::{case['case_id']}::{msg['source_account_id']}-{msg['conversation_id']}"
@@ -1191,6 +1239,15 @@ def run_batch(
                                 previous_records_by_scope[sc] = deepcopy(public.get('collateral_results', []))
                             del res, next_state
                     except Exception as exc:
+                        if is_dify_quota_exhausted(exc):
+                            _trigger_quota_abort(
+                                exc,
+                                case_id=case['case_id'],
+                                turn_idx=step_idx,
+                                total_turns=len(case['steps']),
+                                message_id=msg['message_id'],
+                            )
+                            raise _BatchQuotaExhausted(DIFY_QUOTA_EXHAUSTED) from exc
                         blocked = True
                         execution = 'failed'
                         public = {}
@@ -1246,50 +1303,106 @@ def run_batch(
         if candidates:
             first_pending = next(k for k in case_digests if k not in candidates)
             execute = _execute_repo_case if first_pending[0] == 'repo_context' else _execute_collateral_case
-            offsets = execute(first_pending[1], _read_case(first_pending))
-            if workflow_version.confirms(candidates):
-                slots.update(candidates)
-            candidates.clear()
+            try:
+                offsets = execute(first_pending[1], _read_case(first_pending))
+            except _BatchQuotaExhausted:
+                offsets = None
+                first_pending = None
+            else:
+                if workflow_version.confirms(candidates):
+                    slots.update(candidates)
+                candidates.clear()
         resumed_cases_count = len(slots)
         resumed_turns_count = sum(len(slot['offsets']) for slot in slots.values())
         if first_pending is not None:
             slots[first_pending] = dict(generation=generation, partial=True, offsets=offsets)
         max_in_flight = max(1, max_workers * 2)
         tasks = (k for k in case_digests if k != first_pending)
-        with ThreadPoolExecutor(max_workers=max_workers) as pool:
-            in_flight: dict = {}
-            try:
-                while True:
-                    while len(in_flight) < max_in_flight:
-                        key = next(tasks, None)
-                        if key is None:
+        if not quota_exhausted_event.is_set():
+            with ThreadPoolExecutor(max_workers=max_workers) as pool:
+                in_flight: dict = {}
+                try:
+                    while True:
+                        while len(in_flight) < max_in_flight and not quota_exhausted_event.is_set():
+                            key = next(tasks, None)
+                            if key is None:
+                                break
+                            suite, idx = key
+                            case = _read_case(key)
+                            fn = _execute_repo_case if suite == 'repo_context' else _execute_collateral_case
+                            if key in slots:
+                                msgs = case['messages'] if suite == 'repo_context' else (st['input'] for st in case['steps'])
+                                prefix = 'repo' if suite == 'repo_context' else 'collateral'
+                                with audit_lock:
+                                    for msg in msgs:
+                                        sk = f"{prefix}::{case['case_id']}::{msg['source_account_id']}-{msg['conversation_id']}"
+                                        messages_per_session[sk] = messages_per_session.get(sk, 0) + 1
+                                continue
+                            in_flight[pool.submit(fn, idx, case)] = key
+                        if not in_flight:
                             break
-                        suite, idx = key
-                        case = _read_case(key)
-                        fn = _execute_repo_case if suite == 'repo_context' else _execute_collateral_case
-                        if key in slots:
-                            msgs = case['messages'] if suite == 'repo_context' else (st['input'] for st in case['steps'])
-                            prefix = 'repo' if suite == 'repo_context' else 'collateral'
-                            with audit_lock:
-                                for msg in msgs:
-                                    sk = f"{prefix}::{case['case_id']}::{msg['source_account_id']}-{msg['conversation_id']}"
-                                    messages_per_session[sk] = messages_per_session.get(sk, 0) + 1
-                            continue
-                        in_flight[pool.submit(fn, idx, case)] = key
-                    if not in_flight:
-                        break
-                    done, _ = futures_wait(in_flight, return_when=FIRST_COMPLETED)
-                    for fut in done:
-                        key = in_flight.pop(fut)
-                        slots[key] = dict(generation=generation, partial=True, offsets=fut.result())
-            except BaseException:
-                for fut in in_flight:
-                    fut.cancel()
-                raise
+                        done, _ = futures_wait(in_flight, return_when=FIRST_COMPLETED)
+                        for fut in done:
+                            key = in_flight.pop(fut)
+                            if fut.cancelled():
+                                continue
+                            try:
+                                case_offsets = fut.result()
+                            except _BatchQuotaExhausted:
+                                for pending_fut in in_flight:
+                                    pending_fut.cancel()
+                                continue
+                            slots[key] = dict(generation=generation, partial=True, offsets=case_offsets)
+                        if quota_exhausted_event.is_set():
+                            for pending_fut in in_flight:
+                                pending_fut.cancel()
+                except BaseException:
+                    for fut in in_flight:
+                        fut.cancel()
+                    raise
     finally:
         resources.close()
         repo_driver = None
     wall_elapsed_s = round(time.perf_counter() - wall_t0, 3)
+
+    if quota_exhausted_event.is_set():
+        total_cases_all = len(case_digests)
+        completed_cases_cnt = len(slots)
+        total_msgs_all = sum(case_sizes.values())
+        completed_msgs_cnt = sum(len(slot['offsets']) for slot in slots.values())
+        summary = {
+            'generated_at': datetime.now(timezone.utc).strftime('%Y-%m-%dT%H:%M:%SZ'),
+            'status': 'aborted_quota_exhausted',
+            'aborted': True,
+            'quota_exhausted': True,
+            'abort_reason': DIFY_QUOTA_EXHAUSTED,
+            'error': quota_error_detail[0] if quota_error_detail else DIFY_QUOTA_EXHAUSTED,
+            'execution_mode': effective_mode,
+            'dify_base_url': resolved_url if effective_mode == 'dify' else None,
+            'dify_app_name': dify_app_info.get('name') if dify_app_info else None,
+            'workflow_id': workflow_version.workflow_id if effective_mode == 'dify' else None,
+            'workflow_sha256': dsl_sha256,
+            'total_cases': total_cases_all,
+            'completed_cases': completed_cases_cnt,
+            'remaining_cases': max(0, total_cases_all - completed_cases_cnt),
+            'total_messages': total_msgs_all,
+            'succeeded_messages': completed_msgs_cnt,
+            'failed_messages': 1,
+            'resumed_cases': resumed_cases_count,
+            'resumed_messages': resumed_turns_count,
+            'wall_elapsed_seconds': wall_elapsed_s,
+            'resume_hint': '--resume',
+        }
+        (output_dir / 'summary.json').write_text(json.dumps(summary, ensure_ascii=False, indent=2), encoding='utf-8')
+        logger.error(
+            'money_batch_aborted_quota_exhausted | completed_cases=%d/%d completed_msgs=%d/%d reason=%s',
+            completed_cases_cnt,
+            total_cases_all,
+            completed_msgs_cnt,
+            total_msgs_all,
+            DIFY_QUOTA_EXHAUSTED,
+        )
+        return summary
 
     col_start = _publish_money_turns(output_dir, slots, case_digests, case_sizes)
     repo_count = sum(size for (suite, _), size in case_sizes.items() if suite == 'repo_context')
@@ -1856,7 +1969,7 @@ def main(argv=None) -> int:
     parser.add_argument('--dify-workflow-id', help='指定已发布工作流编号。应用信息缺少编号时，续跑需指定编号才能复用历史结果')
     parser.add_argument('--strict-workflow-name', action='store_true', help='严格要求远端 Dify 应用名称与期望名称完全一致（默认仅提示不阻断）')
     parser.add_argument('--dsl-path', type=Path, help='可选：自定义本地 Dify 1.18 工作流 YAML 路径（默认 dify/huaxia-context.yml）')
-    parser.add_argument('--timeout', type=int, default=None, help='单次 Dify HTTP 调用超时秒数（默认读取 DIFY_MONEY_TIMEOUT_SECONDS 或 120）')
+    parser.add_argument('--timeout', type=int, default=None, help='单次 Dify HTTP 调用超时秒数（默认读取 DIFY_MONEY_TIMEOUT_SECONDS 或 300）')
     parser.add_argument('--workers', type=int, default=None, help='跨会话并发工作线程数（默认读取 PARSE_WORKERS 或 8；同一会话内部始终严格串行）')
     parser.add_argument('--context-dataset', type=Path, help='资金多轮上下文数据集路径（默认 datasets/context/cases.jsonl）')
     parser.add_argument('--collateral-dataset', type=Path, help='资金验券对券专项数据集路径（默认 datasets/collateral-context-20261116.jsonl）')
@@ -1875,7 +1988,7 @@ def main(argv=None) -> int:
         _load_simple_env(ROOT / 'money-batch.env')
 
     eff_workers = args.workers if args.workers is not None else int(os.environ.get('PARSE_WORKERS') or '8')
-    eff_timeout = args.timeout if args.timeout is not None else int(os.environ.get('DIFY_MONEY_TIMEOUT_SECONDS') or '120')
+    eff_timeout = args.timeout if args.timeout is not None else int(os.environ.get('DIFY_MONEY_TIMEOUT_SECONDS') or '300')
 
     summary = run_batch(
         Path(args.output_dir),
@@ -1895,6 +2008,12 @@ def main(argv=None) -> int:
         resume=args.resume,
     )
     print(json.dumps(summary, ensure_ascii=False, indent=2))
+    if summary.get('quota_exhausted'):
+        print(
+            f'{DIFY_QUOTA_EXHAUSTED}: 检测到 Dify 额度耗尽，已中止剩余批次，已完成进度已保留，补充额度后请加 --resume 续跑。',
+            file=sys.stderr,
+        )
+        return 2
     return int(bool(summary.get('failed_messages')))
 
 

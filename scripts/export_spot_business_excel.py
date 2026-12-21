@@ -131,8 +131,7 @@ def rebuild_from_runs(
 ) -> dict[str, Any]:
     """从 runs.jsonl 记录离线重建三表。
 
-    runs.jsonl 不落盘会话 state，这里用每轮结果里的 current_results/final_results 作为询价快照、
-    同会话已出现的 quote_results 作为行情快照，近似还原 build_bond_business_rows 需要的 state。
+    直接沿用工作流保存的业务行（包括空列表）。旧记录缺业务行时，仍用每轮结果和会话行情近似还原状态。
     """
     messages_by_id = messages_by_id or {}
     builder = SpotBusinessSheetBuilder(fuzzy_service=fuzzy_service)
@@ -181,6 +180,7 @@ def rebuild_from_runs(
             session_key=skey,
             session_seq=rec.get('session_seq') or seq_counter[skey],
             session_pair=msg.get('session_pair'),
+            legacy_rows=result.get('business_rows'),
         )
     return builder.finalize()
 
@@ -361,7 +361,8 @@ def run_batch_corpus(
         except Exception as exc:  # noqa: BLE001
             result, state, err = {}, {}, type(exc).__name__
         clean = {k: v for k, v in (result or {}).items() if k not in ('_dify_proof', '_parser_meta')}
-        builder.add_message(msg, clean, state=state, session_key=mid, session_seq=1, source_kind='批量语料解析原文')
+        builder.add_message(msg, clean, state=state, session_key=mid, session_seq=1,
+                            source_kind='批量语料解析原文', legacy_rows=clean.get('business_rows'))
         q_rows = builder.quote_rows
         if q_rows:
             parsed += 1

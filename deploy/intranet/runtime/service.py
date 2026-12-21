@@ -13,11 +13,13 @@ import urllib.request
 from pathlib import Path
 
 from huaxia.context_client import (
+    DIFY_QUOTA_EXHAUSTED,
     DifyCircuitBreaker,
     DifyCircuitOpenError,
     DifyContextClient,
     DifyRunError,
     _extract_dify_http_error,
+    is_dify_quota_exhausted,
 )
 from huaxia.entity_resolution import prepare_master
 from runtime import feed
@@ -35,7 +37,7 @@ class BankClient(DifyContextClient):
         if urllib.parse.urlsplit(base_url).query:
             raise ContractError('DIFY_BASE_URL_INVALID')
         api_key = feed.api_token('DIFY_API_KEY')
-        timeout = integer('HTTP_TIMEOUT_SECONDS', 60, 1, 600)
+        timeout = integer('HTTP_TIMEOUT_SECONDS', 300, 1, 1200)
         ca_file = (os.environ.get('HTTP_CA_FILE') or '').strip() or None
         super().__init__(
             base_url=base_url,
@@ -164,6 +166,8 @@ RESULT_ERRORS = {
 
 
 def error_detail(error):
+    if is_dify_quota_exhausted(error):
+        return DIFY_QUOTA_EXHAUSTED
     if isinstance(error, (ContractError, EsLookupError, RedisError)):
         return str(error)
     if isinstance(error, DifyCircuitOpenError):
@@ -215,9 +219,20 @@ class ScopeCoordinator:
         self._deliver_lock = threading.Lock()
         self._active_parse = {}
         self._active_deliver = {}
+        self._parse_paused_until = 0.0
         self.redis = redis_client
         self.parse_wakeup = _WakeSignal()
         self.deliver_wakeup = _WakeSignal()
+
+    def pause_parse(self, seconds):
+        until = time.monotonic() + max(0.0, float(seconds or 0.0))
+        with self._parse_lock:
+            if until > self._parse_paused_until:
+                self._parse_paused_until = until
+
+    def parse_pause_remaining(self):
+        with self._parse_lock:
+            return max(0.0, self._parse_paused_until - time.monotonic())
 
     def active_counts(self):
         with self._parse_lock:
@@ -333,6 +348,25 @@ def drain(store, client, master_data, limit, stopping, coordinator=None):
     failed = 0
     max_attempts = integer('PARSE_MAX_ATTEMPTS', 8, 1, 100)
     retry_base = integer('PARSE_RETRY_BASE_SECONDS', 2, 0, 300)
+    quota_pause_s = integer('PARSE_QUOTA_PAUSE_SECONDS', 300, 1, 86400)
+
+    def _handle_quota_exhausted(claim_obj, session_label, msg_obj, started_ts, error_obj):
+        elapsed_ms = (time.monotonic() - started_ts) * 1000
+        log_error(
+            "PARSE",
+            "message_parse_quota_exhausted_paused",
+            session=session_label,
+            message_id=msg_obj.get('message_id'),
+            attempt=claim_obj.get('attempts'),
+            pause_s=quota_pause_s,
+            reason=DIFY_QUOTA_EXHAUSTED,
+            error_type=type(error_obj).__name__,
+            elapsed_ms=elapsed_ms,
+        )
+        # 供应商额度耗尽绝不永久死信消息，释放租约并附带长退避冷却，同时暂停当前消费批次。
+        _release_claim(store, claim_obj, backoff_seconds=quota_pause_s)
+        if coordinator is not None:
+            coordinator.pause_parse(quota_pause_s)
 
     def _handle_transient(claim_obj, session_label, msg_obj, started_ts, reason_code, warn_event, **warn_fields):
         nonlocal failed
@@ -370,6 +404,8 @@ def drain(store, client, master_data, limit, stopping, coordinator=None):
     for _ in range(limit):
         if stopping.is_set():
             break
+        if coordinator is not None and coordinator.parse_pause_remaining() > 0:
+            break
         # Allow up to 16 original uploads and the three workflow attempts used by the client.
         lease_seconds = 20 * client.timeout + 60
         claim = (coordinator.claim_parse(store, lease_seconds)
@@ -405,6 +441,9 @@ def drain(store, client, master_data, limit, stopping, coordinator=None):
                 if not isinstance(run_id, str) or not run_id.strip():
                     raise ContractError('DIFY_RUN_ID_MISSING')
             except urllib.error.HTTPError as error:
+                if is_dify_quota_exhausted(error):
+                    _handle_quota_exhausted(claim, session, message, msg_started, error)
+                    raise
                 if error.code not in (400, 413, 415, 422):
                     if _handle_transient(
                         claim, session, message, msg_started,
@@ -435,6 +474,9 @@ def drain(store, client, master_data, limit, stopping, coordinator=None):
                 ):
                     raise
             except DifyRunError as error:
+                if is_dify_quota_exhausted(error):
+                    _handle_quota_exhausted(claim, session, message, msg_started, error)
+                    raise
                 if any(attempt.get('transient') for attempt in getattr(error, 'attempts', [])):
                     if _handle_transient(
                         claim, session, message, msg_started,
@@ -573,6 +615,8 @@ def deliver(store, destination, limit, stopping, coordinator=None):
 
 
 def work_once(lane, store_factory, client, master, destination, limit, stopping, coordinator=None, store_pool=None):
+    if lane == 'parse' and coordinator is not None and coordinator.parse_pause_remaining() > 0:
+        return False
     try:
         for attempt in (1, 2):
             if store_pool is not None:
@@ -791,9 +835,19 @@ def main(argv=None):
             wakeup = coordinator.parse_wakeup if lane == 'parse' else coordinator.deliver_wakeup
             log_info("LIFECYCLE", "worker_thread_started", lane=lane)
             while not stopping.is_set():
+                if lane == 'parse':
+                    pause_rem = coordinator.parse_pause_remaining()
+                    if pause_rem > 0:
+                        stopping.wait(pause_rem)
+                        continue
                 seen = wakeup.snapshot()
                 work_once(lane, MySQLStore.from_env, active_client, master, active_dest, limit, stopping,
                           coordinator=coordinator, store_pool=worker_store_pool)
+                if lane == 'parse':
+                    pause_rem = coordinator.parse_pause_remaining()
+                    if pause_rem > 0:
+                        stopping.wait(pause_rem)
+                        continue
                 wakeup.wait(seen, interval, stopping)
             log_info("LIFECYCLE", "worker_thread_stopped", lane=lane)
 

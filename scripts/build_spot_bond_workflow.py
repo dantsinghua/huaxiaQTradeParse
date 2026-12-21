@@ -16,10 +16,11 @@ sys.path.insert(0, str(ROOT))
 from scripts.build_workflow import (
     DIFY_118_DSL_VERSION,
     DIFY_118_PROVIDER,
-    image_presence_subgraph,
     inject_sandbox_marker,
     mark_sandbox_code_nodes,
+    minify_sandbox_code,
     node,
+    prune_unused_top_level,
     selector,
     verify_sandbox_code,
 )
@@ -44,11 +45,16 @@ def _strip_future(code: str) -> str:
     return re.sub(r'^\s*from __future__ import annotations\s*$', '', code, flags=re.M)
 
 
-def _assemble_code(*paths: Path, tail: str) -> str:
+def _assemble_code(*paths: Path, tail: str, prune_roots: tuple[str, ...] = (), post_prune: str = '') -> str:
     sources = (ROOT / 'huaxia/workflow_wire.py', *paths)
     body = '\n\n'.join(_strip_future(p.read_text(encoding='utf-8')) for p in sources)
     compiled_src = 'from __future__ import annotations\n\n' + body + '\n\n' + tail.strip() + '\n'
-    # Dify 沙箱约定：from __future__ 之后注入 _DIFY_SANDBOX = True（inject 内部会再做一次编译检查）
+    if prune_roots:
+        compiled_src = prune_unused_top_level(compiled_src, prune_roots)
+    if post_prune:
+        compiled_src = compiled_src + '\n' + post_prune.strip() + '\n'
+    compiled_src = minify_sandbox_code(compiled_src)
+    # Dify 沙箱约定：from __future__ 之后注入 _DIFY_SANDBOX = True 与 DeprecationWarning 过滤
     compiled_src = inject_sandbox_marker(compiled_src)
     # 编译期静态语法检查，确保内嵌 Dify Python3 节点 100% 可编译运行
     compile(compiled_src, '<dify-spot-bond-code-node>', 'exec')
@@ -88,6 +94,7 @@ def spot_sandbox_smoke_calls() -> dict:
 
     return {
         'pre': [((smoke_msg, '{}', '[]', 'no', '[]'), None)],
+        'preimg': [((smoke_img, '{}', '[]', 'yes', '[]'), None)],
         'textprompt': [((smoke_msg, '{}', '[]', '', '{}'), None)],
         'imageprompt': [((smoke_img, '{}', '[]', '{"transcription":"0fr 256250.SH 24湖产06 1.72"}', '{}'), ocr_check)],
         'textmerge': [(('{"events":[]}', smoke_msg, '{}', '[]', '{}'), None)],
@@ -120,8 +127,21 @@ def build_015() -> dict:
     extractors_path = ROOT / 'huaxia/bond_parser/extractors.py'
     context_path = ROOT / 'huaxia/spot_bond_context.py'
     adapter_path = ROOT / 'huaxia/spot_bond_workflow.py'
+    bond_identity_path = ROOT / 'huaxia/bond_identity.py'
+    reference_path = ROOT / 'huaxia/spot_reference.py'
+    view_path = ROOT / 'huaxia/bond_parser/business_view.py'
     ocr_norm_path = ROOT / 'huaxia/ocr_normalize.py'
 
+    pre_tail = (
+        'def _spot_pre_main(message_json, state_json, history_json, default_img, images_present, master_data_json):\n'
+        '    if isinstance(images_present, str) and images_present.lstrip().startswith(("[", "{")):\n'
+        '        master_data_json, images_present = images_present, None\n'
+        '    if images_present is None:\n'
+        '        has_img = default_img\n'
+        '    else:\n'
+        '        has_img = images_present in (True, "yes", "true", "1") if not isinstance(images_present, list) else bool(images_present)\n'
+        '    return prepare_spot_context(message_json, state_json, history_json, has_img, master_data_json)\n'
+    )
     pre_code = _assemble_code(
         security_path,
         brokers_path,
@@ -129,11 +149,31 @@ def build_015() -> dict:
         parser_path,
         extractors_path,
         context_path,
+        bond_identity_path,
+        reference_path,
+        view_path,
         adapter_path,
         tail=(
-            'def main(message_json, state_json="{}", history_json="[]", images_present="no", master_data_json="[]"):\n'
-            '    has_img = images_present in (True, "yes", "true", "1") if not isinstance(images_present, list) else bool(images_present)\n'
-            '    return prepare_spot_context(message_json, state_json, history_json, has_img, master_data_json)'
+            pre_tail
+            + 'def main(message_json, state_json="{}", history_json="[]", images_present=None, master_data_json="[]"):\n'
+            + '    return _spot_pre_main(message_json, state_json, history_json, False, images_present, master_data_json)'
+        ),
+    )
+    preimg_code = _assemble_code(
+        security_path,
+        brokers_path,
+        identity_path,
+        parser_path,
+        extractors_path,
+        context_path,
+        bond_identity_path,
+        reference_path,
+        view_path,
+        adapter_path,
+        tail=(
+            pre_tail
+            + 'def main(message_json, state_json="{}", history_json="[]", images_present=None, master_data_json="[]"):\n'
+            + '    return _spot_pre_main(message_json, state_json, history_json, True, images_present, master_data_json)'
         ),
     )
     prompt_code = _assemble_code(
@@ -144,11 +184,25 @@ def build_015() -> dict:
         parser_path,
         extractors_path,
         context_path,
+        bond_identity_path,
+        reference_path,
+        view_path,
         adapter_path,
         tail=(
             'def main(message_json, state_json, history_json="[]", ocr_output="", security_base_state_json=""):\n'
             '    return prepare_spot_prompt(message_json, state_json, history_json, ocr_output, security_base_state_json)'
         ),
+        prune_roots=(
+            'main',
+            'prepare_spot_prompt',
+            'normalize_ocr_text',
+            'ocr_normalization_trace',
+            'load_spot_state',
+            '_compact_spot_state',
+            '_format_spot_output',
+            '_expire_stale_inquiries',
+        ),
+        post_prune='process_spot_message = None',
     )
     finish_code = _assemble_code(
         security_path,
@@ -157,6 +211,9 @@ def build_015() -> dict:
         parser_path,
         extractors_path,
         context_path,
+        bond_identity_path,
+        reference_path,
+        view_path,
         adapter_path,
         tail=(
             'def main(model_output, message_json, state_json, master_data_json="[]", security_base_state_json=""):\n'
@@ -183,13 +240,22 @@ def build_015() -> dict:
                     'our_direction': {'type': ['string', 'null'], 'enum': ['bid', 'ofr', None]},
                     'yield_pct': {'type': ['number', 'null']},
                     'counter_yield_pct': {'type': ['number', 'null']},
+                    'net_price': {'type': ['number', 'null']},
+                    'full_price': {'type': ['number', 'null']},
+                    'counter_net_price': {'type': ['number', 'null']},
+                    'counter_full_price': {'type': ['number', 'null']},
+                    'our_price_form': {'type': ['string', 'null']},
+                    'counter_price_form': {'type': ['string', 'null']},
                     'exercise_flag': {'type': ['string', 'null']},
                     'volume_wan': {'type': ['number', 'null']},
                     'counter_volume_wan': {'type': ['number', 'null']},
                     'settlement_raw': {'type': ['string', 'null']},
                     'delivery_date': {'type': ['string', 'null']},
                     'delivery_date_cn': {'type': ['string', 'null']},
+                    'delivery_date_full_cn': {'type': ['string', 'null']},
                     'our_account_raw': {'type': ['string', 'null']},
+                    'counter_market_quote_id': {'type': ['string', 'null']},
+                    'counter_market_quote_side': {'type': ['string', 'null'], 'enum': ['bid', 'ofr', 'bilateral', 'both', None]},
                 },
                 'additionalProperties': False,
             },
@@ -286,10 +352,81 @@ def build_015() -> dict:
         'master_data_json',
         *OUTPUT_NAMES,
     ]
-    img_nodes, img_pairs = image_presence_subgraph(x_files=200, x_branch=420, x_join=640, y=250)
+    def pre_sel(variable: str, key: str) -> dict:
+        return {'variable': variable, 'value_selector': ['prejoin', key, 'output'], 'value_type': 'string'}
+
+    files_node = node(
+        'files',
+        'if-else',
+        '检查图片原件',
+        {
+            'cases': [
+                {
+                    'case_id': 'true',
+                    'id': 'true',
+                    'logical_operator': 'and',
+                    'conditions': [
+                        {
+                            'id': 'files-present',
+                            'varType': 'array[file]',
+                            'variable_selector': ['start', 'images'],
+                            'comparison_operator': 'not empty',
+                            'value': '',
+                        }
+                    ],
+                }
+            ]
+        },
+        200,
+    )
+    pre_vars = [selector(k, 'start', k) for k in ('message_json', 'state_json', 'history_json', 'master_data_json')]
+    prejoin = {
+        'id': 'prejoin',
+        'type': 'custom',
+        'position': {'x': 860, 'y': 250},
+        'positionAbsolute': {'x': 860, 'y': 250},
+        'sourcePosition': 'right',
+        'targetPosition': 'left',
+        'width': 244,
+        'height': 220,
+        'data': {
+            'type': 'variable-aggregator',
+            'title': '汇总前置校验结果',
+            'desc': '有图/无图两支互斥，统一输出前置校验变量',
+            'selected': False,
+            'output_type': 'string',
+            'variables': [['preimg', 'fast'], ['pre', 'fast']],
+            'advanced_settings': {
+                'group_enabled': True,
+                'groups': [
+                    {
+                        'groupId': str(uuid.uuid5(uuid.NAMESPACE_DNS, f'huaxia.spot.prejoin.{k}')),
+                        'group_name': k,
+                        'output_type': 'string',
+                        'variables': [['preimg', k], ['pre', k]],
+                    }
+                    for k in pre_outputs
+                ],
+            },
+        },
+    }
     nodes = [
         node('start', 'start', '现券消息与前态', {'variables': variables}, 0),
-        *img_nodes,
+        files_node,
+        node(
+            'preimg',
+            'code',
+            '现券上下文分析与报价格式化（含原图）',
+            {
+                'code_language': 'python3',
+                'code': preimg_code,
+                'variables': pre_vars,
+                'outputs': outputs(pre_outputs),
+                'retry_config': dict(CODE_RETRY_CONFIG),
+            },
+            540,
+            80,
+        ),
         node(
             'pre',
             'code',
@@ -297,16 +434,64 @@ def build_015() -> dict:
             {
                 'code_language': 'python3',
                 'code': pre_code,
-                'variables': [selector(k, 'start', k) for k in ('message_json', 'state_json', 'history_json', 'master_data_json')]
-                + [selector('images_present', 'imgflag', 'output', 'string')],
+                'variables': pre_vars,
                 'outputs': outputs(pre_outputs),
                 'retry_config': dict(CODE_RETRY_CONFIG),
             },
-            860,
+            540,
+            400,
         ),
-        condition('fast', '确定性解析直出或走模型兜底', 'pre', 'fast', 1120),
-        node('endfast', 'end', '返回现券结构化解析结果', {'outputs': [selector(k, 'pre', k) for k in OUTPUT_NAMES]}, 1380, 40),
-        condition('vision', '图像或文字支路', 'pre', 'image_mode', 1380, 320),
+        prejoin,
+        node(
+            'fast',
+            'if-else',
+            '确定性解析直出或走模型兜底',
+            {
+                'cases': [
+                    {
+                        'case_id': 'true',
+                        'id': 'true',
+                        'logical_operator': 'and',
+                        'conditions': [
+                            {
+                                'id': 'fast-condition',
+                                'varType': 'string',
+                                'variable_selector': ['prejoin', 'fast', 'output'],
+                                'comparison_operator': 'is',
+                                'value': 'yes',
+                            }
+                        ],
+                    }
+                ]
+            },
+            1120,
+        ),
+        node('endfast', 'end', '返回现券结构化解析结果', {'outputs': [pre_sel(k, k) for k in OUTPUT_NAMES]}, 1380, 40),
+        node(
+            'vision',
+            'if-else',
+            '图像或文字支路',
+            {
+                'cases': [
+                    {
+                        'case_id': 'true',
+                        'id': 'true',
+                        'logical_operator': 'and',
+                        'conditions': [
+                            {
+                                'id': 'vision-condition',
+                                'varType': 'string',
+                                'variable_selector': ['prejoin', 'image_mode', 'output'],
+                                'comparison_operator': 'is',
+                                'value': 'yes',
+                            }
+                        ],
+                    }
+                ]
+            },
+            1380,
+            320,
+        ),
         node(
             'ocr',
             'llm',
@@ -343,7 +528,7 @@ def build_015() -> dict:
         gate = branch + 'merge'
         end = 'end' + branch
 
-        args = [selector(k, 'pre', k) for k in ('message_json', 'state_json', 'history_json', 'security_base_state_json')]
+        args = [pre_sel(k, k) for k in ('message_json', 'state_json', 'history_json', 'security_base_state_json')]
         if branch == 'image':
             args.append(selector('ocr_output', 'ocr', 'text'))
         prompt_outputs = ['payload_json', 'message_json', 'security_blocked', *OUTPUT_NAMES]
@@ -404,9 +589,9 @@ def build_015() -> dict:
                     'variables': [
                         selector('model_output', llm, 'text'),
                         selector('message_json', prep, 'message_json'),
-                        selector('state_json', 'pre', 'state_json'),
-                        selector('master_data_json', 'pre', 'master_data_json'),
-                        selector('security_base_state_json', 'pre', 'security_base_state_json'),
+                        pre_sel('state_json', 'state_json'),
+                        pre_sel('master_data_json', 'master_data_json'),
+                        pre_sel('security_base_state_json', 'security_base_state_json'),
                     ],
                     'outputs': outputs(OUTPUT_NAMES),
                     'retry_config': dict(CODE_RETRY_CONFIG),
@@ -419,8 +604,12 @@ def build_015() -> dict:
 
     types = {n['id']: n['data']['type'] for n in nodes}
     pairs = [
-        *img_pairs,
-        ('pre', 'fast', 'source'),
+        ('start', 'files', 'source'),
+        ('files', 'preimg', 'true'),
+        ('files', 'pre', 'false'),
+        ('preimg', 'prejoin', 'source'),
+        ('pre', 'prejoin', 'source'),
+        ('prejoin', 'fast', 'source'),
         ('fast', 'endfast', 'true'),
         ('fast', 'vision', 'false'),
         ('vision', 'ocr', 'true'),
@@ -491,7 +680,7 @@ def _unify_single_outlet_118(doc_in: dict) -> dict:
     document = copy.deepcopy(doc_in)
     graph = document['workflow']['graph']
     nodes = graph['nodes']
-    source_order = ('textmerge', 'imagemerge', 'textprompt', 'imageprompt', 'pre')
+    source_order = ('textmerge', 'imagemerge', 'textprompt', 'imageprompt', 'prejoin', 'pre')
     groups = {name: [] for name in OUTPUT_NAMES}
     seen = {name: set() for name in OUTPUT_NAMES}
     end_ids = []
@@ -658,6 +847,9 @@ def main() -> None:
         ROOT / 'huaxia/spot_bond_parser.py',
         ROOT / 'huaxia/bond_parser/extractors.py',
         ROOT / 'huaxia/spot_bond_context.py',
+        ROOT / 'huaxia/bond_identity.py',
+        ROOT / 'huaxia/spot_reference.py',
+        ROOT / 'huaxia/bond_parser/business_view.py',
         ROOT / 'huaxia/spot_bond_workflow.py',
         ROOT / 'huaxia/ocr_normalize.py',
         ROOT / 'prompts/spot-bond-context.txt',

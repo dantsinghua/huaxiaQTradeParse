@@ -9,14 +9,18 @@
 from __future__ import annotations
 
 import copy
+import math
 import re
 from typing import Any
 
-from huaxia.bond_identity import bond_code_parts, bond_name_key, bond_span_matches, bound_bond_entity, resolve_bond_identity
+from huaxia.bond_identity import (
+    bond_code_display, bond_code_parts, bond_hit_matches, bond_lookup_key, bond_name_key, bond_span_matches,
+    bound_bond_entity, resolve_bond_identity,
+)
 from huaxia.collateral_rules import _request_kind, collateral_conclusion, collateral_uncertain
-from huaxia.context_amendments import am_reference
+from huaxia.context_amendments import am_link_inquiry_views, am_reference, am_sync
 from huaxia.context_collateral import cc_inquiry_anchor, cc_same_peer
-from huaxia.context_engine import CORE_FIELDS, _direction_from_source
+from huaxia.context_engine import _direction_from_source, _missing
 from huaxia.es_sync_fuzzy import EsFuzzyService, is_generic_boilerplate_span
 from huaxia.fuzzy_errors import EsResponseError, MasterRefreshError, MatchDeadline
 from huaxia.guard import discount_to_ratio
@@ -25,7 +29,7 @@ from huaxia.repo_parser.collateral_binding import (
     bind_verified_bonds, checked_collateral_inquiry, collateral_reference_rejected, guard_identity_updates, guard_short_reply,
     is_collateral_action, mark_inquiry_review,
 )
-from huaxia.repo_parser.rules import sync_repo_deals
+from huaxia.repo_parser.rules import supplement_pledge_list, sync_repo_deals
 from huaxia.repo_parser.targets import money_effect_blocked, pending_amendment
 
 _NEGATED_PREFIX_RE = re.compile(r'(?:不给|不出给|不借给|不发给|不发|不用|不是|取消|撤回)\s*(?:[\u4e00-\u9fffA-Za-z0-9\-]{0,12}的)?\s*$')
@@ -297,6 +301,14 @@ def _collateral_mentions(
     return result
 
 
+def _party_name_matches(item: dict, raw: str) -> bool:
+    name = str(raw or '').strip()
+    return bool(name and name in (
+        item.get('raw_mention'), item.get('text'), item.get('matched_value'),
+        item.get('short_name'), item.get('full_name'),
+    ))
+
+
 def account_binding(resolved: dict, role: str, raw: str, *, allow_fuzzy: bool = False) -> dict:
     """槽位是整轮摘要。逐笔输出只复用与本行原值和角色一致的实体。"""
     name = str(raw or '').strip()
@@ -309,23 +321,243 @@ def account_binding(resolved: dict, role: str, raw: str, *, allow_fuzzy: bool = 
             continue
         if item.get('review_required') and not (allow_fuzzy and float(item.get('score') or 0.0) >= 0.80):
             continue
-        if name in (item.get('raw_mention'), item.get('text'), item.get('matched_value'),
-                    item.get('short_name'), item.get('full_name')):
+        if item.get('role_code') in (None, '', role) and _party_name_matches(item, name):
             return item
     return {}
+
+
+_PERSISTED_ENTITY_LIMIT = 32
+_PERSISTED_ENTITY_KEYS = (
+    'entity_id', 'entity_type', 'code', 'primary_key', 'business_id',
+    'short_name', 'full_name', 'matched_value', 'matched_on', 'match_stage',
+    'match_status', 'review_required', 'score', 'raw_mention', 'role_code',
+)
+
+
+def _compact_persisted_entity(hit: dict[str, Any], *, raw_mention: str = '', role_code: str = '') -> dict[str, Any]:
+    out: dict[str, Any] = {}
+    for k in _PERSISTED_ENTITY_KEYS:
+        v = hit.get(k)
+        if v is not None and v != '':
+            out[k] = v
+    if raw_mention:
+        out['raw_mention'] = raw_mention
+    if role_code:
+        out['role_code'] = role_code
+    if 'match_status' not in out:
+        out['match_status'] = 'matched'
+    return out
+
+
+def _lookup_persisted_bond(bond: dict[str, Any], persisted_bonds: dict[str, Any]) -> dict[str, Any] | None:
+    if not isinstance(persisted_bonds, dict) or not persisted_bonds:
+        return None
+    direct = bound_bond_entity(bond, persisted_bonds)
+    if direct is not None:
+        return direct
+    code = str(bond.get('bond_code') or '').strip()
+    market = str(bond.get('market') or '').strip()
+    name = str(bond.get('bond_name_raw') or bond.get('bond_name') or '').strip()
+    if not (code or name):
+        return None
+    hits = [
+        h for h in persisted_bonds.values()
+        if isinstance(h, dict) and bond_hit_matches(h, code, market, name)
+    ]
+    unique = {str(h.get('entity_id') or h.get('code') or ''): h for h in hits if h.get('entity_id') or h.get('code')}
+    return next(iter(unique.values())) if len(unique) == 1 else None
+
+
+def _persist_resolved_entities(state: dict[str, Any], es_resolved: dict[str, Any]) -> None:
+    if not isinstance(state, dict) or not isinstance(es_resolved, dict):
+        return
+    prev = state.get('resolved_entities') if isinstance(state.get('resolved_entities'), dict) else {}
+    accounts = dict(prev.get('accounts')) if isinstance(prev.get('accounts'), dict) else {}
+    bonds = dict(prev.get('bonds')) if isinstance(prev.get('bonds'), dict) else {}
+
+    def _save_account(role: str, ent: Any) -> None:
+        if not isinstance(ent, dict) or not ent.get('entity_id') or ent.get('match_status') == 'ambiguous':
+            return
+        if ent.get('review_required') and float(ent.get('score') or 0.0) < 0.80:
+            return
+        raw_m = str(ent.get('raw_mention') or ent.get('short_name') or ent.get('full_name') or ent.get('text') or '').strip()
+        if not raw_m:
+            return
+        key = f'{role}|{raw_m}'
+        accounts.pop(key, None)
+        accounts[key] = _compact_persisted_entity(ent, raw_mention=raw_m, role_code=role)
+
+    slots = es_resolved.get('slots') if isinstance(es_resolved.get('slots'), dict) else {}
+    for role in ('our_account', 'counterparty_account', 'counterparty_institution'):
+        _save_account(role, slots.get(role))
+    for item in es_resolved.get('items') or []:
+        if isinstance(item, dict) and item.get('role_code') in ('our_account', 'counterparty_account', 'counterparty_institution'):
+            _save_account(str(item['role_code']), item)
+
+    bond_lookup = es_resolved.get('bond_lookup') if isinstance(es_resolved.get('bond_lookup'), dict) else {}
+    for bkey, bhit in bond_lookup.items():
+        if not isinstance(bhit, dict) or not bhit.get('entity_id') or bhit.get('match_status') == 'ambiguous':
+            continue
+        canon = bond_code_display(bhit.get('code') or bhit.get('bond_code') or bhit.get('entity_code')) or str(bkey)
+        if not canon:
+            continue
+        bonds.pop(canon, None)
+        bonds[canon] = _compact_persisted_entity(bhit, role_code='collateral_bond')
+
+    if len(accounts) > _PERSISTED_ENTITY_LIMIT:
+        for old_k in list(accounts.keys())[:-_PERSISTED_ENTITY_LIMIT]:
+            accounts.pop(old_k, None)
+    if len(bonds) > _PERSISTED_ENTITY_LIMIT:
+        for old_k in list(bonds.keys())[:-_PERSISTED_ENTITY_LIMIT]:
+            bonds.pop(old_k, None)
+    if accounts or bonds:
+        state['resolved_entities'] = {'accounts': accounts, 'bonds': bonds}
+
+
+class _MoneyMasterSnapshot:
+    """资金节点只采用本轮检索命中，并复用会话状态内已核实的持久化实体。逐券消歧复用与接收端相同的码名、市场校验。"""
+
+    def __init__(self, master, message):
+        self.matches = []
+        self.warnings = []
+        if not isinstance(master, dict):
+            return
+        self.warnings = [w for w in master.get('es_warnings') or [] if isinstance(w, dict)]
+        raw = str(message.get('raw_text') or '').strip()
+        masked = mask_broker_mentions(raw)
+        for item in master.get('fuzzy_matches') or []:
+            if not isinstance(item, dict) or not isinstance(item.get('entity_id'), str) or not item['entity_id']:
+                continue
+            if item.get('entity_type') not in ('product', 'plan', 'institution', 'bond'):
+                continue
+            start, end = item.get('start'), item.get('end')
+            if (type(start) is not int or type(end) is not int or not 0 <= start < end <= len(raw)
+                    or not masked[start:end].strip() or raw[start:end] != item.get('text')):
+                continue
+            score = item.get('score', 0)
+            if not isinstance(score, (int, float)) or not math.isfinite(score):
+                continue
+            self.matches.append(item)
+
+    def fuzzy_match(self, request):
+        # resolve_bond_identity 会分别按原始券码、市场、简称筛选并处理同码冲突。
+        return {'matches': [m for m in self.matches if m['entity_type'] == 'bond']}
+
+    def resolve(self, result, message, annotated, bond_cache):
+        slots = {}
+        lookup = {}
+        risks = []
+        items = []
+        seen = set()
+        state = result.get('state') if isinstance(result.get('state'), dict) else {}
+        persisted = state.get('resolved_entities') if isinstance(state.get('resolved_entities'), dict) else {}
+        persisted_accounts = persisted.get('accounts') if isinstance(persisted.get('accounts'), dict) else {}
+        persisted_bonds = persisted.get('bonds') if isinstance(persisted.get('bonds'), dict) else {}
+
+        records_to_scan = list(reversed(result.get('current_results') or []))
+        seen_iids = {str(r.get('inquiry_id') or '') for r in records_to_scan if isinstance(r, dict) and r.get('inquiry_id')}
+        for deal in reversed(result.get('deal_results') or []):
+            if isinstance(deal, dict) and str(deal.get('inquiry_id') or '') not in seen_iids:
+                records_to_scan.append(deal)
+
+        for inquiry in records_to_scan:
+            if not isinstance(inquiry, dict) or inquiry.get('status') in ('cancelled', 'withdrawn'):
+                continue
+            fields = inquiry.get('fields') or {}
+            for role in ('our_account', 'counterparty_account', 'counterparty_institution'):
+                name = fields.get(role + '_raw')
+                if not name:
+                    continue
+                allowed = ('institution',) if role == 'counterparty_institution' else ('plan', 'product')
+                matched_here = [
+                    m for m in annotated
+                    if m['entity_type'] in allowed
+                    and m.get('repo_role') != 'excluded_target'
+                    and name in (m.get('text'), m.get('short_name'), m.get('full_name'))
+                ]
+                has_ambig_here = any(m.get('match_status') == 'ambiguous' for m in matched_here)
+                candidates = {
+                    m['entity_id']: m for m in matched_here
+                    if m.get('match_status') != 'ambiguous'
+                }
+                hit = None
+                if len(candidates) == 1:
+                    hit = next(iter(candidates.values()))
+                elif not candidates and not has_ambig_here and persisted_accounts:
+                    cached = persisted_accounts.get(f'{role}|{name}')
+                    if (isinstance(cached, dict) and cached.get('entity_id')
+                            and cached.get('entity_type') in allowed
+                            and cached.get('match_status') != 'ambiguous'
+                            and _party_name_matches(cached, name)):
+                        hit = copy.deepcopy(cached)
+                if hit is not None:
+                    item = {**hit, 'raw_mention': name, 'role_code': role}
+                    slots.setdefault(role, item)
+                    key = (role, name)
+                    if key not in seen:
+                        seen.add(key)
+                        items.append(item)
+        docs = result.get('collateral_results') or []
+        for idx, doc in enumerate(docs, 1):
+            if doc.get('source_message_id') not in (None, message.get('message_id')):
+                continue
+            rid = doc.get('record_id') or f'collateral-{idx}'
+            for n, bond in enumerate(doc.get('bond_items') or [], 1):
+                key = (str(bond.get('bond_code') or ''), str(bond.get('market') or ''),
+                       str(bond.get('bond_name_raw') or bond.get('bond_name') or ''))
+                if key not in bond_cache:
+                    bond_cache[key] = resolve_bond_identity(self, *key, warnings=self.warnings)
+                hit, risk = bond_cache[key]
+                if hit is None and risk is None and persisted_bonds:
+                    cached_bond = _lookup_persisted_bond(bond, persisted_bonds)
+                    if cached_bond is not None:
+                        hit = copy.deepcopy(cached_bond)
+                        bond_cache[key] = (hit, None)
+                if risk:
+                    risks.append({**risk, 'target_ref': f'{rid}#{n}'})
+                if hit:
+                    lookup[bond_lookup_key(*key)] = hit
+                    if hit['entity_id'] not in seen:
+                        seen.add(hit['entity_id'])
+                        items.append({**hit, 'role_code': 'collateral_bond', 'role_label': '质押/验券债券'})
+        return {'domain': 'money_market', 'items': items, 'slots': slots, 'risk_flags': risks,
+                'bond_lookup': lookup, 'driver': 'workflow-snapshot'}
+
+    @classmethod
+    def resolve_persisted(cls, result, message):
+        """当本轮未传入 fuzzy_matches 但 state 已保存已核实实体时，仅从持久化缓存恢复标准名与主键。"""
+        snap = cls({}, message)
+        es_resolved = snap.resolve(result, message, [], {})
+        slots = es_resolved.setdefault('slots', {})
+        es_resolved['our_account_entity'] = slots.get('our_account')
+        es_resolved['counterparty_account_entity'] = slots.get('counterparty_account')
+        es_resolved['counterparty_institution_entity'] = slots.get('counterparty_institution')
+        es_resolved['count'] = len(es_resolved['items'])
+        es_resolved['counts_by_type'] = {
+            typ: len({i['entity_id'] for i in es_resolved['items'] if i.get('entity_type') == typ})
+            for typ in ('institution', 'bond', 'plan', 'product')
+        }
+        result['es_entity_recognitions'] = es_resolved
+        return es_resolved
 
 
 def enrich_repo_result_with_fuzzy_entities(
     engine_result: dict[str, Any],
     *,
     message: dict[str, Any],
-    fuzzy_service: EsFuzzyService,
+    fuzzy_service: EsFuzzyService | _MoneyMasterSnapshot,
     prev_deals: list[dict[str, Any]] | None = None,
     prev_deal_seq: int = 0,
     previous_collaterals: list[dict] | None = None,
+    deal_condition_rule: str | None = None,
 ) -> tuple[dict[str, Any], dict[str, Any]]:
     """在 `repo_parser` 解析动作内运行加固后的模糊匹配接口，识别产品户、资管计划、机构、债券并同步结果。"""
-    res = copy.deepcopy(engine_result)
+    snapshot = isinstance(fuzzy_service, _MoneyMasterSnapshot)
+    res = engine_result if snapshot else copy.deepcopy(engine_result)
+    if not snapshot:
+        # 旧版离线工具仍会在内核之后检索主数据，之前的行不能代表这一步的终态。
+        for key in ('business_rows', 'money_rows', 'money_row_links', 'review_flags'):
+            res.pop(key, None)
     if money_effect_blocked(res):
         empty_es = {
             'domain': 'money_market',
@@ -355,7 +587,10 @@ def enrich_repo_result_with_fuzzy_entities(
     fuzzy_resp: dict[str, Any] = {'protocol': 'huaxia.entity-fuzzy.v1', 'matches': [], 'grouped_matches': {}}
     es_warnings: list[dict[str, Any]] = []
     scan_text = mask_broker_mentions(raw_text)
-    if scan_text.strip() and not is_generic_boilerplate_span(scan_text):
+    if snapshot:
+        fuzzy_resp['matches'] = fuzzy_service.matches
+        es_warnings = fuzzy_service.warnings
+    elif scan_text.strip() and not is_generic_boilerplate_span(scan_text):
         eff_scan = scan_text[:600]
         try:
             payload_fm = {
@@ -390,8 +625,14 @@ def enrich_repo_result_with_fuzzy_entities(
     ]
     span_top_entities: dict[tuple[int, int, str], set[str]] = {}
     span_max_score: dict[tuple[int, int, str], float] = {}
+    def _span_key(hit):
+        kind = str(hit.get('entity_type') or '')
+        if snapshot and kind in ('product', 'plan'):
+            kind = 'account'
+        return int(hit.get('start') or 0), int(hit.get('end') or 0), kind
+
     for m in raw_matches:
-        s_key = (int(m.get('start') or 0), int(m.get('end') or 0), str(m.get('entity_type') or ''))
+        s_key = _span_key(m)
         sc = float(m.get('score') or 0.0)
         prev_sc = span_max_score.get(s_key)
         if prev_sc is None or sc > prev_sc + 1e-9:
@@ -427,8 +668,10 @@ def enrich_repo_result_with_fuzzy_entities(
 
     for m in raw_matches:
         item = copy.deepcopy(m)
-        s_key = (int(item.get('start') or 0), int(item.get('end') or 0), str(item.get('entity_type') or ''))
+        s_key = _span_key(item)
         sc = float(item.get('score') or 0.0)
+        if snapshot and item.get('entity_type') != 'bond' and sc < span_max_score[s_key] - 1e-9:
+            continue
         is_tied_span = (
             abs(sc - span_max_score.get(s_key, sc)) <= 1e-9
             and len(span_top_entities.get(s_key, set()) - {''}) > 1
@@ -459,8 +702,13 @@ def enrich_repo_result_with_fuzzy_entities(
         and x.get('repo_role') != 'excluded_target'
         and x.get('match_status') != 'ambiguous'
     ]
-    our_acc_cand = next((x for x in active_accounts if x.get('repo_role') == 'our_account'), None)
-    cp_acc_cand = next((x for x in active_accounts if x.get('repo_role') == 'counterparty_account'), None)
+    def _one_role_candidate(items, role):
+        hits = [x for x in items if x.get('repo_role') == role and x.get('match_status') != 'ambiguous']
+        keys = {(x.get('entity_type'), x.get('entity_id') or x.get('text')) for x in hits}
+        return hits[0] if len(keys) == 1 else None
+
+    our_acc_cand = _one_role_candidate(active_accounts, 'our_account')
+    cp_acc_cand = _one_role_candidate(active_accounts, 'counterparty_account')
     if our_acc_cand is None and cp_acc_cand is None and len(active_accounts) == 1:
         only_acc = active_accounts[0]
         # 修改量价时提到的产品可用于定位原笔，不能据发言人把它再填进另一侧。
@@ -473,11 +721,8 @@ def enrich_repo_result_with_fuzzy_entities(
 
     cp_inst_cand = None
     for role_prio in ('counterparty_institution', 'account_manager_institution', 'mentioned_institution'):
-        cp_inst_cand = next(
-            (x for x in institutions if x.get('repo_role') == role_prio and x.get('match_status') != 'ambiguous'),
-            None,
-        )
-        if cp_inst_cand is not None:
+        cp_inst_cand = _one_role_candidate(institutions, role_prio)
+        if any(x.get('repo_role') == role_prio for x in institutions):
             break
 
     def _display_entity_name(ent: dict[str, Any]) -> str:
@@ -485,7 +730,9 @@ def enrich_repo_result_with_fuzzy_entities(
 
     def _backfill_inquiry(inq: dict[str, Any]) -> bool:
         changed = False
-        if inq.get('status') == 'cancelled' or pending_amendment(inq, state):
+        if (inq.get('status') == 'cancelled' or pending_amendment(inq, state)
+                or inq.get('inquiry_id') in (state.get('blocked_inquiries') or {})
+                or message.get('source_text_complete') is False):
             return False
         touched = (
             str(inq.get('updated_message_id') or '') == mid
@@ -494,6 +741,7 @@ def enrich_repo_result_with_fuzzy_entities(
         if not touched:
             return False
         inf = inq.setdefault('fields', {})
+        original = dict(inf)
         inq_fdir = inf.get('funding_direction')
         has_ref_cue = bool(re.search(r'这笔|上面|刚才', raw_text))
         has_fa_cue = bool(re.search(r'(?<!不)发(?:给|到)?(?!行|票|布|单号)', raw_text))
@@ -511,12 +759,12 @@ def enrich_repo_result_with_fuzzy_entities(
         )
         if (not inf.get('our_account_raw') or explicit_our_acct_change) and our_acc_cand is not None:
             val = _display_entity_name(our_acc_cand)
-            if val and val not in (inf.get('our_account_raw'), inf.get('counterparty_account_raw')):
+            if val and val != inf.get('our_account_raw') and not _party_name_matches(our_acc_cand, inf.get('counterparty_account_raw')):
                 inf['our_account_raw'] = val
                 changed = True
         if (not inf.get('counterparty_account_raw') or explicit_cp_acct_change) and cp_acc_cand is not None:
             val = _display_entity_name(cp_acc_cand)
-            if val and val not in (inf.get('counterparty_account_raw'), inf.get('our_account_raw')):
+            if val and val != inf.get('counterparty_account_raw') and not _party_name_matches(cp_acc_cand, inf.get('our_account_raw')):
                 inf['counterparty_account_raw'] = val
                 changed = True
         if not inf.get('counterparty_institution_raw') and cp_inst_cand is not None:
@@ -525,8 +773,11 @@ def enrich_repo_result_with_fuzzy_entities(
                 inf['counterparty_institution_raw'] = val
                 changed = True
         if changed:
-            from huaxia.context_engine import _missing as _repo_missing_fields
-            missing = _repo_missing_fields(inf)
+            if snapshot:
+                for field in ('our_account_raw', 'counterparty_account_raw', 'counterparty_institution_raw'):
+                    if inf.get(field) != original.get(field):
+                        inq.setdefault('field_sources', {})[field] = {'kind': 'master_match', 'message_ids': [mid]}
+            missing = _missing(inf)
             inq['missing_fields'] = missing
             if not missing and not inq.get('issues') and inq.get('status') == 'draft':
                 inq['status'] = 'confirmed'
@@ -661,28 +912,43 @@ def enrich_repo_result_with_fuzzy_entities(
             collateral_enriched = True
 
     if slot_backfilled:
-        res['current_results'] = copy.deepcopy(state.get('inquiries') or [])
+        if snapshot:
+            registry = am_sync(state)
+            res['business_records'] = copy.deepcopy(list(registry.values()))
+        # 保留已被内核标记为待确认的历史询价，不能因本轮补户解除其他笔的保护。
+        held_inquiries = {item['inquiry_id']: item for item in res.get('current_results') or []
+                          if item.get('inquiry_id') in (state.get('blocked_inquiries') or {})}
+        res['current_results'] = [copy.deepcopy(held_inquiries.get(item.get('inquiry_id'), item))
+                                  for item in state.get('inquiries') or []]
+        if snapshot:
+            # 重建展示副本后按询价自身登记的业务编号补回版本。保留待核保护，不借用焦点报价。
+            am_link_inquiry_views(res['current_results'], registry)
         res['final_results'] = [copy.deepcopy(i) for i in res['current_results'] if i.get('status') == 'confirmed']
+    if slot_backfilled and not snapshot:
         sync_repo_deals(
             state,
             res,
             message,
             prev_deals=prev_deals,
             prev_deal_seq=prev_deal_seq,
+            deal_condition_rule=deal_condition_rule,
             force=True,
         )
         res['state'] = state
 
     # 3. 运行语料槽位与全文融合实体绑定（复用本轮已计算的 fuzzy_resp 与 turn_bond_cache，杜绝重复检索）
-    resolve_kwargs: dict[str, Any] = {'precomputed_fuzzy': fuzzy_resp}
-    if _supports_bond_cache(fuzzy_service):
-        resolve_kwargs['bond_cache'] = turn_bond_cache
-    es_resolved = fuzzy_service.resolve_corpus_entities(
-        'money_market',
-        message,
-        res,
-        **resolve_kwargs,
-    )
+    if snapshot:
+        es_resolved = fuzzy_service.resolve(res, message, annotated_matches, turn_bond_cache)
+    else:
+        resolve_kwargs: dict[str, Any] = {'precomputed_fuzzy': fuzzy_resp}
+        if _supports_bond_cache(fuzzy_service):
+            resolve_kwargs['bond_cache'] = turn_bond_cache
+        es_resolved = fuzzy_service.resolve_corpus_entities(
+            'money_market',
+            message,
+            res,
+            **resolve_kwargs,
+        )
     if es_warnings:
         es_resolved.setdefault('es_warnings', []).extend(es_warnings)
     if collateral_enriched:
@@ -715,17 +981,29 @@ def enrich_repo_result_with_fuzzy_entities(
                     stored['inquiry_id'] = iid
     if collateral_enriched and not es_resolved.get('risk_flags') and not res.get('deal_results'):
         # 仅继续紧邻的明确押券补充，禁止按最后一张成交或一次验券结果回写。
-        from huaxia.repo_parser.rules import supplement_pledge_list
-        supplement_pledge_list(state, res, message)
+        if snapshot:
+            res['_supplement_pledge'] = True
+        else:
+            supplement_pledge_list(state, res, message)
     slots = es_resolved.setdefault('slots', {})
 
-    # 若槽位级 lookup 因缺失前缀/同音字未命中，优先采用本轮句法消歧后的精准匹配实体补齐
-    if slots.get('our_account') is None and our_acc_cand is not None:
-        slots['our_account'] = copy.deepcopy(our_acc_cand)
-    if slots.get('counterparty_account') is None and cp_acc_cand is not None:
-        slots['counterparty_account'] = copy.deepcopy(cp_acc_cand)
-    if slots.get('counterparty_institution') is None and cp_inst_cand is not None:
-        slots['counterparty_institution'] = copy.deepcopy(cp_inst_cand)
+    # 句法角色仅可补空。双方明示的账户名称优先，不能将一侧的产品代码贴在另一侧的户名上。
+    party_fields = [x.get('fields') or {} for x in res.get('current_results') or [] if x.get('status') != 'cancelled']
+    for role, candidate, opposite in (
+        ('our_account', our_acc_cand, 'counterparty_account'),
+        ('counterparty_account', cp_acc_cand, 'our_account'),
+        ('counterparty_institution', cp_inst_cand, None),
+    ):
+        if slots.get(role) or not candidate:
+            continue
+        names = {f[role + '_raw'] for f in party_fields if f.get(role + '_raw')}
+        if names and (len(names) != 1 or not _party_name_matches(candidate, next(iter(names)))):
+            continue
+        if opposite and not names and any(
+            _party_name_matches(candidate, f.get(opposite + '_raw')) for f in party_fields
+        ):
+            continue
+        slots[role] = copy.deepcopy(candidate)
 
     es_resolved['our_account_entity'] = slots.get('our_account')
     es_resolved['counterparty_account_entity'] = slots.get('counterparty_account')
@@ -759,7 +1037,14 @@ def enrich_repo_result_with_fuzzy_entities(
             if et in ('institution', 'bond', 'plan', 'product'):
                 es_resolved.setdefault('grouped', {}).setdefault(et, []).append(copy.deepcopy(m))
 
-    res['es_entity_recognitions'] = {k: v for k, v in es_resolved.items() if k != 'bond_lookup'}
+    if snapshot:
+        es_resolved['count'] = len(es_resolved['items'])
+        es_resolved['counts_by_type'] = {
+            typ: len({i['entity_id'] for i in es_resolved['items'] if i.get('entity_type') == typ})
+            for typ in ('institution', 'bond', 'plan', 'product')
+        }
+    _persist_resolved_entities(state, es_resolved)
+    res['es_entity_recognitions'] = es_resolved if snapshot else {k: v for k, v in es_resolved.items() if k != 'bond_lookup'}
     res['fuzzy_entity_recognitions'] = {
         'protocol': fuzzy_resp.get('protocol', 'huaxia.entity-fuzzy.v1'),
         'matches': annotated_matches,
@@ -772,3 +1057,96 @@ def enrich_repo_result_with_fuzzy_entities(
         'counterparty_institution_entity': es_resolved.get('counterparty_institution_entity'),
     }
     return res, es_resolved
+
+
+def enrich_authoritative_ocr_result(
+    workflow_result: dict[str, Any],
+    *,
+    message: dict[str, Any],
+    fuzzy_service: EsFuzzyService,
+    prev_deals: list[dict[str, Any]] | None = None,
+    prev_deal_seq: int = 0,
+    previous_collaterals: list[dict] | None = None,
+    deal_condition_rule: str | None = None,
+) -> tuple[dict[str, Any], dict[str, Any]]:
+    """工作流权威模式下对 Vision OCR 产出的实体/押券补跑 ES 模糊匹配并清除已核实的 BOND_IDENTITY_UNRESOLVED。"""
+    enriched, es_resolved = enrich_repo_result_with_fuzzy_entities(
+        workflow_result,
+        message=message,
+        fuzzy_service=fuzzy_service,
+        prev_deals=prev_deals,
+        prev_deal_seq=prev_deal_seq,
+        previous_collaterals=previous_collaterals,
+        deal_condition_rule=deal_condition_rule,
+    )
+    state = enriched.get('state') if isinstance(enriched.get('state'), dict) else {}
+    # 若本轮 deal_results 中存在未进入 current_results 的账户或已持久化实体，补齐映射并持久化
+    persisted = state.get('resolved_entities') if isinstance(state.get('resolved_entities'), dict) else {}
+    p_accounts = persisted.get('accounts') if isinstance(persisted.get('accounts'), dict) else {}
+    p_bonds = persisted.get('bonds') if isinstance(persisted.get('bonds'), dict) else {}
+    slots = es_resolved.setdefault('slots', {})
+    items = es_resolved.setdefault('items', [])
+    seen_eids = {str(it.get('entity_id') or '') for it in items if isinstance(it, dict)}
+    for deal in enriched.get('deal_results') or []:
+        if not isinstance(deal, dict) or deal.get('status') in ('cancelled', 'withdrawn'):
+            continue
+        df = deal.get('fields') or {}
+        for role, ptypes in (
+            ('our_account', ('product', 'plan', 'institution')),
+            ('counterparty_account', ('plan', 'product', 'institution')),
+            ('counterparty_institution', ('institution',)),
+        ):
+            raw_v = str(df.get(role + '_raw') or '').strip()
+            if not raw_v or slots.get(role):
+                continue
+            hit = p_accounts.get(f'{role}|{raw_v}')
+            if not hit and hasattr(fuzzy_service, 'lookup_best_entity'):
+                try:
+                    cand = fuzzy_service.lookup_best_entity(raw_v, ptypes)
+                    if isinstance(cand, dict) and cand.get('match_status') != 'ambiguous' and float(cand.get('score') or 0.0) >= 0.80:
+                        hit = cand
+                except Exception:  # noqa: BLE001
+                    hit = None
+            if isinstance(hit, dict) and hit.get('entity_id'):
+                ent = {**hit, 'raw_mention': raw_v, 'role_code': role}
+                slots[role] = ent
+                es_resolved[role + '_entity'] = ent
+                if str(ent['entity_id']) not in seen_eids:
+                    seen_eids.add(str(ent['entity_id']))
+                    items.append(ent)
+
+    bond_lookup = es_resolved.setdefault('bond_lookup', {})
+    # 清除已通过 post-OCR ES 成功绑定实体的 BOND_IDENTITY_UNRESOLVED 风险标记
+    resolved_refs: set[str] = set()
+    for c_idx, doc in enumerate(enriched.get('collateral_results') or [], 1):
+        if not isinstance(doc, dict):
+            continue
+        rid = doc.get('record_id') or f'collateral-{c_idx}'
+        for n, bond in enumerate(doc.get('bond_items') or [], 1):
+            if not isinstance(bond, dict):
+                continue
+            if not bound_bond_entity(bond, bond_lookup) and p_bonds:
+                cb = _lookup_persisted_bond(bond, p_bonds)
+                if cb is not None:
+                    bkey = bond_lookup_key(
+                        str(bond.get('bond_code') or ''),
+                        str(bond.get('market') or ''),
+                        str(bond.get('bond_name_raw') or bond.get('bond_name') or ''),
+                    )
+                    bond_lookup[bkey] = copy.deepcopy(cb)
+            if bound_bond_entity(bond, bond_lookup):
+                resolved_refs.add(f'{rid}#{n}')
+    if resolved_refs and isinstance(es_resolved.get('risk_flags'), list):
+        es_resolved['risk_flags'] = [
+            fl for fl in es_resolved['risk_flags']
+            if not (isinstance(fl, dict) and fl.get('code') == 'BOND_IDENTITY_UNRESOLVED'
+                    and fl.get('target_ref') in resolved_refs)
+        ]
+
+    _persist_resolved_entities(state, es_resolved)
+    enriched['es_entity_recognitions'] = copy.deepcopy(es_resolved)
+    if isinstance(enriched.get('fuzzy_entity_recognitions'), dict):
+        enriched['fuzzy_entity_recognitions']['our_account_entity'] = es_resolved.get('our_account_entity')
+        enriched['fuzzy_entity_recognitions']['counterparty_account_entity'] = es_resolved.get('counterparty_account_entity')
+        enriched['fuzzy_entity_recognitions']['counterparty_institution_entity'] = es_resolved.get('counterparty_institution_entity')
+    return enriched, es_resolved

@@ -147,6 +147,7 @@
     .template p { flex: 1; }
     .template small { display: block; margin-top: 3px; line-height: 1.65; }
     .template > svg { color: var(--muted); }
+    .legacy a { color: var(--blue); text-decoration: underline; text-underline-offset: 3px; }
     .icon { display: grid; place-items: center; width: 36px; height: 36px; border-radius: 10px; background: #22d3ee1a; color: var(--cyan); flex-shrink: 0; }
     .icon.purple { color: var(--violet); background: #8b5cf626; }
     .icon svg { width: 20px; height: 20px; }
@@ -192,6 +193,12 @@
     .filters button:hover { color: white; background: #ffffff0d; }
     .filters button[aria-pressed=true] { background: #3b82f62b; color: #bfdbfe; box-shadow: inset 0 0 0 1px #60a5fa52; }
     .scroll { min-height: 0; flex: 1; overflow: auto; scrollbar-color: #395270 transparent; scrollbar-width: thin; }
+    #row-search { margin: 9px 12px; padding: 7px 10px; font-size: 12px; }
+    .origin .participants { margin-top: 5px; }
+    .run-evidence { font-size: 12px; border: 1px solid var(--line); border-radius: 10px; overflow: hidden; margin-top: 12px; }
+    .run-evidence .facts div { padding: 7px 12px; }
+    .run-evidence .wide { grid-column: 1 / -1; }
+    .run-evidence dd { font-family: var(--mono); }
     #rows { padding: 8px 10px; }
     .group { padding: 6px 7px; color: var(--muted); font-size: 12px; font-weight: 500; }
     .message { display: block; width: 100%; text-align: left; padding: 12px; margin-bottom: 4px; border: 1px solid transparent; border-bottom-color: var(--line); border-radius: 11px; overflow-wrap: anywhere; }
@@ -335,8 +342,8 @@
       </div>
       <nav class="row" id="batch-tools" aria-label="工作台和模板">
         <a class="btn bare" href="/"><svg aria-hidden="true"><use href="#back"/></svg>实时测试台</a>
-        <a class="btn" href="/api/batch/template.xlsx?mode=raw" download><svg aria-hidden="true"><use href="#download"/></svg>原始模板</a>
-        <a class="btn" href="/api/batch/template.xlsx?mode=gold" download><svg aria-hidden="true"><use href="#download"/></svg>带标注模板</a>
+        <a class="btn" href="/api/batch/template.xlsx?mode=raw&amp;layout=terminal" download><svg aria-hidden="true"><use href="#download"/></svg>原始模板</a>
+        <a class="btn" href="/api/batch/template.xlsx?mode=gold&amp;layout=terminal" download><svg aria-hidden="true"><use href="#download"/></svg>带标注模板</a>
       </nav>
     </div>
     <section id="batch-pending" role="tabpanel" hidden><h2>待完善</h2></section>
@@ -348,7 +355,7 @@
         <div class="intro between">
           <div>
             <h2 id="import-title">导入现券语料</h2>
-            <p>先预览对话，再按文件顺序逐条解析。已有标注可一同导入，也可跑完后再核对。</p>
+            <p>终端消息按时间从早到晚排列，同一会话逐轮解析。已有标注可一同导入，也可跑完后再核对。</p>
           </div>
           <button class="btn" id="backToJob" hidden>返回当前批次</button>
         </div>
@@ -364,26 +371,27 @@
               <label>导入格式
                 <select id="mode"><option value="auto">自动识别</option><option value="raw">原始语料</option><option value="gold">带标注语料</option></select>
               </label>
-              <label id="trader-label">本方发言人
+              <label id="trader-label">旧表本方发言人
                 <input id="trader" type="text" autocomplete="off" placeholder="选填，与发送方名称一致">
               </label>
             </div>
-            <p class="tip"><svg aria-hidden="true"><use href="#info"/></svg><span id="role-hint">依次按收发方向、本方身份、本方发言人、有效批注判断角色。均未指定时，「本方」「我方」「交易员」视作本方，其余视作对方。</span></p>
+            <p class="tip"><svg aria-hidden="true"><use href="#info"/></svg><span id="role-hint">消息角色填发送或接收。姓名固定为本方，对方姓名固定为对方，收发改变时两列不互换。旧版表格仍按发送方、接收方填写。</span></p>
           </section>
           <section class="panel guide">
             <h3>下载空白模板</h3>
-            <a class="template row" href="/api/batch/template.xlsx?mode=raw" download>
+            <a class="template row" href="/api/batch/template.xlsx?mode=raw&amp;layout=terminal" download>
               <span class="icon"><svg aria-hidden="true"><use href="#sheet"/></svg></span>
-              <p><strong>原始语料 · 5 列</strong><small>填写发送方、接收方、序号、消息时间、消息内容。完成后可下载解析结果。</small></p>
+              <p><strong>原始语料 · 8 列</strong><small>消息角色、姓名、对方用户类型、对方姓名|昵称、备注名、对方机构、消息时间、消息内容。也接受“对方姓名”表头。</small></p>
               <svg aria-hidden="true"><use href="#download"/></svg>
             </a>
-            <a class="template row" href="/api/batch/template.xlsx?mode=gold" download>
+            <a class="template row" href="/api/batch/template.xlsx?mode=gold&amp;layout=terminal" download>
               <span class="icon purple"><svg aria-hidden="true"><use href="#compare"/></svg></span>
-              <p><strong id="gold-title">带标注语料 · 18 列</strong><small id="gold-hint">追加 13 个业务字段。发送方和接收方可填真实姓名，支持旧版 4 列和 17 列文件。</small></p>
+              <p><strong id="gold-title">带标注语料 · 21 列（兼容旧版 18 列）</strong><small id="gold-hint">原始八列之后追加 13 个业务字段，备注名可空。</small></p>
               <svg aria-hidden="true"><use href="#download"/></svg>
             </a>
-            <p class="tip"><svg aria-hidden="true"><use href="#info"/></svg><span id="columns-hint">序号重置开启新案例，有效批注可延续原会话。加入「行方反馈（三类核对）」列后，本方误报行情、上文给价未承接、退价未识别三类按消息固定计错，其余含空白计正确。复跑结果单列。旧「行方标注复核」中的三类反馈单独核对，其余复核文字仍按档排除。</span></p>
-            <p class="muted">同一消息有多档标注时，续行留空前五列，旧版留空前四列。所有工作表合计最多 50,000 个非空数据行，最多 128 列。</p>
+            <p class="tip"><svg aria-hidden="true"><use href="#info"/></svg><span id="columns-hint">两人会话分别保留历史，同一时间按工作表和行号排序。加入「行方反馈（三类核对）」列后，本方误报行情、上文给价未承接、退价未识别三类按消息固定计错，其余含空白计正确。复跑结果单列。旧「行方标注复核」中的三类反馈单独核对，其余复核文字仍按档排除。</span></p>
+            <p class="muted">同一消息有多档标注时，续行留空前八列。旧版留空原有消息列。所有工作表合计最多 50,000 个非空数据行，最多 128 列。</p>
+            <p class="muted legacy">旧版模板　<a href="/api/batch/template.xlsx?mode=raw">原始 5 列</a>　<a href="/api/batch/template.xlsx?mode=gold">带标注</a></p>
           </section>
         </div>
       </section>
@@ -408,6 +416,7 @@
             </div>
             <div class="metric">成功<strong id="success"></strong></div>
             <div class="metric">失败<strong id="fails"></strong></div>
+            <div class="metric" id="skippedMetric" hidden>同会话跳过<strong id="skipped"></strong></div>
             <div class="metric" title="包括已结束的成功和失败消息，含重试耗时">平均耗时<strong id="average"></strong></div>
             <div class="metric">批次耗时<strong id="elapsed"></strong></div>
             <div class="metric score" id="detailScore" title="全部指定字段一致的明细数 / 可核标注明细数">明细准确率<strong id="accuracy"></strong></div>
@@ -430,6 +439,7 @@
               <button data-filter="unlabeled">未标注</button>
               <button data-filter="unparsed">未解析</button>
             </div>
+            <input id="row-search" type="search" aria-label="检索消息" placeholder="检索姓名、机构、时间或消息内容">
             <div id="rows" class="scroll"></div>
             <div id="pager" class="between pager" hidden>
               <button id="prevPage" class="btn small">上一页</button>
@@ -452,6 +462,16 @@
       </div>
     </main>
   </div>
+  <template id="batch-inspector">
+    <!-- batch-inspector-template -->
+    <style>
+      :host { display: block; min-width: 0; color: var(--text-primary); margin: 14px 0; }
+      .domain-inspector-group { min-height: 0; }
+      .inspector-card { min-width: 0; overflow-wrap: anywhere; }
+      .card-header, .card-title, .spot-deal-head { flex-wrap: wrap; }
+      .turn-workflow { display: none; }
+    </style>
+  </template>
   <script src="/tester_money.js"></script>
   <script>
   'use strict';
@@ -462,7 +482,18 @@
   // 资金工作区由脚本创建，创建后再将页签从静态占位区关联到工作区。
   $('batch-money').setAttribute('aria-controls', moneyPanel.id);
   const panels = new Map();
-  const tabForHash = () => ({'#money':$('batch-money'), '#es':$('batch-es')})[location.hash] || $('batch-spot');
+  function batchReviewLink(hash) {
+    const route = /^#(spot|money)\/(.*)$/.exec(hash);
+    if (!route) return null;
+    const match = /^([0-9a-f]{32})(?:\/(m[1-9]\d*))?$/.exec(route[2]);
+    return {money:route[1] === 'money', id:match?.[1] || null, key:match?.[2] || null};
+  }
+  const initialReview = batchReviewLink(location.hash);
+  function tabForHash() {
+    if (location.hash === '#es') return $('batch-es');
+    if (location.hash === '#money' || batchReviewLink(location.hash)?.money) return $('batch-money');
+    return $('batch-spot');
+  }
   let visible = null;
 
   // 各业务持有自己的工作区。切页只暂停查询，既不终止执行也不重发请求。
@@ -476,7 +507,9 @@
     const money = tab === $('batch-money');
     const pending = tab === $('batch-es');
     const target = new URL(location.href);
-    target.hash = money ? 'money' : pending ? 'es' : '';
+    if (pending || batchReviewLink(target.hash)?.money !== money) {
+      target.hash = money ? 'money' : pending ? 'es' : '';
+    }
     if (target.href !== location.href) history.replaceState(history.state,'',target);
     $('batch-tools').hidden = pending;
     $('batch-pending').hidden = !pending;
@@ -508,7 +541,7 @@
   }
 
   function updateTemplates(container,api) {
-    for (const link of container.querySelectorAll('a[download][href*="template.xlsx"]')) {
+    for (const link of container.querySelectorAll('a[href*="template.xlsx"]')) {
       link.href = api + '/template.xlsx' + link.search;
     }
   }
@@ -527,23 +560,45 @@
     event.preventDefault();
     openBatchTab($('batch-spot'));
   };
-  window.addEventListener('hashchange', () => openBatchTab(tabForHash()));
+  window.addEventListener('hashchange', () => {
+    // 同一个标签页粘贴另一条复核链接，重新创建工作区，隔离旧行的异步回执。
+    if (batchReviewLink(location.hash)) return location.reload();
+    openBatchTab(tabForHash());
+  });
   openBatchTab(tabForHash());
+
+  // 每次只挂载本轮的一套空卡片。视图在影子树中，选择询价只读快照。
+  function mountBatchInspector(host, turn, history = []) {
+    /* batch-inspector-functions */
+    const root = host.attachShadow({mode:'open'});
+    const template = $('batch-inspector').content;
+    const group = turn.domain === 'money_market' ? 'money-inspector-group' : 'spot-inspector-group';
+    const cards = template.getElementById(group).cloneNode(true);
+    cards.style.display = 'flex';
+    cards.querySelectorAll('.stream-card').forEach(card => card.remove());
+    cards.querySelectorAll('[onclick]').forEach(button => button.removeAttribute('onclick'));
+    for (const style of template.querySelectorAll('style')) root.append(style.cloneNode(true));
+    root.append(cards);
+    renderTurnResult(turn, {
+      root, domain:turn.domain, sessionKey:turn.session_id, turns:[turn], selected:0,
+      inquiryHistory:[...history, turn],
+    });
+  }
 
   function createBatchPanel(tab, panel, money) {
     const $ = id => panel.querySelector('#' + id);
     const API = money ? '/api/batch/money' : '/api/batch';
     const storageKey = money ? 'huaxia.money.batch.id' : 'huaxia.spot.batch.id';
+    let review = initialReview?.money === money ? initialReview : null;
     if (money) {
       updateTemplates(panel, API);
       $('file').setAttribute('aria-label','选择资金语料');
       $('import-title').textContent = '导入资金语料';
       $('trader-label').hidden = true;
       $('mode').parentElement.style.gridColumn = '1 / -1';
-      $('role-hint').textContent = '发送方、接收方可填「我方」「对方」，也可填姓名或昵称。用姓名时在表尾加「收发方向」并填「发送」或「接收」，有角色或有效批注可省略。';
-      $('gold-title').textContent = '带标注语料 · 23 列';
-      $('gold-hint').textContent = '追加 18 个业务字段，支持行情、询价、成交、验券、对券。多笔分行，兼容旧版 4 列和 22 列文件。';
-      $('columns-hint').textContent = '只核对已填字段，意图用于配对。数量填万元，利率、折扣按百分数填。可在末尾加「会话」「引用序号」「引用档位」和标注用的「行方标注复核」。';
+      $('gold-title').textContent = '带标注语料 · 26 列（兼容旧版 23 列）';
+      $('gold-hint').textContent = '追加 18 个业务字段，支持行情、询价、成交、验券、对券。多笔分行，兼容旧版原始和带标注文件。';
+      $('columns-hint').textContent = '只核对已填字段，意图用于配对。数量填万元，利率、折扣按百分数填。同一会话按时间接续，同一时间按工作表和行号排序。';
     }
     const pageSize = 100;
     const rows = new Map();
@@ -560,6 +615,7 @@
     let task = null, filter = 'all', following = true, current = null, pollRetryCount = 0;
     let keys = [], pageKeys = [], page = 0, activeKey = null;
     const rowIndex = {
+      terminal: false, search: '',
       order: new Map(),
       allKeys: [],
       matched: new Set(),
@@ -569,6 +625,7 @@
       bank: new Set(),
       remaining: new Set(),
       running: new Set(),
+      skipped: new Set(),
       finished: new Set(),
       lastFinished: null,
       initialized: false,
@@ -581,7 +638,7 @@
     let active = false, initialized = false, pollId = 0, pollRequest;
     let listTop = 0, detailTop = 0;
 
-    // Excel 和服务返回的所有文本都经 textContent 插入。
+    // 原始字段和核对信息只作为纯文本插入，复用的解析卡片在其渲染器内转义。
     function node(tag, cls, value) {
       const element = document.createElement(tag);
       if (cls) element.className = cls;
@@ -633,7 +690,8 @@
       const gold = mode === 'gold';
       const done = m.completed + m.failed;
       const percent = m.total ? Math.min(100, 100 * done / m.total) : 0;
-      $('jobMode').textContent = (gold ? '带标注' : '原始语料') + ' · Dify 工作流';
+      $('jobMode').textContent = (gold ? '带标注' : '原始语料') + ' · Dify 工作流' +
+        (m.sessions != null ? ' · ' + m.sessions + ' 个会话' : '');
       const phaseTag = phases[phase] || [phase || '—', ''];
       $('phase').textContent = phaseTag[0];
       $('phase').className = 'tag ' + phaseTag[1];
@@ -641,8 +699,6 @@
       $('fill').style.width = percent + '%';
       $('track').setAttribute('aria-valuenow', Math.round(percent));
       $('success').textContent = m.completed;
-      $('fails').textContent = m.failed;
-      $('fails').classList.toggle('zero', !m.failed);
       $('average').textContent = done ? duration(m.average_ms) : '—';
       $('elapsed').textContent = phase === 'ready' ? '—' : duration(m.elapsed_ms);
       $('detailScore').hidden = $('messageScore').hidden = $('filters').hidden = !gold;
@@ -695,6 +751,7 @@
       rowIndex.bank.clear();
       rowIndex.remaining.clear();
       rowIndex.running.clear();
+      rowIndex.skipped.clear();
       rowIndex.finished.clear();
       rowIndex.lastFinished = null;
       rowIndex.initialized = false;
@@ -731,6 +788,7 @@
       const bankChanged = syncSet(rowIndex.bank, k, row.bank_review?.status === 'failed');
       const remChanged = syncSet(rowIndex.remaining, k, row.bank_review?.replay === '仍有差异');
       syncSet(rowIndex.running, k, row.state === 'running');
+      syncSet(rowIndex.skipped, k, row.state === 'skipped_after_error');
       const isFin = row.state === 'done' || row.state === 'failed' || row.state === 'skipped_after_error';
       const finChanged = syncSet(rowIndex.finished, k, isFin);
       if (isFin) {
@@ -778,10 +836,17 @@
       if (keysDirty || rowIndex.keysFilter !== filter || rowIndex.keysPhase !== completed) {
         if (filter !== 'all') {
           keys = orderedKeys(rowIndex[filter]);
-        } else if (completed && (rowIndex.unlabeled.size || rowIndex.unparsed.size)) {
+        } else if (!rowIndex.terminal && completed && (rowIndex.unlabeled.size || rowIndex.unparsed.size)) {
           keys = orderedKeys(rowIndex.matched).concat(orderedKeys(rowIndex.unlabeled), orderedKeys(rowIndex.unparsed));
         } else {
           keys = rowIndex.allKeys;
+        }
+        if (rowIndex.search) {
+          keys = keys.filter(key => {
+            const r = rows.get(key);
+            return [r.sender,r.receiver,r.peer_remark,r.peer_org,r.time,r.text].some(
+              text => text != null && String(text).toLowerCase().includes(rowIndex.search));
+          });
         }
         rowIndex.keysFilter = filter;
         rowIndex.keysPhase = completed;
@@ -797,6 +862,8 @@
       from.title = '发送方';
       to.title = '接收方';
       meta.append(node('span','number','#' + valueOf(row.seq)),from,node('span','','→'),to,node('span','',valueOf(row.time)));
+      if (row.message_role) meta.append(node('span','',row.message_role));
+      if (row.terminal && row.peer_org) meta.append(node('span','',row.peer_org));
       if (row.seconds != null) meta.append(node('span','duration',duration(row.seconds * 1000)));
       return meta;
     }
@@ -816,7 +883,7 @@
         status.append(tag([row.bank_review ? '逐档' + text : text,tone]));
       }
       if (present(row.warning)) status.append(tag([row.warning,'warn row-warning']));
-      if (money && present(row.label_warning)) status.append(tag([row.label_warning,'warn row-warning']));
+      if (present(row.label_warning)) status.append(tag([row.label_warning,'warn row-warning']));
       return status;
     }
     function message(row) {
@@ -834,7 +901,7 @@
       if (rebuild) {
         const content = document.createDocumentFragment();
         let previous = '';
-        const grouped = filter === 'all' && task.phase === 'completed' && task.mode === 'gold' && (task.metrics.unparsed || task.metrics.unlabeled);
+        const grouped = !rowIndex.terminal && filter === 'all' && task.phase === 'completed' && task.mode === 'gold' && (task.metrics.unparsed || task.metrics.unlabeled);
         for (const key of slice) {
           const row = rows.get(key);
           const name = group(row);
@@ -903,6 +970,13 @@
       const button = e.target.closest('.message');
       if (button) pick(button.dataset.key);
     };
+    $('row-search').oninput = () => {
+      rowIndex.search = $('row-search').value.trim().toLowerCase();
+      following = false;
+      rowIndex.keysFilter = null;
+      indexRows();
+      select(keys[0], null);
+    };
     $('filters').onclick = e => {
       const button = e.target.closest('[data-filter]');
       if (!button) return;
@@ -915,6 +989,8 @@
       following = !following;
       if (following) {
         filter = 'all';
+        rowIndex.search = $('row-search').value = '';
+        rowIndex.keysFilter = null;
         indexRows();
         select(activeKey ?? current, null);
       } else $('follow').setAttribute('aria-pressed','false');
@@ -971,15 +1047,66 @@
       if (detail.bank_feedback) card.append(node('p','note reason','行方反馈　' + detail.bank_feedback));
       return card;
     }
-    function renderDetails(row, details, error, loading = false) {
+    function showTurn(panel, row, result) {
+      const turn = result.turn;
+      const runId = turn?.workflow_run_id || result.workflow_run_id || result.run_id;
+      const workflow = turn?.workflow_id || result.workflow_id;
+      const model = turn?.used_llm ?? result.used_llm;
+      const view = turn?.ui_view;
+      if (row.state !== 'done' && row.state !== 'failed') return;
+      if (turn || row.terminal || runId || workflow) {
+        const box = node('section','run-evidence');
+        const facts = node('dl','facts');
+        const fact = (name, value, cls = '') => {
+          const cell = node('div',cls);
+          cell.append(node('dt','',name),node('dd','',valueOf(value)));
+          facts.append(cell);
+        };
+        const status = turn?.engine_result?.processing_status ?? view?.processing_status;
+        const label = status === 'needs_clarification' ? '待澄清' : status === 'ok' ? '已完成' : status;
+        fact('本轮状态', row.state === 'failed' ? '失败' : label || states[row.state][0]);
+        fact('处理耗时', view?.elapsed_ms != null ? view.elapsed_ms + ' ms' : duration(row.seconds == null ? null : row.seconds * 1000));
+        fact('调用大模型', typeof model === 'boolean' ? (model ? '是' : '否') : '未记录');
+        if (turn?.workflow_attempts?.length > 1) fact('本轮调用次数',turn.workflow_attempts.length);
+        fact('工作流编号',workflow,'wide');
+        fact('运行号',runId || '未返回运行号','wide');
+        box.append(facts);
+        if (!runId && row.state === 'done') box.append(node('p','note reason','本轮缺少运行号，无法核实 Dify 执行结果。'));
+        panel.append(box);
+      }
+      if (row.state !== 'done') return;
+      if (!view) {
+        if (row.terminal) panel.append(node('p','note reason','未返回本轮快照，仅能查看已有明细。'));
+        return;
+      }
+      const heading = node('div','between detail-top');
+      heading.append(node('h3','','本轮解析'), node('span','','询价单显示本轮后的会话状态'));
+      const host = node('section','turn-inspector');
+      host.dataset.key = row.key;
+      host.setAttribute('aria-label','本轮解析卡片');
+      panel.append(heading,host);
+      mountBatchInspector(host, turn, result.inquiry_history || []);
+    }
+    function renderDetails(row, details, error, result = null) {
       const panel = $('details');
       panel.replaceChildren();
       const origin = node('div','origin');
       const info = rowMeta(row);
-      info.append(node('span','',row.sheet));
-      origin.append(info,node('p','original',row.text), rowStatus(row));
+      info.append(node('span','',[row.sheet, row.row != null ? '第 ' + row.row + ' 行' : ''].filter(Boolean).join(' · ')));
+      origin.append(info);
+      if (row.terminal) {
+        const people = node('div','row meta participants');
+        for (const [label, value] of [['本方',row.our],['对方',row.peer],['对方用户类型',row.peer_type],
+                                      ['备注名',row.peer_remark],['对方机构',row.peer_org]]) {
+          people.append(node('span','',label + ' ' + valueOf(value)));
+        }
+        people.append(node('span','number','会话内第 ' + valueOf(row.seq) + ' 轮'));
+        origin.append(people);
+      }
+      origin.append(node('p','original',row.text), rowStatus(row));
       panel.append(origin);
       if (error || row.error) panel.append(node('p','notice error',row.error || error));
+      if (result) showTurn(panel, row, result);
       if (row.bank_review) {
         const review = row.bank_review;
         panel.append(node('p', review.status === 'failed' ? 'note bad' : 'note',
@@ -991,7 +1118,7 @@
       const title = node('div','between detail-top');
       title.append(node('h3','',task.mode === 'gold' ? '标注与实测' : '解析明细'));
       panel.append(title);
-      const noFields = !loading && row.verdict === 'excluded' &&
+      const noFields = result && row.verdict === 'excluded' &&
         details.every(detail => !fields.some(f => !(money && f === '意图') && present(detail.gold[f]))
                                 && !present(detail.reason) && !present(detail.bank_feedback));
       if (noFields) {
@@ -1006,7 +1133,13 @@
           skipped_after_error: '前序消息解析失败，同会话后续消息已跳过',
           missing: '未找到对应的原始消息',
         };
-        panel.append(node('p','empty',hint[row.state] || '本条消息未产生业务明细'));
+        const stopped = task.phase === 'failed' && ['pending','running'].includes(row.state);
+        const turn = result?.turn;
+        const view = turn?.ui_view;
+        const hasOutput = turn?.business_rows?.length || view?.deal_list?.length || view?.deal_info ||
+          view?.batch_quotes?.length || view?.money_rows?.length || view?.repo_deals?.length || view?.money_collaterals?.length;
+        const empty = hasOutput ? '没有额外的核对明细' : '本条消息未产生业务明细';
+        panel.append(node('p','empty',stopped ? '批次已停止，本条未完成' : hint[row.state] || empty));
         return;
       }
       const references = details.filter(isReference).length;
@@ -1060,22 +1193,29 @@
         panel.replaceChildren(node('p','empty','请选择有消息的分组'));
         return;
       }
-      renderDetails(row,[],null,true);
+      renderDetails(row,[],null);
       if (task.mode === 'raw' && ['pending','running'].includes(row.state)) return;
       panel.setAttribute('aria-busy','true');
       if (row.state === 'done') panel.lastChild.textContent = '正在读取解析明细…';
       detailRequest = new AbortController();
       try {
         const result = await request(pathFor(id) + '/rows/' + encodeURIComponent(row.key),{},detailRequest);
-        if (ticket !== detailId || task?.id !== id || result.row.key !== current) return;
+        if (ticket !== detailId || task?.id !== id || current !== row.key) return;
+        const turn = result.turn;
+        if (result.row?.key !== row.key || (turn && turn.domain !== (money ? 'money_market' : 'spot_bond')) ||
+            (turn && row.terminal && (turn.session_id !== row.session ||
+              (turn.message?.source_sequence != null && turn.message.source_sequence !== row.seq)))) {
+          throw new Error('详情与选中消息不匹配，请重新读取。');
+        }
         // 另一页可能已补标。用任务快照同步汇总和行列表，再读取当前行的详情。
         if (!isActivePhase(task.phase) && result.batchVersion > task.version) {
           recheck(id);
           return;
         }
-        renderDetails(result.row,result.details,result.error);
+        renderDetails(result.row,result.details || [],result.error,result);
       } catch (err) {
         if (ticket !== detailId || task?.id !== id) return;
+        renderDetails(row,[],null);
         panel.lastChild.remove();
         const retry = node('button','btn','重新读取详情');
         retry.onclick = showDetails;
@@ -1094,6 +1234,8 @@
 
     const pathFor = id => API + '/' + encodeURIComponent(id);
     function remember(id) {
+      // 从报告只读打开的批次不能顶替当前标签页原先的任务，失效也不清空它。
+      if (review) return;
       try {
         if (id) sessionStorage.setItem(storageKey,id);
         else sessionStorage.removeItem(storageKey);
@@ -1102,7 +1244,7 @@
       }
     }
     async function request(path, {download = false, ...options} = {}, controller = new AbortController()) {
-      const timeout = setTimeout(() => controller.abort(), options.method === 'POST' || download ? 180000 : 30000);
+      const timeout = setTimeout(() => controller.abort(), options.method === 'POST' || download ? 600000 : 120000);
       try {
         const response = await fetch(path,{...options, cache:'no-store', signal:controller.signal});
         const batchVersion = Number(response.headers?.get?.('X-Batch-Version'));
@@ -1142,13 +1284,23 @@
       if (!fresh && (task.id !== snapshot.id || snapshot.version < task.version)) return;
       const {rows:changes, ...metadata} = snapshot;
       const wasRunning = isActivePhase(task?.phase);
+      const stopped = snapshot.phase === 'failed' && task?.phase !== snapshot.phase;
       const previous = current;
-      if (reset) rows.clear();
+      if (reset) {
+        rows.clear();
+        rowIndex.terminal = changes.some(row => row.terminal && row.state !== 'missing');
+      }
       for (const row of changes) rows.set(row.key,row);
       task = metadata;
       if (fresh) {
         // 旧批次的详情可能在重新导入期间才失效。新批次不继承其回查和按钮锁定。
         if (action === 'import') {
+          if (review) {
+            review = null;
+            const target = new URL(location.href);
+            target.hash = money ? 'money' : '';
+            history.replaceState(history.state,'',target);
+          }
           ++pollId;
           pollRequest?.abort();
           pollRequest = null;
@@ -1159,22 +1311,34 @@
         $('filename').textContent = filename || (money ? '资金解析批次' : '现券解析批次');
         $('filename').title = filename || '';
         filter = 'all';
+        rowIndex.search = $('row-search').value = '';
         current = null;
         following = true;
         showSetup(false);
         remember(task.id);
       }
       if (action === 'labels') {
-        filter = 'matched';
+        filter = rowIndex.terminal ? 'all' : 'matched';
+        rowIndex.search = $('row-search').value = '';
         current = null;
         following = false;
       }
       if (task.error) notice(task.error,true);
       summary();
-      if (!reset && changes.length === 0 && action === 'poll' && wasRunning === isActivePhase(task.phase)) return;
+      if (!reset && !stopped && changes.length === 0 && action === 'poll' && wasRunning === isActivePhase(task.phase)) return;
       indexRows({reset, rows: changes});
+      const skipped = rowIndex.skipped.size;
+      $('skippedMetric').hidden = !skipped;
+      $('skipped').textContent = skipped;
+      // failed 在批次汇总中包括因前序失败而跳过的消息。
+      $('fails').textContent = task.metrics.failed - skipped;
+      $('fails').classList.toggle('zero', task.metrics.failed === skipped);
+      if (action === 'restore' && review?.key) {
+        pick(review.key);
+        return;
+      }
       const track = following && (isActivePhase(task.phase) || wasRunning) && activeKey;
-      const updated = reset ? null : new Set(changes.map(row => row.key));
+      const updated = reset || stopped ? null : new Set(changes.map(row => row.key));
       select(track || current,updated,Boolean(track && track !== previous));
     }
     function schedule(id,delay = 800) {
@@ -1225,6 +1389,10 @@
         if (ticket !== pollId || (task && task.id !== id)) return;
         if (snapshot.id !== id || (task && snapshot.version < task.version)) {
           throw new Error('任务编号或版本与当前批次不一致。');
+        }
+        if (restore && review?.key && !snapshot.rows.some(row => row.key === review.key)) {
+          expire('复核链接中的消息不在该批次中，请核对来源行。');
+          return;
         }
         pollRetryCount = 0;
         deferredPoll = null;
@@ -1349,7 +1517,16 @@
       if (!initialized) {
         initialized = true;
         let saved = null;
-        try { saved = sessionStorage.getItem(storageKey); } catch {}
+        if (review) {
+          if (!review.id) {
+            showSetup(true);
+            notice('复核链接中的批次编号或消息位置无效。',true);
+            return;
+          }
+          saved = review.id;
+        } else {
+          try { saved = sessionStorage.getItem(storageKey); } catch {}
+        }
         if (saved) {
           notice('正在恢复当前批次…');
           refresh(saved);

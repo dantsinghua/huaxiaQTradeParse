@@ -2,7 +2,7 @@
 """华夏理财（现券 + 资金）前后端手工验证对话与逐条实时解析工作台服务 (msg_tester_web)。
 
 架构契约：
-1. 本服务仅负责前端 2026 Aurora Glass 可视化工作台、4列语料模板（消息角色、我方、对方、消息内容）生成与解析、
+1. 本服务负责可视化工作台、终端八列消息导入、旧模板兼容、
    分场景原始演示语料下发（不含任何预置解析结果），以及现券三路下游接口本地回调观测。
 2. 页面期间的所有单条/逐条演示/导入消息解析请求，100% 实时通过 HTTP 调用独立后台服务 `msg_receiver`，
    由 `msg_receiver` 实时请求远端 Dify 1.18 工作流或实时编译执行 Dify 1.18 YAML DSL 节点（零预置 Mock 数据）。
@@ -63,11 +63,13 @@ from huaxia.msg_receiver_service import load_env_file
 from huaxia.bond_identity import bond_lookup_key
 from huaxia.money_fields import MONEY_DOMAIN, money_view_rows
 from huaxia.repo_parser.money_rows import project_money_rows
-from huaxia.tester_batch import BatchError, BatchJob, BatchRowBudget, BatchService, configured_parser
+from huaxia.tester_batch import BatchError, BatchRowBudget, BatchService, configured_parser
+from huaxia.tester_ui_assets import render_batch_page
 from huaxia.tester_batch_export import export_batch
 from huaxia.tester_batch_io import MAX_BYTES as BATCH_MAX_BYTES
 from huaxia.tester_batch_io import _MAX_RECORD_TEXT_CHARS as BATCH_MAX_RECORD_TEXT_CHARS
 from huaxia.tester_batch_io import import_workbook, template_bytes
+from huaxia.terminal_messages import terminal_session_id
 from huaxia.ws_hub import (
     SimpleWebSocketClient,
     compute_ws_accept,
@@ -180,9 +182,12 @@ class MockDownstreamStore:
 class ReceiverGatewayClient:
     """严格通过 HTTP 调用独立后台 msg_receiver 服务的轻量客户端。"""
 
-    def __init__(self, base_url: str, api_key: str | None = None, timeout: int = 120,
+    def __init__(self, base_url: str, api_key: str | None = None, timeout: int = 900,
                  ca_file: str | None = None) -> None:
         self.base_url = base_url.rstrip('/')
+        self.supports_replay = False
+        self.private_test_backend = False
+        self.legacy_batch_tool = False
         self.api_key = (api_key or '').strip() or None
         self.timeout = int(timeout)
         # 与 /api/mq/ws 转发一致：内网自签 HTTPS 读取 HTTP_CA_FILE，其余 HTTP API 同样校验该 CA。
@@ -232,6 +237,8 @@ class ReceiverGatewayClient:
         eff_timeout = self.timeout if timeout is None else timeout
         try:
             with self._opener.open(req, timeout=eff_timeout) as resp:
+                if urllib.parse.urlsplit(req.full_url).path.endswith('/v1/identity/config'):
+                    self.supports_replay = resp.headers.get('X-Huaxia-Tester-Replay') == '1'
                 return resp.status, json.loads(resp.read().decode('utf-8'))
         except urllib.error.HTTPError as he:
             try:
@@ -285,7 +292,7 @@ _OVERLOAD_503_BODY = (
 class TesterWebHTTPServer(socketserver.ThreadingMixIn, http.server.HTTPServer):
     daemon_threads = True
     allow_reuse_address = True
-    request_timeout = 60
+    request_timeout = 900
     overload_timeout = 0.15
     max_concurrent = 64
     max_ws = 32
@@ -423,29 +430,36 @@ def make_tester_handler(
     trace_polling = os.getenv('MSG_TESTER_TRACE_POLLING') == '1'
 
     def _fetch_own_identity() -> dict | None:
-        """向独立后台拉取当前本方机构与交易员 UIN 配置（失败或不可用时静默回退 None）。"""
-        base_url = getattr(gateway, 'base_url', None)
-        if not isinstance(base_url, str) or not base_url.strip():
+        """获取测试台当前身份。私有端无法取得时明确拒绝导入，旧独立工具允许无身份端点。"""
+        private = getattr(gateway, 'private_test_backend', False) is True
+        if not private and not isinstance(getattr(gateway, 'base_url', None), str):
             return None
         try:
-            call_fn = gateway.call
-            try:
-                has_timeout = 'timeout' in inspect.signature(call_fn).parameters
-            except (TypeError, ValueError):
-                has_timeout = False
-            if has_timeout:
-                short_timeout = min(3.0, float(getattr(gateway, 'timeout', 3.0) or 3.0))
-                code, res = call_fn('GET', '/v1/identity/config', timeout=short_timeout)
+            if 'timeout' in inspect.signature(gateway.call).parameters:
+                timeout = min(3.0, float(getattr(gateway, 'timeout', 3.0) or 3.0))
+                code, data = gateway.call('GET', '/v1/identity/config', timeout=timeout)
             else:
-                code, res = call_fn('GET', '/v1/identity/config')
-        except Exception:
+                code, data = gateway.call('GET', '/v1/identity/config')
+        except Exception as exc:
+            if private:
+                raise BatchError(503, '无法读取测试台本方身份，本次导入未开始。') from exc
             return None
-        if code != 200 or not isinstance(res, dict):
+        if code != 200 or not isinstance(data, dict):
+            if private:
+                raise BatchError(503, '无法读取测试台本方身份，本次导入未开始。')
             return None
-        prof = res.get('identity_profile') or res.get('profile') or res.get('own_identity') or res
-        if not isinstance(prof, dict):
-            return None
-        if not any(k in prof for k in ('canonical_name', 'org_aliases', 'own_traders', 'own_trader_uins', 'schema_version')):
+        prof = data.get('identity_profile') or data.get('profile') or data.get('own_identity') or data
+        if private:
+            if (not isinstance(prof, dict) or not isinstance(prof.get('canonical_name'), str)
+                    or not prof['canonical_name'].strip() or not isinstance(prof.get('own_traders'), list)
+                    or not isinstance(prof.get('org_aliases'), list)):
+                raise BatchError(503, '身份配置响应不完整，本次导入未开始。')
+            if (getattr(gateway, 'supports_replay', False) is not True
+                    and getattr(gateway, 'legacy_batch_tool', False) is not True):
+                raise BatchError(503, '当前测试接收器未启用共享 Dify 工作流，本次导入未开始。')
+        elif not isinstance(prof, dict) or not any(
+            k in prof for k in ('canonical_name', 'org_aliases', 'own_traders', 'own_trader_uins', 'schema_version')
+        ):
             return None
         return prof
 
@@ -598,7 +612,10 @@ def make_tester_handler(
                     mode = param('mode', 'raw')
                     if mode not in ('raw', 'gold'):
                         raise BatchError(400, '请选择原始或带标注模板。')
-                    return workbook(template_bytes(mode, domain=domain), prefix + '-' + mode)
+                    layout = param('layout', 'legacy')
+                    if layout not in ('terminal', 'legacy'):
+                        raise BatchError(400, '未知的模板版本。')
+                    return workbook(template_bytes(mode, domain=domain, layout=layout), prefix + '-' + mode)
                 if not is_get and (path == '/api/batch/import' or path.endswith('/labels')):
                     if self.headers.get_content_type() != 'application/octet-stream':
                         raise BatchError(400, '请一次上传一个 Excel 文件。')
@@ -618,60 +635,21 @@ def make_tester_handler(
                     raw = self._read_bytes()
                     try:
                         own_identity = _fetch_own_identity()
-                        try:
-                            iw_params = inspect.signature(import_workbook).parameters.values()
-                            iw_accepts_id = any(
-                                p.name == 'identity_profile' or p.kind == inspect.Parameter.VAR_KEYWORD
-                                for p in iw_params
-                            )
-                        except (TypeError, ValueError):
-                            iw_accepts_id = False
+                        options = {'domain': domain}
+                        if own_identity is not None:
+                            options['identity_profile'] = own_identity
                         if path == '/api/batch/import':
-                            mode_arg = param('mode', 'auto')
-                            trader_arg = param('trader')
-                            load_fn = batches.load
-                            try:
-                                load_accepts_id = 'identity_profile' in inspect.signature(load_fn).parameters
-                            except (TypeError, ValueError):
-                                load_accepts_id = False
-                            if load_accepts_id:
-                                obj = load_fn(name, raw, mode_arg, trader_arg, identity_profile=own_identity)
-                            elif (
-                                own_identity is not None
-                                and iw_accepts_id
-                                and isinstance(batches, BatchService)
-                                and getattr(type(batches), 'load', None) is BatchService.load
-                            ):
-                                parsed_mode, parsed_items = import_workbook(
-                                    name,
-                                    raw,
-                                    mode=mode_arg,
-                                    trader=trader_arg,
-                                    domain=batches.domain,
-                                    identity_profile=own_identity,
-                                )
-                                job = BatchJob(
-                                    parsed_mode,
-                                    parsed_items,
-                                    domain=batches.domain,
-                                    halt_session_on_error=batches.halt_session_on_error,
-                                )
-                                job._row_budget = batches._row_budget
-                                with batches.lock:
-                                    batches._evict_for_capacity_locked(len(job.rows))
-                                    batches.jobs[job.id] = job
-                                obj = job.snapshot()
+                            mode, trader = param('mode', 'auto'), param('trader')
+                            if own_identity is not None and getattr(batches.load, '__func__', None) is BatchService.load:
+                                obj = batches.register(*import_workbook(name, raw, mode, trader, **options))
                             else:
-                                obj = load_fn(name, raw, mode_arg, trader_arg)
+                                obj = batches.load(name, raw, mode, trader)
                         else:
                             match = re.fullmatch(r'/api/batch/([0-9a-f]{32})/labels', path)
                             if not match:
                                 raise BatchError(404, '找不到批次，请重新上传。')
                             job = batches.get(match[1])
-                            iw_kwargs = {'domain': domain}
-                            if iw_accepts_id and own_identity is not None:
-                                iw_kwargs['identity_profile'] = own_identity
-                            _, labels = import_workbook(name, raw, 'gold', **iw_kwargs)
+                            _, labels = import_workbook(name, raw, 'gold', **options)
                             obj = job.attach(labels)
                     except ValueError as exc:
                         raise BatchError(400, str(exc)) from None
@@ -699,8 +677,7 @@ def make_tester_handler(
                         ),
                     )
                 if is_get and key:
-                    with job.lock:
-                        detail, version = job.detail(key), job.version
+                    detail, version = job.detail_with_version(key)
                     return reply(200, detail, version)
                 if is_get and action == 'export.xlsx':
                     if not export_sem.acquire(blocking=False):
@@ -758,21 +735,22 @@ def make_tester_handler(
             if path in ('/', '/index.html'):
                 return self._send_bytes(200, 'text/html; charset=utf-8', UI_HTML_PATH.read_bytes())
             if path in ('/batch', '/batch/'):
-                return self._send_bytes(200, 'text/html; charset=utf-8', BATCH_UI_PATH.read_bytes(), {'Cache-Control': 'no-store'})
+                page = render_batch_page(BATCH_UI_PATH.read_bytes(), UI_HTML_PATH.read_bytes())
+                return self._send_bytes(200, 'text/html; charset=utf-8', page, {'Cache-Control': 'no-store'})
             if path.startswith('/api/batch/'):
                 return self._batch(path, qs)
             if path == '/api/template.xlsx':
                 return self._send_bytes(
                     200,
                     'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',
-                    build_template_xlsx_bytes(),
+                    build_template_xlsx_bytes(layout=qs.get('layout', ['legacy'])[0]),
                     {'Content-Disposition': 'attachment; filename="huaxia_chat_import_template.xlsx"'},
                 )
             if path == '/api/template.csv':
                 return self._send_bytes(
                     200,
                     'text/csv; charset=utf-8',
-                    build_template_csv_bytes(),
+                    build_template_csv_bytes(layout=qs.get('layout', ['legacy'])[0]),
                     {'Content-Disposition': 'attachment; filename="huaxia_chat_import_template.csv"'},
                 )
             if path == '/tester_live.js':
@@ -935,6 +913,14 @@ def make_tester_handler(
                 return self._send_json(200, ack)
 
             try:
+                if path == '/api/terminal/session-id':
+                    parts = body.get('parties')
+                    if (not isinstance(parts, list) or len(parts) != 4
+                            or not all(isinstance(v, str) for v in parts)
+                            or not all(v.strip() for v in parts[:2])):
+                        return self._send_json(422, {'error': 'PARTIES_INVALID'})
+                    sid = terminal_session_id(*(v.strip() for v in parts))
+                    return self._send_json(200, {'session_id': sid})
                 if path == '/api/messages/parse':
                     route = '/v1/messages/parse' + ('?async=1' if qs.get('async') == ['1'] else '')
                     try:
@@ -1026,19 +1012,19 @@ def make_tester_handler(
                     code, res = gateway.call('POST', '/v1/entities/es-config', body)
                     return self._send_json(code, res)
 
-                # 仅拆解 4 列导入文件/文本为原始消息序列（供前端逐条发送实时调用 Dify 解析）
+                # 先完成整表校验。模拟页用当前业务域解码，再按会话逐条调用 Dify。
                 if path == '/api/parse-import-text':
-                    msgs = self._import_messages(None, body['text'])
+                    msgs = self._import_messages(None, body['text'], body.get('domain') or 'spot_bond')
                     return self._send_json(200, {'messages': msgs, 'count': len(msgs)})
 
                 if path == '/api/parse-import-file':
                     fname = (qs.get('filename') or [''])[0]
-                    msgs = self._import_messages(fname, raw)
+                    msgs = self._import_messages(fname, raw, (qs.get('domain') or ['spot_bond'])[0])
                     return self._send_json(200, {'messages': msgs, 'count': len(msgs)})
 
                 # 保留兼容后端批量顺序解析接口
                 if path == '/api/import-text':
-                    msgs = self._import_messages(None, body['text'])
+                    msgs = self._import_messages(None, body['text'], body.get('domain') or 'spot_bond')
                     code, res = gateway.call('POST', '/v1/sessions/batch-parse', {
                         'domain': body.get('domain') or 'spot_bond',
                         'reset_before': bool(body.get('reset_before', True)),
@@ -1050,7 +1036,7 @@ def make_tester_handler(
                     fname = (qs.get('filename') or [''])[0]
                     dom = (qs.get('domain') or ['spot_bond'])[0]
                     reset_before = ((qs.get('reset') or ['1'])[0]) == '1'
-                    msgs = self._import_messages(fname, raw)
+                    msgs = self._import_messages(fname, raw, dom)
                     code, res = gateway.call('POST', '/v1/sessions/batch-parse', {
                         'domain': dom,
                         'reset_before': reset_before,
@@ -1077,9 +1063,11 @@ def make_tester_handler(
 
             return self._send_json(404, {'error': 'NOT_FOUND'})
 
-        def _import_messages(self, name, raw):
+        def _import_messages(self, name, raw, domain='spot_bond'):
             try:
-                msgs = parse_four_column_text(raw) if name is None else decode_uploaded_messages(name, raw)
+                options = dict(domain=domain, identity_profile=_fetch_own_identity)
+                msgs = (parse_four_column_text(raw, **options) if name is None
+                        else decode_uploaded_messages(name, raw, **options))
             except (zipfile.BadZipFile, ET.ParseError, KeyError, zlib.error, EOFError, csv.Error) as exc:
                 _LOG.warning('[TESTER] request_id=%s operation=import exception=%s',
                              _REQUEST_ID.get(), type(exc).__name__)
@@ -1217,7 +1205,7 @@ def main(argv: list[str] | None = None) -> int:
         receiver_api_key = args.receiver_api_key or os.environ.get('MSG_TESTER_INTERNAL_KEY', '')
         if not 1 <= private_port <= 65535 or private_port == port or not receiver_api_key.strip():
             raise ValueError('TESTER_INTERNAL_PORT_AND_KEY_REQUIRED')
-    timeout_sec = int(os.environ.get('MSG_RECEIVER_TIMEOUT_SECONDS', '120'))
+    timeout_sec = int(os.environ.get('MSG_RECEIVER_TIMEOUT_SECONDS', '900'))
     default_domain = os.environ.get('DEFAULT_DOMAIN', 'spot_bond').strip().lower()
     if default_domain not in ('spot_bond', 'money_market'):
         default_domain = 'spot_bond'
@@ -1244,12 +1232,18 @@ def main(argv: list[str] | None = None) -> int:
 
     # 只有上方明确选择的同机私有测试端口可以为跑批提供证券补全。
     tester_gateway = gateway if private_port and args.receiver_url is None else None
+    gateway.private_test_backend = tester_gateway is not None
+    # 显式启用旧独立工具的测试环境可以回读旧批，不给终端八列提供第二套配置。
+    gateway.legacy_batch_tool = os.getenv('ENGINE_MODE', '').strip().lower() == 'dsl'
     row_budget = BatchRowBudget()
-    batches = BatchService(lambda: configured_parser(tester_gateway=tester_gateway), row_budget=row_budget)
+    batches = BatchService(
+        lambda: configured_parser(tester_gateway=tester_gateway), row_budget=row_budget,
+        replay_gateway=tester_gateway,
+    )
     money_batches = BatchService(
         lambda: configured_parser(tester_gateway=tester_gateway, domain=MONEY_DOMAIN),
         domain=MONEY_DOMAIN,
-        row_budget=row_budget,
+        row_budget=row_budget, replay_gateway=tester_gateway,
     )
     server = TesterWebHTTPServer(
         (host, port),

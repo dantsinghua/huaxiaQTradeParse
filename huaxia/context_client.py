@@ -28,6 +28,15 @@ DIFY_CB_FAILURES = max(2, int(os.environ.get('HUAXIA_DIFY_CB_FAILURES') or 5))
 DIFY_CB_OPEN_SECONDS = max(1.0, float(os.environ.get('HUAXIA_DIFY_CB_OPEN_SECONDS') or 15.0))
 # Dify 限流和内部错误也走同一套有限退避。其余 HTTP 拒绝不重试。
 _TRANSIENT_HTTP_CODES = (408, 429, 500, 502, 503, 504)
+DIFY_QUOTA_EXHAUSTED = 'DIFY_QUOTA_EXHAUSTED'
+_HARD_QUOTA_CODE = re.compile(r'(?<!\w)(?:insufficient_quota|dify_quota_exhausted)(?!\w)', re.I)
+_RATE_LIMIT = re.compile(
+    r'rate[_ -]limit|too many requests|per[_ -]?(?:second|minute)|\b(?:rpm|tpm|qps)\b|每秒|每分钟', re.I,
+)
+_QUOTA_MESSAGE = re.compile(
+    r'\b(?:quota (?:has been |is )?(?:exhausted|exceeded)|exceeded (?:your |the )?(?:current |monthly )?quota)\b',
+    re.I,
+)
 _TRANSIENT_RUN_MARKERS = (
     'upstream connection failed',
     '500 internal server error',
@@ -196,7 +205,34 @@ class DifyCircuitBreaker:
             }
 
 
+def _quota_refusal(*fields) -> bool:
+    # 明确的供应商代码优先。分钟级调用限制不应被通用的额度提示误判为整批终止。
+    text = ' '.join(str(field) for field in fields if field)
+    if _HARD_QUOTA_CODE.search(text):
+        return True
+    if _RATE_LIMIT.search(text):
+        return False
+    return bool(_QUOTA_MESSAGE.search(text))
+
+
+def is_dify_quota_exhausted(exc: Exception) -> bool:
+    """仅认供应商明确拒绝。普通 429、请求频率限制和网络超时仍按原策略处理。"""
+    if isinstance(exc, DifyRunError):
+        return _quota_refusal(getattr(exc, 'dify_code', ''), str(exc))
+    if isinstance(exc, urllib.error.HTTPError):
+        if hasattr(exc, 'dify_quota_exhausted'):
+            return bool(exc.dify_quota_exhausted)
+        dify_code = getattr(exc, 'dify_code', '')
+        dify_msg = getattr(exc, 'dify_message', '')
+        if dify_code or dify_msg:
+            return _quota_refusal(dify_code, dify_msg)
+        return _quota_refusal(getattr(exc, 'reason', ''))
+    return False
+
+
 def _is_transient_transport_error(exc: Exception) -> bool:
+    if is_dify_quota_exhausted(exc):
+        return False
     return (
         isinstance(exc, (TimeoutError, ssl.SSLError, json.JSONDecodeError))
         or (isinstance(exc, urllib.error.HTTPError) and exc.code in _TRANSIENT_HTTP_CODES)
@@ -253,6 +289,8 @@ def _extract_dify_http_error(exc: urllib.error.HTTPError, secrets=()) -> tuple[s
                     return 'non_json_error', non_json_msg
                 raw_code = body.get('code')
                 raw_msg = body.get('message')
+                # 限流分类只读错误字段；独立于以下面向日志的脱敏和长度限制。
+                exc.dify_quota_exhausted = _quota_refusal(raw_code, raw_msg, body.get('error'))
                 if raw_msg is None and 'error' in body:
                     err_val = body.get('error')
                     if isinstance(err_val, dict):
@@ -302,6 +340,8 @@ _DIFY_CALL_ERRORS = (
 
 
 def _is_transient_parse_error(exc: Exception) -> bool:
+    if is_dify_quota_exhausted(exc):
+        return False
     if _is_transient_transport_error(exc):
         return True
     if isinstance(exc, DifyRunError) and not isinstance(exc, DifyCircuitOpenError):
@@ -318,7 +358,7 @@ class DifyContextClient:
         self,
         base_url,
         key_file=None,
-        timeout=120,
+        timeout=300,
         *,
         api_key=None,
         ca_file=None,
@@ -690,11 +730,20 @@ class DifyContextClient:
                         raise DifyRunError('DIFY_INVALID_RESPONSE_BODY', status='failed')
                     data = body.get('data') or {}
                     if not isinstance(data, dict) or data.get('status') != 'succeeded':
-                        raise DifyRunError(
-                            (data.get('error') if isinstance(data, dict) else None) or 'WORKFLOW_NOT_SUCCEEDED',
-                            body.get('workflow_run_id'),
-                            status=data.get('status') if isinstance(data, dict) else 'failed',
+                        failed = data if isinstance(data, dict) else {}
+                        reason = failed.get('error') or 'WORKFLOW_NOT_SUCCEEDED'
+                        is_quota = _quota_refusal(failed.get('code'), reason)
+                        error = DifyRunError(
+                            DIFY_QUOTA_EXHAUSTED if is_quota else reason,
+                            body.get('workflow_run_id') or failed.get('id'),
+                            status=failed.get('status') or 'failed',
                         )
+                        error.workflow_id = failed.get('workflow_id')
+                        if is_quota:
+                            error.dify_code = DIFY_QUOTA_EXHAUSTED
+                        elif failed.get('code') == 'rate_limit_exceeded':
+                            error.dify_code = 'rate_limit_exceeded'
+                        raise error
                     run_id = body.get('workflow_run_id') or data.get('id')
                     if getattr(self, 'require_run_id', False) and not str(run_id or '').strip():
                         raise DifyRunError('DIFY_RUN_ID_MISSING', run_id=None, status='failed')

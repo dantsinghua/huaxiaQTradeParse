@@ -226,7 +226,8 @@
   function sessionLabel(room) {
     const ev = room.last;
     const target = ev.message_type === 'group' ? `群聊 ${ev.counterparty || ev.group_id}` : ev.counterparty;
-    const identity = [ev.collector_id, ev.channel, ev.account_id, target, ev.session_id].filter(Boolean).join(' / ');
+    const identity = [ev.collector_id, ev.channel, ev.account_id, target, ev.counterparty_institution,
+      ev.counterparty_type, ev.session_id].filter(Boolean).join(' / ');
     return identity + (room.unread ? `  (新 ${room.unread})` : '');
   }
 
@@ -261,15 +262,19 @@
   }
 
   function choose(room) {
-    if (!room) return;
+    if (!room || room === current) return;
+    if (current) {
+      current.saved = { id: selected?.id, following, drawLimit, scrollTop: chat.scrollTop };
+    }
     current = room;
     picker.value = room.option.value;
     view.sessionKey = room.option.value;
     selected = null;
-    following = true;
+    following = room.saved?.following ?? true;
     chat.replaceChildren();
-    drawLimit = PAGE_SIZE;
-    renderChat();
+    drawLimit = room.saved?.drawLimit ?? PAGE_SIZE;
+    renderChat(room.saved?.id);
+    if (!following) chat.scrollTop = room.saved.scrollTop;
   }
 
   function setFollow(value) {
@@ -317,11 +322,13 @@
         badge.style.whiteSpace = 'normal';
         badge.style.overflowWrap = 'anywhere';
       } else {
-        badge.textContent = Array.isArray(event.es_result?.matches)
+        badge.textContent = event.error === 'MESSAGE_OUT_OF_ORDER' ? '迟到消息 · 未采用'
+          : event.error === 'MESSAGE_PREVIOUS_FAILED' ? '前序解析失败 · 已跳过'
+          : Array.isArray(event.es_result?.matches)
           ? `模糊匹配 · 命中 ${event.es_result.matches.length} 条`
           : statuses[event.status] || '等待结果';
       }
-      if (fuzzyFailure || event.status === 'failed') badge.classList.add('risk');
+      if (fuzzyFailure || event.status === 'failed' || event.error === 'MESSAGE_PREVIOUS_FAILED') badge.classList.add('risk');
     }
     if (event.reply_to_message_id) {
       const link = document.createElement('button');
@@ -330,6 +337,7 @@
       link.textContent = '↩ 引用 ' + event.reply_to_message_id;
       link.onclick = e => {
         e.stopPropagation();
+        if (current?.records.get(event.id) !== event) return;
         const target = current.records.get(event.reply_to_id);
         if (!target) return;
         setFollow(false);
@@ -361,11 +369,13 @@
       const time = document.createElement('span');
       time.className = 'mono';
       const date = new Date(event.occurred_at_ms || event.received_at_ms);
-      time.textContent = date.toLocaleTimeString('zh-CN', { hour12: false });
-      time.title = date.toLocaleString('zh-CN');
+      const options = { hour12: false, timeZone: 'Asia/Shanghai' };
+      time.textContent = date.toLocaleTimeString('zh-CN', options);
+      time.title = date.toLocaleString('zh-CN', options) + ' · 源序号 ' + (event.sequence_text ?? event.sequence ?? '—');
       header.append(time);
     }
     row.onclick = () => {
+      if (current?.records.get(event.id) !== event) return;
       if (selected === event && window.getSelection()?.toString()) return;
       setFollow(false);
       selectEvent(event);
@@ -396,16 +406,20 @@
   // 通道的解析模式和右侧正在看的历史消息完全独立。仅替换变更过的气泡。
   const PAGE_SIZE = 100;
   let drawLimit = PAGE_SIZE;
-  function renderChat() {
-    const last = current.last;
+  function renderChat(restoreId) {
+    const ordered = [...current.records.values()].sort((a, b) =>
+      a.version - b.version || a.occurred_at_ms - b.occurred_at_ms ||
+      Number(BigInt(a.sequence_text ?? a.sequence ?? 0) - BigInt(b.sequence_text ?? b.sequence ?? 0)) ||
+      a.position - b.position);
+    const last = ordered[ordered.length - 1];
+    const focus = !following && current.records.get(restoreId ?? selected?.id) || last;
     get('live-our').textContent = last.our_party || last.account_id || '—';
     get('live-peer').textContent = last.counterparty || '—';
     get('live-id').textContent = last.session_id || '—';
     const anchor = chat.scrollTop;
-    const ordered = [...current.records.values()].sort((a,b) => a.position - b.position);
-    if (!following && selected) {
+    if (!following) {
       // 阅读历史时不能因为新增消息把正在看的消息从列表头挤掉。
-      drawLimit = Math.max(drawLimit, ordered.length - ordered.findIndex(e => e.id === selected.id));
+      drawLimit = Math.max(drawLimit, ordered.length - ordered.indexOf(focus));
     }
     const entries = ordered.slice(-drawLimit);
     get('live-older').hidden = entries.length === ordered.length;
@@ -416,8 +430,9 @@
       if (currentNode !== node) chat.insertBefore(node, currentNode || null);
     }
     entries.forEach((event, i) => {
-      if (i && entries[i-1].version < event.version) {
-        const text = `后续消息切至${labels[event.mode]} · v${event.version}`;
+      if (event.restarted_after_failure || (i && entries[i-1].version < event.version)) {
+        const text = event.restarted_after_failure ? '前序解析失败，从本条开始新会话，不沿用之前的业务状态'
+          : `后续消息切至${labels[event.mode]} · v${event.version}`;
         const marker = chat.children[at]?.classList.contains('mode-boundary') ? chat.children[at] : document.createElement('div');
         marker.className = 'mode-boundary';
         marker.textContent = text;
@@ -432,7 +447,6 @@
     while (chat.children.length > at) chat.lastElementChild.remove();
     view.turns = entries.map(e => e.turn);
     view.inquiryHistory = ordered.map(e => e.turn).filter(Boolean);
-    const focus = !following && selected ? current.records.get(selected.id) : last;
     selectEvent(focus);
     if (view.activeInquiry) highlightInquiryTurns(view.activeInquiry, view);
     setFollow(following);
@@ -451,6 +465,7 @@
     view.domain = kind;
     pane.scrollTop = 0;
     get('live-selected').textContent = event ? `本条 · ${labels[event.mode]} v${event.version} · ${event.message_id}` : '';
+    if (event?.restarted_after_failure) get('live-selected').textContent += ' · 失败后新会话';
     if (kind === 'progress') {
       highlightInquiryTurns(null, view);
       const status = fuzzyFailure ? 'failed' : event?.status;
@@ -459,6 +474,9 @@
       get('live-progress-text').hidden = !event?.raw_text;
       const stage = event?.stage && parseStages[event.stage];
       let error = typeof event?.error === 'string' && /^[A-Z0-9_]{1,80}$/.test(event.error) ? event.error : '';
+      if (error === 'MESSAGE_OUT_OF_ORDER') error = '早于本会话已处理的消息，未送入解析';
+      if (error === 'DIFY_QUOTA_EXHAUSTED') error = '模型额度已耗尽，本条未采用。请在额度恢复后从完整会话重新验证。';
+      if (error === 'MESSAGE_PREVIOUS_FAILED') error = '同会话前序解析失败，本条已跳过。请从完整消息开始新会话。';
       if (event?.mode === 'es_fuzzy') {
         error = fuzzyFailure ? esQueryError(undefined, fuzzyFailure)
           : error === 'NO_SEARCHABLE_TEXT' ? '没有可检索的文本' : '';
@@ -558,7 +576,7 @@
   async function request(path, body) {
     const controller = new AbortController();
     if (!body) activeRead = controller;
-    const timeout = setTimeout(() => controller.abort(), 10000);
+    const timeout = setTimeout(() => controller.abort(), body ? 60000 : 30000);
     try {
       const options = { cache: 'no-store', signal: controller.signal };
       if (body) Object.assign(options, {

@@ -1,0 +1,196 @@
+"""从同一对正式 Dify 流程生成可接文本模型的隔离测试版，原工作流保留。"""
+from __future__ import annotations
+
+import argparse
+import copy
+import json
+from pathlib import Path
+import sys
+
+import yaml
+
+ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT))
+
+from scripts.build_workflow import inject_sandbox_marker, node, selector, verify_sandbox_code
+
+MODEL = 'dify-test-proxy'
+FILES = {'spot': 'huaxia-spot-bond-context.yml', 'money': 'huaxia-context.yml'}
+FORMAT = (
+    '\n\n只返回一个 JSON 对象。键名和字符串使用双引号，成员用英文逗号分隔。'
+    '可选项没有依据时直接省略。保留必填项、有效数值、明确的否定值和清空指令。'
+)
+EXTRA = {
+    'spot': ('每个事件都需要 intent。entity_type_hints 只能放在最外层，与 events 并列。'
+             '不要复制输入状态里未在输出契约声明的字段。'),
+    'money': ('每个事件都需要 event_type。只引用输入中对应对象的编号。target_id 指向询价，'
+              'source_message_ids 和 field_sources 列出提供依据的消息。不要复制上下文中未变化的字段。'),
+}
+
+
+def _contract(schema):
+    """验证生成器与沙箱校验器支持的契约范围，出现新约束时停止构建。"""
+    supported = {'type', 'enum', 'items', 'properties', 'required', 'additionalProperties'}
+    kinds = schema['type'] if isinstance(schema['type'], list) else [schema['type']]
+    if set(schema) - supported or set(kinds) - {'object', 'array', 'string', 'boolean', 'number', 'null'}:
+        raise ValueError('UNSUPPORTED_SHIM_SCHEMA')
+    if 'object' in kinds:
+        if schema.get('additionalProperties') is not False:
+            raise ValueError('OPEN_SHIM_SCHEMA')
+        for child in schema['properties'].values():
+            _contract(child)
+    if 'array' in kinds:
+        _contract(schema['items'])
+
+
+def _checker(schema, name, *, last=False):
+    _contract(schema)
+    source = (ROOT / 'huaxia/model_json_check.py').read_text(encoding='utf-8')
+    source += '\n\ndef main(text):\n    return check_json(text, ' + repr(schema) + ')\n'
+    code = inject_sandbox_marker(source)
+    tests = [(('{"events":[]}',), None), (('{}',), None), (('{"events":[], "unknown":0}',), None)]
+    results = verify_sandbox_code(name, code, tests, expect_called=('check_json', '_validate'))
+    if [v['ok'] for v in results] != ['yes', 'no', 'no']:
+        raise ValueError('SHIM_SCHEMA_SELF_CHECK_FAILED')
+    if last:
+        # 二次调用也要校验实际传给归约器的文本。不能用分离的 structured_output 替代它。
+        source = source.replace('def main(text):', 'def checked_output(text):')
+        source += '\n\ndef main(text):\n    value = checked_output(text)\n'
+        source += '    if value["ok"] != "yes":\n        raise ValueError("INVALID_CORRECTION_" + value["reason"])\n'
+        source += '    return {"checked": value["checked"]}\n'
+        code = inject_sandbox_marker(source)
+        verify_sandbox_code(name, code, tests[:1], expect_called=('check_json', '_validate'))
+    return code
+
+
+def _edge(source, handle, dest, kinds):
+    return {'id': f'{source}-{handle}-{dest}', 'source': source, 'sourceHandle': handle, 'target': dest,
+            'targetHandle': 'target', 'type': 'custom', 'data': {
+                'sourceType': kinds[source], 'targetType': kinds[dest], 'isInIteration': False}, 'zIndex': 0}
+
+
+def _place(n, x, y):
+    n['position'] = dict(x=x, y=y)
+    n['positionAbsolute'] = dict(x=x, y=y)
+
+
+def _with_retry(graph, nodes, origin, domain, y):
+    """只有首个回答不符合 schema 时才再次问同一模型。第二次仍使用 Dify 原生结构化校验。"""
+    ident = origin['id']
+    data = origin['data']
+    edges = graph['edges']
+    outgoing = [e for e in edges if e['source'] == ident]
+    if len(outgoing) != 1 or not data.get('structured_output_enabled'):
+        raise ValueError('UNEXPECTED_EVENT_NODE')
+    edges.remove(outgoing[0])
+    gate = nodes[outgoing[0]['target']]
+    check, valid, retry, join = (ident + suffix for suffix in ('check', 'valid', 'retry', 'join'))
+    x = 2660
+    _place(origin, x, y)
+    _place(gate, x + 1850, y)
+    data['title'] = '提取验券事件' if 'collateral' in ident else '提取对话事件'
+    # 兼容模型的文本接口只消费提示。首答在 Dify 代码节点中按同一份 schema 验证。
+    system = data['prompt_template'][0]
+    if system['role'] != 'system':
+        raise ValueError('SYSTEM_PROMPT_MISSING')
+    system['text'] += FORMAT + EXTRA[domain]
+    if domain == 'money':
+        data['prompt_template'][-1]['text'] += (
+            '\n只解析末尾 current_message 的本次增量。当前消息编号固定为 msg-0。'
+            '历史消息和存量询价只用来了解上文，不重复输出。每个事件的来源必须有本次消息依据。'
+            '没有本轮业务动作时返回空的 events 数组。只输出一次 JSON。')
+    if domain == 'spot':
+        # 已在规则状态中存在的现金价、清算日期及报价引用允许原样回显，仍由原文规则决定入账。
+        fields = data['structured_output']['schema']['properties']['events']['items']['properties']['fields']['properties']
+        for key in ('net_price', 'full_price', 'counter_net_price', 'counter_full_price'):
+            fields[key] = {'type': ['number', 'null']}
+        for key in ('our_price_form', 'counter_price_form', 'delivery_date_full_cn', 'counter_market_quote_id'):
+            fields[key] = {'type': ['string', 'null']}
+        fields['counter_market_quote_side'] = {'type': ['string', 'null'], 'enum': ['bid', 'ofr', 'bilateral', 'both', None]}
+    schema_header = ('仅输出满足下列 JSON Schema 的对象。\n' +
+                     json.dumps(data['structured_output']['schema'], ensure_ascii=False, separators=(',', ':')) + '\n\n')
+    repair = copy.deepcopy(origin)
+    repair['id'] = retry
+    _place(repair, x + 935, y + 132)
+    repair['data']['title'] = '纠正一次输出格式'
+    for m in repair['data']['prompt_template']:
+        m['id'] = retry + '-' + m['role']
+    repair['data']['prompt_template'][0]['text'] = (
+        schema_header + repair['data']['prompt_template'][0]['text'] +
+        '\n上次输出未通过结构校验（{{#' + check + '.reason#}}）。请重新阅读相同原文，'
+        '只输出一份合法 JSON。先检查每个事件的必填字段，再删除未声明的字段。不要输出代码围栏。')
+    schema = data.pop('structured_output')['schema']
+    data['structured_output_enabled'] = False
+    system['text'] = schema_header + system['text']
+    checker = node(check, 'code', '检查模型输出结构', {
+        'code_language': 'python3', 'code': _checker(schema, check),
+        'variables': [selector('text', ident, 'text')],
+        'outputs': {k: {'type': 'string', 'children': None} for k in ('checked', 'ok', 'reason')},
+    }, x + 310, y)
+    branch = node(valid, 'if-else', '结构是否合格', {
+        'cases': [{'case_id': 'true', 'id': 'true', 'logical_operator': 'and', 'conditions': [{
+            'id': valid + '-condition', 'varType': 'string', 'variable_selector': [check, 'ok'],
+            'comparison_operator': 'is', 'value': 'yes'}]}]}, x + 620, y)
+    recheck = retry + 'check'
+    final_check = node(recheck, 'code', '复核纠正结果', {
+        'code_language': 'python3', 'code': _checker(schema, recheck, last=True),
+        'variables': [selector('text', retry, 'text')],
+        'outputs': {'checked': {'type': 'string', 'children': None}},
+    }, x + 1230, y + 132)
+    pick = node(join, 'variable-aggregator', '取通过校验的事件', {
+        'output_type': 'string', 'variables': [[recheck, 'checked'], [check, 'checked']],
+        'advanced_settings': {'group_enabled': False, 'groups': []}}, x + 1540, y)
+    variables = gate['data']['variables']
+    targets = [v for v in variables if v['variable'] == 'model_output']
+    if len(targets) != 1 or targets[0]['value_selector'] != [ident, 'text']:
+        raise ValueError('UNEXPECTED_MODEL_SELECTOR')
+    targets[0]['value_selector'] = [join, 'output']
+    for n in (checker, branch, repair, final_check, pick):
+        if n['id'] in nodes:
+            raise ValueError('DUPLICATE_NODE')
+        graph['nodes'].append(n)
+        nodes[n['id']] = n
+    kinds = {k: n['data']['type'] for k, n in nodes.items()}
+    for path in ((ident, 'source', check), (check, 'source', valid),
+                 (valid, 'true', join), (valid, 'false', retry), (retry, 'source', recheck), (recheck, 'source', join),
+                 (join, 'source', gate['id'])):
+        edges.append(_edge(*path, kinds))
+
+
+def build(domain):
+    path = ROOT / 'dify' / FILES[domain]
+    doc = yaml.safe_load(path.read_text(encoding='utf-8'))
+    doc['app']['name'] += ' · shim'
+    graph = doc['workflow']['graph']
+    nodes = {n['id']: n for n in graph['nodes']}
+    events = [n for n in nodes.values() if n['data']['type'] == 'llm']
+    if len(events) != (3 if domain == 'spot' else 5):
+        raise ValueError('EVENT_BRANCH_MISMATCH')
+    for n in events:
+        v = n['data']
+        if v['model']['provider'] != 'langgenius/openai_api_compatible/openai_api_compatible':
+            raise ValueError('UNSUPPORTED_PROVIDER')
+        v['model']['name'] = MODEL
+        if n['id'] != 'ocr':
+            y = 90 + 330 * int('collateral' in n['id']) + (680 if domain == 'money' else 380) * int(n['id'].startswith('image'))
+            _with_retry(graph, nodes, n, domain, y)
+    _place(nodes['join'], 4850, 355)
+    _place(nodes['outlet'], 5170, 355)
+    return doc
+
+
+def main():
+    parser = argparse.ArgumentParser()
+    parser.add_argument('--output-dir', type=Path, required=True)
+    args = parser.parse_args()
+    docs = {k: build(k) for k in FILES}
+    args.output_dir.mkdir(parents=True, exist_ok=True)
+    paths = {k: args.output_dir / name for k, name in FILES.items()}
+    if any(p.exists() for p in paths.values()):
+        raise FileExistsError('OUTPUT_EXISTS')
+    for name, doc in docs.items():
+        paths[name].write_text(yaml.safe_dump(doc, allow_unicode=True, sort_keys=False, width=120), encoding='utf-8')
+
+
+if __name__ == '__main__':
+    main()

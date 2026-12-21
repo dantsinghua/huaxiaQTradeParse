@@ -20,13 +20,14 @@ _PARTS = re.compile(r'(' + _N + r'\s*(?:' + _U + r')?)(?:\s*\+\s*' + _N + r'\s*(
 _NUMBER = re.compile(_N + r'\s*%?')
 _DIRECTION = re.compile(
     r'(?<!不)(?<!没)(?<!未)(?<!非)(?:正回购|逆回购)|'
-    r'(?<!不)(?<!没)(?<!未)(?:融入|融出|借)|'
-    r'(?<!发)(?<!不)(?<!没)(?<!未)出(?=$|[\s，,；;:：\d]|给|资金|隔夜|宽松|整量|信用|存单|利率|上清|中债|在账|国股|地方|二级|社保|货币|早还)|'
+    r'(?<!不)(?<!没)(?<!未)(?:出借|借出|融入|融出|(?<!出)借(?!出|期))|'
+    r'(?<!发)(?<!不)(?<!没)(?<!未)(?<!借)出(?=$|[\s，,；;:：\d]|给|资金|隔夜|宽松|整量|信用|存单|利率|上清|中债|在账|国股|地方|二级|社保|货币|早还)|'
     r'(?:^|(?<=\s))收(?=$|\s|资金|隔夜|整量|国股|信用|\d)')
 _OWN_SUBJECT_FALLBACK_RE = re.compile(
+    r'(?<!给)(?<!对)(?<!向)(?<!@)'
     r'(华夏理财(?:有限责任公司)?|华理|华夏(?:合盈|固收|龙盈|悦享|稳健|现金|添益|惠盈|增盈|纯债)[^\s，,；;：:]{0,16}?)'
-    r'\s*(?:借出|出借|融入|融出|正回购|逆回购|借|出|(?<![固增应净丰创])收(?!\d+号))')
-_SUBJECT_CAND_RE = re.compile(r'([^\s，,；;：:]{2,32}?)\s*(?:借出|出借|融入|融出|正回购|逆回购|借|出|(?<![固增应净丰创])收(?!\d+号))')
+    r'\s*(?:借出|出借|融入|融出|正回购|逆回购|(?<!出)借(?!出|期)|(?<!借)出|(?<![固增应净丰创])收(?!\d+号))')
+_SUBJECT_CAND_RE = re.compile(r'([^\s，,；;：:]{2,32}?)\s*(?:借出|出借|融入|融出|正回购|逆回购|(?<!出)借(?!出|期)|(?<!借)出|(?<![固增应净丰创])收(?!\d+号))')
 _FIELDS = {
     '本方户': 'our_account_raw', '本方账户': 'our_account_raw',
     '对手方户': 'counterparty_account_raw', '对手方账户': 'counterparty_account_raw',
@@ -189,7 +190,7 @@ def _conditions(work):
     return conditions, work
 
 
-def _atom(text, evidence, inherited_direction=None, direction_evidence=None, force_kind=None):
+def _atom(text, evidence, inherited_direction=None, direction_evidence=None, force_kind=None, *, subject_for=None):
     item = {'kind': force_kind or 'REPO_QUOTE', 'evidence_text': evidence,
             'direction_subject': 'sender', 'funding_direction': None}
     work = text
@@ -203,18 +204,22 @@ def _atom(text, evidence, inherited_direction=None, direction_evidence=None, for
     if direction:
         item['direction_evidence'] = direction_evidence or evidence
     own_evidence_fn = globals().get('has_explicit_own_institution_evidence')
-    own_match = None
-    if callable(own_evidence_fn):
+    subject_match = None
+    if subject_for is not None or callable(own_evidence_fn):
         for cand in _SUBJECT_CAND_RE.finditer(work):
-            if own_evidence_fn(cand[1]):
-                own_match = cand
+            subject = subject_for(cand[1]) if subject_for is not None else (
+                'huaxia' if own_evidence_fn(cand[1]) else None)
+            if subject:
+                subject_match = cand
+                item['direction_subject'] = subject
                 break
     else:
-        own_match = _OWN_SUBJECT_FALLBACK_RE.search(work)
-    if own_match:
-        item['direction_subject'] = 'huaxia'
-        work = _blank(work, own_match.start(), own_match.end())
-    cp_match = re.search(r'(?:对手(?:方)?(?:机构)?|对方(?:机构)?)\s*(?:借|出|融入|融出|收|正回购|逆回购)', work)
+        subject_match = _OWN_SUBJECT_FALLBACK_RE.search(work)
+        if subject_match:
+            item['direction_subject'] = 'huaxia'
+    if subject_match:
+        work = _blank(work, subject_match.start(), subject_match.end())
+    cp_match = re.search(r'(?:对手(?:方)?(?:机构)?|对方(?:机构)?)\s*(?:出借|借出|融入|融出|正回购|逆回购|(?<!出)借(?!出|期)|(?<!借)出|收)', work)
     if cp_match:
         item['direction_subject'] = 'counterparty'
         work = _blank(work, cp_match.start(), cp_match.end())
@@ -293,7 +298,7 @@ def _atom(text, evidence, inherited_direction=None, direction_evidence=None, for
         raise ValueError('multiple amount representations')
     # The remaining vocabulary is structural or conversational, not silently
     # discarded business qualifiers. Unrecognised clauses must reach the model.
-    fillers = r'有老板出出吗|有老板出吗|谁出|求出|快来救救我|也能|继续|新增|再出出|开始|或者|只有|最后|还剩|一共|我要|老板|有吗|定价|方向|期限|单笔|在出|正回购|逆回购|融入|融出|压券|押券|对券|出|借|收|早|好|我|的|吗|起|可|只押|押|给|到|done'
+    fillers = r'有老板出出吗|有老板出吗|谁出|求出|快来救救我|也能|继续|新增|再出出|开始|或者|只有|最后|还剩|一共|我要|老板|有吗|定价|方向|期限|单笔|在出|正回购|逆回购|出借|借出|融入|融出|压券|押券|对券|出|借|收|早|好|我|的|吗|起|可|只押|押|给|到|done'
     work = re.sub(fillers, '', work, flags=re.I)
     if re.sub(r'[\s，,；;:：。！!？?~～+%()（）/\\]', '', work):
         raise ValueError('unrecognised financial syntax')
@@ -367,7 +372,7 @@ def _price_branches(text):
     return branches
 
 
-def parse_repo(text: str) -> dict | None:
+def parse_repo(text: str, *, subject_for=None) -> dict | None:
     """Return grounded repo candidates, or None when the grammar is uncertain."""
     if not isinstance(text, str) or not text.strip():
         return None
@@ -382,7 +387,8 @@ def parse_repo(text: str) -> dict | None:
         formal = bool(re.search(r'(?:本方户|本方账户|对手方户|本方交易员|方向|期限)\s*[:：]', text)
                       or re.search(r'方向\s+(?:借|出|正回购|逆回购)', text))
         if formal:
-            return {'intents': ['REPO_ELEMENTS'], 'items': [_atom(text, text, force_kind='REPO_ELEMENTS')]}
+            return {'intents': ['REPO_ELEMENTS'], 'items': [
+                _atom(text, text, force_kind='REPO_ELEMENTS', subject_for=subject_for)]}
         global_direction = None
         try:
             global_direction = _direction(text)
@@ -398,7 +404,7 @@ def parse_repo(text: str) -> dict | None:
         for line in re.split(r'[\n；;]', '\n'.join(lines)):
             if not line.strip():
                 continue
-            if re.fullmatch(r'\s*(?:出|借|融入|融出|正回购|逆回购|散量|整量)\s*[:：]?\s*', line):
+            if re.fullmatch(r'\s*(?:出借|借出|出|借|融入|融出|正回购|逆回购|散量|整量)\s*[:：]?\s*', line):
                 header = line
                 continue
             if not _TENOR.search(line) and blocks and not _direction(line):
@@ -426,7 +432,8 @@ def parse_repo(text: str) -> dict | None:
                         evidence = text
                     item = _atom(branch, evidence, global_direction,
                                  text if global_direction else None,
-                                 'REPO_QUOTE' if len(blocks) > 1 or len(parts) > 1 else None)
+                                 'REPO_QUOTE' if len(blocks) > 1 or len(parts) > 1 else None,
+                                 subject_for=subject_for)
                     items.append(item)
         return {'intents': list(dict.fromkeys(i['kind'] for i in items)), 'items': items}
     except (ValueError, ArithmeticError, OverflowError):

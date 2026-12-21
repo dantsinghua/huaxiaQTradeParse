@@ -72,18 +72,19 @@ class ConfirmChainTests(unittest.TestCase):
         self._assert_one_confirmed_deal('c3', [('sent', Q), ('received', DONE), ('received', DC), ('received', TK)],
                                         [('oral_done', 1), ('double_confirm', 2), ('broker_ticket', 3)])
 
-    def test_two_identical_broker_tickets_are_two_deals(self):
+    def test_identical_unnumbered_tickets_keep_one_deal(self):
         outs, st = run('c4', [('sent', Q), ('received', TK), ('received', TK)])
-        self.assertEqual(len(st['deals']), 2)
-        self.assertNotEqual(st['deals'][0]['deal_id'], st['deals'][1]['deal_id'])
-        self.assertEqual(outs[2]['deal_results'][0]['deal_id'], st['deals'][1]['deal_id'])
+        self.assertEqual(len(st['deals']), 1)
+        self.assertEqual(st['deals'][0], outs[1]['deal_results'][0])
+        self.assertFalse(outs[2]['deal_results'])
 
-    def test_double_confirm_then_two_tickets_first_absorbed_second_new(self):
+    def test_double_confirm_then_repeated_ticket_preserves_one_chain(self):
         outs, st = run('c5', [('sent', Q), ('received', DC), ('received', TK), ('received', TK)])
-        self.assertEqual(len(st['deals']), 2)
-        first, second = st['deals']
+        self.assertEqual(len(st['deals']), 1)
+        first = st['deals'][0]
         self.assertEqual(chain_of(first), [('double_confirm', 'c5-1'), ('broker_ticket', 'c5-2')])
-        self.assertEqual(chain_of(second), [('broker_ticket', 'c5-3')], '每个成交编号最多吸收一张中介成交单')
+        self.assertEqual(first, outs[2]['deal_results'][0])
+        self.assertFalse(outs[-1]['deal_results'])
 
     def test_mismatched_confirmations_not_absorbed(self):
         cases = {
@@ -146,6 +147,11 @@ class ConfirmChainCounterpartySettlementTests(unittest.TestCase):
         self.assertEqual(first['fields']['counterparty_name'], '兴银理财')
         self.assertEqual(second['fields']['counterparty_name'], '招银理财')
         self.assertEqual(chain_of(second), [('broker_ticket', 'cs-a-3')])
+        self.assertIn('DEAL_COUNTERPARTY_CONFLICT', [i['code'] for i in outs[-1]['issues']])
+        self.assertEqual(st['deals'][0], outs[-2]['deal_results'][0])
+        self.assertNotEqual(st['deals'][1]['deal_id'], st['deals'][0]['deal_id'])
+        self.assertIsNone(st['deals'][1].get('inquiry_id'))
+        self.assertEqual(outs[-1]['deal_results'], [st['deals'][1]])
 
     def test_a_confirmation_with_counterparty_then_ticket_with_other_counterparty_not_absorbed(self):
         # 无论是否已有中介单：两边都写了对手且不一致 -> 不吸收
@@ -154,19 +160,25 @@ class ConfirmChainCounterpartySettlementTests(unittest.TestCase):
                          '前提：二次确认单里的“交易对手:”应被解析（字段写法为假定，待 W1 确认）')
         self.assertEqual(len(st['deals']), 2, [chain_of(d) for d in st['deals']])
         self.assertEqual([d['fields'].get('counterparty_name') for d in st['deals']], ['兴银理财', '招银理财'])
+        self.assertIn('DEAL_COUNTERPARTY_CONFLICT', [i['code'] for i in outs[-1]['issues']])
+        self.assertEqual(st['deals'][0], outs[-2]['deal_results'][0])
+        self.assertNotEqual(st['deals'][1]['deal_id'], st['deals'][0]['deal_id'])
+        self.assertIsNone(st['deals'][1].get('inquiry_id'))
+        self.assertEqual(outs[-1]['deal_results'], [st['deals'][1]])
 
-    def test_b_settlement_mismatch_not_absorbed(self):
+    def test_settlement_change_updates_the_same_trade(self):
         for other in ('12.20+0', '12.19+1'):
             with self.subTest(ticket_settlement=other):
                 dc = DC + ' 清算速度:12.19+0'
                 outs, st = run('cs-b', [('sent', Q), ('received', dc), ('received', TK.replace('12.19+0', other))])
                 self.assertEqual(outs[1]['deal_results'][0]['fields'].get('settlement_raw'), '12.19+0',
                                  '前提：二次确认单里的“清算速度:”应被解析（字段写法为假定，待 W1 确认）')
-                self.assertEqual(len(st['deals']), 2, [chain_of(d) for d in st['deals']])
-                a, b = st['deals']
-                self.assertEqual(a['fields'].get('settlement_raw'), '12.19+0')
-                self.assertEqual(b['fields'].get('settlement_raw'), other)
-                self.assertEqual(chain_of(b), [('broker_ticket', 'cs-b-2')])
+                self.assertEqual(len(st['deals']), 1, [chain_of(d) for d in st['deals']])
+                deal = st['deals'][0]
+                self.assertEqual(deal['deal_id'], outs[1]['deal_results'][0]['deal_id'])
+                self.assertEqual(deal['fields'].get('settlement_raw'), other)
+                self.assertEqual(chain_of(deal), chain_of(outs[1]['deal_results'][0]) + [('broker_ticket', 'cs-b-2')])
+                self.assertEqual(deal['fields']['clearing_time'], other)
 
     def test_b_same_settlement_is_absorbed(self):
         dc = DC + ' 清算速度:12.19+0'
@@ -184,7 +196,7 @@ class ConfirmChainCounterpartySettlementTests(unittest.TestCase):
         self.assertEqual(len(st['deals']), 1)
         self.assertEqual(st['deals'][0]['fields'].get('counterparty_name'), '招银理财')
 
-    def test_d_explicit_correction_or_reference_amends_instead_of_new_deal(self):
+    def test_explicit_or_referenced_correction_respects_fixed_institution(self):
         cases = {
             '更正对手': ('cs-d1', [('sent', Q), ('received', DONE), ('received', TK), ('received', '更正对手为招银理财'), ('received', TK_ZY)],
                      ('counterparty_name', '招银理财')),
@@ -196,8 +208,25 @@ class ConfirmChainCounterpartySettlementTests(unittest.TestCase):
         for label, (conv, turns, (field, value)) in cases.items():
             with self.subTest(label):
                 outs, st = run(conv, turns)
-                self.assertEqual(len(st['deals']), 1, f'{label}: 有改口或引用应走改成交，不新开 {[chain_of(d) for d in st["deals"]]}')
-                self.assertEqual(st['deals'][0]['fields'].get(field), value)
+                separate_receipt = field == 'counterparty_name' and len(turns[-1]) == 2
+                self.assertEqual(len(st['deals']), 2 if separate_receipt else 1, f'{label}: 有改口或引用应走改成交，不新开 {[chain_of(d) for d in st["deals"]]}')
+                if field == 'counterparty_name':
+                    original = outs[2]['deal_results'][0]
+                    self.assertNotEqual(original['fields'][field], value)
+                    self.assertEqual(st['deals'][0], original)
+                    self.assertIn('DEAL_COUNTERPARTY_CONFLICT', [issue['code'] for issue in outs[-1]['issues']])
+                    if separate_receipt:
+                        self.assertIn('DEAL_COUNTERPARTY_CONFLICT', [i['code'] for i in outs[-2]['issues']])
+                        self.assertFalse(outs[-2]['deal_results'])
+                        other, = outs[-1]['deal_results']
+                        self.assertEqual(other, st['deals'][1])
+                        self.assertEqual(other['fields'][field], value)
+                        self.assertNotEqual(other['deal_id'], original['deal_id'])
+                        self.assertIsNone(other.get('inquiry_id'))
+                    else:
+                        self.assertFalse(outs[-1]['deal_results'])
+                else:
+                    self.assertEqual(st['deals'][0]['fields'].get(field), value)
                 self.assertEqual(core(st['deals'][0]), ('25农行永续债01BC', 'bid', 2.23, 5000.0))
     def test_confirmation_tail_label_variants_are_parsed(self):
         # W1 口径：「交易对手/对手方/对手」「清算速度/清算日期/清算/交割日期/交割」+ 半/全角冒号；无标签裸写「12.19+0 X 出给 中国」也认
@@ -225,15 +254,17 @@ class ConfirmChainCounterpartySettlementTests(unittest.TestCase):
                 self.assertEqual(st['deals'][0]['status'], 'confirmed')
 
     def test_relative_settlement_days_resolved_by_message_date(self):
-        # 消息日期 2026-12-11：今天=12.11、明天=12.12、后天=12.13；速度不同或 T+N 不做等价
-        cases = (('今天+0', '12.11+0', 1), ('明天+0', '12.12+0', 1), ('后天+0', '12.13+0', 1),
-                 ('明天+0', '12.13+0', 2), ('明天+1', '12.12+0', 2), ('T+1', '12.12+0', 2))
-        for dc_st, tk_st, n in cases:
+        # 相对清算日按消息日期解析。经济含义不同时才记清算修改，均沿用首次成交。
+        cases = (('今天+0', '12.11+0', False), ('明天+0', '12.12+0', False), ('后天+0', '12.13+0', False),
+                 ('明天+0', '12.13+0', True), ('明天+1', '12.12+0', True), ('T+1', '12.12+0', True))
+        for dc_st, tk_st, settlement_changed in cases:
             with self.subTest(dc=dc_st, ticket=tk_st):
-                _, st = run('cs-rel', [('sent', Q), ('received', DC + ' 清算速度:' + dc_st), ('received', TK.replace('12.19+0', tk_st))])
-                self.assertEqual(len(st['deals']), n, [chain_of(d) for d in st['deals']])
-                if n == 1:
-                    self.assertEqual(chain_of(st['deals'][0]), [('double_confirm', 'cs-rel-1'), ('broker_ticket', 'cs-rel-2')])
+                results, st = run('cs-rel', [('sent', Q), ('received', DC + ' 清算速度:' + dc_st), ('received', TK.replace('12.19+0', tk_st))])
+                self.assertEqual(len(st['deals']), 1, [chain_of(d) for d in st['deals']])
+                self.assertEqual(bool(results[-1]['amendment_results']), settlement_changed)
+                self.assertEqual(st['deals'][0]['fields']['settlement_raw'], tk_st)
+                self.assertEqual(st['deals'][0]['deal_id'], results[1]['deal_results'][0]['deal_id'])
+                self.assertEqual(chain_of(st['deals'][0]), [('double_confirm', 'cs-rel-1'), ('broker_ticket', 'cs-rel-2')])
 
 
 # ---------------------------------------------------------------------------
@@ -251,7 +282,8 @@ class SettlementAmendEntryTests(unittest.TestCase):
                 self.assertEqual(len(st['inquiries']), 1)
 
     def test_two_deals_without_reference_are_locked(self):
-        outs, st = run('se2', [('sent', Q), ('received', TK), ('received', TK), ('sent', '改清算明天+0')])
+        outs, st = run('se2', [('sent', Q), ('received', TK + ' 约定号: 81357001'), ('received', TK + ' 约定号: 81357002'), ('sent', '改清算明天+0')])
+        self.assertEqual({d['fields']['agreement_no'] for d in st['deals']}, {'81357001', '81357002'})
         self.assertIn('DEAL_LOCKED', outs[-1]['message_analysis'].get('gate_reasons') or [])
         self.assertEqual([d['fields'].get('settlement_raw') for d in st['deals']], ['12.19+0', '12.19+0'])
 

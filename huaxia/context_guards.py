@@ -260,6 +260,12 @@ def cg_guard_events(events, message, state):
             actions.append('G11_SINGLE_TERM_ACK:' + kind)
             continue
         fields = event.get('fields')
+        if kind == 'quote' and (fields is None or isinstance(fields, dict) and not any(
+                fields.get(k) is not None for k in ('tenor', 'amount_wan', 'rate_pct'))):
+            actions.append('DROP_EMPTY_QUOTE')
+            continue
+        if kind == 'update' and fields is None:
+            fields = {}
         if kind not in ('open', 'update') or not isinstance(fields, dict):
             out.append(event)
             continue
@@ -332,6 +338,15 @@ def cg_guard_events(events, message, state):
                 actions.append('G3_DROP_RESTATEMENT')
                 continue
         # M4: an explicit "以X为准/写错/更正为" with a new grounded value resolves the prior conflict
+        if (kind == 'update' and target is not None and fields and set(fields) <= {'rate_pct', 'amount_wan'}
+                and not event.get('clear_fields') and not event.get('amount_delta_wan')
+                and not CG_NUMERIC.search(raw) and not CG_RESOLUTION.search(raw)
+                and not any(message.get(k) for k in ('reply_to_message_id', 'reply_reference', 'target_quote_id'))
+                and not target.get('issues') and target.get('inquiry_id') not in ((state or {}).get('blocked_inquiries') or {})
+                and all(target_fields.get(k) == v for k, v in fields.items())):
+            # 无新数值的重复陈述不应重置待核状态。与旧值不同的建议仍交给原始证据校验处理。
+            actions.append('DROP_UNSUPPORTED_NUMERIC_UPDATE')
+            continue
         if (kind == 'update' and target is not None and not event.get('resolve_issues') and CG_RESOLUTION.search(raw)
                 and any(k in ('amount_wan', 'rate_pct', 'tenor') and target_fields.get(k) != v for k, v in fields.items())):
             event['resolve_issues'] = True
@@ -442,6 +457,38 @@ def cg_is_ack(raw):
     folded = _cg_re.sub(r'1+', '1', folded)
     folded = _cg_re.sub(r'(?i)o+k+', 'ok', folded)
     return bool(CG_ACK.fullmatch(folded))
+
+
+def cg_collateral_issuer_only(text, institution):
+    """逐处核对机构在原句中的角色。只有每处都用于说明押品时才视作发行人。"""
+    if not isinstance(institution, str) or not institution or institution not in text:
+        return False
+    for match in _cg_re.finditer(_cg_re.escape(institution), text):
+        before = text[max(0, match.start() - 24):match.start()]
+        after = text[match.end():match.end() + 16]
+        if _cg_re.search(r'(?:对手方?|交易对手|对方|收款方|付款方|融入方|融出方)\s*(?:是|为|[:：])?\s*$', before):
+            return False
+        if (_cg_re.search(r'(?:质押券?|押品|押券?|压券?|发行人|发行机构|主体)(?:发行机构|发行人|主体)?'
+                          r'\s*(?:只(?:收|要|押|认|接受)|仅(?:收|限)|是|为|[:：])?\s*$', before)
+                or _cg_re.match(r'\s*(?:发行的?|的)?(?:同业存单|存单|金融债|债券|信用债|债)(?:可押|能押|可质押|作押品|做质押)', after)):
+            continue
+        return False
+    return True
+
+
+def cg_unbound_verification_ack(message, state):
+    """没有验券对象时，单纯答应验券只记作应答，不从历史或模型补券。"""
+    if (state.get('collateral_records') or message.get('source_text_complete') is False
+            or message.get('content_type', 'text') != 'text'
+            or any(message.get(k) for k in ('reply_to_message_id', 'reply_reference', 'target_quote_id', 'target_ordinal'))):
+        return False
+    text = cg_strip_broker(message.get('raw_text') or '')
+    if not text or len(text) > 64 or '券' not in text or _cg_re.search(r'\d|[?？]|\[/pic/', text, _cg_re.I):
+        return False
+    # 只去掉验券流程及其反馈这一主题。剩余部分必须是肯定语和装饰。
+    topic = r'(?:验|兑|对|看)(?:一下|一波|看|对|下)?券(?:的?(?:结果|反馈|通知))?'
+    rest, count = _cg_re.subn(r'(?:我们?|这边)?(?:先|来|再|发)?' + topic + r'(?:已收到|了)?', ' ', text, count=1)
+    return bool(count and cg_is_ack(rest))
 
 
 def cg_is_decoration(raw):

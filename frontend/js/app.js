@@ -89,9 +89,12 @@ function setPlaybackDelay(value) {
 
 function syncDownloadLinks() {
   const xlsxLinks = document.querySelectorAll('.js-dl-xlsx');
-  xlsxLinks.forEach((a) => { a.href = api.buildDownloadUrl('/v1/templates/import.xlsx'); });
+  xlsxLinks.forEach((a) => { a.href = api.buildDownloadUrl('/v1/templates/import.xlsx?layout=terminal'); });
   const csvLinks = document.querySelectorAll('.js-dl-csv');
-  csvLinks.forEach((a) => { a.href = api.buildDownloadUrl('/v1/templates/import.csv'); });
+  csvLinks.forEach((a) => { a.href = api.buildDownloadUrl('/v1/templates/import.csv?layout=terminal'); });
+  for (const ext of ['xlsx', 'csv']) {
+    document.getElementById('legacy-' + ext).href = api.buildDownloadUrl('/v1/templates/import.' + ext);
+  }
   ['bond', 'org', 'plan', 'prod'].forEach((kind) => {
     const el = document.getElementById(`es-dl-${kind}`);
     if (el) el.href = api.buildDownloadUrl(`/v1/entities/es-samples/${kind}`);
@@ -100,7 +103,7 @@ function syncDownloadLinks() {
 
 function setBusy(flag, hintText = '') {
   isBusy = flag;
-  document.querySelectorAll('.js-action-btn, #btn-reset, .preset-pill, .domain-btn, .role-option, #our-party, #peer-party, #session-id, #msg-input, .topbar-actions button').forEach((b) => {
+  document.querySelectorAll('.js-action-btn, #btn-reset, .preset-pill, .domain-btn, .role-option, #our-party, #peer-party, #session-id, [data-message-field], #msg-input, .topbar-actions button').forEach((b) => {
     b.disabled = flag;
   });
   if (hintText) {
@@ -109,19 +112,132 @@ function setBusy(flag, hintText = '') {
   if (!flag) scheduleHistoryRefresh();
 }
 
+function messageMetadata(source) {
+  // 只允许原始消息字段进入下一轮，不透传导入标注、历史结果或消息编号。
+  const meta = {};
+  for (const input of document.querySelectorAll('#chat-workspace [data-message-field]')) {
+    const key = input.dataset.messageField;
+    if (source) {
+      input.value = source[key] ?? '';
+      if (source[key] != null) meta[key] = source[key];
+    } else if (input.value.trim()) meta[key] = input.value.trim();
+  }
+  if (source?.source_sequence != null) meta.source_sequence = source.source_sequence;
+  if (source?.our_institution) meta.our_institution = source.our_institution;
+  if (source?.terminal_import) meta.terminal_import = true;
+  return meta;
+}
+
 function saveCurrentPartyInputs() {
   if (currentDomain !== 'spot_bond' && currentDomain !== 'money_market') return;
   Object.assign(domainPartyState[currentDomain], {
     our: document.getElementById('our-party').value.trim() || (currentDomain === 'spot_bond' ? '我方交易员' : '华夏资金交易员'),
     peer: document.getElementById('peer-party').value.trim() || (currentDomain === 'spot_bond' ? '平安信用债' : '股份行资金台'),
     sid: document.getElementById('session-id').value.trim(),
+    metadata: messageMetadata(),
   });
+}
+
+const TERMINAL_SESSION_ID_MAX_LEN = 110;
+const TERMINAL_SESSION_ID_HASH_LEN = 20;
+const TERMINAL_SESSION_ID_PREFIX_LEN = TERMINAL_SESSION_ID_MAX_LEN - 1 - TERMINAL_SESSION_ID_HASH_LEN;
+
+const _SHA256_K = [
+  0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5, 0x3956c25b, 0x59f111f1, 0x923f82a4, 0xab1c5ed5,
+  0xd807aa98, 0x12835b01, 0x243185be, 0x550c7dc3, 0x72be5d74, 0x80deb1fe, 0x9bdc06a7, 0xc19bf174,
+  0xe49b69c1, 0xefbe4786, 0x0fc19dc6, 0x240ca1cc, 0x2de92c6f, 0x4a7484aa, 0x5cb0a9dc, 0x76f988da,
+  0x983e5152, 0xa831c66d, 0xb00327c8, 0xbf597fc7, 0xc6e00bf3, 0xd5a79147, 0x06ca6351, 0x14292967,
+  0x27b70a85, 0x2e1b2138, 0x4d2c6dfc, 0x53380d13, 0x650a7354, 0x766a0abb, 0x81c2c92e, 0x92722c85,
+  0xa2bfe8a1, 0xa81a664b, 0xc24b8b70, 0xc76c51a3, 0xd192e819, 0xd6990624, 0xf40e3585, 0x106aa070,
+  0x19a4c116, 0x1e376c08, 0x2748774c, 0x34b0bcb5, 0x391c0cb3, 0x4ed8aa4a, 0x5b9cca4f, 0x682e6ff3,
+  0x748f82ee, 0x78a5636f, 0x84c87814, 0x8cc70208, 0x90befffa, 0xa4506ceb, 0xbef9a3f7, 0xc67178f2,
+];
+
+function _utf8Bytes(text) {
+  if (typeof TextEncoder === 'function') return new TextEncoder().encode(text);
+  const out = [];
+  for (let i = 0; i < text.length; i++) {
+    let cp = text.codePointAt(i);
+    if (cp > 0xffff) i++;
+    if (cp < 0x80) out.push(cp);
+    else if (cp < 0x800) out.push(0xc0 | (cp >> 6), 0x80 | (cp & 0x3f));
+    else if (cp < 0x10000) out.push(0xe0 | (cp >> 12), 0x80 | ((cp >> 6) & 0x3f), 0x80 | (cp & 0x3f));
+    else out.push(0xf0 | (cp >> 18), 0x80 | ((cp >> 12) & 0x3f), 0x80 | ((cp >> 6) & 0x3f), 0x80 | (cp & 0x3f));
+  }
+  return Uint8Array.from(out);
+}
+
+function sha256HexSync(text) {
+  const src = _utf8Bytes(String(text || ''));
+  const bitLen = src.length * 8;
+  const paddedLen = Math.ceil((src.length + 9) / 64) * 64;
+  const buf = new Uint8Array(paddedLen);
+  buf.set(src);
+  buf[src.length] = 0x80;
+  const view = new DataView(buf.buffer);
+  view.setUint32(paddedLen - 8, Math.floor(bitLen / 0x100000000), false);
+  view.setUint32(paddedLen - 4, bitLen >>> 0, false);
+
+  let h0 = 0x6a09e667, h1 = 0xbb67ae85, h2 = 0x3c6ef372, h3 = 0xa54ff53a;
+  let h4 = 0x510e527f, h5 = 0x9b05688c, h6 = 0x1f83d9ab, h7 = 0x5be0cd19;
+  const w = new Int32Array(64);
+
+  for (let off = 0; off < paddedLen; off += 64) {
+    for (let i = 0; i < 16; i++) w[i] = view.getInt32(off + i * 4, false);
+    for (let i = 16; i < 64; i++) {
+      const s0 = ((w[i - 15] >>> 7) | (w[i - 15] << 25)) ^ ((w[i - 15] >>> 18) | (w[i - 15] << 14)) ^ (w[i - 15] >>> 3);
+      const s1 = ((w[i - 2] >>> 17) | (w[i - 2] << 15)) ^ ((w[i - 2] >>> 19) | (w[i - 2] << 13)) ^ (w[i - 2] >>> 10);
+      w[i] = (w[i - 16] + s0 + w[i - 7] + s1) | 0;
+    }
+    let a = h0, b = h1, c = h2, d = h3, e = h4, f = h5, g = h6, h = h7;
+    for (let i = 0; i < 64; i++) {
+      const S1 = ((e >>> 6) | (e << 26)) ^ ((e >>> 11) | (e << 21)) ^ ((e >>> 25) | (e << 7));
+      const ch = (e & f) ^ (~e & g);
+      const t1 = (h + S1 + ch + _SHA256_K[i] + w[i]) | 0;
+      const S0 = ((a >>> 2) | (a << 30)) ^ ((a >>> 13) | (a << 19)) ^ ((a >>> 22) | (a << 10));
+      const maj = (a & b) ^ (a & c) ^ (b & c);
+      const t2 = (S0 + maj) | 0;
+      h = g; g = f; f = e; e = (d + t1) | 0;
+      d = c; c = b; b = a; a = (t1 + t2) | 0;
+    }
+    h0 = (h0 + a) | 0; h1 = (h1 + b) | 0; h2 = (h2 + c) | 0; h3 = (h3 + d) | 0;
+    h4 = (h4 + e) | 0; h5 = (h5 + f) | 0; h6 = (h6 + g) | 0; h7 = (h7 + h) | 0;
+  }
+  return [h0, h1, h2, h3, h4, h5, h6, h7].map(v => (v >>> 0).toString(16).padStart(8, '0')).join('');
+}
+
+function buildTerminalSessionId(our, peer, org = '', peerType = '') {
+  const parts = org || peerType ? [our, peer, org, peerType] : [our, peer];
+  const label = parts.map(value => String(value || '').replace(/[~-]/g, c => '~' + c)).join('-');
+  const chars = Array.from(label);
+  if (chars.length <= TERMINAL_SESSION_ID_MAX_LEN && !/[/#?%]/.test(label)) {
+    return label;
+  }
+  const key = JSON.stringify(parts);
+  const suffix = sha256HexSync(key).slice(0, TERMINAL_SESSION_ID_HASH_LEN);
+  const prefix = chars.slice(0, TERMINAL_SESSION_ID_PREFIX_LEN).join('').replace(/[/#?%]/g, '_');
+  return `${prefix}~${suffix}`;
+}
+
+function capSessionId(raw) {
+  const text = String(raw || '').trim();
+  if (!text) return '';
+  const chars = Array.from(text);
+  if (chars.length <= TERMINAL_SESSION_ID_MAX_LEN && !/[/#?%]/.test(text)) {
+    return text;
+  }
+  const suffix = sha256HexSync(JSON.stringify([text])).slice(0, TERMINAL_SESSION_ID_HASH_LEN);
+  const prefix = chars.slice(0, TERMINAL_SESSION_ID_PREFIX_LEN).join('').replace(/[/#?%]/g, '_');
+  return `${prefix}~${suffix}`;
 }
 
 function previewSessionId() {
   const our = document.getElementById('our-party').value.trim() || '我方';
   const peer = document.getElementById('peer-party').value.trim() || '对手方';
-  document.getElementById('session-id').value = `${our}-${peer}`;
+  const org = document.getElementById('peer-org').value.trim();
+  const type = document.getElementById('peer-type').value.trim();
+  // 同名联系人按机构和类型区分，备注及每条消息的时间不参与会话标识；超 110 字符或含 URL 保留字符时与后端一致哈希截断。
+  document.getElementById('session-id').value = buildTerminalSessionId(our, peer, org, type);
   saveCurrentPartyInputs();
 }
 
@@ -131,7 +247,13 @@ function commitPartyChange() {
 }
 
 function onManualSessionIdChange() {
-  if (!document.getElementById('session-id').value.trim()) previewSessionId();
+  const input = document.getElementById('session-id');
+  const val = input.value.trim();
+  if (!val) {
+    previewSessionId();
+  } else {
+    input.value = capSessionId(val);
+  }
   saveCurrentPartyInputs();
   loadSessionHistory();
 }
@@ -169,9 +291,10 @@ function applyDomainUI(dom) {
     : '输入资金回购询价、市场行情、改利率改量、押券清单或逐券折扣验券回复（如：青禾稳健19号借7D 6200万 1.57%）...';
 
   const state = domainPartyState[dom];
+  messageMetadata(state.metadata || {});
   document.getElementById('our-party').value = state.our;
   document.getElementById('peer-party').value = state.peer;
-  document.getElementById('session-id').value = state.sid || `${state.our}-${state.peer}`;
+  document.getElementById('session-id').value = state.sid || buildTerminalSessionId(state.our, state.peer);
   document.getElementById('msg-input').value = state.draft || '';
   document.getElementById('import-paste-text').value = state.paste ?? (isSpot ? SPOT_PASTE_SAMPLE : MONEY_PASTE_SAMPLE);
   selectComposerRole(state.role || 'sent');
@@ -292,12 +415,65 @@ function displaySession(turns) {
   else clearResultPane();
 }
 
+function fetchEarlierTurns(first) {
+  return api.getSessionDetail(first.domain, first.session_id, first.turn_no, first.session_epoch);
+}
+
+function validHistoryPage(data, first) {
+  const rows = data?.turns;
+  const epoch = first.session_epoch || '';
+  if (data?.domain !== first.domain || data.session_id !== first.session_id ||
+      data.session_epoch !== epoch || !Array.isArray(rows) || !rows.length || rows.length > 100) return false;
+  const seen = new Set();
+  for (const [i, row] of rows.entries()) {
+    const id = row?.message?.message_id;
+    if (!id || seen.has(id) || row.domain !== first.domain || row.session_id !== first.session_id ||
+        (row.session_epoch || '') !== epoch || row.turn_no !== first.turn_no - rows.length + i) return false;
+    seen.add(id);
+  }
+  return rows[0].turn_no >= 1 && data.has_earlier === (rows[0].turn_no > 1);
+}
+
+async function loadEarlierTurns() {
+  const button = document.getElementById('history-earlier');
+  const first = sessionTurns[0];
+  if (!first || button.disabled || button.hidden || isBusy) return;
+  const key = loadedSessionKey;
+  const sequence = loadSeq;
+  const current = () => sequence === loadSeq && key === loadedSessionKey && sessionTurns[0] === first &&
+    currentDomain === first.domain && document.getElementById('session-id').value.trim() === first.session_id;
+  if (!key || !current()) return;
+  button.disabled = true;
+  try {
+    const {ok, data} = await fetchEarlierTurns(first);
+    if (!current()) return;
+    if (!ok || !validHistoryPage(data, first)) throw Error('HISTORY_PAGE_CHANGED');
+    const existing = new Set(sessionTurns.map(t => t.message?.message_id));
+    if (data.turns.some(t => existing.has(t.message.message_id))) throw Error('HISTORY_OVERLAP');
+    const box = document.getElementById('chat-list');
+    const top = box.scrollTop;
+    const height = box.scrollHeight;
+    sessionTurns.unshift(...data.turns);
+    if (selectedTurnIdx >= 0) selectedTurnIdx += data.turns.length;
+    renderChatList();
+    box.scrollTop = top + box.scrollHeight - height;
+    button.hidden = !data.has_earlier;
+    document.getElementById('send-hint').textContent = '已加载更早的 ' + data.turns.length + ' 条消息';
+  } catch {
+    if (current()) document.getElementById('send-hint').textContent = '历史读取失败或会话已更新，请刷新该会话后重试。';
+  } finally {
+    button.disabled = false;
+  }
+}
+
 async function loadSessionHistory() {
   if (currentDomain !== 'spot_bond' && currentDomain !== 'money_market') return;
   const sid = document.getElementById('session-id').value.trim();
   if (!sid) return;
   const targetKey = `${currentDomain}::${sid}`;
   const mySeq = ++loadSeq;
+  const earlier = document.getElementById('history-earlier');
+  if (earlier) earlier.hidden = true;
   if (targetKey !== loadedSessionKey) {
     loadedSessionKey = '';
     displaySession([]);
@@ -312,11 +488,13 @@ async function loadSessionHistory() {
     }
     loadedSessionKey = targetKey;
     const turns = (data.turns || []).slice().sort((a, b) => {
+      if (Number.isInteger(a.turn_no) && Number.isInteger(b.turn_no)) return a.turn_no - b.turn_no;
       const sa = Number((a.ui_view && a.ui_view.send_time_ms) || 0);
       const sb = Number((b.ui_view && b.ui_view.send_time_ms) || 0);
       if (sa && sb && sa !== sb) return sa - sb;
       return Number(a.turn_no || 0) - Number(b.turn_no || 0);
     });
+    if (earlier) earlier.hidden = !data.has_earlier;
     displaySession(turns);
     return true;
   } catch (e) {
@@ -361,12 +539,14 @@ function appendPendingBubble(direction, senderName, rawText, stepIdx, totalSteps
 async function sendChatMessage(forceDirection) {
   if (isBusy || playback.running) return;
   const input = document.getElementById('msg-input');
-  const text = input.value.trim();
-  if (!text) return;
+  const text = input.value;
+  if (!text.trim()) return;
   selectComposerRole(forceDirection);
   const our = document.getElementById('our-party').value.trim() || (currentDomain === 'spot_bond' ? '我方交易员' : '华夏资金交易员');
   const peer = document.getElementById('peer-party').value.trim() || (currentDomain === 'spot_bond' ? '平安信用债' : '股份行资金台');
-  const sid = document.getElementById('session-id').value.trim() || `${our}-${peer}`;
+  const sid = capSessionId(document.getElementById('session-id').value.trim()) || buildTerminalSessionId(
+    our, peer, document.getElementById('peer-org')?.value.trim() || '', document.getElementById('peer-type')?.value.trim() || '',
+  );
   document.getElementById('session-id').value = sid;
   const targetKey = `${currentDomain}::${sid}`;
 
@@ -383,7 +563,7 @@ async function sendChatMessage(forceDirection) {
       our_party: our,
       counterparty: peer,
       message_direction: forceDirection,
-      raw_text: text,
+      raw_text: text, ...messageMetadata(),
     });
     if (!ok) {
       renderChatList();
@@ -393,6 +573,7 @@ async function sendChatMessage(forceDirection) {
       return;
     }
     if (!await showAcceptedTurn(data)) return;
+    document.getElementById('message-time').value = '';
     document.getElementById('send-hint').textContent =
       `第 #${data.turn_no} 轮实时解析落库完成 · ${data.ui_view.elapsed_ms}ms · ${data.execution_engine}`;
 
@@ -487,6 +668,7 @@ async function playMessagesSequentially(rawMessages, { domain, resetBefore = tru
   try {
     // 跨会话前装载各自历史。只在第一次播放该会话时重置，停止时不影响尚未播放的会话。
     const histories = new Map();
+    const importedIds = new Map();
     let completed = 0;
     const total = rawMessages.length;
     for (let i = 0; i < total; i++) {
@@ -499,7 +681,9 @@ async function playMessagesSequentially(rawMessages, { domain, resetBefore = tru
       const item = rawMessages[i];
       const mOur = item.our_party || our;
       const mPeer = item.counterparty || peer;
-      const mSid = item.session_id || `${mOur}-${mPeer}`;
+      const mSid = item.session_id || (typeof buildTerminalSessionId === 'function'
+        ? buildTerminalSessionId(mOur, mPeer, item.counterparty_institution || '', item.counterparty_type || '')
+        : `${mOur}-${mPeer}`);
       const roleStr = String(item.role || item.message_direction || '我方').trim().toLowerCase();
       const dir = ['对方', '对手', '对手方', 'received', 'peer'].includes(roleStr) ? 'received' : 'sent';
       const key = `${currentDomain}::${mSid}`;
@@ -507,6 +691,13 @@ async function playMessagesSequentially(rawMessages, { domain, resetBefore = tru
       if (firstVisit && resetBefore) {
         if (!await resetSessionChecked(mSid)) return;
         histories.set(key, []);
+      }
+      const metadata = messageMetadata(item);
+      if (item.reply_source_sequence != null) {
+        const target = importedIds.get(key)?.get(item.reply_source_sequence);
+        if (!target) throw Error('本次播放尚未取得同一会话的被引消息，已停止发送。');
+        metadata.reply_to_message_id = target;
+        if (item.target_ordinal != null) metadata.target_ordinal = item.target_ordinal;
       }
       if (key !== loadedSessionKey || firstVisit) {
         document.getElementById('our-party').value = mOur;
@@ -534,7 +725,7 @@ async function playMessagesSequentially(rawMessages, { domain, resetBefore = tru
         our_party: mOur,
         counterparty: mPeer,
         role: item.role || dir,
-        raw_text: item.raw_text,
+        raw_text: item.raw_text, ...metadata,
       });
       if (!ok) {
         renderChatList();
@@ -544,6 +735,10 @@ async function playMessagesSequentially(rawMessages, { domain, resetBefore = tru
       }
 
       if (!await showAcceptedTurn(turnData)) return;
+      if (item.legacy_batch_import) {
+        if (!importedIds.has(key)) importedIds.set(key, new Map());
+        importedIds.get(key).set(item.source_sequence, turnData.message?.message_id);
+      }
       histories.set(key, sessionTurns);
       completed++;
 
@@ -568,6 +763,7 @@ async function playMessagesSequentially(rawMessages, { domain, resetBefore = tru
       refreshDeliveries(false);
     }
   } finally {
+    document.getElementById('message-time').value = '';
     playback.running = false;
     playback.paused = false;
     document.getElementById('playback-bar').classList.remove('active');
@@ -588,7 +784,7 @@ async function runPresetSequential(presetId) {
 async function simulateQuickRound() {
   const our = document.getElementById('our-party').value.trim() || (currentDomain === 'spot_bond' ? '我方交易员' : '华夏资金交易员');
   const peer = document.getElementById('peer-party').value.trim() || (currentDomain === 'spot_bond' ? '平安信用债' : '股份行资金台');
-  const sid = document.getElementById('session-id').value.trim() || `${our}-${peer}`;
+  const sid = capSessionId(document.getElementById('session-id').value.trim()) || buildTerminalSessionId(our, peer);
   const pair = currentDomain === 'spot_bond'
     ? [
         { role: '我方', our_party: our, counterparty: peer, session_id: sid, raw_text: '242580034.IB 25成都银行永续债01 我要收券，实际bid 2.55，询ofr 2.60 2000万' },
@@ -721,6 +917,7 @@ function getTurnRiskFlags(turn) {
 }
 
 function isTurnFastPath(turn) {
+  if (typeof turn?.used_llm === 'boolean') return !turn.used_llm;
   if (turn && turn.parser && typeof turn.parser.fast_path === 'boolean') {
     return turn.parser.fast_path;
   }
@@ -773,6 +970,13 @@ function renderSpotBusinessCard(turn) {
   document.getElementById('spot-biz-tbody').innerHTML = rows.map((r) => {
     const ourPx = r.our_price != null ? `${r.our_price}${r.our_price_form && r.our_price_form !== '收益率' ? '(' + r.our_price_form + ')' : '%'}` : '--';
     const cntPx = r.counter_price != null ? `${r.counter_price}${r.counter_price_form && r.counter_price_form !== '收益率' ? '(' + r.counter_price_form + ')' : '%'}` : '--';
+    const market = ['bid', 'ofr'].map(side => {
+      const price = r['counter_market_' + side + '_price'];
+      const form = r['counter_market_' + side + '_type'];
+      if (price == null || !['净价', '全价'].includes(form)) return '';
+      const label = side === 'bid' ? '买盘' : '卖盘';
+      return '<div class="market-cash">' + label + escapeHtml(form) + ' ' + escapeHtml(price) + '</div>';
+    }).join('');
     const idCol = r.deal_id
       ? `<span style="color:#6EE7B7;font-weight:700;">${escapeHtml(r.deal_id)}</span>${r.inquiry_id ? '<br><span style="font-size:10px;color:var(--text-muted);">源:' + escapeHtml(r.inquiry_id) + '</span>' : ''}`
       : escapeHtml(r.inquiry_id || '—');
@@ -788,7 +992,7 @@ function renderSpotBusinessCard(turn) {
         <td><strong>${escapeHtml(r.bond_name || '—')}</strong><br><span class="mono" style="font-size:10.5px;color:var(--text-secondary);">${escapeHtml(r.bond_code || '')}</span></td>
         <td class="mono">${escapeHtml(r.our_direction || '—')}</td>
         <td class="mono">${escapeHtml(ourPx)} / ${escapeHtml(r.our_volume_wan != null ? r.our_volume_wan : '--')}</td>
-        <td class="mono">${escapeHtml(cntPx)} / ${escapeHtml(r.counter_volume_wan != null ? r.counter_volume_wan : '--')}</td>
+        <td class="mono">${escapeHtml(cntPx)} / ${escapeHtml(r.counter_volume_wan != null ? r.counter_volume_wan : '--')}${market}</td>
         <td class="mono">${idCol}</td>
         <td style="font-size:11px;">${dealSix}</td>
         <td>${riskCell}</td>
@@ -923,7 +1127,7 @@ function buildTurnRowElement(turn, idx, { animateIn = false } = {}) {
   const moneyCount = (v.money_inquiries || []).filter(i => i.is_current_turn).length;
   const summaryText = turn.domain === 'spot_bond' ? '' :
     moneyCount > 1 ? `本轮 ${moneyCount} 笔询价` : (v.summary_badge || '');
-  const sendTimeTxt = v.send_time_ms ? formatSendTimeMs(v.send_time_ms) : '';
+  const sendTimeTxt = v.message_time || (v.send_time_ms ? formatSendTimeMs(v.send_time_ms) : '');
   row.innerHTML = `
     <div class="msg-header">
       <span class="role-badge">${isSent ? '我方发送' : '对手接收'}</span>
@@ -964,6 +1168,8 @@ function renderChatList(opts = {}) {
   const box = document.getElementById('chat-list');
   const prevScrollTop = box.scrollTop;
   if (!sessionTurns.length) {
+    const earlier = document.getElementById('history-earlier');
+    if (earlier) earlier.hidden = true;
     box.innerHTML = `
       <div class="empty-state">
         <div class="empty-icon">💬</div>
@@ -980,6 +1186,9 @@ function renderChatList(opts = {}) {
 }
 
 function clearResultPane() {
+  for (const panel of document.querySelectorAll('#result-pane .turn-workflow, #result-pane .turn-notices')) {
+    panel.replaceChildren();
+  }
   document.getElementById('spot-active-bonds-card').style.display = 'none';
   document.getElementById('spot-active-bonds-grid').innerHTML = '';
   document.getElementById('spot-turn-indicator').textContent = '';
@@ -1079,8 +1288,64 @@ function renderCorpusEsEntitiesCard(esObj, cardId, metaId, tbodyId) {
   }).join('');
 }
 
+function renderTurnNotices(turn, prefix, root) {
+  const box = root.getElementById(prefix + '-notices');
+  if (!box) return;
+  box.replaceChildren();
+  // 只展示所选消息的工作流提示，不跟随下方询价卡片切换历史轮次。
+  const result = turn.engine_result;
+  const pending = (result?.processing_status ?? turn.ui_view?.processing_status) === 'needs_clarification';
+  const issues = result?.issues ?? turn.ui_view?.issues;
+  const labels = {
+    AMBIGUOUS_BATCH_TARGET: '批量消息的目标不唯一',
+    AMBIGUOUS_INQUIRY_TARGET: '询价目标不唯一',
+    COLLATERAL_APPROVAL_WITHOUT_EVIDENCE: '缺少确认押品的依据',
+    COLLATERAL_BOND_AMBIGUOUS: '押品券种不明确',
+    COLLATERAL_REPLY_TARGET_UNRESOLVED: '未确定押品回复对象',
+    DEAL_AMEND_CONFLICT: '成交修改与原单冲突',
+    DEAL_AMEND_TARGET_CONFLICT: '成交修改目标有冲突',
+    DEAL_VOLUME_CONFLICT: '成交量有冲突',
+    IMAGE_ORIGINAL_MISSING: '缺少原图',
+    IMAGE_SKIPPED: '已跳过图片',
+    OUR_DIRECTION_CONFLICT: '本方方向有冲突',
+    TARGET_AMBIGUOUS: '目标不唯一',
+    UNASSIGNED_ACCOUNT: '产品户归属未确定',
+    UNBOUND_MARKET_RATE: '行情利率未关联',
+    UNCONFIRMED_RATE_SHORTHAND: '利率简写待确认',
+    UNSUPPORTED_MONEY_TERM: '暂不支持该资金期限',
+  };
+  const seen = new Set();
+  const lines = [];
+  const text = value => typeof value === 'string' ? value.trim() : '';
+  for (const item of Array.isArray(issues) ? issues : []) {
+    const reason = text(item?.reason) || text(item);
+    const code = text(item?.code);
+    if (!code && !reason) continue;
+    const target = text(item?.target_ref) || text(item?.deal_id) || text(item?.inquiry_id) || text(item?.quote_id);
+    const field = text(item?.field);
+    const key = JSON.stringify([target, field, code, reason]);
+    if (seen.has(key)) continue;
+    seen.add(key);
+    const line = document.createElement('div');
+    const description = reason || text(labels[code]);
+    line.textContent = [description, target && '关联 ' + target, field && '字段 ' + field, code].filter(Boolean).join(' · ');
+    lines.push(line);
+  }
+  if (!pending && !lines.length) return;
+  const title = document.createElement('strong');
+  title.textContent = pending ? '本轮待澄清' : '本轮提示';
+  box.append(title, ...lines);
+}
+
 function renderTurnResult(turn) {
   if (!turn) return;
+  const prefix = turn.domain === 'money_market' ? 'mm' : 'spot';
+  renderTurnNotices(turn, prefix, document);
+  const evidence = document.getElementById(prefix + '-workflow');
+  if (evidence) evidence.textContent = [
+    turn.workflow_id && '工作流编号 ' + turn.workflow_id,
+    turn.workflow_run_id && '运行号 ' + turn.workflow_run_id,
+  ].filter(Boolean).join(' · ');
   if (turn.domain === 'money_market') {
     renderMoneyTurnResult(turn);
   } else {
@@ -1371,6 +1636,35 @@ function quoteTypeDisplay(q) {
   return (q.yield_type === 'EXERCISE' ? '行权' : '到期') + ' · ' + form;
 }
 
+function spotDealViews(turn) {
+  const view = turn.ui_view;
+  const deals = view.deal_list?.length ? view.deal_list : (view.deal_info ? [view.deal_info] : []);
+  // 只关联本轮中成交编号唯一的业务行，不能拿另一笔或会话末态补缺。
+  const byId = new Map();
+  for (const row of turn.business_rows || []) {
+    if (row.deal_id) byId.set(row.deal_id, byId.has(row.deal_id) ? null : row);
+  }
+  return deals.map(deal => {
+    const row = byId.get(deal.deal_id);
+    return {
+      ...deal,
+      our_account_raw: deal.our_account_raw || row?.our_account_raw,
+      counterparty_account_raw: deal.counterparty_account_raw || row?.counterparty_account_raw,
+      net_price: deal.net_price ?? row?.net_price,
+      full_price: deal.full_price ?? row?.full_price,
+      yield_pct: deal.yield_pct ?? row?.yield_pct,
+    };
+  });
+}
+
+function spotDealPrice(deal) {
+  const values = [];
+  if (deal.yield_pct != null) values.push('收益率 ' + deal.yield_pct + '%');
+  if (deal.net_price != null) values.push('净价 ' + deal.net_price);
+  if (deal.full_price != null) values.push('全价 ' + deal.full_price);
+  return values.join(' / ') || deal.price_display || '—';
+}
+
 function renderSpotTurnResult(turn) {
   const v = turn.ui_view;
   const activeBonds = collectSpotActiveBondsForTurn(turn);
@@ -1467,7 +1761,7 @@ function renderSpotTurnResult(turn) {
 
   const badge = document.getElementById('deal-status-badge');
   const dealCard = document.getElementById('deal-detail-card');
-  const rawDeals = (v.deal_list && v.deal_list.length) ? v.deal_list : (v.deal_info ? [v.deal_info] : []);
+  const rawDeals = spotDealViews(turn);
   const dealsToShow = focusedBondKey
     ? rawDeals.filter((d) => (d.security_id || d.bond_code || d.bond_name) === focusedBondKey || d.bond_name === focusedBondKey)
     : rawDeals;
@@ -1480,9 +1774,9 @@ function renderSpotTurnResult(turn) {
     document.getElementById('deal-stage-label').textContent =
       rawDeals.length > 1 ? `共 ${rawDeals.length} 笔成交 · ${dLast.confirmation_stage_cn}` : `${dLast.deal_id} · ${dLast.confirmation_stage_cn}`;
     document.getElementById('deal-headline').textContent =
-      `${dLast.security_id || dLast.bond_code || ''} ${dLast.bond_name || ''} ｜ 价格: ${dLast.price_display || fmtNum(dLast.yield_pct, '%')} ｜ 量: ${fmtNum(dLast.volume_wan, ' 万元')}`;
+      `${dLast.security_id || dLast.bond_code || ''} ${dLast.bond_name || ''} ｜ 价格: ${spotDealPrice(dLast)} ｜ 量: ${fmtNum(dLast.volume_wan, ' 万元')}`;
     document.getElementById('deal-tenor').textContent = dLast.remaining_tenor || '未注明';
-    document.getElementById('deal-exercise').textContent = dLast.is_exercise_cn || dLast.exercise_flag || '到期';
+    document.getElementById('deal-exercise').textContent = dLast.is_exercise_cn || dLast.exercise_flag || '—';
     document.getElementById('deal-dir').textContent = dLast.our_direction_cn || '—';
     document.getElementById('deal-cp').textContent = dLast.counterparty || '—';
     document.getElementById('deal-clearing').textContent = dLast.clearing_time || '—';
@@ -1496,25 +1790,30 @@ function renderSpotTurnResult(turn) {
       const clearDisp = d.delivery_date_cn
         ? `${d.clearing_time || ''} (${d.delivery_date_cn}${d.settl_date ? ' · ' + d.settl_date : ''})`
         : ([d.clearing_time, d.settl_date].filter(Boolean).join(' · ') || '—');
-      const exDisp = d.is_exercise ? '⚡ 行权 (EXERCISE)' : '到期 (MATURITY)';
+      const exDisp = d.is_exercise_cn || d.exercise_flag || '—';
       const dirHtml = d.our_direction === 'bid'
         ? `<span class="dir-pill-bid">${escapeHtml(d.our_direction_cn || '我方买入')}</span>`
-        : `<span class="dir-pill-ofr">${escapeHtml(d.our_direction_cn || '我方卖出')}</span>`;
+        : d.our_direction === 'ofr' ? `<span class="dir-pill-ofr">${escapeHtml(d.our_direction_cn || '我方卖出')}</span>`
+        : escapeHtml(d.our_direction_cn || '—');
       return `
         <div class="spot-deal-item">
           <div class="spot-deal-head">
             <strong style="font-size:13px;color:#ECFDF5;">第 ${dIdx + 1} 笔成交 · ${escapeHtml(d.bond_name || '现券')} <span class="mono" style="color:#93C5FD;">${escapeHtml(d.security_id || d.bond_code || '')}</span></strong>
-            <span class="mini-badge deal mono">${escapeHtml(d.deal_id || '')} · ${escapeHtml(d.confirmation_stage_cn || '')}</span>
+            <span class="mini-badge deal mono">${escapeHtml([d.deal_id, d.version != null ? 'v' + d.version : '', d.confirmation_stage_cn || d.status].filter(Boolean).join(' · '))}</span>
           </div>
           <div class="deal-core-grid">
             <div class="deal-core-cell"><div class="meta-box-label">1. 债券 (简称 / 代码)</div><div class="meta-box-value">${escapeHtml(d.bond_name || '—')} <span class="mono" style="color:#93C5FD;font-size:11.5px;">${escapeHtml(d.security_id || d.bond_code || '')}</span></div></div>
             <div class="deal-core-cell"><div class="meta-box-label">2. 剩余期限</div><div class="meta-box-value mono">${escapeHtml(d.remaining_tenor || '未注明')}</div></div>
             <div class="deal-core-cell"><div class="meta-box-label">3. 本方交易方向</div><div class="meta-box-value">${dirHtml}</div></div>
-            <div class="deal-core-cell"><div class="meta-box-label">4. 收益率 / 净价 / 全价</div><div class="meta-box-value mono" style="color:#FDE68A;">${escapeHtml(d.price_display || fmtNum(d.yield_pct, '%'))}</div></div>
+            <div class="deal-core-cell"><div class="meta-box-label">4. 收益率 / 净价 / 全价</div><div class="meta-box-value mono" style="color:#FDE68A;">${escapeHtml(spotDealPrice(d))}</div></div>
             <div class="deal-core-cell"><div class="meta-box-label">5. 是否行权</div><div class="meta-box-value">${escapeHtml(exDisp)}</div></div>
             <div class="deal-core-cell"><div class="meta-box-label">6. 成交量</div><div class="meta-box-value mono" style="color:#6EE7B7;">${escapeHtml(fmtNum(d.volume_wan, ' 万元'))}</div></div>
             <div class="deal-core-cell"><div class="meta-box-label">7. 清算速度</div><div class="meta-box-value mono">${escapeHtml(clearDisp)}</div></div>
             <div class="deal-core-cell"><div class="meta-box-label">8. 交易对手</div><div class="meta-box-value">${escapeHtml(d.counterparty || '—')}${cpBadge}</div></div>
+            <div class="deal-core-cell"><div class="meta-box-label">9. 本方产品</div><div class="meta-box-value">${escapeHtml(d.our_account_raw || '—')}</div></div>
+            <div class="deal-core-cell"><div class="meta-box-label">10. 对方产品</div><div class="meta-box-value">${escapeHtml(d.counterparty_account_raw || '—')}</div></div>
+            <div class="deal-core-cell"><div class="meta-box-label">11. 询价编号</div><div class="meta-box-value mono">${escapeHtml(d.inquiry_id || '—')}</div></div>
+            <div class="deal-core-cell"><div class="meta-box-label">12. 清算日期</div><div class="meta-box-value mono">${escapeHtml(d.settl_date || d.delivery_date || d.delivery_date_cn || '—')}</div></div>
           </div>
         </div>
       `;
@@ -1647,7 +1946,6 @@ function renderMoneyTurnResult(turn) {
   const items = (turn.ui_view.money_inquiries || []).filter(Boolean);
   const box = document.getElementById('mm-inquiries-tbody');
   const reset = document.getElementById('btn-focus-all-money');
-  const index = selectedTurnIdx;
   document.getElementById('mm-inquiries-wrap').style.display = items.length ? 'block' : 'none';
   document.getElementById('mm-inquiries-count').textContent = items.length + ' 笔';
   const counts = new Map();
@@ -1672,10 +1970,13 @@ function renderMoneyTurnResult(turn) {
   }).join('');
 
   function show(id) {
-    // 上一轮的控件在异步刷新或切换会话后不能再改写当前面板。
-    if (turn !== sessionTurns[index] || index !== selectedTurnIdx || currentDomain !== turn.domain ||
+    // 上一轮的控件在异步刷新或切换会话后不能再改写当前面板；加载更早历史前插轮次后须按实时下标重算。
+    const liveIdx = selectedTurnIdx >= 0 && sessionTurns[selectedTurnIdx] === turn
+      ? selectedTurnIdx
+      : sessionTurns.indexOf(turn);
+    if (liveIdx < 0 || liveIdx !== selectedTurnIdx || currentDomain !== turn.domain ||
         document.getElementById('session-id').value.trim() !== turn.session_id) return;
-    const focused = id ? projectMoneyInquiry(sessionTurns, index, id) : null;
+    const focused = id ? projectMoneyInquiry(sessionTurns, liveIdx, id) : null;
     const selected = focused?.ui_view;
     for (const row of box.rows) {
       const active = Boolean(selected && row.dataset.inquiryId === selected.inquiry_id);
@@ -2681,45 +2982,44 @@ function onMaskClick(e, id) {
 }
 
 async function uploadTemplateFile() {
-  if (isBusy || playback.running) return;
-  const fileInput = document.getElementById('import-file');
-  if (!fileInput.files || !fileInput.files.length) {
-    alert('请先选择 .xlsx 或 .csv 语料文件');
-    return;
-  }
-  const f = fileInput.files[0];
-  const buf = await f.arrayBuffer();
-  const resetBefore = document.getElementById('import-reset-chk').checked;
-  const { ok, status, data } = await api.parseImportFile(f.name, buf);
-  if (!ok) {
-    alert('文件读取失败: ' + (data.error || status));
-    return;
-  }
-  fileInput.value = '';
-  closeModal('import-modal');
-  await playMessagesSequentially(data.messages, {
-    domain: currentDomain === 'money_market' ? 'money_market' : 'spot_bond',
-    resetBefore,
-    label: `导入文件 ${f.name}`,
-  });
+  const file = document.getElementById('import-file').files?.[0];
+  if (!file) return alert('请先选择 .xlsx、.csv、.tsv 或 .txt 语料文件');
+  await importMessages(file);
 }
 
 async function submitPastedBatch() {
-  if (isBusy || playback.running) return;
-  const raw = document.getElementById('import-paste-text').value.trim();
-  if (!raw) return;
+  await importMessages(null);
+}
+
+async function importMessages(file) {
+  if (isBusy || playback.running || !domainPartyState[currentDomain]) return;
+  const text = document.getElementById('import-paste-text').value;
+  if (!file && !text.trim()) return alert('请先粘贴语料');
   const resetBefore = document.getElementById('import-reset-chk').checked;
-  const { ok, status, data } = await api.parseImportText(raw);
-  if (!ok) {
-    alert('语料格式错误: ' + (data.error || status));
+  const modal = document.getElementById('import-modal');
+  const domain = currentDomain;
+  let messages;
+  setBusy(true, '正在校验导入内容…');
+  try {
+    const { ok, data } = file ? await api.parseImportFile(file.name, await file.arrayBuffer(), currentDomain)
+      : await api.parseImportText(text, currentDomain);
+    if (!ok || !Array.isArray(data.messages) || !data.messages.length) throw Error(data.error || '未读到有效消息');
+    messages = data.messages;
+  } catch (error) {
+    const note = '导入失败，未发送消息。' + (error.message || '请重试');
+    document.getElementById('send-hint').textContent = note;
+    if (modal.classList.contains('open')) alert(note);
+    return;
+  } finally {
+    setBusy(false);
+  }
+  if (!modal.classList.contains('open') || currentDomain !== domain) {
+    document.getElementById('send-hint').textContent = '已取消导入，未发送消息';
     return;
   }
+  if (file) document.getElementById('import-file').value = '';
   closeModal('import-modal');
-  await playMessagesSequentially(data.messages, {
-    domain: currentDomain === 'money_market' ? 'money_market' : 'spot_bond',
-    resetBefore,
-    label: '粘贴批量语料',
-  });
+  await playMessagesSequentially(messages, {domain, resetBefore, label: file ? '导入文件' : '粘贴批量语料'});
 }
 
 /* ==================== ES 四类主数据工作台（支持目录文件定时同步 / 业务库定时抽取 / 业务库实时直查） ==================== */
@@ -3424,6 +3724,9 @@ function bindKeyboardAndGlobals() {
   });
 
   window.hxApp = {
+    loadEarlierTurns,
+    buildTerminalSessionId,
+    capSessionId,
     switchDomain,
     previewSessionId,
     commitPartyChange,
