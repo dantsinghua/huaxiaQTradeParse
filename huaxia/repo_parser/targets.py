@@ -14,7 +14,7 @@ else:
     from huaxia import context_engine as engine
 if 'am_finalize' not in globals():
     from huaxia.context_amendments import (
-        am_finalize, am_instruction_issue, am_intent, am_new_inquiry_accounts, am_reference, am_special,
+        am_finalize, am_instruction_issue, am_intent, am_new_inquiry_accounts, am_reference, am_reference_links, am_special,
     )
 if 'cg_strip_broker' not in globals():
     from huaxia.context_guards import (
@@ -27,28 +27,12 @@ else:
     _selector = cg_target_selector  # type: ignore[name-defined]
 if 'FB_ACCOUNT' not in globals():
     from huaxia.funding_blocks import FB_ACCOUNT
-if 'has_explicit_own_institution_evidence' not in globals():
-    from huaxia.identity import extract_identity_profile, has_explicit_own_institution_evidence
-
-_TGT_DIR_VERB_RE = re.compile(
-    r'(?<!不)(?<!没)(?<!未)(?:借出|出借|融入|融出|正回购|逆回购|借(?!出|期)|'
-    r'(?<!发)(?<!借)出(?=$|\s|给|隔夜|O/N|ON(?![A-Za-z])|资金|宽松|整量|存单|信用|利率|上清|中债|在账|在库|国股|地方|二级|社保|货币|早还|CD|\d))|'
-    r'(?<![固增应净丰创])(?<!不)(?<!没)(?<!未)收(?=$|\s|资金|隔夜|O/N|ON(?![A-Za-z])|国股|信用|大?整量|\d(?!\d*号))',
-    re.I,
-)
+if '_fb_dir_subject' not in globals():
+    from huaxia.funding_blocks import _fb_dir_subject
 
 
 def _target_dir_subject(seg, message, state=None):
-    if message.get('message_direction') != 'received':
-        return 'sender'
-    m = _TGT_DIR_VERB_RE.search(seg or '')
-    if not m:
-        return 'sender'
-    lead = (seg or '')[:m.start()].strip()
-    if not lead:
-        return 'sender'
-    profile = extract_identity_profile(message, state)
-    return 'local' if has_explicit_own_institution_evidence(lead, profile) else 'sender'
+    return _fb_dir_subject(seg, message, state)
 
 _TENOR = re.compile(r'隔夜|O/N|(?<![A-Z])ON(?![A-Z])|[1-9]\d*\s*(?:个月|[DM天日月])', re.I)
 _TAKE = re.compile(r'(?:我(?:方|们)?)?(?:要|来|借|拿|给我|收|接|融入|融出|出)\s*\d+(?:\.\d+)?\s*(?:kw|k|w|e|亿元|万元|亿|万|元)', re.I)
@@ -163,7 +147,7 @@ def _reference_ids(message, before):
         return [], 'REFERENCE_UNRESOLVED'
     if engine._instant(source) > engine._instant(message):
         return [], 'REFERENCE_NOT_PRIOR'
-    return (before.get('message_quote_links') or {}).get(ref, []), ''
+    return am_reference_links(message, before, ref), ''
 
 
 def _target_select(message, before, text, *, modifying, taking):
@@ -520,6 +504,25 @@ def reconcile_money_target(message, before, result, *, force=False):
         if result.get('changes') or result.get('amendment_results'):
             return am_finalize(engine.apply_events(message, before, [{'event_type': 'noop'}]), message)
         return result
+    # 先检查完整应答指向。拆动作分句后，确认词可能已被当成装饰去除。
+    ack = analysis.get('ack_resolution') or {}
+    previous = before.get('last_content') or {}
+    if (ack.get('inquiry_id') and ack.get('context_message_id') == previous.get('message_id')
+            and ack.get('effect') in ('deal_confirmed', 'proposal_applied', 'modification_applied', 'already_applied')):
+        if ref:
+            target, failure = _target_select(message, before, text, modifying=False, taking=False)
+            if failure or not target or target.get('entity_id') != ack['inquiry_id']:
+                return _held(message, before, failure or 'REFERENCE_TARGET_CONFLICT')
+            return result
+        # 多笔在谈时仍可确认刚刚唯一定位的修改。单独的成交词继续走下方歧义检查。
+        if ack['effect'] == 'deal_confirmed':
+            if previous.get('kind') == 'modification':
+                if (previous.get('quote_id') and ack.get('quote_id') == previous['quote_id']
+                        and any(i.get('inquiry_id') == ack['inquiry_id'] and i.get('status') != 'cancelled'
+                                and i.get('business_quote_id') == previous['quote_id'] for i in before.get('inquiries') or [])):
+                    return result
+            elif previous.get('kind') in ('proposal', 'deal_intent') and ack['inquiry_id'] == previous.get('inquiry_id'):
+                return result
     if not text:
         return result
     if re.search(r'(?:撤销|作废|取消)\s*成交|成交\s*(?:撤销|作废|取消)', text) and (ref or _ORD.search(text)):
@@ -536,15 +539,6 @@ def reconcile_money_target(message, before, result, *, force=False):
         return _held(message, before, 'TARGET_AMBIGUOUS')
     if cg_is_ack(text):
         if not ref:
-            return result
-        # 提议消息本身没有新增业务编号。只有引擎已核实参与人及同一目标才接纳这条引用。
-        previous = before.get('last_content') or {}
-        ack = (result.get('message_analysis') or {}).get('ack_resolution') or {}
-        if (previous.get('kind') in ('proposal', 'deal_intent')
-                and am_reference(message)[0] == previous.get('message_id')
-                and not (message.get('target_quote_id') or message.get('target_ordinal') is not None)
-                and ack.get('effect') in ('proposal_applied', 'deal_confirmed', 'already_applied')
-                and ack.get('inquiry_id') and ack['inquiry_id'] == previous.get('inquiry_id')):
             return result
         target, failure = _target_select(message, before, text, modifying=False, taking=False)
         if failure or not target:

@@ -421,6 +421,30 @@ class MySQLStore:
             return dict(scope_key=scope, lease_id=lease, version=conv["version"], message=message,
                         state=json.loads(conv["state_json"]), history=history, attempts=row["attempts"] + 1)
 
+    def renew_parse_lease(self, claim, lease_seconds):
+        """只续当前版本、仍有效的原租约，不接管已过期或已失效的任务。"""
+        with self._transaction() as cur:
+            # UTC_TIMESTAMP 在语句开始时取值。先等行锁，再由下一条语句核对实际到期时间。
+            cur.execute("SELECT lease_id, version FROM hx_conversations WHERE scope_key=%s FOR UPDATE",
+                        (claim["scope_key"],))
+            live = cur.fetchone()
+            if not live or live["lease_id"] != claim["lease_id"] or live["version"] != claim["version"]:
+                return False
+            updated = cur.execute(
+                "UPDATE hx_conversations SET lease_until=TIMESTAMPADD(SECOND,%s,UTC_TIMESTAMP(6)) "
+                "WHERE scope_key=%s AND lease_id=%s AND version=%s AND lease_until>UTC_TIMESTAMP(6)",
+                (lease_seconds, claim["scope_key"], claim["lease_id"], claim["version"]),
+            )
+            return updated == 1
+
+    @staticmethod
+    def _lease_active_after_lock(cur, claim):
+        # UTC_TIMESTAMP 以当前语句开始时为准，必须在所需行锁全部取得后再核对。
+        cur.execute("SELECT state_json, lease_id, (lease_until>UTC_TIMESTAMP(6)) AS lease_active "
+                    "FROM hx_conversations WHERE scope_key=%s FOR UPDATE", (claim["scope_key"],))
+        current = cur.fetchone()
+        return bool(current and current["lease_active"] and current["lease_id"] == claim["lease_id"])
+
     def commit_result(self, claim, response, elapsed_seconds, run_id=None):
         status = _response_status(claim, response)
         if not math.isfinite(elapsed_seconds) or elapsed_seconds < 0:
@@ -435,9 +459,10 @@ class MySQLStore:
             inv_lease = _invalidated_lease_id(claim.get("lease_id"))
             if (not live or not live["lease_active"] or live["lease_id"] != claim["lease_id"]
                     or live["version"] != claim["version"] or json.loads(live["state_json"]) != claim["state"]):
+                # 只回收过期的无主租约，迟到的旧响应不能清除新任务的退避。
                 if live and live["lease_id"] is None:
-                    cur.execute("UPDATE hx_conversations SET lease_until=NULL WHERE scope_key=%s AND lease_id IS NULL",
-                                (scope,))
+                    cur.execute("UPDATE hx_conversations SET lease_until=NULL WHERE scope_key=%s AND lease_id IS NULL "
+                                "AND lease_until<=UTC_TIMESTAMP(6)", (scope,))
                 elif live and inv_lease and live["lease_id"] == inv_lease:
                     cur.execute("UPDATE hx_conversations SET lease_id=NULL,lease_until=NULL WHERE scope_key=%s AND lease_id=%s",
                                 (scope, live["lease_id"]))
@@ -445,7 +470,7 @@ class MySQLStore:
             else:
                 cur.execute("SELECT status FROM hx_messages WHERE message_key=%s AND scope_key=%s FOR UPDATE", (key, scope))
                 row = cur.fetchone()
-                if not row or row["status"] != "pending":
+                if not row or row["status"] != "pending" or not self._lease_active_after_lock(cur, claim):
                     stale = True
             if not stale:
                 state = response["state"]
@@ -493,21 +518,44 @@ class MySQLStore:
             )
             raise ValueError("STALE_RESPONSE_NOT_COMMITTED")
 
-    def release(self, claim, backoff_seconds=0):
+    def release(self, claim, backoff_seconds=0, *, reason=None):
         """Return a transport-failed claim to the queue without changing business state."""
         delay = int(backoff_seconds or 0)
         lease_id = claim["lease_id"]
         inv_lease = _invalidated_lease_id(lease_id)
         with self._transaction() as cur:
-            if delay <= 0:
-                cur.execute("UPDATE hx_conversations SET lease_id=NULL,lease_until=NULL "
-                            "WHERE scope_key=%s AND lease_id IN (%s,%s)",
-                            (claim["scope_key"], lease_id, inv_lease))
+            refund = reason in ("session_lock_busy", "quota_exhausted")
+            scope = claim["scope_key"]
+            if delay > 0:
+                # UTC_TIMESTAMP(6) 取语句开始时刻。和结算使用相同锁序，等锁完成后再起算冷却。
+                cur.execute("SELECT state_json, lease_id, (lease_until>UTC_TIMESTAMP(6)) AS lease_active "
+                            "FROM hx_conversations WHERE scope_key=%s FOR UPDATE", (scope,))
+                row = cur.fetchone()
+                if not row or not row["lease_id"] or row["lease_id"] not in (lease_id, inv_lease):
+                    return False
+                if refund:
+                    cur.execute("SELECT status FROM hx_messages WHERE message_key=%s AND scope_key=%s FOR UPDATE",
+                                (_id(claim["message"]["message_id"]), scope))
+                    pending = cur.fetchone()
+                    if not pending or pending["status"] != "pending":
+                        raise RuntimeError("PARSE_RELEASE_ATTEMPT_CONFLICT")
+                updated = cur.execute("UPDATE hx_conversations SET lease_id=NULL,"
+                                      "lease_until=TIMESTAMPADD(SECOND,%s,UTC_TIMESTAMP(6)) "
+                                      "WHERE scope_key=%s AND lease_id IN (%s,%s)",
+                                      (delay, scope, lease_id, inv_lease))
             else:
-                cur.execute("UPDATE hx_conversations SET lease_id=NULL,"
-                            "lease_until=TIMESTAMPADD(SECOND,%s,UTC_TIMESTAMP(6)) "
-                            "WHERE scope_key=%s AND lease_id IN (%s,%s)",
-                            (delay, claim["scope_key"], lease_id, inv_lease))
+                updated = cur.execute("UPDATE hx_conversations SET lease_id=NULL,lease_until=NULL "
+                                      "WHERE scope_key=%s AND lease_id IN (%s,%s)", (scope, lease_id, inv_lease))
+            if updated == 0:
+                return False
+            if refund:
+                # 同一事务退回这次预扣，不抵扣已有普通失败。
+                if updated != 1 or cur.execute(
+                    "UPDATE hx_messages SET attempts=attempts-1 WHERE scope_key=%s AND message_key=%s "
+                    "AND status='pending' AND attempts=%s AND attempts>0",
+                    (scope, _id(claim["message"]["message_id"]), claim["attempts"]),
+                ) != 1:
+                    raise RuntimeError("PARSE_RELEASE_ATTEMPT_CONFLICT")
         log_info(
             "DB",
             "session_lease_released",
@@ -516,6 +564,7 @@ class MySQLStore:
             lease=short_id(claim.get("lease_id"), 8),
             backoff_s=delay if delay > 0 else None,
         )
+        return True
 
     def fail(self, claim, error, retry=True):
         scope, mid = claim["scope_key"], claim["message"]["message_id"]
@@ -524,10 +573,17 @@ class MySQLStore:
             cur.execute("SELECT state_json, lease_id, (lease_until>UTC_TIMESTAMP(6)) AS lease_active "
                         "FROM hx_conversations WHERE scope_key=%s FOR UPDATE", (scope,))
             row = cur.fetchone()
-            if not row or not row["lease_active"] or row["lease_id"] != claim["lease_id"]:
+            owned = bool(row and row["lease_active"] and row["lease_id"] == claim["lease_id"])
+            if owned:
+                # 与 commit_result 采用相同锁序。等待消息行锁之后重新读取数据库时钟。
+                cur.execute("SELECT status FROM hx_messages WHERE message_key=%s AND scope_key=%s FOR UPDATE",
+                            (_id(mid), scope))
+                pending = cur.fetchone()
+                owned = bool(pending and pending["status"] == "pending" and self._lease_active_after_lock(cur, claim))
+            if not owned:
                 if row and row["lease_id"] is None:
-                    cur.execute("UPDATE hx_conversations SET lease_until=NULL WHERE scope_key=%s AND lease_id IS NULL",
-                                (scope,))
+                    cur.execute("UPDATE hx_conversations SET lease_until=NULL WHERE scope_key=%s AND lease_id IS NULL "
+                                "AND lease_until<=UTC_TIMESTAMP(6)", (scope,))
                 elif row and inv_lease and row["lease_id"] == inv_lease:
                     cur.execute("UPDATE hx_conversations SET lease_id=NULL,lease_until=NULL WHERE scope_key=%s AND lease_id=%s",
                                 (scope, row["lease_id"]))

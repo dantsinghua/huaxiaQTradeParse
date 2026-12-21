@@ -32,12 +32,20 @@ class ClosedQuoteFollowupTests(unittest.TestCase):
     def _expired(self):
         state = _send(None, self.ticket)['state']
         state = _send(state, self.quote)['state']
+        previous_quote_id = state['focus_quote_id']
+        self.assertTrue(previous_quote_id)
+        self.assertIn(previous_quote_id, state['inquiries'][0]['related_quote_ids'])
         state = _send(state, '早上好', day=20)['state']
         self.assertEqual(len(state['deals']), 1)
         self.assertEqual(len(state['inquiries']), 1)
         inquiry = state['inquiries'][0]
         self.assertEqual(inquiry['status'], 'expired')
-        self.assertIn(state['focus_quote_id'], inquiry['related_quote_ids'])
+        self.assertIsNone(state['focus_quote_id'])
+        self.assertEqual(state['focus_quote_turn'], 0)
+        self.assertIn(previous_quote_id, inquiry['related_quote_ids'])
+        quote, = state['quotes']
+        self.assertEqual(quote['quote_id'], previous_quote_id)
+        self.assertEqual(quote['status'], 'expired')
         self.assertIsNone(state.get('focus_inquiry_id'))
         return state
 
@@ -67,7 +75,7 @@ class ClosedQuoteFollowupTests(unittest.TestCase):
                     self.assertIsNone(inquiry['fields'].get('volume_wan'))
                     self.assertEqual(after['deals'], before['deals'])
 
-    def test_stale_cancelled_or_withdrawn_book_cannot_take_exercise(self):
+    def test_explicit_cancel_blocks_exercise_but_recall_copy_preserves_quote(self):
         for posted, day, clock in (('01:00:00', 18, '19:00:01'), ('23:59:00', 19, '00:01:00')):
             with self.subTest(posted=posted, day=day):
                 before = self._book(clock=posted)
@@ -76,10 +84,21 @@ class ClosedQuoteFollowupTests(unittest.TestCase):
                 self.assertEqual(after['deals'], before['deals'])
         for action in ('撤单', '[withdraw msg]3Y 240001.IB 24国开01 --/2.37 --/3000'):
             with self.subTest(action=action):
-                before = _send(self._book(), action)['state']
-                self.assertEqual(before['quotes'][0]['status'], 'cancelled')
+                original = self._book()
+                result = _send(original, action)
+                before = result['state']
+                if action.lstrip().lower().startswith('[withdraw msg]'):
+                    self.assertEqual(result['message_analysis']['ignored_reason'], 'WITHDRAWN_COPY')
+                    self.assertEqual(before['quotes'], original['quotes'])
+                    self.assertFalse(result.get('withdrawn_results'))
+                else:
+                    self.assertEqual(before['quotes'][0]['status'], 'cancelled')
                 after = _send(before, '行权')['state']
-                self.assertFalse(after['inquiries'])
+                if action.lstrip().lower().startswith('[withdraw msg]'):
+                    inquiry, = after['inquiries']
+                    self.assertEqual(inquiry['related_quote_ids'], [original['quotes'][0]['quote_id']])
+                else:
+                    self.assertFalse(after['inquiries'])
                 self.assertEqual(after['deals'], before['deals'])
 
     def test_counterparty_alone_does_not_open_even_on_a_live_quote(self):
@@ -124,6 +143,17 @@ class ClosedQuoteFollowupTests(unittest.TestCase):
                                    ('行权', 'exercise_flag', '行权')):
             with self.subTest(field=field):
                 before = self._expired()
+                # 跨日改成交只允许引用原成交。缺引用、失效引用、误引昨日行情均不能写入。
+                quote_mid = before['quotes'][0]['source_message_id']
+                self.assertTrue(quote_mid)
+                self.assertNotEqual(quote_mid, before['deals'][0]['source_message_id'])
+                for ref in (None, 'missing-message', quote_mid):
+                    with self.subTest(wrong_target=ref):
+                        rejected = _send(before, text, sent=True, day=20, reply_to=ref)
+                        self.assertFalse(rejected['amendment_results'])
+                        self.assertFalse(rejected['deal_results'])
+                        for key in ('inquiries', 'deals', 'quotes'):
+                            self.assertEqual(rejected['state'][key], before[key])
                 result = _send(before, text, sent=True, day=20, reply_to='m1')
                 after = result['state']
                 original, = before['deals']
@@ -134,6 +164,11 @@ class ClosedQuoteFollowupTests(unittest.TestCase):
                 self.assertEqual(amended['fields'][field], value)
                 self.assertEqual(after['inquiries'], before['inquiries'])
                 self.assertTrue(result['amendment_results'])
+                self.assertEqual(after['quotes'], before['quotes'])
+                self.assertIsNone(after['focus_quote_id'])
+                self.assertEqual(len(result['amendment_results']), 1)
+                self.assertEqual(len(result['deal_results']), 1)
+                self.assertEqual(result['deal_results'][0]['deal_id'], original['deal_id'])
 
     def test_explicit_amendment_is_applied_before_the_new_inquiry_gate(self):
         for text, field, value in (('本方产品改为华夏合盈8号', 'our_account_raw', '华夏合盈8号'),
@@ -152,6 +187,7 @@ class ClosedQuoteFollowupTests(unittest.TestCase):
                 self.assertFalse(after['inquiries'])
 
     def test_new_terms_start_a_separate_inquiry_without_reopening_the_old_quote(self):
+        expected_code = '240001'
         for text, sent, expected in (
             ('240001.IB 2.38 bid 1000', True, dict(our_direction='bid', yield_pct=2.38, volume_wan=1000)),
             ('2.38 ofr 1000', False, dict(our_direction='bid', counter_yield_pct=2.38, counter_volume_wan=1000)),
@@ -161,12 +197,27 @@ class ClosedQuoteFollowupTests(unittest.TestCase):
         ):
             with self.subTest(text=text):
                 before = self._expired()
+                prior_quote, = before['quotes']
+                self.assertEqual(prior_quote['fields']['bond_code'], expected_code)
+                if expected_code not in text:
+                    # 不点名也不引用，不能用昨天的唯一标的填今天的短句。
+                    unbound = _send(before, text, sent=sent, day=20)
+                    self.assertFalse(unbound['deal_results'])
+                    self.assertFalse(unbound['amendment_results'])
+                    for key in ('inquiries', 'quotes', 'deals', 'next_ids'):
+                        self.assertEqual(unbound['state'][key], before[key])
+                    self.assertIsNone(unbound['state']['focus_quote_id'])
+                    self.assertIsNone(unbound['state']['focus_inquiry_id'])
+                    # 保留原价量与方向的正例，仅补足当日明确的券码。
+                    text = f'{expected_code} {text}'
                 after = _send(before, text, sent=sent, day=20)['state']
                 old, new = after['inquiries']
                 self.assertEqual(old, before['inquiries'][0])
                 self.assertNotEqual(old['inquiry_id'], new['inquiry_id'])
-                self.assertNotIn(before['focus_quote_id'], new['related_quote_ids'])
-                self.assertEqual(new['fields']['bond_code'], '240001')
+                self.assertNotIn(prior_quote['quote_id'], new['related_quote_ids'])
+                self.assertIn(prior_quote, after['quotes'])
+                self.assertEqual(new['fields']['bond_code'], expected_code)
+                self.assertEqual(new['created_message_id'], after['seen_message_ids'][-1])
                 for field, value in expected.items():
                     self.assertEqual(new['fields'][field], value)
                 self.assertEqual(after['deals'], before['deals'])

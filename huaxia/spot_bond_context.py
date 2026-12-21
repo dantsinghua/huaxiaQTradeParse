@@ -23,7 +23,11 @@ import json
 import re
 
 if 'pack_workflow_object' not in globals():
+    from huaxia.bond_identity import bond_name_conflict, bond_name_parts
     from huaxia.workflow_wire import pack_workflow_object, restore_workflow_object
+
+if 'message_scope' not in globals():
+    from huaxia.message_scope import message_scope, original_business_span, scope_reply
 
 if 'classify_institution_tier' not in globals():
     from huaxia.identity import (
@@ -53,6 +57,10 @@ _SPOT_PARSER_SYMBOLS = (
     'BOND_CODE_FULL_RE',
     'BOND_NAME_NO_YEAR_PAT',
     'BOND_NAME_QUOTE_RE',
+    'BOND_STRUCTURED_NAME_PAT',
+    'PRICE_CHOICE_PAT',
+    '_bond_name_matches',
+    '_bond_name_extension',
     'EXPLICIT_INTEGER_YIELD_RE',
     'SETTLEMENT_DATE_TOKEN_RE',
     'SETTLEMENT_TOKEN_RE',
@@ -64,8 +72,10 @@ _SPOT_PARSER_SYMBOLS = (
     '_TICKET_AGREEMENT',
     '_TICKET_PARTY_LABEL',
     '_TICKET_TRANSFER',
+    '_TRANSFER_ACCOUNT_LABEL',
     '_parse_beijing_date',
     '_ticket_has_code',
+    '_ticket_party',
     '_ticket_party_matches',
     'classify_bond_category',
     'classify_settlement_form',
@@ -93,6 +103,10 @@ if not all(_n in globals() for _n in _SPOT_PARSER_SYMBOLS):
             BOND_CODE_FULL_RE,
             BOND_NAME_NO_YEAR_PAT,
             BOND_NAME_QUOTE_RE,
+            BOND_STRUCTURED_NAME_PAT,
+            PRICE_CHOICE_PAT,
+            _bond_name_matches,
+            _bond_name_extension,
             EXPLICIT_INTEGER_YIELD_RE,
             SETTLEMENT_DATE_TOKEN_RE,
             SETTLEMENT_TOKEN_RE,
@@ -104,8 +118,10 @@ if not all(_n in globals() for _n in _SPOT_PARSER_SYMBOLS):
             _TICKET_AGREEMENT,
             _TICKET_PARTY_LABEL,
             _TICKET_TRANSFER,
+            _TRANSFER_ACCOUNT_LABEL,
             _parse_beijing_date,
             _ticket_has_code,
+            _ticket_party,
             _ticket_party_matches,
             classify_bond_category,
             classify_settlement_form,
@@ -193,7 +209,7 @@ TRIAL_PRICE_RE = re.compile(
 )
 OUR_TAKE_BID_CONFIRM_RE = re.compile(
     r'^(?:给我[吧了呀ba~～]*|给偶[吧了呀~～]*|这个要[了]?|这只要[了]?|都要[了]?|也给我[吧了呀~～]*|'
-    r'要了|收了|要|拿|拿了|拿吧|拿下|点|点吧|点了吧|点点|点一下|那我点|好的?[,，\s]*点吧?|tkn[了呀吧~～]*|taken)$',
+    r'要了|收了|要|拿|拿了|拿吧|拿下|点|点吧|点了吧?|点点|点一下|那我点|好的?[,，\s]*点吧?|tkn[了呀吧~～]*|taken)$',
     re.I,
 )
 OUR_HIT_OFR_CONFIRM_RE = re.compile(
@@ -446,10 +462,17 @@ def _ambiguous_name_in_message(message, inq):
 
 # 单句询价中的债券简称（全新、尚未进入 bond_anchors 的券）
 NEW_BOND_NAME_RE = re.compile(
-    r'(?:(?<![0-9A-Za-z.])2[0-6](?![0-9])[\u4e00-\u9fffA-Za-z]{2,14}?'
+    r'(?!' + PRICE_CHOICE_PAT + r')'
+    # 连写的收益率尾数、买卖动作和数量须留给价量解析，不能当作年份、发行人和期次。
+    rf'(?!\d{{2}}(?:给[你我]?|出|卖出?|收|买入?|拿|来|要|点|(?i:bid|ofr|offer))(?=[1-9])(?i:{_REF_SIZE})(?![0-9A-Za-z.]))'
+    r'(?:' + BOND_STRUCTURED_NAME_PAT +
+    # 未报期次的简称也可紧接独立方向和价量，括号中的券码已由上一步等长遮罩。
+    r'|(?<![0-9A-Za-z.])\d{2}[\u4e00-\u9fff]{2,6}'
+    r'(?=(?:\s*\(\s*\))?\s+(?:(?i:ofr|offer|bid)|卖出|买入|出|收|卖|买)\s*[:：]?\s*(?:行权|到期|净价|全价|收益率)?\s*\d)'
+    r'|(?<![0-9A-Za-z.])2[0-6](?![0-9])[\u4e00-\u9fffA-Za-z]{2,14}?'
     r'(?:(?:MTN|PPN|SCP|CP|CD|GN|TLAC非资本债|二级资本债|二级|永续债|永续|债)\d{0,4}[A-Z]{0,2}|[KYDFCGV]\d{1,3}|\d{2}[A-Z]?)'
     r'(?:\([^()\s]{1,8}\))?'
-    r'|(?<![0-9A-Za-z.])2[0-6][\u4e00-\u9fff]{2,6}(?=\s*[（(]\s*\d{6,9}(?:\.(?:SH|SZ|IB|BJ))?\s*[)）]|\s*[（(]?\s*$|\s+\d)'
+    r'|(?<![0-9A-Za-z.])2[0-6][\u4e00-\u9fff]{2,6}(?=\s*[（(]\s*\d{6,9}(?:\.(?:SH|SZ|IB|BJ))?\s*[)）]|\s*[（(]?\s*$|(?:\s*\(\s*\))?\s+\d)'
     # 「年份 + 发行人简称 + 1~2 位期次」的短简称，如 "23国开1"、"24农发3"（期次后不得紧跟数字/小数点）
     r'|(?<![0-9A-Za-z.])2[0-6][\u4e00-\u9fff]{2,6}\d{1,2}[A-Z]?(?![0-9A-Za-z.%])'
     r'|[\u4e00-\u9fff]{2,6}(?:KV|KY|YK|优|\d{2}优)\d{0,3}'
@@ -463,6 +486,7 @@ NEW_BOND_NAME_STOPWORDS = (
 
 SPOT_INTENT_LABELS_CN = {
     'BOND_INFO': '券信息',
+    'BOND_NAME_COMPLETED': '补全券名',
     'NEW_INQUIRY': '新建询价',
     'FUZZY_INQUIRY': '模糊询价',
     'NEW_QUOTE': '新增报价',
@@ -723,6 +747,8 @@ class _ReportCtx:
 def _is_question_clause(clause: str, is_sent: bool) -> bool:
     # 行首的 ?/？ 多为表情/乱码残留（如 "?21中国信达债01 bid5000"），不是疑问
     c = re.sub(r'^[?？]+', '', clause.strip()).strip()
+    if re.search(PRICE_CHOICE_PAT, c):
+        return True
     if not c or not QUESTION_MARKER_RE.search(c):
         return False
     if is_sent and AVAILABILITY_ASK_RE.search(c):
@@ -842,6 +868,25 @@ def _inquiry_by_id(state: dict, inquiry_id: str | None) -> dict | None:
     return None
 
 
+def _ledger_inquiry(state, inquiry_id):
+    """仅供已定位成交核量。过期询价仍是原成交的父单，不再是当日询价候选。"""
+    if not inquiry_id:
+        return None
+    return next((q for q in reversed(state.get('inquiries') or ())
+                 if q['inquiry_id'] == inquiry_id and q.get('status') not in ('cancelled', 'withdrawn')),
+                (state.get('booked_inquiries') or {}).get(inquiry_id))
+
+
+def _restore_booked_inquiry(state, inquiry_id):
+    """仅在已确定原成交时恢复归档的核量记录，不恢复过期询价的协商状态。"""
+    archived = state.get('booked_inquiries') or {}
+    if inquiry_id not in archived:
+        return _ledger_inquiry(state, inquiry_id)
+    row = archived.pop(inquiry_id)
+    state['inquiries'].append(row)
+    return row
+
+
 def _deal_for_inquiry(state: dict, inq: dict | None) -> dict | None:
     """只允许通过唯一的询价关联找到成交。多笔分配须另有明确引用。"""
     if not inq:
@@ -932,6 +977,10 @@ _DEAL_CP_RE = re.compile(
 _NEW_INQUIRY_VOLUME_RE = re.compile(
     r'继续(?:出|要)|再(?:给|出|来|要|拿)|还有\s*\d|续量|另开|(?:来|拿)\s*\d'
 )
+_NEW_TRADE_RE = re.compile(
+    r'(?:另(?:外|起|开|做|成交|算)?|新(?:的|开|增|做|成交)?|独立(?:做|开)?|再(?:来|做|加|开|成交))'
+    r'\s*(?:一|1)\s*(?:笔|单)|(?:这|本)(?:笔|单)(?:交易)?\s*(?:另算|单独算|独立算)'
+)
 # 改原成交的量：必须是改量用语。裸价格补丁、继续出/继续要不走这里。
 _AMEND_DEAL_VOLUME_RE = re.compile(
     r'改(?:成交)?(?:数)?量|(?:成交)?(?:数)?量\s*(?:改|更正|调整|变更)(?:为|成|到|至)?'
@@ -1004,8 +1053,10 @@ def _remember_new_deal(state: dict, deal: dict) -> None:
     if not deal_id:
         return
     source = (state.get('sources') or {}).get(str(deal.get('source_message_id'))) or {}
+    # 无时间的导入也有会话日桶；不能仅因当前行缺失时间而让真实成交退出去重窗口。
+    deal.setdefault('trade_day', _business_date(source) if source.get('message_time') else state.get('business_date'))
     if source.get('message_time'):
-        deal.setdefault('trade_day', _business_date(source))
+        deal['trade_time'] = source['message_time']
     state.setdefault('_deal_born', {})[str(deal_id)] = copy.deepcopy(deal)
 
 
@@ -1034,12 +1085,13 @@ def _seal_prior_deals(state: dict, prior: dict[str, dict], *, allow_withdraw: bo
         for did in confirm_allowed
         if did in by_id
     }
-    # 仅当原收益率完全一致时，后续确认单可以补全原来空缺的现金价。已锁定的任何价格都不能覆盖。
+    # 只能补原来缺失的价型，已锁定的任何价格都不能覆盖。
     for did, (confirmed, _) in confirm_values.items():
         original = (snaps.get(did) or {}).get('fields') or {}
         current = by_id[did]['fields']
-        if _ticket_supplements_cash_price(original, current):
-            confirmed.update({k: current[k] for k in ('net_price', 'full_price') if current.get(k) is not None})
+        if _same_ticket_prices(original, current):
+            confirmed.update({k: current[k] for k in _OFFER_PRICE_KEYS
+                              if original.get(k) is None and current.get(k) is not None})
     for deal_id, snap in snaps.items():
         current = by_id.get(deal_id)
         if current is None:
@@ -1095,19 +1147,7 @@ def _refresh_deal_results(state: dict, deal_results: list[dict]) -> None:
 
 
 def _bond_identity_conflict(name_a: str | None, name_b: str | None) -> bool:
-    """两个债券简称是否明确指向不同的券：都带年份且年份不同，或都带期次且期次不同。"""
-    a = re.sub(r'\s+|\([^()]*\)', '', str(name_a or ''))
-    b = re.sub(r'\s+|\([^()]*\)', '', str(name_b or ''))
-    if not a or not b:
-        return False
-    ya, yb = re.match(r'^(\d{2})(?=\D)', a), re.match(r'^(\d{2})(?=\D)', b)
-    if ya and yb and ya.group(1) != yb.group(1):
-        return True
-    sa = re.search(r'(?<=\D)(\d{1,3})[A-Z]{0,2}$', a)
-    sb = re.search(r'(?<=\D)(\d{1,3})[A-Z]{0,2}$', b)
-    if sa and sb and int(sa.group(1)) != int(sb.group(1)):
-        return True
-    return False
+    return bond_name_conflict(name_a, name_b)
 
 
 def _norm_compare_text(text: str | None) -> str:
@@ -1151,6 +1191,13 @@ def _build_reference_context(state: dict, message: dict) -> dict:
                     item.get('created_message_id'), item.get('source_message_id'), item.get('updated_message_id')
                 ):
                     linked_ids.append(item[key])
+    if ref_mid:
+        # 压缩后来源索引可能只剩父询价。确认链中的真实消息号仍能精确定位原成交。
+        for deal in state.get('deals', ()):
+            if deal.get('deal_id') not in linked_ids and (
+                deal.get('source_message_id') == ref_mid or any(c.get('message_id') == ref_mid for c in _deal_chain(deal))
+            ):
+                linked_ids.append(deal['deal_id'])
     return {
         'ref_message_id': ref_mid,
         'has_reference': bool(ref_mid or text.strip()),
@@ -1175,6 +1222,32 @@ def _lot_is_referenced(item: dict, refs: set[str]) -> bool:
         any(item.get(k) in refs for k in ('inquiry_id', 'business_quote_id', 'quote_id', 'deal_id'))
         or bool(refs.intersection(item.get('related_quote_ids') or []))
     )
+
+
+def _quote_reference_conflict(state, message, reference, text):
+    """明示的单券报价必须与指定档位相容。多券引用只要求其中有一只相符。"""
+    refs = _lot_reference_ids(message, reference)
+    if (not refs or not text or '\n' in text or not _EXPLICIT_QUOTE_DIR_RE.search(text)
+            or _LOT_ACTION_RE.search(text) or len(_bond_mention_starts(text, state)) != 1):
+        return False
+    code, market, name, _ = _extract_new_bond_from_line(text)
+    if not (code or name):
+        return False
+    known = [row['fields'] for group in ('quotes', 'inquiries', 'deals') for row in state[group]
+             if _lot_is_referenced(row, refs)]
+    for fields in known:
+        if market and fields.get('market') and market != fields['market']:
+            continue
+        if code and fields.get('bond_code') and code != split_code_market(fields['bond_code'])[0]:
+            continue
+        old = fields.get('bond_name')
+        if name and old and _bond_identity_conflict(name, old):
+            continue
+        if not (name and old) or code and fields.get('bond_code'):
+            return False
+        if _norm_bond_name_key(name) == _norm_bond_name_key(old) or _bond_name_extension(old, name):
+            return False
+    return bool(known)
 
 
 def _reference_bond_keys(state: dict, reference: dict | None) -> set[str]:
@@ -1360,7 +1433,7 @@ def _bond_mention_starts(line: str, state: dict) -> list[tuple[int, int]]:
     for cm in BOND_CODE_FULL_RE.finditer(line):
         code, _ = split_code_market(cm.group(0))
         _claim(cm.start(), cm.end(), _find_anchor_key(state, code, None) or f'CODE:{code}', 'code')
-    for nm in NEW_BOND_NAME_RE.finditer(line):
+    for nm in _bond_name_matches(line, NEW_BOND_NAME_RE):
         cand = nm.group(0)
         if any(w in cand for w in NEW_BOND_NAME_STOPWORDS):
             continue
@@ -1498,11 +1571,37 @@ def _wrapped_sent_inquiry(quotes: list[dict], raw: str, tail: str) -> str | None
     return None
 
 
+def _wrapped_counter_quote(text):
+    """单券折行仅在首行完整点券、其余内容恰为一组独立价量方向时合并。"""
+    if '\n' not in text:
+        return None
+    lines = [line.strip() for line in strip_broker_decor(text).splitlines() if line.strip()]
+    if len(lines) not in (2, 3):
+        return None
+    joined = ' '.join(lines)
+    code, _, name, spans = _extract_new_bond_from_line(joined)
+    if not (code and name) or any(end > len(lines[0]) for _, end in spans):
+        return None
+    terms = joined
+    for start, end in sorted(spans, reverse=True):
+        terms = terms[:start] + ' ' + terms[end:]
+    terms = re.sub(r'\(\s*\)', ' ', terms)
+    terms, directions = re.subn(r'(?<![a-z])(?:bid|ofr|offer)(?![a-z])|买入|卖出|出|收|买|卖', ' ', terms, flags=re.I)
+    terms, rates = re.subn(r'(?<![\d.])\d{1,2}\.\d+%?(?:行权|到期)?(?![\d.])', ' ', terms)
+    if directions != 1 or rates != 1 or not re.fullmatch(r'\d{3,6}|\d+\s*(?:kw?|ed?|w|万|亿)', terms.strip(), re.I):
+        return None
+    quote, tail = _parse_single_quote_segment(joined, assume_market=True)
+    if not quote or tail or not quote.get('volume_wan') or quote.get('yield_pct') is None:
+        return None
+    quote['evidence_text'] = text
+    return quote
+
+
 def _enrich_inquiry_bid_ofr_highlight(inq: dict) -> dict:
     """标准化询价单的双边盘口展示槽位与我方询价方向目标高亮标识。
     例如：我要收券（our_direction='bid'），我实际 bid 2.55，询对手 ofr 2.60 ->
          bid_yield_pct=2.55, ofr_yield_pct=2.60, highlighted_target_side='ofr', highlighted_target_yield_pct=2.60。
-    方向未明确（our_direction=None）时保留 None，不静默写成 'bid'。
+    此函数只映射已有方向和价量。新询价无任何方向证据时由归约器记录默认买入。
     """
     f = inq.get('fields')
     if not isinstance(f, dict):
@@ -1779,15 +1878,29 @@ _SPOT_IDLE_HOURS = 18.0
 
 
 def _expire_stale_inquiries(state: dict, current_message: dict, max_idle_hours: float = _SPOT_IDLE_HOURS) -> None:
-    """在跨多日连续会话（如 a1-b1 全流程连续上下文）中，超过 18 小时未成交的隔日旧询价自动归档为 expired，保留 bond_anchors 历史记忆。"""
+    """按北京时间自然日隔离协商，跨日只保留券身份，日内仍使用空闲期限。"""
     now_h = _message_epoch_hours(current_message.get('message_time'))
     if now_h is None:
         return
+    day = _business_date(current_message)
+    prior_day = state.get('business_date')
+    next_day = bool(prior_day and '1970-01-01' < prior_day < day)
+    if next_day:
+        for quote in state.get('quotes', []):
+            if quote.get('status') == 'active':
+                quote['status'] = 'expired'
+        for key, anchor in state.get('bond_anchors', {}).items():
+            state['bond_anchors'][key] = {field: anchor[field] for field in (
+                'bond_key', 'bond_code', 'bond_name', 'market', 'category', 'aliases',
+            ) if field in anchor}
+            state['bond_anchors'][key]['historical_identity'] = True
+        state.update(business_date=day, focus_quote_turn=0, focus_quote_id=None,
+                     recent_batch_quote_ids=[], recent_batch_inquiry_ids=[], recent_directed_quote_ids=[])
     for inq in state.get('inquiries', []):
         if inq.get('status') in ('cancelled', 'filled', 'expired'):
             continue
         last_h = inq.get('updated_epoch_hours')
-        if isinstance(last_h, (int, float)) and (now_h - last_h) > max_idle_hours:
+        if next_day or (isinstance(last_h, (int, float)) and (now_h - last_h) > max_idle_hours):
             inq['status'] = 'expired'
             if state.get('focus_inquiry_id') == inq.get('inquiry_id'):
                 _set_focus(state, None)
@@ -1846,6 +1959,25 @@ def load_spot_state(state_json: str | dict | None, message: dict) -> dict:
         return initial_spot_state(message)
     if str(parsed['conversation_id']) != str(message['conversation_id']):
         return initial_spot_state(message)
+    # 旧归档可能只有成交和它的父询价号。缺失计数器时不能重用仍被引用的编号。
+    counters = parsed.get('next_ids')
+    if not isinstance(counters, dict):
+        counters = parsed['next_ids'] = {}
+    for kind, prefix in (('inquiry', 'si'), ('deal', 'bd'), ('quote', 'sq'), ('amendment', 'sam'),
+                         ('fuzzy_inquiry', 'sfi')):
+        if isinstance(counters.get(kind), int) and counters[kind] > 0:
+            continue
+        ids = []
+        for collection in ('quotes', 'inquiries', 'fuzzy_inquiries', 'deals'):
+            for row in parsed.get(collection) or []:
+                ids.append(row.get(kind + '_id'))
+                if kind == 'amendment':
+                    ids.append((row.get('last_revision') or {}).get('amendment_id'))
+        ids.extend((parsed.get('booked_inquiries') or {}).keys())
+        for links in (parsed.get('message_quote_links') or {}).values():
+            ids.extend(links or ())
+        pattern = re.compile(prefix + r'-[a-f0-9]{6,8}-(\d{1,15})')
+        counters[kind] = 1 + max((int(m[1]) for k in ids if (m := pattern.fullmatch(str(k)))), default=0)
     for key, default in initial_spot_state(message).items():
         parsed.setdefault(key, default)
     for anc in (parsed.get('bond_anchors') or {}).values():
@@ -2062,6 +2194,7 @@ def _upsert_bond_anchor(
     rec['aliases'] = _build_bond_aliases(rec.get('bond_name'), rec.get('bond_code'), rec.get('market'))
     if inquiry_id or quote_id or last_yield_pct is not None:
         rec.pop('info_source_id', None)
+        rec.pop('historical_identity', None)
     if tenor_raw:
         rec['tenor_raw'] = tenor_raw
     if exercise_flag:
@@ -2329,6 +2462,29 @@ def _mention_price(state: dict, anchor: dict | None, direction: str | None) -> f
     return row.get('yield_pct') if value is None else value
 
 
+def _take_size_from_mention(state, message, anchor, inquiry, text, size):
+    """本方在转发完整盘口后明确点量，只给同券的未定价买入询价补入本方接受价格。"""
+    source_id = (anchor or {}).get('mention_source')
+    fields = inquiry['fields']
+    if (not source_id or not size or size <= 0 or source_id == message['message_id']
+            or message.get('conversation_type') == 'group' or not inquiry.get('created_by_our')
+            or fields.get('our_direction') not in (None, 'bid') or fields.get('filled_volume_wan')
+            or any(fields.get(k) is not None for k in ('yield_pct', 'net_price', 'full_price',
+                   'counter_yield_pct', 'counter_net_price', 'counter_full_price', 'counter_volume_wan'))
+            or not re.fullmatch(r'(?:我|那我)?(?:点|给我|要)\s*\d+(?:\.\d+)?\s*(?:千?万|亿|kw?|w|e)?[了吧哈啦呀!！~～。]*',
+                                text.strip(), re.I)
+            or not _same_recent_dialog(state['sources'].get(source_id) or {}, message)
+            or _is_focus_closed(state, inquiry) or not _matches_anchor(inquiry, anchor)):
+        return None
+    terms = _mentioned_terms(state, anchor)
+    if not terms or terms.get('ofr_yield_pct') is None or (terms.get('ofr_volume_wan') or 0) < size:
+        return None
+    leg = (terms.get('market_prices') or {}).get('ofr') or {}
+    if leg.get('risk') or leg.get('kind') not in (None, 'Y'):
+        return None
+    return terms['ofr_yield_pct']
+
+
 def _mentioned_order(source_id, row):
     """只有新的承接指令才能使用。保留来源标识，不分配行情编号或写入对手盘口。"""
     return {'mention_source': source_id, 'fields': row, 'market_volume_only_side': row.get('_single_tail_side')}
@@ -2392,6 +2548,7 @@ def _match_anchors_subset_in_text(anchors: list[dict], text: str) -> tuple[list[
     alias_entries.sort(key=lambda x: (-x[0], -x[1]))
 
     occupied = [False] * len(text)
+    names = list(_bond_name_matches(text, NEW_BOND_NAME_RE))
     exact_spans: set[tuple[int, int]] = set()
     seen_keys = set()
     for _, _, al, anchor in alias_entries:
@@ -2409,6 +2566,10 @@ def _match_anchors_subset_in_text(anchors: list[dict], text: str) -> tuple[list[
             ):
                 continue
         end = idx + len(al)
+        # 完整券名优先。不能先拿发行人或旧期次占掉一截，再把剩余的分层当价量。
+        if any(m.start() <= idx and end <= m.end() and m.end() - m.start() > len(al)
+               and not any(w in m[0] for w in NEW_BOND_NAME_STOPWORDS) for m in names):
+            continue
         span = (idx, end)
         if span in exact_spans:
             if anchor['bond_key'] not in seen_keys:
@@ -2444,6 +2605,77 @@ def _match_explicit_bonds_in_text(state: dict, text: str) -> tuple[list[dict], l
     return _match_anchors_subset_in_text(anchors, text)
 
 
+def _single_name_evidence(text):
+    """仅限整句补名，独立价量、批量、回单及询问继续进入原业务路径。"""
+    value = strip_broker_decor(text).strip(' \t，,。!！~～')
+    if not value or '\n' in value:
+        return None
+    corrected = re.match(r'^(?:券名|简称)?(?:更正为?|改为|应为|写错了)[\s:：,，]*', value)
+    if corrected:
+        value = value[corrected.end():]
+    code, market, name, spans = _extract_new_bond_from_line(value)
+    if not name:
+        return None
+    for start, end in sorted(spans, reverse=True):
+        value = value[:start] + ' ' + value[end:]
+    if re.search(r'[^\s(),，]', value):
+        return None
+    return {'bond_code': code, 'market': market, 'bond_name': name, 'corrected': bool(corrected)}
+
+
+def _complete_counter_bond(state, message, reference, evidence):
+    """同一发言方紧随唯一标的补名，保留原报价时间、原价量及旧消息快照。"""
+    recent = state['seen_message_ids'][:-1]
+    if not recent or message.get('conversation_type') == 'group':
+        return None, []
+    previous = state['sources'].get(recent[-1]) or {}
+    if (previous.get('withdrawn') or previous.get('message_direction') != 'received'
+            or previous.get('sender_id') != message.get('sender_id')
+            or _business_date(previous) != _business_date(message)):
+        return None, []
+    rows = [q for q in state['quotes'] if q.get('updated_message_id') == recent[-1]
+            and q.get('message_direction') == 'received' and q.get('sender_id') == message.get('sender_id')]
+    if len(rows) != 1:
+        return None, []
+    quote = rows[0]
+    qid, fields = quote['quote_id'], quote['fields']
+    refs = _lot_reference_ids(message, reference)
+    if (quote.get('status') != 'active' or qid in _closed_quote_ids(state)
+            or ((reference.get('has_reference') or refs) and qid not in refs)):
+        return None, []
+    code = evidence['bond_code'] or fields.get('bond_code')
+    market = evidence['market'] or fields.get('market')
+    name, old = evidence['bond_name'], fields.get('bond_name')
+    same_code = bool(code and code == fields.get('bond_code') == evidence['bond_code'])
+    if ((code and fields.get('bond_code') and code != fields['bond_code'])
+            or (market and fields.get('market') and market != fields['market'])
+            or _bond_identity_conflict(old, name) or old == name
+            or not (_bond_name_extension(old, name) or same_code or evidence['corrected'])):
+        return None, []
+    old_key = _field_anchor_key(state, fields)
+    new_key = _find_anchor_key(state, code, name, market)
+    anchor = state['bond_anchors'].get(old_key)
+    if not anchor or anchor.get('last_quote_id') != qid or new_key not in (None, old_key):
+        return None, []
+    linked = [i for i in state['inquiries'] if qid in i.get('related_quote_ids', ())
+              and _matches_anchor(i, anchor) and not _is_focus_closed(state, i)]
+    if len(linked) > 1:
+        return None, []
+    mid = message['message_id']
+    if old_key.startswith('NAME:'):
+        del state['bond_anchors'][old_key]
+        anchor['bond_key'] = _bond_key(code, name)
+        state['bond_anchors'][anchor['bond_key']] = anchor
+    anchor.update(bond_code=code, market=market, bond_name=name,
+                  category=classify_bond_category(name, code), aliases=_build_bond_aliases(name, code, market))
+    for row in [quote, *linked]:
+        row['fields'].update(bond_name=name, bond_code=code, market=market)
+        row['name_source_message_id'] = mid
+        row.setdefault('source_message_ids', []).append(mid)
+        _link_message_entity(state, mid, row.get('inquiry_id') or qid)
+    return quote, linked
+
+
 def _extract_new_bond_from_line(line: str) -> tuple[str | None, str | None, str | None, list[tuple[int, int]]]:
     """从单句询价中提取全新出现的债券代码与债券简称（尚未在 bond_anchors 中注册时使用）。"""
     spans = []
@@ -2462,7 +2694,7 @@ def _extract_new_bond_from_line(line: str) -> tuple[str | None, str | None, str 
     work_s = ''.join(work)
 
     # 支持括号包代码的格式如 "25沪临Y2 (258388.SH)"、"24荆交旅 (256386.SH)" 或常规简称 "24蚌高01"、"共建02优"
-    nm = NEW_BOND_NAME_RE.search(work_s)
+    nm = next(_bond_name_matches(work_s, NEW_BOND_NAME_RE), None)
     bond_name = None
     if nm:
         cand = nm.group(0)
@@ -2707,7 +2939,7 @@ def _detect_direction(
 
     has_bid_kw = bool(
         re.search(
-            r'(?<![A-Za-z])(?:bid|tkn|taken)(?![A-Za-z])|(?<![充查回拒代应])收(?!到|益|盘)|买入|押\s*\d|(?:点一下|点点|点了吧|点吧|点了|点~|\d\s*点|(?<![不别没未])(?:可以|能|我|就|直接)\s*点)|来\s*\d|给我|给偶|(?<!不)(?:要\s*\d|要了|也可以要|这个要|我要(?!出|卖))',
+            r'(?<![A-Za-z])(?:bid|tkn|taken)(?![A-Za-z])|(?<![充查回拒代应])收(?!到|益|盘)|买入|(?<![不别没未卖])买(?=\s*\d|$)|押\s*\d|(?:点一下|点点|点了吧|点吧|点了|点~|\d\s*点|(?<![不别没未])(?:可以|能|我|就|直接)\s*点)|来\s*\d|给我|给偶|(?<!不)(?:要\s*\d|要了|也可以要|这个要|我要(?!出|卖))',
             s,
             re.I,
         )
@@ -2783,9 +3015,9 @@ def _record_amendment(
     if target_type == 'quote':
         tracked_keys = quote_keys
     elif target_type == 'deal':
-        # 已有成交价不属于可改字段。只记录同笔确认首次补齐的现金价，操作为 set。
+        # 已有成交价不属于可改字段。只记录同笔确认首次补齐的价型，操作为 set。
         tracked_keys = deal_keys + tuple(
-            k for k in ('net_price', 'full_price')
+            k for k in _OFFER_PRICE_KEYS
             if before_fields.get(k) is None and after_fields.get(k) is not None
         )
     else:
@@ -2845,7 +3077,43 @@ def _record_amendment(
     }
     if target_type == 'deal':
         amendment['deal_id'] = entity.get('deal_id')
+        amendment['source_turn'] = state.get('turn_seq')
+        for op in ops:
+            ev = (entity.get('product_evidence') or {}).get(op['field'])
+            if ev and ev.get('source_message_id') == message_id:
+                op.update({k: ev[k] for k in ('raw_token', 'match_source', 'product_id', 'score', 'start', 'end') if k in ev})
+        entity['last_revision'] = _deal_revision(amendment)
     amendment_list.append(amendment)
+
+
+def _deal_revision(amendment):
+    """确认回单只引用这份修订，不重新发出修改。状态里无需保存整份成交快照。"""
+    # 账本同步两个清算字段，业务修订只把同一项变化列一次。两者取值不同时保留全部证据。
+    operations = amendment.get('operations') or []
+    settlement = next((op for op in operations if op.get('field') == 'settlement_raw'), None)
+    return {**{k: amendment.get(k) for k in (
+        'deal_id', 'inquiry_id', 'amendment_id', 'base_version', 'version', 'source_message_id', 'source_turn',
+    )}, 'status': 'modified', 'operations': [
+        {k: op[k] for k in ('field', 'old_value', 'new_value', 'operation', 'raw_token',
+                            'match_source', 'product_id', 'score', 'start', 'end') if k in op}
+        for op in operations if not (
+            settlement and op.get('field') == 'clearing_time'
+            and all(op.get(k) == settlement.get(k) for k in ('old_value', 'new_value'))
+        )
+    ]}
+
+
+def _confirm_deal_revision(state, deal, mid, evidence=None):
+    revision = deal.get('last_revision') or {}
+    if evidence is not None and any(op['field'] in ('our_account_raw', 'counterparty_account_raw')
+                                    and op['field'] not in evidence for op in revision.get('operations') or []):
+        return
+    if (revision.get('source_message_id') and revision['source_message_id'] != mid
+            and revision.get('version') == deal.get('version')):
+        state['sources'][mid].setdefault('confirmed_deals', {})[deal['deal_id']] = {
+            k: ev.get('confirmation', ev) for k, ev in (evidence or {}).items()
+        }
+        _link_message_entity(state, mid, deal['deal_id'])
 
 
 def _live_deals(state: dict) -> list[dict]:
@@ -2870,14 +3138,19 @@ def _reply_deals(state: dict, message: dict) -> list[dict]:
     explicit = message.get('target_quote_id')
     if not mid:
         target = _deal_by_id(state, explicit)
-        return [target] if target is not None else []
+        return [target] if target and _deal_on_message_day(state, target, message) else []
     linked = (state.get('message_quote_links') or {}).get(mid, ())
-    return [
-        d for d in _live_deals(state)
-        if (not explicit or explicit == d['deal_id'])
-        and (d['deal_id'] in linked or d.get('source_message_id') == mid
-             or any(c.get('message_id') == mid for c in _deal_chain(d)))
+    matches = [
+        d for d in state.get('deals', ())
+        if d['deal_id'] in linked or d.get('source_message_id') == mid
+        or any(c.get('message_id') == mid for c in _deal_chain(d))
     ]
+    # 只允许完整消息引用跨日。被引消息本身必须唯一指向成交，不能靠编号二次猜测。
+    if len(matches) > 1 and any(not _deal_on_message_day(state, d, message) for d in matches):
+        return []
+    # 不能先删除已经撤销的分笔，让原本不唯一的消息引用看起来唯一。
+    chosen = [d for d in matches if not explicit or explicit == d['deal_id']]
+    return [] if any(d.get('status') in ('withdrawn', 'cancelled') for d in chosen) else chosen
 
 
 def _reply_targets_deal(state: dict, message: dict) -> dict | None:
@@ -2886,6 +3159,13 @@ def _reply_targets_deal(state: dict, message: dict) -> dict | None:
 
 
 _PREVIOUS_TRADE_RE = re.compile(r'上一笔|上一单|上一张|最后一笔')
+_PREVIOUS_TERMS = re.compile(
+    r'^(?:请|麻烦|帮我|把|将|\s)*(?:' + _PREVIOUS_TRADE_RE.pattern + r')(?:成交单?)?(?:的)?[\s，,:：]*'
+)
+_TRADE_PRICE_MOVE = re.compile(
+    r'(?:上调|下调|调高|调低|抬|涨|跌|降|加|减|提高|降低|往上|往下|上浮|下浮)'
+    r'[^，,；;\n]{0,9}(?:价|收益率|%|bp)|(?:价|收益率)[^，,；;\n]{0,5}(?:上调|下调|涨|跌|降|加|减)', re.I,
+)
 
 
 def _deal_on_message_day(state: dict, deal: dict, message: dict) -> bool:
@@ -2896,11 +3176,22 @@ def _deal_on_message_day(state: dict, deal: dict, message: dict) -> bool:
 
 
 def _implicit_amend_candidates(state: dict, message: dict, text: str) -> list[dict]:
-    live = _live_deals(state)
+    if message.get('target_quote_id') or _build_reference_context(state, message)['has_reference']:
+        return _reply_deals(state, message)
+    live = [d for d in _live_deals(state) if _deal_on_message_day(state, d, message)]
     if live and _PREVIOUS_TRADE_RE.search(text):
-        latest = live[-1].get('source_message_id')
-        return [d for d in live if d.get('source_message_id') == latest]
-    return [d for d in live if _deal_on_message_day(state, d, message)]
+        # 先定位再验证有效性。上一笔已撤销、跨日或同条有多笔，不能跳过失效记录改到更早的成交。
+        all_deals = state['deals']
+        seen = state.get('seen_message_ids') or []
+        links = state.get('message_quote_links', {})
+        ids = links.get(seen[-2], ()) if len(seen) >= 2 else ()
+        linked = [d for d in all_deals if d['deal_id'] in ids]
+        if not linked:
+            latest = all_deals[-1].get('source_message_id')
+            linked = [d for d in all_deals if d.get('source_message_id') == latest]
+        eligible = {d['deal_id'] for d in live}
+        return linked if all(d['deal_id'] in eligible for d in linked) else []
+    return live
 
 
 def _unique_amend_deal(state: dict, message: dict) -> dict | None:
@@ -2908,7 +3199,7 @@ def _unique_amend_deal(state: dict, message: dict) -> dict | None:
     if _build_reference_context(state, message)['has_reference'] or message.get('target_quote_id'):
         return _reply_targets_deal(state, message)
     pending = _deal_by_id(state, state.get('pending_deal_amend_id'))
-    if pending is not None:
+    if pending is not None and _deal_on_message_day(state, pending, message):
         return pending
     live = _implicit_amend_candidates(state, message, message.get('raw_text') or '')
     if len(live) == 1 and not any(not _is_focus_closed(state, i) for i in _active_inquiries(state)):
@@ -2916,12 +3207,10 @@ def _unique_amend_deal(state: dict, message: dict) -> dict | None:
     return None
 
 
-def _ticket_supplements_cash_price(fields: dict, ticket: dict) -> bool:
-    return (
-        fields.get('yield_pct') is not None and _num_close(fields['yield_pct'], ticket.get('yield_pct'))
-        and fields.get('net_price') is None and fields.get('full_price') is None
-        and (ticket.get('net_price') is not None or ticket.get('full_price') is not None)
-    )
+def _same_ticket_prices(fields, ticket):
+    """同笔完整单至少有一项同型价格可比，所有共同价型必须逐项一致。"""
+    common = [k for k in _OFFER_PRICE_KEYS if fields.get(k) is not None and ticket.get(k) is not None]
+    return bool(common) and all(_num_close(fields[k], ticket[k], tol=0) for k in common)
 
 
 def _ticket_identity_matches(fields: dict, ticket: dict) -> bool:
@@ -2929,8 +3218,8 @@ def _ticket_identity_matches(fields: dict, ticket: dict) -> bool:
     return (
         _deal_bond_same(fields, ticket)
         and (not side or side == fields.get('our_direction'))
-        and (_stated_price_matches_deal(fields, ticket.get('yield_pct'), ticket.get('net_price'), ticket.get('full_price'))
-             or _ticket_supplements_cash_price(fields, ticket))
+        and (_same_ticket_prices(fields, ticket)
+             or (ticket.get('amend_only') and not any(ticket.get(k) is not None for k in _OFFER_PRICE_KEYS)))
     )
 
 
@@ -2953,7 +3242,7 @@ _AGREEMENT_CLAUSE_RE = re.compile(
     r'[（(【\[]\s*约定(?:编号|号)[ \t]*[:：]?[ \t]*(?:[【\[(（][ \t]*[A-Za-z0-9][A-Za-z0-9_-]*[ \t]*[】\])）]|[A-Za-z0-9][A-Za-z0-9_-]*)\s*[）)】\]]'
     r'|约定(?:编号|号)[ \t]*[:：]?[ \t]*(?:[【\[(（][ \t]*[A-Za-z0-9][A-Za-z0-9_-]*[ \t]*[】\])）]|[A-Za-z0-9][A-Za-z0-9_-]*)',
 )
-_EXPLICIT_VOL_UNIT_RE = re.compile(r'(?:kw|k|ed|e|w|千万|亿元?|万元?|元)\s*$', re.I)
+_EXPLICIT_VOL_UNIT_RE = re.compile(r'(?:kw?|ed?|w|千万|亿元?|万元?)\s*$', re.I)
 
 
 def _is_ticket_block_line(line: str) -> bool:
@@ -2971,7 +3260,8 @@ def _is_ticket_block_line(line: str) -> bool:
     )
 
 
-def _ticket_amend_target(state: dict, message: dict, deal_dict: dict) -> tuple[dict | None, bool]:
+def _ticket_amend_target(state: dict, message: dict, deal_dict: dict, *, separate_legs=False,
+                         reserved=()) -> tuple[dict | None, bool]:
     """先定位显式修改或引用。普通回执另按同日约定号、券方向量价核对。"""
     raw = norm_spot_text(str(message.get('raw_text') or ''))
     ev = norm_spot_text(str(deal_dict.get('evidence_text') or ''))
@@ -3008,16 +3298,26 @@ def _ticket_amend_target(state: dict, message: dict, deal_dict: dict) -> tuple[d
                 for obj in [*state['quotes'], *state['inquiries']]
             )
     elif state.get('pending_deal_amend_id'):
-        candidates = [d for d in _live_deals(state) if d['deal_id'] == state['pending_deal_amend_id']]
+        candidates = [d for d in _live_deals(state) if d['deal_id'] == state['pending_deal_amend_id']
+                      and _deal_on_message_day(state, d, message)]
     elif correction:
         candidates = _implicit_amend_candidates(state, message, prefix)
     else:
         return None, False
+    # 一条引用只约束与它对应的分笔。原单已分配给同文另一张时，独立完整新单仍可自行判断。
+    # 明示的更正若争用同一目标，必须报冲突，不能按新成交放行。
+    if reserved and candidates:
+        candidates = [d for d in candidates if d['deal_id'] not in reserved]
+        if not candidates:
+            return None, correction
     compatible = [
         d for d in candidates if _ticket_identity_matches(d['fields'], deal_dict)
         and _amendment_name_matches(d['fields'], deal_dict)
         and not _agreement_conflict(d['fields'], deal_dict)
     ]
+    if separate_legs and not correction and candidates and not compatible:
+        # 旧消息也可能含多笔。剩下的被引行均与本行无关时，不能让它们挡住完整新单。
+        return None, False
     if deal_dict.get('agreement_no'):
         numbered = [d for d in compatible if d['fields'].get('agreement_no') == deal_dict['agreement_no']]
         compatible = numbered or compatible
@@ -3069,6 +3369,9 @@ def _ticket_product(raw, profile):
     candidate = account[1].strip() if account else text
     if (re.search(r'\d+\s*号|产品|资管计划|资产管理计划|专户|集合计划', candidate)
             or ACCOUNT_KEYWORDS_RE.fullmatch(candidate)
+            or (re.search(r'(?<!\d)\d{1,6}[A-Za-z]?$', candidate) and (
+                re.search(r'(?:信托|基金|理财|证券|资管|资产管理)[\u4e00-\u9fffA-Za-z]', candidate)
+                or any(p in candidate for p in profile.get('own_managed_series') or ())))
             or any(candidate.startswith(p) for p in profile.get('own_product_prefixes') or ())):
         return candidate
     return None
@@ -3094,6 +3397,95 @@ def _map_ticket_parties(fields, profile):
                     fields['counterparty_name'] = bracket[1].strip()
 
 
+def _product_key(name):
+    return re.sub(r'(?<=\d)号$', '', _norm_compare_text(name)).upper()
+
+
+def _ticket_product_position(raw, token, party, start, end, *, own):
+    """同一份回执两侧可写同一简称，须在对应买卖方区间内查找。"""
+    labels = list(_TICKET_PARTY_LABEL.finditer(raw, start, end))
+    if labels:
+        for i, label in enumerate(labels):
+            if (label[1][0] == '买') == (party == 'buyer_raw'):
+                start = label.end()
+                if i + 1 < len(labels):
+                    end = labels[i + 1].start()
+                break
+        else:
+            return -1
+    elif transfer := _TICKET_TRANSFER.search(raw, start, end):
+        product_labels = list(_TRANSFER_ACCOUNT_LABEL.finditer(raw, transfer.end(), end))
+        for index, label in enumerate(product_labels):
+            role = label['pside'] or ''
+            if not role:
+                continue
+            if role[0] in ('买', '卖'):
+                matches = (role[0] == '买') == (party == 'buyer_raw')
+            else:
+                matches = (role[0] in ('本', '我')) == own
+            if matches:
+                right = product_labels[index + 1].start() if index + 1 < len(product_labels) else end
+                return raw.find(token, label.end(), right)
+        if (transfer[2] == '买自') == (party == 'buyer_raw'):
+            start, end = transfer.start(1), transfer.start(2)
+        else:
+            start = transfer.start(3)
+    pos = raw.find(token, start, end)
+    if pos < 0 and len(norm_spot_text(raw)) == len(raw):
+        pos = norm_spot_text(raw).find(norm_spot_text(token), start, end)
+    return pos
+
+
+def _deal_products(message, fields, deal, issues, *, start=0, end=None):
+    """只在本条原文、本张单据、本方或对手已确定的户名跨度上查候选。"""
+    raw = str(message.get('raw_text') or '')
+    original = (deal or {}).get('fields') or {}
+    proof = {}
+    for field in ('our_account_raw', 'counterparty_account_raw'):
+        token = fields.get(field)
+        if not token:
+            continue
+        own = field == 'our_account_raw'
+        direction = fields.get('our_direction') or original.get('our_direction')
+        party = 'buyer_raw' if (direction == 'bid') == own else 'seller_raw'
+        pos = _ticket_product_position(raw, token, party, start, len(raw) if end is None else end, own=own)
+        ev = {'source_message_id': str(message['message_id']), 'raw_token': token, 'match_source': 'raw'}
+        span = original_business_span(message, pos, pos + len(token)) if pos >= 0 else None
+        if span:
+            ev.update(start=span[0], end=span[1], raw_token=raw[pos:pos + len(token)])
+            resolver = message.get('_product_resolver')
+            if own and callable(resolver):
+                ev.update(resolver(ev, field))
+        if not own:
+            # 对手户不进入产品主数据，不复用旧版本曾绑定的标准名或主键。
+            proof[field] = ev
+            continue
+        old = original.get(field)
+        prior = ((deal or {}).get('product_evidence') or {}).get(field) or {}
+        value = ev.get('standard_name') or token
+        same_id = ev.get('product_id') and prior.get('product_id') == ev['product_id']
+        same_name = _product_key(old) in (_product_key(value), _product_key(token)) or (
+            prior.get('raw_token') and _product_key(prior['raw_token']) == _product_key(token))
+        conflict = same_name and prior.get('product_id') and ev.get('product_id') and not same_id
+        if conflict or ev['match_source'] == 'review':
+            issues.append({'code': 'DEAL_PRODUCT_AMBIGUOUS', 'source': 'deal_terms', 'message_id': message['message_id'],
+                           'target_ref': (deal or {}).get('deal_id'), 'field': field, 'suggestion': token,
+                           'reason': '同名产品主键不一致，保留原值待核' if conflict else '产品候选同分或归属冲突，保留原值待核'})
+            if old:
+                fields.pop(field, None)
+                fields.pop(party, None)
+                continue
+        elif old and (same_id or (same_name and not ev.get('product_id'))):
+            value = old
+            if original.get(party) and fields.get(party):
+                fields[party] = original[party]
+            if prior:
+                ev = {**prior, 'confirmation': ev}
+        fields[field] = value
+        proof[field] = ev
+    return proof
+
+
 _PRODUCT_LABEL_RE = re.compile(
     r'(?P<side>本方|我方|对方|对手方?|交易对手|买入方|卖出方|买方|卖方)?(?:的)?\s*'
     r'(?P<field>产品(?:名称|名字|名|户名|户)?|户名|账户(?:名称|名)?|账号|帐户(?:名)?|户)'
@@ -3113,6 +3505,98 @@ _NAMED_TRADE_PARTY = re.compile(
     r'.{2,}(?:银行|证券|信托|基金|理财|保险|资产管理|资管|财务公司)(?:股份有限公司|有限责任公司|有限公司)?'
     r'|.{2,}(?:[一二三四五六七八九十百\d]+(?:号|期|类)|(?:集合|资管|信托|资产管理)计划)'
 )
+
+
+def _deal_product_dialogue(state, message, text, reference, pending, issues):
+    """问户只绑定当日唯一成交。下一轮须由所问一侧明确作答，显式引用优先。"""
+    if not state.get('deals') or message.get('conversation_type') == 'group' or not text or len(text) > 260:
+        return None
+    text = strip_broker_decor(text).strip(' \t,。!~')
+    mid = str(message['message_id'])
+    sent = message.get('message_direction') == 'sent'
+    quoted = reference['has_reference'] or message.get('target_quote_id')
+    label = _PRODUCT_LABEL_RE.search(text)
+    asking = (label and label['field'] and not _PRODUCT_CHANGE_RE.search(text)
+              and re.search(r'哪[只个一款家笔边]|什么|[?？]|请问|(?:发|给|提供|报|补|告诉)(?:我|下|一下|个)'
+                            r'|(?:请|麻烦|烦请)(?:发|给|提供|告知|告诉)', text))
+    if not asking and not pending:
+        return None
+    if re.search(r'询价|报价|出给|卖给|买自|分配|分别|各放|\b(?:bid|ofr|offer)\b', text, re.I):
+        return None
+    agreements = _TICKET_AGREEMENT.findall(text)
+    matches = _implicit_amend_candidates(state, message, text)
+    if agreements:
+        matches = [d for d in matches if len(agreements) == 1 and d['fields'].get('agreement_no') == agreements[0].upper()]
+        text = _AGREEMENT_CLAUSE_RE.sub('', text).strip(' \t,;:')
+    if asking:
+        if (CONDITIONAL_RE.search(text) or re.search(r'不要|不必|不用|不是|暂缓|别发|取消|否认|改价|改量', text)):
+            return False
+        codes = re.findall(r'(?<![A-Za-z\d])(\d{6,9})(?:\.(IB|SH|SZ|BJ))?(?![A-Za-z\d])', text, re.I)
+        if codes:
+            matches = [d for d in matches if len(codes) == 1 and d['fields'].get('bond_code') == codes[0][0]
+                       and (not codes[0][1] or d['fields'].get('market') == codes[0][1].upper())]
+        names = {m[0] for m in _bond_name_matches(text)}
+        if names:
+            matches = [d for d in matches if names == {d['fields'].get('bond_name')}]
+        if len(matches) != 1:
+            issues.append({'message_id': mid, 'code': 'DEAL_AMEND_TARGET_CONFLICT'})
+            return False
+        target = matches[0]
+        party = re.search(r'(买入?方|卖出?方|本方|我方|对方|对手方?)', text)
+        own = not sent
+        if party and party[0][0] in '买卖':
+            if target['fields'].get('our_direction') not in ('bid', 'ofr'):
+                return False
+            own = (party[0][0] == '买') == (target['fields']['our_direction'] == 'bid')
+        elif party:
+            own = party[0] in ('本方', '我方')
+        field = 'our_account_raw' if own else 'counterparty_account_raw'
+        state['pending_deal_product_question'] = {
+            'deal_id': target['deal_id'], 'field': field, 'source_message_id': mid, 'trade_day': _business_date(message),
+        }
+        _link_message_entity(state, mid, target['deal_id'])
+        return False
+
+    parts = [part.strip() for part in re.split(r'[,;\n]', text) if part.strip()]
+    if not parts or _AMEND_REFUSAL.search(text) or CONDITIONAL_RE.search(text) or _PRODUCT_CHANGE_RE.search(parts[0]):
+        return None
+    if _PRODUCT_AMEND_NON_ASSERTIVE.search(text) or re.search(
+            r'净价|全价|收益率|成交|行权|到期|改量|撤回|我看看|我问问|我确认|或者|还是|备选|打算|拟用', text):
+        return None
+    body = re.sub(r'^(?:我方|本方|我们的?|收款|付款)?(?:产品(?:名称|名|户)?|户名|账户)?\s*(?:是|为|用|走|放在?|[:：])?\s*', '', parts[0])
+    name = _ticket_party(body)
+    profile = extract_identity_profile(message, state)
+    product = _standalone_product(name) or _ticket_product(name, profile)
+    if (not product or not re.fullmatch(r'[\u4e00-\u9fffA-Za-z0-9()（）·_.\- ]{2,100}', product)
+            or len(re.findall(r'\d+\s*号', product)) > 1 or re.search(r'买入|卖出|清算|约定|[0-9](?:万|亿)', product)):
+        return None
+    clearing = None
+    for part in parts[1:]:
+        settle = _SETTLE_AMEND_RE.fullmatch(part)
+        if settle:
+            value = settle[1] or settle[2]
+            if clearing or not resolve_delivery_date(value, message.get('message_time')):
+                return False
+            clearing = value
+        elif not re.fullmatch(r'(?:询价留痕人?|留痕人?|联系人|交易员|经办人|QT号?|电话).+|[\u4e00-\u9fff]{2,4}', part, re.I):
+            return None
+    field = 'our_account_raw' if sent else 'counterparty_account_raw'
+    if pending and (not quoted or reference.get('ref_message_id') == pending['source_message_id']):
+        matches = [d for d in matches if d['deal_id'] == pending['deal_id']]
+        if (pending['trade_day'] != _business_date(message) or field != pending['field']
+                or (state['sources'].get(pending['source_message_id']) or {}).get('message_direction') == message.get('message_direction')):
+            return False
+    if len(matches) != 1:
+        return False if pending else None
+    target = matches[0]
+    allocation = 'account_allocations' if sent else 'counterparty_account_allocations'
+    if len(target['fields'].get(allocation) or []) > 1:
+        issues.append({'message_id': mid, 'code': 'DEAL_AMEND_TARGET_CONFLICT'})
+        return False
+    changes = {field: product}
+    if clearing:
+        changes['settlement_raw'] = clearing
+    return target, changes
 
 
 def _deal_product_instruction(state, message, line):
@@ -3248,6 +3732,14 @@ def _product_change_terms(state, message, text):
             if not val or key in extra:
                 return None, None, None, {}
             extra[key] = val
+        if len(keep) > 1 and all(_PRODUCT_LABEL_RE.search(s) and _PRODUCT_CHANGE_RE.search(s) for s in keep):
+            # 双方户名分别校验角色与目标，不能把两张单的修改串到同一编号。
+            parsed = [_deal_product_instruction(state, message, s) for s in keep]
+            if (len(parsed) != 2 or not all(x and x[0] and x[2] for x in parsed)
+                    or parsed[0][0] is not parsed[1][0] or parsed[0][1] == parsed[1][1]):
+                return None, None, None, {}
+            extra[parsed[1][1]] = parsed[1][2]
+            keep = keep[:1]
         if extra:
             text = ','.join(keep)
     action = _deal_product_instruction(state, message, text)
@@ -3274,22 +3766,30 @@ def _consume_strict_deal_amend_utterance(
     seg_rec,
     issues: list[dict],
     gate_reasons: list[str],
+    original_line: str = '',
 ) -> bool:
     """处理明确的改量、改清算、改户。约定号用于限定成交，不作为价格或数量。"""
     text = (line or '').strip()
     if _AMEND_REFUSAL.search(text) or CONDITIONAL_RE.search(text):
         return False
     agreement = list(_TICKET_AGREEMENT.finditer(text))
-    if agreement and (_PRODUCT_CHANGE_RE.search(text) or _PRODUCT_LABEL_RE.search(text)):
-        number = agreement[0][1].upper()
-        matches = [
-            d for d in _live_deals(state) if d['fields'].get('agreement_no') == number
-            and _deal_on_message_day(state, d, message)
-        ]
-        if message.get('reply_to_message_id') or message.get('target_quote_id'):
-            quoted = _reply_deals(state, message)
-            matches = [d for d in matches if d in quoted]
-        if len(agreement) != 1 or len(matches) != 1:
+    previous = _PREVIOUS_TERMS.match(text)
+    changes_terms = previous and not _PRODUCT_LABEL_RE.search(text) and (
+        (_PRODUCT_CHANGE_RE.search(text) and re.search(
+            r'量|面值|金额|清算|交割|价格|价|收益率|方向|债券|券码|买入|卖出|bid|ofr|offer|\d', text, re.I))
+        or _TRADE_PRICE_MOVE.search(text[previous.end():])
+    )
+    if (agreement and (_PRODUCT_CHANGE_RE.search(text) or _PRODUCT_LABEL_RE.search(text))) or changes_terms:
+        # 逗号后的「可以吗」「如果同意」仍约束前面的改量。只核验原行，独立的下一行单据照常判断。
+        evidence = original_line or text
+        if (_PRODUCT_AMEND_NON_ASSERTIVE.search(evidence) or QUESTION_MARKER_RE.search(evidence)
+                or CONDITIONAL_RE.search(evidence) or _AMEND_REFUSAL.search(evidence)):
+            gate_reasons.append('HOLD_CHAT')
+            return True
+        matches = _implicit_amend_candidates(state, message, text)
+        if agreement:
+            matches = [d for d in matches if d['fields'].get('agreement_no') == agreement[0][1].upper()]
+        if len(agreement) > 1 or len(matches) != 1:
             issues.append({'message_id': message['message_id'], 'code': 'DEAL_AMEND_TARGET_CONFLICT'})
             gate_reasons.append('DEAL_LOCKED')
             return True
@@ -3297,6 +3797,11 @@ def _consume_strict_deal_amend_utterance(
         message = dict(message, target_quote_id=target['deal_id'])
         text = _AGREEMENT_CLAUSE_RE.sub('', text).strip(' \t,，:：;；。')
         if not _PRODUCT_LABEL_RE.search(text):
+            if previous:
+                text = _PREVIOUS_TERMS.sub('', text, count=1)
+                if _NON_DEAL_CHANGE.search(text):
+                    gate_reasons.append('HOLD_CHAT')
+                    return True
             amount = re.fullmatch(
                 r'(?:把|将)?(?:这笔|该笔|本笔)?(?:的)?\s*(?:(?:成交)?(?:数)?(?:量|面值|金额)\s*(?:改|更正|调整|变更|修改|更改)|改(?:成交)?(?:数)?(?:量|面值|金额))'
                 r'(?:一下|下)?(?:为|成|到|至)?\s*(.+)', text,
@@ -3307,7 +3812,7 @@ def _consume_strict_deal_amend_utterance(
             settle = _SETTLE_AMEND_RE.fullmatch(text)
             if amount:
                 quantity = parse_single_volume(amount[1])
-            elif bare_amount and _EXPLICIT_VOL_UNIT_RE.search(bare_amount[1].strip()):
+            elif bare_amount and _EXPLICIT_VOL_UNIT_RE.search(bare_amount[1]):
                 quantity = parse_single_volume(bare_amount[1])
             else:
                 quantity = None
@@ -3326,7 +3831,7 @@ def _consume_strict_deal_amend_utterance(
                 current_items.append(copy.deepcopy(target))
                 if 'DEAL_AMEND' not in intents:
                     intents.append('DEAL_AMEND')
-                attribution_records.append(('L2_REPLY_REFERENCE', '按本会话当日唯一约定号修改成交'))
+                attribution_records.append(('L2_REPLY_REFERENCE', '按指定约定号修改成交' if agreement else '按明确指向的上一笔成交修改'))
             return True
     if (state.get('deals') and _PRODUCT_LABEL_RE.search(text)
             and _PRODUCT_AMEND_NON_ASSERTIVE.search(text)
@@ -3354,9 +3859,13 @@ def _consume_strict_deal_amend_utterance(
             state['pending_deal_product_role'] = role
         else:
             changes[role] = value
+            evidence = _deal_products(message, changes, target, issues)
+            if not changes:
+                gate_reasons.append('DEAL_LOCKED')
+                return True
             if _apply_deal_amendment(
                 state, target, message, amendment_results,
-                attribution_level='L2_REPLY_REFERENCE', **changes,
+                attribution_level='L2_REPLY_REFERENCE', product_evidence=evidence, **changes,
             ):
                 if deal_results is not None:
                     deal_results.append(copy.deepcopy(target))
@@ -3484,11 +3993,10 @@ def _apply_deal_amendment(
     counterparty_account_raw: str | None = None,
     agreement_no: str | None = None,
     confirmation_ticket: dict | None = None,
+    product_evidence: dict | None = None,
 ) -> bool:
     """只在已经授权的改成交上动用。债券、价格、交易方向保持原值。"""
-    if (not _deal_on_message_day(state, deal, message)
-            and deal not in _reply_deals(state, message)
-            and deal not in _implicit_amend_candidates(state, message, message.get('raw_text') or '')):
+    if not _deal_on_message_day(state, deal, message) and _reply_targets_deal(state, message) is not deal:
         return False
     state.pop('pending_deal_amend_id', None)
     state.pop('pending_deal_product_role', None)
@@ -3566,7 +4074,7 @@ def _apply_deal_amendment(
         if key not in _DEAL_AMEND_KEYS:
             fields[key] = copy.deepcopy(value)
     changed = any(fields.get(key) != before.get(key) for key in _DEAL_AMEND_KEYS)
-    # 同级回单不再推进确认链，但仍可依据相同收益率补空净价或全价。
+    # 同级回单不再推进确认链，但仍可依据一致的同型价格补齐其他空缺价型。
     # 与清算、产品等合成一次修订，封存时再按原始价格核验，绝不开放通用改价。
     if (confirmation_ticket and confirmation_ticket.get('our_direction') in ('bid', 'ofr')
             and confirmation_ticket['our_direction'] == before.get('our_direction')
@@ -3577,11 +4085,13 @@ def _apply_deal_amendment(
     if not changed:
         deal['fields'] = before
         return False
+    if product_evidence:
+        deal.setdefault('product_evidence', {}).update(product_evidence)
     deal['version'] = int(deal.get('version') or 1) + 1
     deal['updated_message_id'] = message.get('message_id')
     state.setdefault('_deal_amend_allow', []).append(deal.get('deal_id'))
     _link_message_entity(state, message['message_id'], deal['deal_id'])
-    inq = _inquiry_by_id(state, deal.get('inquiry_id')) if deal.get('inquiry_id') else None
+    inq = _restore_booked_inquiry(state, deal.get('inquiry_id'))
     # 只在一张询价唯一对应这一笔交易时更新询价对手，不影响同询价的其他分笔。
     if inq is not None and not any(
         other['deal_id'] != deal['deal_id'] and other.get('inquiry_id') == deal['inquiry_id']
@@ -3779,7 +4289,8 @@ def _open_or_update_inquiry_from_sent_quote(
 
     if preferred_direction in ('bid', 'ofr'):
         inferred_dir = preferred_direction
-    elif existing is not None and existing['fields'].get('our_direction') in ('bid', 'ofr'):
+    elif (existing is not None and existing['fields'].get('our_direction') in ('bid', 'ofr')
+          and existing['fields'].get('our_direction_source') != 'default_bid'):
         inferred_dir = existing['fields']['our_direction']
     elif qf.get('quote_side') == 'ofr':
         inferred_dir = 'bid'
@@ -3898,8 +4409,9 @@ def _open_or_update_inquiry_from_sent_quote(
     if qid and qid not in existing['related_quote_ids']:
         existing['related_quote_ids'].append(qid)
     ef = existing['fields']
-    if ef.get('our_direction') not in ('bid', 'ofr'):
+    if (ef.get('our_direction') not in ('bid', 'ofr') or ef.get('our_direction_source') == 'default_bid') and inferred_dir:
         ef['our_direction'] = inferred_dir
+        ef.pop('our_direction_source', None)
     if ef.get('counter_yield_pct') is None and counter_y is not None:
         ef['counter_yield_pct'] = counter_y
     if ef.get('counter_volume_wan') is None and counter_v is not None:
@@ -3922,6 +4434,74 @@ def _open_or_update_inquiry_from_sent_quote(
     return existing
 
 
+def _active_echo_terms(state, inquiry):
+    """只认当前询价关联的对手复述。后续对手改价、另报价、失效档位不能沿用。"""
+    f = inquiry['fields']
+    qid = f.get('counter_market_quote_id')
+    if (not qid or f.get('our_direction') != 'ofr' or inquiry.get('last_proposer') != 'counter'
+            or qid not in (inquiry.get('related_quote_ids') or ()) or _is_focus_closed(state, inquiry)):
+        return None
+    q = next((x for x in reversed(state['quotes']) if x.get('quote_id') == qid), None)
+    if not q or q.get('status') != 'active':
+        return None
+    terms = q['fields']
+    if (terms.get('echo_of_message_id') and terms.get('quote_side') == 'bid' and terms.get('bid_volume_wan')
+            and f.get('counter_volume_wan')
+            and all(f.get(k) == f.get('counter_' + k) == terms.get(k) for k in _OFFER_PRICE_KEYS)):
+        return terms
+    return None
+
+
+def _counter_offer_echo(state, message, quote):
+    """对手在同一私聊复述我方在谈卖价时，复述的量属于其买盘。保留原文与我方报价来源。"""
+    if (quote.get('quote_side') != 'ofr' or not _is_counter_directed_single_quote(state, message, quote, '')
+            or message.get('target_quote_id') or _build_reference_context(state, message)['has_reference']):
+        return quote
+    raw = message.get('raw_text') or ''
+    if quote.get('bond_name'):
+        raw = raw.replace(quote['bond_name'], ' ', 1)
+    if re.search(r'我|本方|另(?:一|外)|也出|另出|代出|想出|主动卖|要出|卖出|不|没|别|撤|转发|同出|更正|改价'
+                 r'|(?:本司|本机构|客户|有人|这边|代客|有家|对家|他家|对方|机构|银行|券商|证券|基金|信托|资管|理财|保险|公司)'
+                 r'(?:也|还|想|要|在|能|可以|\s){0,6}(?:出|卖|ofr|offer)', raw, re.I):
+        return quote
+    for name in (_dialog_institution(message), message.get('counterparty_name'), message.get('counterparty_remark')):
+        if name and re.search(re.escape(str(name)) + r'\s*(?:也|要|可|能|在)?(?:出|卖|ofr|offer)', raw, re.I):
+            return quote
+    candidates = [
+        i for i in _active_inquiries(state)
+        if not _is_focus_closed(state, i) and _inquiry_matches_bond(
+            i, quote.get('bond_code'), quote.get('bond_name'), quote.get('market'))
+    ]
+    if len(candidates) != 1:
+        return quote
+    order = candidates[0]
+    f = order['fields']
+    prior = _active_echo_terms(state, order)
+    mid = prior['echo_of_message_id'] if prior else order.get('updated_message_id')
+    previous = (state.get('sources') or {}).get(mid) or {}
+    size = quote['ofr_volume_wan']
+    if (f.get('our_direction') != 'ofr' or not order.get('our_participated')
+            or (order.get('last_proposer') != 'our' and not prior) or order.get('status') not in ('inquiring', 'negotiating')
+            or previous.get('message_direction') != 'sent' or not _same_recent_dialog(previous, message)
+            or _detect_direction(previous.get('raw_text') or '', 'sent')[0] != 'ofr'
+            or _is_trial_price(previous.get('raw_text') or '') or order.get('has_pending_ask')
+            or _bond_identity_conflict(f.get('bond_name'), quote.get('bond_name'))
+            or (order.get('counterparty_sender_id') and order['counterparty_sender_id'] != message.get('sender_id'))
+            or f.get('filled_volume_wan') or (f.get('volume_wan') and size > f['volume_wan'])
+            or size <= 0 or not any(f.get(k) == quote[k] for k in _OFFER_PRICE_KEYS if quote.get(k) is not None)):
+        return quote
+    leg = (quote.get('market_prices') or {}).get('ofr')
+    if leg and (leg.get('risk') or leg.get('kind') not in ('N', 'F', 'Y')):
+        return quote
+    echo = dict(quote, quote_side='bid', echo_of_message_id=mid, reported_side='ofr',
+                bid_yield_pct=quote.get('ofr_yield_pct'), ofr_yield_pct=None,
+                bid_volume_wan=size, ofr_volume_wan=None,
+                bid_volume_parts_wan=quote.get('ofr_volume_parts_wan') or [], ofr_volume_parts_wan=[])
+    if leg:
+        echo['market_prices'] = {'bid': leg}
+    return echo
+
+
 def _ingest_market_quote(
     state: dict,
     q_dict: dict,
@@ -3939,6 +4519,8 @@ def _ingest_market_quote(
     direction = message.get('message_direction') or 'received'
     if direction != 'received':
         raise ValueError('COUNTERPARTY_QUOTE_REQUIRED')
+    if not multi_lot:
+        q_dict = _counter_offer_echo(state, message, q_dict)
     bkey = _bond_key(q_dict.get('bond_code'), q_dict.get('bond_name'))
 
     # 同券逐档独立登记。单条重报必须指向唯一的旧档，不能用最后一张行情替代。
@@ -3998,13 +4580,14 @@ def _ingest_market_quote(
         or prev_quote['fields'].get('full_price') != clean_fields.get('full_price')
         or prev_quote['fields'].get('bid_price_yuan') != clean_fields.get('bid_price_yuan')
         or prev_quote['fields'].get('ofr_price_yuan') != clean_fields.get('ofr_price_yuan')
+        or prev_quote['fields'].get('echo_of_message_id') != clean_fields.get('echo_of_message_id')
     ):
         before_q = copy.deepcopy(prev_quote['fields'])
         prev_quote['version'] += 1
         prev_quote['updated_message_id'] = mid
         if mid not in prev_quote['source_message_ids']:
             prev_quote['source_message_ids'].append(mid)
-        for key in ('bid_price_yuan', 'ofr_price_yuan', 'market_prices'):
+        for key in ('bid_price_yuan', 'ofr_price_yuan', 'market_prices', 'echo_of_message_id', 'reported_side'):
             if key not in clean_fields:
                 prev_quote['fields'].pop(key, None)
         if clean_fields.get('market_prices') or before_q_snapshot.get('market_prices'):
@@ -4066,6 +4649,8 @@ def _ingest_market_quote(
             if not _is_focus_closed(state, i) and _inquiry_matches_bond(
                 i, clean_fields.get('bond_code'), clean_fields.get('bond_name'), clean_fields.get('market')
             ) and not _ambiguous_name_in_message(message, i)
+            and (not i.get('counterparty_sender_id') or not message.get('sender_id')
+                 or i['counterparty_sender_id'] == message['sender_id'])
         ]
         if grouped or len(live) > 1:
             q_side = clean_fields.get('quote_side')
@@ -4088,11 +4673,15 @@ def _ingest_market_quote(
                     inq['fields']['tenor_raw'] = clean_fields['tenor_raw']
                 our_dir = inq['fields'].get('our_direction')
                 q_side = clean_fields.get('quote_side')
-                if our_dir not in ('bid', 'ofr'):
-                    if q_side == 'ofr':
-                        our_dir = 'bid'
-                    elif q_side == 'bid':
-                        our_dir = 'ofr'
+                if q_side == 'bilateral' and inq['fields'].get('our_direction_source') == 'default_bid':
+                    # 双边行情没有表明对方选择了哪侧，保留两个真实盘口，不转成协商价量。
+                    our_dir = None
+                if (q_side in ('bid', 'ofr') and (our_dir not in ('bid', 'ofr')
+                        or inq['fields'].get('our_direction_source') == 'default_bid')
+                        and not inq['fields'].get('filled_volume_wan')):
+                    our_dir = 'bid' if q_side == 'ofr' else 'ofr'
+                    inq['fields']['our_direction'] = our_dir
+                    inq['fields']['our_direction_source'] = 'counter_quote'
                 if our_dir in ('bid', 'ofr'):
                     opp_y_key = 'ofr_yield_pct' if our_dir == 'bid' else 'bid_yield_pct'
                     opp_v_key = 'ofr_volume_wan' if our_dir == 'bid' else 'bid_volume_wan'
@@ -4177,6 +4766,11 @@ def _ingest_market_quote(
                     _link_message_entity(state, mid, inq['inquiry_id'])
                     if 'COUNTER_QUOTE' not in intents:
                         intents.append('COUNTER_QUOTE')
+                elif (target_inquiry_ids is not None and inq['inquiry_id'] not in target_inquiry_ids
+                      and q_side in ('bid', 'ofr') and cy is not None and cv is not None):
+                    # 同价量重报仍归属原询价，不重复升版。
+                    target_inquiry_ids.append(inq['inquiry_id'])
+                    _link_message_entity(state, mid, inq['inquiry_id'])
                 break
 
         if not matched_concrete_inq:
@@ -4311,11 +4905,20 @@ def _resolve_target_context(
 ) -> tuple[dict | None, dict | None, str, str]:
     """执行 L1~L5 上下文归属阶梯，返回 (target_inquiry, target_anchor, level, reason)。"""
     active_inqs = [inq for inq in _active_inquiries(state) if not _is_focus_closed(state, inq)]
-    anchors = list(state.get('bond_anchors', {}).values())
+    anchors = [a for a in state.get('bond_anchors', {}).values() if not a.get('historical_identity')]
 
     def _add_cand(inq_obj: dict | None) -> None:
         if cand_out is not None and inq_obj and inq_obj.get('inquiry_id') not in cand_out:
             cand_out.append(inq_obj['inquiry_id'])
+
+    bound_id = (reference or {}).get('confirmed_inquiry_id')
+    if bound_id and not explicit_anchors:
+        order = next((i for i in active_inqs if i['inquiry_id'] == bound_id), None)
+        if order is None:
+            return None, None, 'UNRESOLVED', '待确认的询价已经失效'
+        _add_cand(order)
+        anchor = state['bond_anchors'].get(_field_anchor_key(state, order['fields']))
+        return order, anchor, 'L4_PRICE_ANCHOR', '沿用本次确认对应的唯一在谈询价'
 
     def find_inq_for_anchor(anc: dict | None) -> dict | None:
         if not anc:
@@ -4385,7 +4988,7 @@ def _resolve_target_context(
                             'last_yield_pct': df.get('yield_pct'),
                             'net_price': df.get('net_price'),
                             'full_price': df.get('full_price'),
-                            'aliases': _build_bond_aliases(d_name, d_code),
+                            'aliases': _build_bond_aliases(d_name, d_code, df.get('market')),
                         }
                     # 回复「成交」时链接的是 deal_id。find_inq_for_anchor 只看未结案询价，
                     # 带价格的后续句会被当成没有目标。必须按成交单上的 inquiry_id 把原询价带回来。
@@ -4412,7 +5015,7 @@ def _resolve_target_context(
                             'market': rc_f.get('market') or infer_market(d_code or ''),
                             'bond_name': d_name,
                             'last_yield_pct': rc_f.get('yield_pct'),
-                            'aliases': _build_bond_aliases(d_name, d_code),
+                            'aliases': _build_bond_aliases(d_name, d_code, rc_f.get('market')),
                         }
                         linked_by_bkey[bkey] = (
                             _inquiry_by_id(state, rc_d.get('inquiry_id')) or find_inq_for_anchor(anc),
@@ -4486,6 +5089,27 @@ def _resolve_target_context(
             return inq or find_inq_for_anchor(best_anc), best_anc, 'L2_REPLY_REFERENCE', f"引用批量消息价格消歧（{disamb_rsn}, {lid}）"
         return None, None, 'UNRESOLVED', f"引用批量消息 {ref_mid or explicit_qid} 关联 {len(linked_by_bkey)} 只债券且无法唯一消歧"
 
+    # 对手分两句先点券、再报条件。只在紧邻的一对一会话中选择已有询价，价格相似不能抢走标的。
+    recent = state.get('seen_message_ids') or []
+    if (len(recent) >= 2 and (raw_decimal_yields or raw_digit_tokens or volume_reply)
+            and not (ref_mid or explicit_qid or (reference or {}).get('has_reference'))):
+        previous = state['sources'].get(recent[-2]) or {}
+        selected = previous.get('designated_bond')
+        if selected:
+            if message.get('conversation_type') == 'group' or not _same_recent_dialog(previous, message, allow_undated=True):
+                return None, None, 'UNRESOLVED', '上句指定的债券已失效，请重新指定标的'
+            matches = [
+                i for i in active_inqs if _matches_anchor(i, selected) and _inquiry_on_message_day(state, i, message)
+                and not _bond_identity_conflict(i['fields'].get('bond_name'), selected.get('bond_name'))
+                and (not i.get('counterparty_sender_id') or i['counterparty_sender_id'] == previous.get('sender_id'))
+            ]
+            if len(matches) != 1:
+                return None, None, 'UNRESOLVED', '上句指定的债券没有唯一在谈询价'
+            inq = matches[0]
+            _add_cand(inq)
+            anchor = state['bond_anchors'].get(_field_anchor_key(state, inq['fields']))
+            return inq, anchor, 'L5_TEMPORAL_FOCUS', '对手上句指定在谈债券'
+
     # 独立发言紧随转发时可以指代该券。显式标的、引用和更新过的交易始终优先。
     focus = state.get('focus_bond_info') or {}
     info_turn = int(focus.get('turn_seq') or 0)
@@ -4551,6 +5175,15 @@ def _resolve_target_context(
                 best_anc = shorthand_matches[0][2]
                 return find_inq_for_anchor(best_anc), best_anc, 'L4_PRICE_ANCHOR', f"非标数字 '{tok0}' 最优匹配 {best_anc.get('bond_name')} 价格锚点"
 
+    # 连续私聊中，已明确回价的对手紧接着补量、再带价问是否点券，优先于另一只的待问单。
+    if (not raw_decimal_yields and not raw_digit_tokens and not (ref_mid or explicit_qid)
+            and not (reference or {}).get('has_reference') and message.get('conversation_type') != 'group'):
+        paired = _linked_price_reply(state, message, line, active_inqs, volume_reply)
+        if paired is not None:
+            _add_cand(paired)
+            anchor = state['bond_anchors'].get(_field_anchor_key(state, paired['fields']))
+            return paired, anchor, 'L5_TEMPORAL_FOCUS', '承接同一对手刚报的价格和数量'
+
     # R8: 无券名无价格的拍板/确认/条件句优先回到存在 has_pending_ask 的未结案询价（如 R9–R12 回到 24镇城03）
     if not raw_decimal_yields and not raw_digit_tokens:
         pending_ask_inqs = [i for i in active_inqs if i.get('has_pending_ask')]
@@ -4606,7 +5239,7 @@ def _resolve_target_context(
     focus_qid = state.get('focus_quote_id')
     if focus_qid:
         for q in reversed(state['quotes']):
-            if q['quote_id'] == focus_qid and q.get('status') != 'cancelled':
+            if q['quote_id'] == focus_qid and q.get('status') == 'active':
                 anc_k = _field_anchor_key(state, q['fields'])
                 anc = state['bond_anchors'].get(anc_k) if anc_k else None
                 return (find_inq_for_anchor(anc) if anc else None), anc, 'L5_TEMPORAL_FOCUS', f'继承最近焦点报价 {focus_qid}'
@@ -4621,6 +5254,40 @@ def _invalid_acceptance_size(text: str, amount: float | None) -> bool:
     if re.search(rf'(?:[-−－—–负~～]|{_REF_SIZE}\s*(?:至|到|或(?:者)?|/))\s*{_REF_SIZE}', text, re.I):
         return True
     return amount is None and bool(re.search(r'(?<![\d.])0(?:\d*|\.0+)(?![\d.])', text))
+
+
+def _renewed_counter_price(state, message, line, inquiry):
+    """同一对手刚发完唯一正式回单，又明确给出同券追加量。只沿用已双重核实的同侧收益率。"""
+    f = inquiry['fields']
+    ids = state.get('seen_message_ids') or []
+    if (len(ids) < 2 or message.get('message_direction') != 'received'
+            or message.get('conversation_type') == 'group' or not f.get('counter_volume_wan')
+            or any(f.get('counter_' + k) is not None for k in _OFFER_PRICE_KEYS)
+            or not re.fullmatch(r'(?:还有|另有|追加|再(?:出|给)|继续出)\s*\d+(?:\.\d+)?\s*(?:万|亿|kw?|w|e)?[了哈呀~～。!！\s]*', line, re.I)):
+        return
+    prior = (state.get('sources') or {}).get(ids[-2]) or {}
+    stamp, previous = (_message_epoch_hours(x.get('message_time')) for x in (message, prior))
+    if (not message.get('sender_id') or prior.get('sender_id') != message['sender_id']
+            or prior.get('message_direction') != 'received' or prior.get('withdrawn')
+            or _business_date(prior) != _business_date(message) or stamp is None or previous is None
+            or not 0 <= (stamp - previous) * 3600 <= 300):
+        return
+    deals = [d for d in _live_deals(state) if d.get('status') == 'confirmed' and _deal_chain(d)
+             and _deal_chain(d)[-1].get('message_id') == ids[-2]]
+    if len(deals) != 1:
+        return
+    d = deals[0]
+    df = d['fields']
+    side = f.get('counter_market_quote_side')
+    our = {'bid': 'ofr', 'ofr': 'bid'}.get(side)
+    if (not our or our != df.get('our_direction') or f.get('our_direction') not in (None, our)
+            or not _deal_bond_same(f, df) or not _deal_on_message_day(state, d, message)
+            or not _num_close(df.get('yield_pct'), f.get('counter_market_' + side + '_yield_pct'))
+            or df.get('yield_pct') is None):
+        return
+    f.update(our_direction=our, our_direction_source='counter_quote', counter_price_form='收益率',
+             counter_yield_pct=df['yield_pct'], counter_price_source_deal_id=d['deal_id'])
+    inquiry['firm_counter_yield_pct'] = df['yield_pct']
 
 
 def _tranche_offer(state: dict, amount: float | None, line: str) -> dict | None:
@@ -5127,6 +5794,8 @@ def _recent_context_source(state: dict, current_mid: str) -> dict | None:
     for s_mid, src in reversed(list((state.get('sources') or {}).items())):
         if str(s_mid) == str(current_mid):
             continue
+        if src.get('ignored_reason'):
+            return None
         raw = str((src or {}).get('raw_text') or '')
         if not raw.strip() or _is_decor_only(raw) or _is_pure_ack(raw) or src.get('reference_price_only'):
             continue
@@ -5153,6 +5822,10 @@ def _classify_ack_context(
     """
     if not src:
         return 'OTHER', '无最近上文', None
+    if src.get('observed_market'):
+        return 'OTHER', '上文为市场价格转述', None
+    if src.get('priced_take_request'):
+        return 'DEAL_INTENT', '对手提出带价点券请求', src['priced_take_request'].get('inquiry_id')
     if src.get('bond_info_only'):
         return 'OTHER', '上文只提供债券身份', None
     raw = norm_spot_text(str(src.get('raw_text') or ''))
@@ -5297,21 +5970,26 @@ def _bond_only_keys(state: dict, text: str) -> set[str] | None:
     return keys
 
 
+def _mentioned_bond_keys(state: dict, text: str) -> set[str]:
+    """只取本行点名的券，不引入同一消息其他行关联的询价。"""
+    raw = _ack_core(text)
+    code, _, name, _ = _extract_new_bond_from_line(raw)
+    keys = _bond_identity_keys(code, name)
+    anchors, _ = _match_explicit_bonds_in_text(state, raw)
+    for anchor in anchors:
+        keys |= _bond_identity_keys(anchor.get('bond_code'), anchor.get('bond_name'))
+    return keys
+
+
 def _source_bond_keys(state: dict, mid: str, src: dict) -> set[str]:
     """一条历史消息涉及的券：它关联的询价/行情，加上原文里点名的券。"""
-    keys: set[str] = set()
+    keys = _mentioned_bond_keys(state, str((src or {}).get('raw_text') or ''))
     linked = set(str(x) for x in ((state.get('message_quote_links') or {}).get(str(mid), []) or []))
     if linked:
         for ent in [*(state.get('inquiries') or []), *(state.get('quotes') or [])]:
             if str(ent.get('inquiry_id') or ent.get('quote_id')) in linked:
                 f = ent.get('fields') or {}
                 keys |= _bond_identity_keys(f.get('bond_code'), f.get('bond_name'))
-    raw = _ack_core(str((src or {}).get('raw_text') or ''))
-    ancs, _ = _match_explicit_bonds_in_text(state, raw)
-    for a in ancs:
-        keys |= _bond_identity_keys(a.get('bond_code'), a.get('bond_name'))
-    code, _mkt, name, _sp = _extract_new_bond_from_line(raw)
-    keys |= _bond_identity_keys(code, name)
     return keys
 
 
@@ -5322,6 +6000,8 @@ def _resolve_ack_context_with_source(state: dict, current_mid: str) -> tuple[str
     for s_mid, src in reversed(list((state.get('sources') or {}).items())):
         if str(s_mid) == str(current_mid):
             continue
+        if src.get('ignored_reason'):
+            return 'OTHER', '无可承接的上文', None, src
         raw = str((src or {}).get('raw_text') or '')
         if not raw.strip() or _is_decor_only(raw) or _is_pure_ack(raw):
             continue
@@ -5405,11 +6085,11 @@ def _classify_speech_act(ln: str, is_sent: bool) -> tuple[str | None, str | None
             return 'PURE_CONFIRM', 'BROKER_HIT', parse_single_volume(m_bh.group(1))
     if is_sent and OUR_TAKE_BID_CONFIRM_RE.fullmatch(core):
         return 'PURE_CONFIRM', 'B1', None
-    if is_sent and OUR_HIT_OFR_CONFIRM_RE.fullmatch(core):
+    if is_sent and (core == '给' or OUR_HIT_OFR_CONFIRM_RE.fullmatch(core)):
         return 'PURE_CONFIRM', 'B2', None
-    if not is_sent and COUNTER_TKN_CONFIRM_RE.fullmatch(core):
+    if not is_sent and (core == '要' or COUNTER_TKN_CONFIRM_RE.fullmatch(core)):
         return 'PURE_CONFIRM', 'B3_TKN', None
-    if not is_sent and COUNTER_GVN_CONFIRM_RE.fullmatch(core):
+    if not is_sent and (core == '给' or COUNTER_GVN_CONFIRM_RE.fullmatch(core)):
         return 'PURE_CONFIRM', 'B3_GVN', None
     if not is_sent and COUNTER_EXEC_CONFIRM_RE.fullmatch(core):
         return 'PURE_CONFIRM', 'B3', None
@@ -5449,6 +6129,37 @@ _TICKET_ALLOCATION_HEADING = re.compile(
     r'(?:以下为|以下是)?(?P<party>本方|我方|我司|本司|对手方?|对方|买入?方|卖出?方)?(?:的)?'
     r'(?:产品(?:户|账户)?|账户|分户|户名)?(?:分配|分户|分仓|拆分|明细)(?:情况|明细|如下)?\s*[:：]?',
 )
+
+
+def _receipt_transcript(remainder, ticket, offset):
+    """回单前的编号对话只作本笔过程证据。没有发言方、成交和应答，或另有券时保留原行。"""
+    prefix = remainder[:offset]
+    if ticket.get('confirmation_stage') != 'broker_ticket' or ')' not in prefix:
+        return remainder
+    start = offset
+    named = done = ack = speaker = False
+    for line in reversed(prefix.splitlines(keepends=True)):
+        if not line.strip():
+            start -= len(line)
+            continue
+        mark = re.match(r'^\s*\(?\d{1,3}\s*(本方|我方|对方|经纪商)?\)\s*[:：]?\s*', line)
+        if not mark:
+            break
+        body = line[mark.end():].strip()
+        names = list(_bond_name_matches(body, NEW_BOND_NAME_RE))
+        codes = list(BOND_CODE_FULL_RE.finditer(body))
+        if (len(names) > 1 or len(codes) > 1
+                or any(m[1] != ticket.get('bond_code') or ticket.get('market') not in (None, m[2].upper()) for m in codes)
+                or any(_norm_bond_name_key(m[0]) != _norm_bond_name_key(ticket.get('bond_name')) for m in names)):
+            break
+        named |= bool(names or codes)
+        speaker |= bool(mark[1])
+        done |= bool(ORAL_DONE_RE.fullmatch(body))
+        ack |= _is_pure_ack(body)
+        start -= len(line)
+    if named and speaker and done and ack:
+        return remainder[:start] + ' ' * (offset - start) + remainder[offset:]
+    return remainder
 
 
 def _receipt_details(remainder: str, tickets: list[dict], parties: set | None = None) -> tuple[str, list[dict]]:
@@ -6026,6 +6737,355 @@ def _take_quote_group(state, targets, message, direction, current_items, target_
     return bool(accepted)
 
 
+_COLLECTIVE_SCOPE_RE = re.compile(
+    r'^(?:老板|老师|麻烦|请|帮忙|帮我|把|将|[\s,，:：])*'
+    r'(?:刚刚|刚才|上面|以上|前面)?(?:这|那)?'
+    r'(?:(?P<count>两|俩|[一二三四五六七八九十]|[1-9]\d?|几)?(?:笔|单|张|只|个|些|批))?'
+    r'(?P<kind>成交单?|询价单?)?(?:的)?'
+    r'(?P<field>(?:我方|本方|对方|对手方?|买入?方|卖出?方)?(?:产品户?|账户|户名|清算|交割|结算|数量|量|面值|金额))?'
+    r'(?:也)?(?:全都|全部都?|都|全(?!价|称)|均|所有(?:交易|单子)?|all(?=done|tkn|taken|gvn|given|[^a-z]|$))'
+    r'(?:也)?(?:一起)?[\s,，:：]*', re.I,
+)
+_COLLECTIVE_DONE_RE = re.compile(r'^(?:确认)?(?:done|成交了?|成了)(?:吧|哈|啦)?$', re.I)
+_COLLECTIVE_TAKE_RE = re.compile(r'^(?:(?:可以)?(?:收|要|拿|点|给我|给你|tkn|taken|gvn|given))(?:一下|了|吧|哈)?$', re.I)
+_COLLECTIVE_QTY_RE = re.compile(
+    r'^(?:各|每笔)?(?:(?:成交)?(?:数量|量|面值|金额)?(?:修改|更正|调整|变更|改)(?:成交)?(?:数量|量|面值|金额)?)'
+    r'(?:为|成|至|到)?(\d+(?:\.\d+)?(?:kw?|ed?|w|千万|亿元?|万元?)?)$', re.I,
+)
+
+
+def _collective_instruction(raw):
+    """只接整句明确的复数指令。范围词本身不改变交易意图。"""
+    if len(raw) > 260 or '\n' in raw:
+        return None
+    text = _strip_confirm_decor(_ack_core(raw))
+    if not re.search(r'都|全|均|所有|all', text, re.I):
+        return None
+    compact = re.sub(r'\s+', '', text)
+    match = _COLLECTIVE_SCOPE_RE.match(compact)
+    if not match:
+        return ('done', None, '', '') if re.fullmatch(r'(?:成交了?|done)all', compact, re.I) else None
+    count = match['count']
+    if count in ('俩', '两'):
+        count = 2
+    elif count and count != '几':
+        count = int(count) if count.isdigit() else '一二三四五六七八九十'.index(count) + 1
+    else:
+        count = None
+    kind = match['kind'] or ''
+    body = (match['field'] or '') + compact[match.end():]
+    body = re.sub(r'^(数量|量|金额|清算|交割)(?:都|全都|全部)', r'\1', body)
+    if not body:
+        return ('accept', count, kind, '') if compact.lower() in ('all', '全部', '全') else None
+    if _COLLECTIVE_DONE_RE.fullmatch(body):
+        return 'done', count, kind, ''
+    if _COLLECTIVE_TAKE_RE.fullmatch(body):
+        return 'accept', count, kind, body
+    # 对范围不明的限制词和问句不能拆掉半句后回退到单笔询价或最后一张成交。
+    if (QUESTION_MARKER_RE.search(text) or _PRODUCT_AMEND_NON_ASSERTIVE.search(text)
+            or CONDITIONAL_RE.search(text) or _AMEND_REFUSAL.search(text)
+            or re.search(r'除|但|部分|另外|其中|合计|一共|总共|暂缓|先别|都不|全部不', text)):
+        return ('hold', count, kind, '') if re.search(r'改|换|成交|done|清算|交割|明天|今天', body, re.I) else None
+    done = re.fullmatch(r'(?:确认)?(?:done|成交了?|成了)[,，:：]*(.+?)|(.+?)[,，:：]*(?:done|成交了?|成了)', body, re.I)
+    clear = re.fullmatch(
+        r'(?:统一)?(?:改|更改|修改|更正|调整)?(?:清算|交割|结算)?(?:时间|日期|日)?'
+        r'(?:改|更改|修改|更正|调整)?(?:为|成|到|至|是|按|走)?(?:[:：])?'
+        r'((?:今天|今日|明天|明日)(?:\+\d{1,2})?|[Tt]?\+\d{1,2}|'
+        r'(?:\d{4}[-/.])?\d{1,2}[./月-]\d{1,2}日?(?:\+\d{1,2})?|\d{4}\+\d{1,2})'
+        r'(?:清算|交割|结算|做)?(?:吧|哈|啦)?', (done[1] or done[2]) if done else body,
+    )
+    if clear:
+        token = clear[1].replace('明日', '明天').replace('今日', '今天').upper()
+        if token in ('明天', '今天'):
+            token += '+0'
+        # 单独的小数可能是收益率，不从裸价推断交割日期。
+        if re.fullmatch(r'\d{1,2}\.\d{1,2}', token) and not re.search(r'交割|清算|结算', body):
+            return 'invalid', count, kind, ''
+        return 'settle_done' if done else 'settlement_raw', count, kind, token
+    if done:
+        return 'invalid', count, kind, ''
+    if _PRODUCT_CHANGE_RE.search(body):
+        amount = _COLLECTIVE_QTY_RE.fullmatch(body)
+        if amount and (re.search('量|面值|金额', body) or _EXPLICIT_VOL_UNIT_RE.search(amount[1])):
+            return 'volume_wan', count, kind, parse_single_volume(amount[1])
+        ex = re.fullmatch(r'(?:行权|到期)?(?:改|更正|调整)(?:为|成)?(行权|到期)', body)
+        if ex:
+            return 'exercise_flag', count, kind, ex[1]
+        if _PRODUCT_LABEL_RE.search(body):
+            return 'product', count, kind, body
+        return 'invalid', count, kind, ''
+    if re.search(r'成交|done|(?:^|各)\d+(?:\.\d+)?(?:kw?|ed?|w|千万|亿元?|万元?)$', body, re.I):
+        return 'invalid', count, kind, ''
+    return None
+
+
+def _collective_targets(state, message, reference):
+    """先用明确引用。否则只看相邻的同批单据或同一人连续点名的交易。"""
+    if reference.get('diverged'):
+        return '', []
+    if reference.get('has_reference') or message.get('target_quote_id'):
+        deals = _reply_deals(state, message)
+        if deals:
+            return 'deal', deals
+        refs = _lot_reference_ids(message, reference)
+        orders = [q for q in state['inquiries'] if _lot_is_referenced(q, refs)]
+        return 'order', orders
+    by_id = {d['deal_id']: d for d in state.get('deals', ())}
+    orders = {q['inquiry_id']: q for q in state['inquiries']}
+    now = _message_epoch_hours(message.get('message_time'))
+    group = []
+    domain = ''
+    speaker = None
+    for mid in reversed(state['seen_message_ids'][:-1]):
+        src = state['sources'].get(mid) or {}
+        sender = (src.get('message_direction'), src.get('sender_id'))
+        if not src or src.get('withdrawn') or (speaker and speaker != sender):
+            break
+        if sender[0] == message.get('message_direction') and sender[1] and sender[1] != message.get('sender_id'):
+            break
+        if src.get('dialog_signature') and src['dialog_signature'] != _dialog_signature(message):
+            break
+        when = _message_epoch_hours(src.get('message_time'))
+        if (now is None) != (when is None):
+            break
+        if now is not None and (not 0 <= round((now - when) * 3600, 6) <= 300
+                                or _business_date(src) != _business_date(message)):
+            break
+        linked = state['message_quote_links'].get(mid) or ()
+        drows = [by_id[k] for k in linked if k in by_id]
+        irows = [orders[k] for k in linked if k in orders]
+        if drows:
+            if any(not _deal_on_message_day(state, d, message) or d.get('status') not in ('matched', 'confirmed')
+                   for d in drows):
+                return '', []
+            if any(q['inquiry_id'] not in {d.get('inquiry_id') for d in drows} for q in irows):
+                break
+            kind, batch = 'deal', drows
+        elif irows:
+            if any(q.get('updated_message_id') != mid for q in irows):
+                break
+            kind, batch = 'order', irows
+        else:
+            break
+        if group and (kind != domain or len(batch) > 1):
+            break
+        if kind == 'deal' and len(batch) == 1 and src.get('single_trade_id') != drows[0]['deal_id']:
+            # 较早的流程没有单笔确认标记。只认原确认链末端，不把询价关联、改量或普通应答当作成交。
+            only = drows[0]
+            chain = _deal_chain(only)
+            if (not chain or chain[-1].get('message_id') != mid
+                    or set(linked).difference({only['deal_id'], only.get('inquiry_id')})):
+                break
+        if any(row in group for row in batch):
+            break
+        domain, speaker = kind, sender
+        group[:0] = batch
+        if len(batch) > 1 or src.get('has_reference'):
+            break
+    return domain, group
+
+
+def _collective_deal_changes(state, message, targets, field, value, issues):
+    """整组先校验，再逐笔调用普通改单。避免分配户、共享父单或主数据冲突造成半组写入。"""
+    changes = []
+    affected = set()
+    for deal in targets:
+        fields = deal['fields']
+        if field == 'product':
+            action = _deal_product_instruction(state, dict(message, target_quote_id=deal['deal_id']), value)
+            if not action or action[0] is not deal or not action[2]:
+                return []
+            delta = {action[1]: action[2]}
+            proof = _deal_products(message, delta, deal, issues)
+            if not delta or issues:
+                return []
+        else:
+            delta, proof = {field: value}, None
+        if field == 'volume_wan':
+            if (not value or not _volume_fits(state, deal, value)
+                    or any(len(fields.get(k) or ()) > 1 for k in ('account_allocations', 'counterparty_account_allocations'))):
+                return []
+            iid = deal.get('inquiry_id')
+            if iid:
+                # 同一父单有多个成交时，不允许逐笔修改造成总额超限。
+                if iid in affected:
+                    return []
+                affected.add(iid)
+        changes.append((deal, delta, proof))
+    return changes
+
+
+def _align_oral_done(state, inq, is_sent, amount):
+    """口头成交逐笔对齐被接受的整组价量。分笔成交不改变原询价总额。"""
+    f = inq['fields']
+    if inq.get('status') == 'partial_filled':
+        inq['last_proposer'] = 'counter' if is_sent else 'our'
+    elif _align_accepted_price(f, from_counter=is_sent):
+        echo = not is_sent and _active_echo_terms(state, inq)
+        accepted = amount if amount is not None else f.get('counter_volume_wan' if is_sent or echo else 'volume_wan')
+        if accepted is not None:
+            if is_sent or echo:
+                f['volume_wan'] = accepted
+                f['remaining_volume_wan'] = max(0, accepted - (f.get('filled_volume_wan') or 0))
+            if not is_sent:
+                f['counter_volume_wan'] = accepted
+        inq['last_proposer'] = 'counter' if is_sent else 'our'
+    _enrich_inquiry_bid_ofr_highlight(inq)
+
+
+def _collective_action(state, message, reference, raw, *, intents, deal_results, amendment_results,
+                       current_items, target_ids, target_quote_ids, issues, gates, attribution):
+    if message.get('conversation_type') == 'group':
+        return False
+    cmd = _collective_instruction(raw)
+    if not cmd:
+        return False
+    field, count, kind, value = cmd
+    mid = message['message_id']
+    quoted = bool(reference.get('has_reference') or message.get('target_quote_id'))
+    level = 'L2_REPLY_REFERENCE' if quoted else 'L5_TEMPORAL_FOCUS'
+
+    def reject(code='AMBIGUOUS_BATCH_TARGET'):
+        if code and not issues:
+            issues.append({'message_id': mid, 'code': code})
+        attribution.append(('UNRESOLVED', '整组指向或条件未明确，未修改单笔或创建成交'))
+        gates.append('NO_TARGET' if code else 'HOLD_CHAT')
+        intents.append('CHAT')
+        return True
+
+    if field == 'hold':
+        return reject(None)
+    if field == 'invalid':
+        return reject('DEAL_AMEND_TARGET_CONFLICT')
+    if field in ('settlement_raw', 'settle_done') and not resolve_delivery_date(value, message.get('message_time')):
+        return reject('DEAL_AMEND_TARGET_CONFLICT')
+    domain, batch = _collective_targets(state, message, reference)
+    sent = message.get('message_direction') == 'sent'
+    if field == 'accept' and not sent and not value:
+        # 对手单发 all 是对我方尚在谈各档的集中答复，不是逐笔成交。保留原拍板路径。
+        return False
+    if field == 'accept' and sent and BATCH_TAKE_RE.search(_ack_core(raw)):
+        # 仍由已有的报价承接分支处理分组行情，不能在这里放大为正式成交。
+        return False
+    if field == 'accept' and sent and not batch and domain != 'deal':
+        refs = _lot_reference_ids(message, reference)
+        quotes = _batch_take_targets(state, message, raw, refs, quoted)
+        buy = not re.match('给你|gvn|given', value, re.I)
+        side = 'ofr' if buy else 'bid'
+        if (len(quotes) < 2 or (count and len(quotes) != count)
+                or any(row['fields'].get('quote_side') != side or row.get('message_direction') != 'received'
+                       or _blocked_price_leg(row, side, issues) for row in quotes)):
+            return reject()
+        if not _take_quote_group(state, quotes, message, 'bid' if buy else 'ofr', current_items,
+                                 target_ids, target_quote_ids, issues):
+            return reject()
+        intents.append('MATCH_CONFIRM')
+        gates.append('COLLECTIVE_INSTRUCTION')
+        attribution.append((level, f'逐笔承接本组 {len(target_ids)} 笔对手报价'))
+        return True
+    if (len(batch) < 2 or (count and len(batch) != count) or issues
+            or (kind.startswith('成交') and domain != 'deal') or (kind.startswith('询价') and domain != 'order')):
+        return reject()
+    if domain == 'deal':
+        if field in ('done', 'accept'):
+            return reject(None)
+        if field == 'settle_done':
+            field = 'settlement_raw'
+        changes = _collective_deal_changes(state, message, batch, field, value, issues)
+        if not changes:
+            return reject('DEAL_AMEND_TARGET_CONFLICT')
+        for deal, terms, proof in changes:
+            if _apply_deal_amendment(state, deal, message, amendment_results, attribution_level=level,
+                                     product_evidence=proof, **terms):
+                deal_results.append(copy.deepcopy(deal))
+                current_items.append(copy.deepcopy(deal))
+            _link_message_entity(state, mid, deal['deal_id'])
+            if deal.get('inquiry_id'):
+                target_ids.append(deal['inquiry_id'])
+        intents.append('DEAL_AMEND' if deal_results else 'CHAT')
+        if deal_results:
+            state['sources'][mid]['group_revision_ids'] = [d['deal_id'] for d in deal_results]
+        attribution.append((level, f'核对本组 {len(batch)} 笔成交，沿用原编号，修改 {len(deal_results)} 笔'))
+    else:
+        speaker = 'our' if sent else 'counter'
+        prefix = 'counter_' if sent else ''
+        if any(_is_focus_closed(state, q) or not _inquiry_on_message_day(state, q, message)
+               or (not sent and q.get('counterparty_sender_id') and q['counterparty_sender_id'] != message.get('sender_id'))
+               for q in batch):
+            return reject()
+        if field in ('done', 'settle_done', 'accept'):
+            side = None
+            if field == 'accept' and value:
+                buy = not re.match('给你|gvn|given', value, re.I)
+                side = 'bid' if buy == sent else 'ofr'
+            if any(q.get('last_proposer') != ('counter' if sent else 'our') or q.get('has_pending_ask')
+                   or q['fields'].get('our_direction') not in ('bid', 'ofr')
+                   or (side and side != q['fields']['our_direction'])
+                   or q['fields'].get('our_direction_source') == 'default_bid'
+                   or not any(q['fields'].get(prefix + key) is not None for key in _OFFER_PRICE_KEYS)
+                   for q in batch):
+                return reject()
+            for q in batch:
+                f = q['fields']
+                proposal = copy.deepcopy(f)
+                if field == 'settle_done':
+                    f['settlement_raw'] = value
+                    enrich_delivery_date_fields(f, message.get('message_time'))
+                _align_oral_done(state, q, sent, None)
+                if field == 'accept':
+                    q.update(status='matched', last_proposer=speaker)
+                else:
+                    _emit_oral_done_deal(state, q, state['bond_anchors'].get(_field_anchor_key(state, f)), message,
+                                         deal_results, current_items, raw, proposal=proposal)
+                q.pop('has_pending_ask', None)
+                q['updated_message_id'] = mid
+                q['updated_turn_seq'] = state['turn_seq']
+                q['updated_epoch_hours'] = _message_epoch_hours(message.get('message_time'))
+                q['version'] += 1
+                q['source_message_ids'].append(mid)
+                _enrich_inquiry_bid_ofr_highlight(q)
+                current_items.append(copy.deepcopy(q))
+                target_ids.append(q['inquiry_id'])
+                _link_message_entity(state, mid, q['inquiry_id'])
+            state['recent_batch_inquiry_ids'] = list(target_ids) if field == 'accept' else []
+            if field == 'accept':
+                _set_focus(state, target_ids[-1])
+            intents.append('MATCH_CONFIRM')
+            attribution.append((level, f'逐笔确认本组 {len(batch)} 笔询价'))
+        elif field in ('settlement_raw', 'volume_wan'):
+            if not value:
+                return reject()
+            key = 'counter_volume_wan' if field == 'volume_wan' and not sent else field
+            for q in batch:
+                f = q['fields']
+                before = copy.deepcopy(f)
+                target_ids.append(q['inquiry_id'])
+                _link_message_entity(state, mid, q['inquiry_id'])
+                if f.get(key) == value:
+                    continue
+                f[key] = value
+                if key == 'settlement_raw':
+                    enrich_delivery_date_fields(f, message.get('message_time'))
+                else:
+                    if sent:
+                        f['remaining_volume_wan'] = max(0, value - (f.get('filled_volume_wan') or 0))
+                    q.update(last_proposer=speaker, last_vol_proposer=speaker, status='negotiating')
+                q['source_message_ids'].append(mid)
+                q.update(version=q['version'] + 1, updated_message_id=mid, updated_turn_seq=state['turn_seq'],
+                         updated_epoch_hours=_message_epoch_hours(message.get('message_time')))
+                _enrich_inquiry_bid_ofr_highlight(q)
+                _record_amendment(state, amendment_results, target_type='inquiry', entity=q,
+                                  before_fields=before, after_fields=f, attribution_level=level,
+                                  raw_tokens={}, message_id=mid)
+                current_items.append(copy.deepcopy(q))
+            intents.append('MODIFY' if current_items else 'CHAT')
+            attribution.append((level, f'处理本组 {len(batch)} 笔在谈询价，不新增成交'))
+        else:
+            return reject()
+    gates.append('COLLECTIVE_INSTRUCTION')
+    return True
+
+
 def _pending_batch(state: dict, refs: set[str], referenced: bool) -> list[dict]:
     """只有同一批仍未结案且未被新业务打断的询价，才能共享无指向的确认。"""
     ids = set(state.get('recent_batch_inquiry_ids') or [])
@@ -6095,6 +7155,16 @@ def _lot_anchor(anchor: dict, quote: dict) -> dict:
     }
 
 
+def _ticket_inquiry_price_matches(fields, prices):
+    """回单可补缺价。已有同型价格须由同一侧完整命中，不跨侧拼接或绕过冲突。"""
+    common = [(key, price) for key, price in zip(_OFFER_PRICE_KEYS, prices)
+              if price is not None and (fields.get(key) is not None or fields.get('counter_' + key) is not None)]
+    return bool(common) and any(
+        all(_num_close(fields.get(prefix + key), price) for key, price in common)
+        for prefix in ('', 'counter_')
+    )
+
+
 def _inquiry_lot(candidates, refs, side, prices, volume, *, counter=False, ticket=False):
     """同券先按引用限域，再用方向、同价型价格和报量消歧。分笔成交按可用余量匹配。"""
     if refs:
@@ -6109,9 +7179,7 @@ def _inquiry_lot(candidates, refs, side, prices, volume, *, counter=False, ticke
         def price_matches(i):
             f = i['fields']
             if ticket:
-                # 单据可成交在本方或对手议价上，须整组命中同一侧，不跨侧拼接。
-                return any(all(p is None or _num_close(f.get(prefix + k), p) for k, p in zip(keys, prices))
-                           for prefix in ('', 'counter_'))
+                return _ticket_inquiry_price_matches(f, prices)
             prefix = 'counter_' if counter or all(f.get(k) is None for k in keys) else ''
             return all(p is None or _num_close(f.get(prefix + k), p) for k, p in zip(keys, prices))
         candidates = [i for i in candidates if price_matches(i)]
@@ -6135,6 +7203,45 @@ def _inquiry_lot(candidates, refs, side, prices, volume, *, counter=False, ticke
     return candidates[0] if len(candidates) == 1 else None
 
 
+def _deal_term_followup(state, message, text):
+    """同人紧接唯一成交复述原量，或为缺量的口头成交补量、清算。只记录线索，正式回单才核量。"""
+    mids = state.get('seen_message_ids') or []
+    if len(mids) < 2 or message.get('conversation_type') == 'group' or state['sources'][mids[-1]].get('has_reference'):
+        return None
+    prior = state['sources'].get(mids[-2]) or {}
+    pending = prior.get('pending_ticket_terms') or {}
+    did = prior.get('single_trade_id') or pending.get('deal_id')
+    if not did or prior.get('message_direction') != message.get('message_direction'):
+        return None
+    token = _ack_core(text).strip(' ,，。!！~～')
+    deal = _deal_by_id(state, did)
+    if (not deal or not _deal_on_message_day(state, deal, message)
+            or not _same_recent_dialog(prior, message)):
+        return None
+    gap = _message_epoch_hours(message['message_time']) - _message_epoch_hours(prior['message_time'])
+    if round(gap * 3600, 6) > 10:
+        return None
+    f = deal['fields']
+    quantity = parse_single_volume(token) if re.fullmatch(
+        r'(?:[1-9]\d{3,5}|\d+(?:\.\d+)?\s*(?:kw?|ed?|w|千万|亿元?|万元?))', token, re.I,
+    ) else None
+    repeated = quantity and _num_close(quantity, f.get('volume_wan'), tol=0)
+    missing_size = (deal.get('status') == 'matched' and deal.get('confirmation_stage') == 'oral_done'
+                    and f.get('volume_wan') is None)
+    if quantity and 'volume_wan' not in pending and (repeated or missing_size):
+        supplement = {'volume_wan': quantity}
+    elif 'settlement_raw' not in pending and (
+            SETTLEMENT_DATE_TOKEN_RE.fullmatch(token) or SETTLEMENT_TOKEN_RE.fullmatch(token)):
+        supplement = {'settlement_raw': token}
+    else:
+        return None
+    state['sources'][mids[-1]].update(
+        pending_ticket_terms={**pending, 'deal_id': did, **supplement}, dialog_signature=prior['dialog_signature'])
+    if repeated:
+        return did, 'DEAL_VOLUME_ECHO', '复述原数量，未改量或重复核销'
+    return did, 'PENDING_TICKET_TERMS', '收到补量或清算线索，等正式回单核对，未改在谈询价'
+
+
 def _continues_size_reply(state, message, mid, start, end):
     """对方连续分句时，仅允许同人紧接的一条衔接语。问句、撤销、改口、其他标的均打断。"""
     lead = state['sources'].get(mid) or {}
@@ -6156,6 +7263,41 @@ def _continues_size_reply(state, message, mid, start, end):
         r'(?:(?:有|出|卖|给|供|剩|余)(?:到|点|一些|一点|量|数量|规模|额度|的量)?'
         r'|数量|规模|额度|合计|一共|总共|最多)(?:是|有|为|了|的|吧|啊|哈|呀)?[：:]?', text,
     ))
+
+
+def _counter_accepts_quoted_size(state, message, inquiry, fields, quantity):
+    """对方复述本方挂单后明确要其中一部分。只补协商价，不制造新的买卖盘口或成交。"""
+    text = _strip_confirm_decor(message.get('raw_text') or '')
+    our = fields.get('our_direction')
+    opposite = {'bid': 'ofr', 'ofr': 'bid'}.get(our)
+    if (not opposite or message.get('message_direction') != 'received' or message.get('conversation_type') == 'group'
+            or _our_deal_word_direction(text) != opposite or not re.search(r'\d', text)
+            or re.search(r'不|没|别|若|问|吗|么|[?？\n]', text) or CONDITIONAL_RE.search(text) or _is_trial_price(text)
+            or not inquiry.get('created_by_our') or inquiry.get('has_pending_ask')
+            or fields.get('our_direction_source') == 'default_bid' or _is_focus_closed(state, inquiry)
+            or inquiry.get('status') not in ('inquiring', 'negotiating')
+            or not fields.get('yield_pct') or not 0 < quantity <= (fields.get('remaining_volume_wan') or fields.get('volume_wan') or 0)
+            or fields.get('filled_volume_wan') or fields.get('net_price') is not None or fields.get('full_price') is not None
+            or any(fields.get('counter_' + k) is not None for k in _OFFER_PRICE_KEYS)):
+        return False
+    qid = fields.get('counter_market_quote_id')
+    mids = state.get('seen_message_ids') or []
+    if (len(mids) < 2 or fields.get('counter_market_source_message_id') != mids[-2]
+            or not qid or qid not in (inquiry.get('related_quote_ids') or ()) or qid in _closed_quote_ids(state)
+            or fields.get('counter_market_quote_side') != our
+            or not _num_close(fields['yield_pct'], fields.get('counter_market_' + our + '_yield_pct'))
+            or not _num_close(quantity, fields.get('counter_market_' + our + '_volume_wan'))):
+        return False
+    previous = (state.get('sources') or {}).get(mids[-2]) or {}
+    posted = _message_epoch_hours(previous.get('message_time'))
+    now = _message_epoch_hours(message.get('message_time'))
+    if (previous.get('message_direction') != 'received' or previous.get('sender_id') != message.get('sender_id')
+            or previous.get('withdrawn') or _business_date(previous) != _business_date(message)
+            or posted is None or now is None or not 0 <= now - posted <= 300/3600):
+        return False
+    return not any(other is not inquiry and not _is_focus_closed(state, other)
+                   and _inquiry_matches_bond(other, fields.get('bond_code'), fields.get('bond_name'), fields.get('market'))
+                   for other in _active_inquiries(state))
 
 
 def _price_for_counter_size(state, message, inquiry, fields, raw_volume):
@@ -6202,6 +7344,160 @@ def _price_for_counter_size(state, message, inquiry, fields, raw_volume):
     if recent[-2] != mid and not _continues_size_reply(state, message, recent[-2], start, end):
         return None
     return fields['yield_pct']
+
+
+def _market_observation(state, message, order, side, rate):
+    """本方转述在谈券的对侧市场变动，只作参考，不能反转原询价或代替对手报盘。"""
+    if (not order or not rate or message.get('message_direction') != 'sent'
+            or message.get('conversation_type') == 'group' or _is_focus_closed(state, order)
+            or not order.get('our_participated') or not _inquiry_on_message_day(state, order, message)
+            or not re.fullmatch(r'(?:ofr|offer|bid)\s*(?:到|在)?\s*\d{2,4}(?:了|啦|咯)[啊哈呀!！~～。]*',
+                                _ack_core(message.get('raw_text') or ''), re.I)):
+        return False
+    f = order['fields']
+    qid = f.get('counter_market_quote_id')
+    return bool(side in ('ofr', 'bid') and f.get('our_direction') == {'ofr': 'bid', 'bid': 'ofr'}[side]
+                and f.get('our_direction_source') != 'default_bid' and f.get('counter_yield_pct') is not None
+                and qid and qid in (order.get('related_quote_ids') or ()) and qid not in _closed_quote_ids(state)
+                and f.get('counter_market_' + side + '_yield_pct') is not None)
+
+
+def _reaffirmed_rate(state, message, order, tokens, anchor):
+    """首个价还在问，次价明确报出并与前述同一只券的对侧行情吻合时，以次价为准。"""
+    if (not order or len(tokens) != 2 or message.get('message_direction') != 'received'
+            or message.get('conversation_type') == 'group' or _is_focus_closed(state, order)):
+        return False
+    txt = _ack_core(message.get('raw_text') or '')
+    if (not re.fullmatch(r'[^\d\n]{0,10}(?:问|试|谈)[^\d\n]{0,8}\d{2,4}[\s,，。;；\u4e00-\u9fff]{1,10}'
+                         r'\d{2,4}[^\d\n]{0,6}', txt)
+            or re.search(r'不|没|要是|如果|还能|可能|或者|还是|估值|参考|净价|全价|万|亿|元|[kKwW]|利差', txt)
+            or QUESTION_MARKER_RE.search(txt) or not re.search(r'了|现在|只能|确定|在报', txt)):
+        return False
+    second = resolve_shorthand_yield(tokens[1], anchor, max_bp_diff=18)
+    for mid in reversed(state['seen_message_ids'][-6:-1]):
+        src = state['sources'].get(mid) or {}
+        note = src.get('observed_market')
+        if note:
+            return bool(note['inquiry_id'] == order['inquiry_id'] and _same_recent_dialog(src, message)
+                        and note['yield_pct'] == second and note['side'] != order['fields'].get('our_direction'))
+        if src.get('ignored_reason') or src.get('withdrawn') or state['message_quote_links'].get(mid):
+            break
+    return False
+
+
+def _linked_price_reply(state, message, line, active, volume_reply):
+    mids = state['seen_message_ids']
+    if len(mids) < 2:
+        return None
+    source = state['sources'].get(mids[-2]) or {}
+    if source.get('message_direction') != 'received' or not _same_recent_dialog(source, message):
+        return None
+    if volume_reply and message.get('message_direction') == 'received':
+        iid = source.get('reaffirmed_inquiry_id')
+        if iid and not (_detect_direction(line, 'received')[0] or ACK_CTX_NEGATION_RE.search(line)
+                        or QUESTION_MARKER_RE.search(line) or CONDITIONAL_RE.search(line)):
+            return next((i for i in active if i['inquiry_id'] == iid and i.get('updated_message_id') == mids[-2]
+                         and not _is_focus_closed(state, i)), None)
+    return None
+
+
+def _priced_take_question(text):
+    """只识别独立的带价点券问句。金额、条件、转发与其他券分别走原路径。"""
+    core = _strip_confirm_decor(_ack_core(text)).strip('?？')
+    address = r'(?:老板|老师|经理|领导|老哥|大哥|大姐|哥|姐|总|亲)'
+    core = re.sub(r'^' + address + r'[\s,，]*|[\s,，?？]*' + address + r'[啊呀哈]*$', '', core).strip()
+    m = re.fullmatch(r'(\d{2,4}|\d+\.\d+)%?\s*(可以|能|可否|能否|能不能|可不可以)?\s*点(吗|么|嘛|不|不点)?[啊呀哈]*', core)
+    if m and (m[3] or m[2] in ('可否', '能否', '能不能', '可不可以') or re.search(r'[?？]', text)):
+        return m[1]
+    return None
+
+
+def _priced_take_candidate(state, message, token):
+    """在提问当轮锁定唯一对手卖盘，未匹配也留痕，禁止应答退回另一只待问券。"""
+    matches = []
+    for order in _active_inquiries(state):
+        f = order['fields']
+        rate = f.get('counter_yield_pct')
+        if (not rate or f.get('our_direction') != 'bid' or _is_focus_closed(state, order)
+                or f.get('our_direction_source') == 'default_bid'
+                or not _num_close(order.get('firm_counter_yield_pct'), rate)
+                or (order.get('counterparty_sender_id') and order['counterparty_sender_id'] != message.get('sender_id'))
+                or not _inquiry_on_message_day(state, order, message)):
+            continue
+        asked = float(token) if '.' in token else resolve_shorthand_yield(token, rate)
+        if _num_close(asked, rate):
+            matches.append(order)
+    if len(matches) == 1:
+        order = matches[0]
+        prior = state['sources'].get(order.get('updated_message_id')) or {}
+        when = _message_epoch_hours(prior.get('message_time'))
+        now = _message_epoch_hours(message.get('message_time'))
+        if (when is not None and now is not None and 0 <= round((now - when) * 3600, 6) <= 300
+                and order.get('last_proposer') == 'counter'
+                and prior.get('message_direction') == 'received' and not prior.get('withdrawn')
+                and prior.get('sender_id') == message.get('sender_id') and order['fields'].get('counter_volume_wan')):
+            return order
+    return None
+
+
+def _priced_take_context(state):
+    """最近一条有效上文。明确的其他业务、条件、话题切换都终止这次点券。"""
+    for mid in reversed(state['seen_message_ids'][:-1]):
+        src = state['sources'].get(mid) or {}
+        if not src or src.get('ignored_reason') or src.get('withdrawn'):
+            break
+        if any(src.get(k) for k in ('priced_take_request', 'priced_take_confirmed', 'priced_take_blocked')):
+            return src
+        if src.get('priced_take_transparent'):
+            continue
+        raw = src.get('raw_text') or ''
+        if src.get('has_reference') or not (_is_consider_request(raw) or _is_decor_only(raw)):
+            break
+    return {}
+
+
+def _immediate_offer(state, message):
+    """无引用的成交确认紧接异方完整单笔报价时，不能由更早的待问异券截走。"""
+    mids = state['seen_message_ids']
+    if len(mids) < 2 or not any(i.get('has_pending_ask') and not _is_focus_closed(state, i)
+                               for i in _active_inquiries(state)):
+        return None
+    mid = mids[-2]
+    src = state['sources'].get(mid) or {}
+    if (not src or src.get('withdrawn') or src.get('ignored_reason') or src.get('has_reference')
+            or src.get('message_direction') == message.get('message_direction')
+            or _business_date(src) != _business_date(message)):
+        return None
+    t, now = _message_epoch_hours(src.get('message_time')), _message_epoch_hours(message.get('message_time'))
+    if t is None or now is None or not 0 <= round((now - t) * 3600, 6) <= 300:
+        return None
+    text = _ack_core(src.get('raw_text') or '')
+    if (QUESTION_MARKER_RE.search(text) or CONDITIONAL_RE.search(text)
+            or ACK_CTX_NEGATION_RE.search(text) or _is_trial_price(text)):
+        return None
+    hits = [i for i in _active_inquiries(state) if i.get('updated_message_id') == mid
+            and not _is_focus_closed(state, i)]
+    if len(hits) != 1 or hits[0].get('has_pending_ask'):
+        return None
+    order = hits[0]
+    fields = order['fields']
+    own = src.get('message_direction') == 'sent'
+    prefix = '' if own else 'counter_'
+    if (not _indistinguishable_offer(state, order, is_sent=not own)
+            and order.get('last_proposer') == ('our' if own else 'counter')
+            and (order.get('created_message_id') == mid or order.get('status') == 'matched')
+            and fields.get('our_direction') in ('bid', 'ofr') and fields.get('our_direction_source') != 'default_bid'
+            and fields.get(prefix + 'volume_wan')
+            and any(fields.get(prefix + k) is not None for k in _OFFER_PRICE_KEYS)):
+        return order
+    return None
+
+
+_TAKE_WITH_SIZE = re.compile(
+    rf'^(?:那|好的?[,， ]*)?(?:我(?:们)?)?(?:可以)?(?:点|给我|要|收|拿)(?:个)?\s*(?P<amount>{_REF_SIZE})?'
+    r'(?:了|吧|哈|一下|下|可以)?$',
+    re.I,
+)
 
 
 def _process_utterance_text(
@@ -6265,8 +7561,9 @@ def _process_utterance_text(
                 and inquiry.get('last_proposer') == ('our' if is_sent else 'counter')):
             f = inquiry['fields']
             speaker, opposite = ('', 'counter_') if is_sent else ('counter_', '')
-            # 点名或引用只能定位询价。双方都没写入可用价量和方向时，同方的裸确认不能锁单。
-            if (amount is None and f.get('our_direction') not in ('bid', 'ofr')
+            # 方向默认值和单侧市场标记不能充当双方已经接受的价格或数量。
+            if (amount is None and (f.get('our_direction') not in ('bid', 'ofr')
+                                   or f.get('our_direction_source') in ('default_bid', 'counter_quote'))
                     and all(f.get(prefix + key) is None for prefix in ('', 'counter_')
                             for key in (*_OFFER_PRICE_KEYS, 'volume_wan'))):
                 code = 'DEAL_TERMS_UNRESOLVED'
@@ -6275,6 +7572,14 @@ def _process_utterance_text(
                 # 只有己方现金报价，未收到对方提议，单独复述 done（含点名券）不自成交。
                 intents.append('ACK')
                 return True
+        echo = inquiry and _active_echo_terms(state, inquiry)
+        if echo and not partial:
+            f = inquiry['fields']
+            size = f.get('volume_wan')
+            requested = f['counter_volume_wan']
+            if ((size is not None and requested > size + 1e-6)
+                    or (amount is not None and amount > requested + 1e-6)):
+                code = 'DEAL_VOLUME_CONFLICT'
         if _invalid_acceptance_size(numeric_text, amount):
             code = 'DEAL_VOLUME_CONFLICT'
         elif inquiry and unqualified and not referenced and _indistinguishable_offer(state, inquiry, is_sent=is_sent):
@@ -6295,7 +7600,7 @@ def _process_utterance_text(
             return False
         issue = {'message_id': mid, 'code': code}
         if code == 'DEAL_TERMS_UNRESOLVED':
-            issue['reason'] = '当前询价方向、价格和数量均未确定，请核对被接受的报价'
+            issue['reason'] = '当前询价没有可确认的价格和数量，请核对被接受的报价'
             attribution_records.append(('UNRESOLVED', issue['reason']))
         issues.append(issue)
         gate_reasons.append(code)
@@ -6328,6 +7633,75 @@ def _process_utterance_text(
         if 'CHAT' not in intents:
             intents.append('CHAT')
         return
+
+    # 价量和状态仅在异方真正答复时改变。带价问句产生的选择约束同样适用于“好”和“成交”。
+    constrained = take_action = take_size = accepted_limit = None
+    if (not referenced and not (quote_results or deal_results) and message.get('conversation_type') != 'group'
+            and '\n' not in s_no_emoji):
+        question = None if is_sent else _priced_take_question(s_no_emoji)
+        if question:
+            order = _priced_take_candidate(state, message, question)
+            src = state['sources'][mid]
+            src['priced_take_request'] = {'inquiry_id': order['inquiry_id'] if order else None,
+                                          'version': order.get('version') if order else None}
+            if order:
+                _link_message_entity(state, mid, order['inquiry_id'])
+                target_inquiry_ids.append(order['inquiry_id'])
+            gate_reasons.append('QUESTION')
+            intents.append('CHAT')
+            attribution_records.append(('L4_PRICE_ANCHOR' if order else 'UNRESOLVED', '带价点券问句，等待本方答复'))
+            return
+        last = _priced_take_context(state)
+        request = last.get('priced_take_request')
+        confirmation = last.get('priced_take_confirmed')
+        if request or confirmation or last.get('priced_take_blocked'):
+            _, action, stated_size = _classify_speech_act(s_no_emoji, is_sent)
+            reply = _strip_confirm_decor(s_no_emoji)
+            take_action = _TAKE_WITH_SIZE.fullmatch(reply) if is_sent else None
+            plain = _is_pure_ack(s_no_emoji)
+            # 先约束目标，再区分承量、改量或取消。拒绝的数量不能让下一句 done 落到另一只券。
+            adjust = re.fullmatch(
+                r'(?:这笔|这个|本笔|刚才那笔)?\s*(?:不要了|不收了|不出了|取消|撤单|撤掉|撤销|撤了|作废|算了'
+                r'|(?:数量|量|金额)?(?:改到|改成|改为|改量)\s*(?:为|成)?\s*[\d.]+[万亿千kw]*)[吧了哦呀]*',
+                reply, re.I)
+            invalid_size = (is_sent and not take_action and re.match(
+                r'^(?:那|我们?|可以|好的?[,， ]*){0,3}(?:点|给我|要|拿|收)(?:个)?\s*[-+\d]', reply)
+                and not (QUESTION_MARKER_RE.search(reply) or CONDITIONAL_RE.search(reply)))
+            if action in ('B1', 'B4', 'B5') or plain or take_action or invalid_size or adjust:
+                proof = request or confirmation or {}
+                constrained = _inquiry_by_id(state, proof.get('inquiry_id'))
+                if plain and (confirmation or (request and not is_sent)):
+                    state['sources'][mid]['priced_take_transparent'] = True
+                    gate_reasons.append('ACK_NO_CONTEXT')
+                    intents.append('ACK')
+                    return
+                state['sources'][mid]['priced_take_blocked'] = True
+                if (not constrained or constrained.get('version') != proof.get('version') or (request and not is_sent)
+                        or not _same_recent_dialog(last, message)
+                        or _is_focus_closed(state, constrained) or not _inquiry_on_message_day(state, constrained, message)):
+                    issues.append({'message_id': mid, 'code': 'AMBIGUOUS_INQUIRY_TARGET'})
+                    gate_reasons.append('NO_TARGET')
+                    intents.append('ACK')
+                    attribution_records.append(('UNRESOLVED', '上一条点券价未唯一匹配有效对手报价，不能改用其他询价'))
+                    return
+                reference = dict(reference or {}, confirmed_inquiry_id=constrained['inquiry_id'])
+                refs = {constrained['inquiry_id']}
+                accepted_limit = proof.get('accepted_volume_wan')
+                if take_action and take_action['amount']:
+                    take_size = parse_single_volume(take_action['amount'])
+                    invalid_size = take_size is None or take_size <= 0 or take_size > constrained['fields']['counter_volume_wan']
+                if invalid_size or (accepted_limit and (take_size or stated_size or 0) > accepted_limit):
+                    issues.append({'message_id': mid, 'code': 'DEAL_VOLUME_CONFLICT'})
+                    gate_reasons.append('NO_TARGET')
+                    intents.append('ACK')
+                    return
+            elif not (_is_consider_request(reply) or _is_decor_only(reply)):
+                state['sources'][mid]['check_take_interruption'] = True
+        elif _classify_speech_act(s_no_emoji, is_sent)[1] == 'B5':
+            fresh = _immediate_offer(state, message)
+            if fresh:
+                reference = dict(reference or {}, confirmed_inquiry_id=fresh['inquiry_id'])
+                refs = {fresh['inquiry_id']}
 
     # 账户分配入口早于逐句解析，否定、条件或询问必须在它写入前生效。
     if ((ACCOUNT_KEYWORDS_RE.search(s_no_emoji) or re.search(r'放(?:在)?\S+\d+号', s_no_emoji))
@@ -6454,11 +7828,14 @@ def _process_utterance_text(
         return
 
     # 1b2) 对手方发送 "all" / "全部" / "全要" / "都要" 批量拍板当前会话内我方多笔活跃询价（如 case15 Turn 4 "all"）
-    if not is_sent and re.fullmatch(r'(?:all|全部|全要|都要)\s*(?:tkn|taken|要了|收了)?\s*[!！。.~～]*', s_no_emoji, re.I):
+    if not is_sent and re.fullmatch(r'(?:all|全部|全|全要|都要)\s*(?:tkn|taken|要了|收了)?\s*[!！。.~～]*', s_no_emoji, re.I):
         cand_inqs = [
             i for i in _active_inquiries(state)
             if not _is_focus_closed(state, i)
             and (not referenced or _lot_is_referenced(i, refs))
+            and _inquiry_on_message_day(state, i, message)
+            and (not i.get('counterparty_sender_id') or i['counterparty_sender_id'] == message.get('sender_id'))
+            and (i.get('last_proposer') == 'our' or i.get('status') == 'matched')
             and (i['fields'].get('yield_pct') is not None or i['fields'].get('volume_wan') is not None)
         ]
         if cand_inqs:
@@ -6526,6 +7903,14 @@ def _process_utterance_text(
         shared_dir_header = 'ofr' if tok in ('ofr', 'offer') else 'bid'
 
     ack_ruling_full = _resolve_pure_ack_with_source(state, message)
+    retreat = state.pop('_retreat_offer', None)
+    if retreat and (retreat[0] != mid or not is_sent):
+        retreat = None
+    if retreat and not (retreat[1] and retreat[2]):
+        gate_reasons.append('NO_TARGET')
+        issues.append({'message_id': mid, 'code': 'UNRESOLVED_DEAL_REFERENCE'})
+        intents.append('CHAT')
+        return
     ack_ruling = ack_ruling_full[:3] if ack_ruling_full is not None else None
     ack_src = ack_ruling_full[3] if ack_ruling_full is not None else None
     for raw_ln in raw_lines:
@@ -6694,7 +8079,7 @@ def _process_utterance_text(
         if _consume_strict_deal_amend_utterance(
             state, line_message, ln, amendment_results=amendment_results, deal_results=deal_results,
             current_items=current_items, intents=intents, attribution_records=attribution_records, seg_rec=seg_rec,
-            issues=issues, gate_reasons=gate_reasons,
+            issues=issues, gate_reasons=gate_reasons, original_line=seg_text_base,
         ):
             continue
 
@@ -7108,6 +8493,10 @@ def _process_utterance_text(
 
         # === R7: B1~B5 拍板确认引擎、STAND_FIRM（「不动了」回退）、否定门闩、过场语与 F-B 言语行为提示注入 ===
         act_kind, act_sub, act_vol = _classify_speech_act(ln, is_sent)
+        if constrained and take_action:
+            act_kind, act_sub, act_vol = 'PURE_CONFIRM', 'B1', take_size
+        elif constrained and act_sub == 'B5' and act_vol is None:
+            act_vol = accepted_limit
         singular = is_sent and re.match(
             r'^(?:我们?\s*)?(?:这|那)(?:个|只|支|笔|张)[，,\s]*(?:我们?\s*)?(?:就\s*)?', ln
         )
@@ -7323,7 +8712,7 @@ def _process_utterance_text(
 
             # 批量跟进拍板 2：当前存在同一批拍板的多笔活跃询价（如 case39 5笔 / case24 3笔），紧接无特指单券的 "好" (B4) 或 "done" (B5)
             # 若纯应答语已通过指定标的回溯到唯一询价（ack_ruling[2]），不再误按整批拍板。
-            if not cf_ancs and act_sub in ('B4', 'B5') and not message.get('target_quote_id') and not (ack_ruling is not None and ack_ruling[2]):
+            if not constrained and not cf_ancs and act_sub in ('B4', 'B5') and not message.get('target_quote_id') and not (ack_ruling is not None and ack_ruling[2]):
                 batch_inqs = _pending_batch(state, refs, referenced)
                 if len(batch_inqs) >= 2:
                     if act_vol is not None:
@@ -7399,6 +8788,8 @@ def _process_utterance_text(
             inq, anc, lvl, rsn = _resolve_target_context(
                 state, line_message, ln, cf_ancs, [], [], reference=reference, cand_out=cf_cands
             )
+            if constrained:
+                active_hint = None
             if active_hint is not None and active_hint.get('target_ref'):
                 href = str(active_hint['target_ref'])
                 if cf_cands and href not in cf_cands:
@@ -7492,6 +8883,14 @@ def _process_utterance_text(
                         if is_sent
                         else (inf.get('yield_pct') is not None or inf.get('volume_wan') is not None)
                     )
+                    if (forced_ack_from_opp_deal_intent and ack_ruling[2] == inq['inquiry_id']
+                            and inq.get('status') == 'matched' and not inq.get('deal_locked')
+                            and inq.get('updated_message_id') == ack_src.get('message_id')
+                            and _business_date(ack_src) == _business_date(message) and not opp_has_offer):
+                        # 尚无本日价量，仅记录异方明确应答，不能据此承接昨日盘口或直接核量。
+                        inq['unpriced_ack_message_id'] = mid
+                        inq['unpriced_proposal_message_id'] = ack_src['message_id']
+                        inq['unpriced_ack_version'] = inq['version']
                     opp_ack_confirm_ok = bool(
                         forced_ack_from_opp_deal_intent
                         and not inq.get('deal_locked')
@@ -7675,19 +9074,7 @@ def _process_utterance_text(
             if act_sub == 'B5':
                 # K5: 口头 done 只生成独立成交单；成交价量一律承接“对方最近一次有效提议”（2026-12-11 口径）：
                 # 我方 done = 接受对手提议（我方槽对齐对手价量）；对手 done = 接受我方提议（对手槽对齐我方价量）。
-                if inq.get('status') == 'partial_filled':
-                    # 分笔确认量属于新成交编号，询价总量、累计核销及余额仍由正式成交单维护。
-                    inq['last_proposer'] = 'counter' if is_sent else 'our'
-                elif _align_accepted_price(f, from_counter=is_sent):
-                    accepted = act_vol if act_vol is not None else f.get('counter_volume_wan' if is_sent else 'volume_wan')
-                    if accepted is not None:
-                        if is_sent:
-                            f['volume_wan'] = accepted
-                            f['remaining_volume_wan'] = max(0, accepted - (f.get('filled_volume_wan') or 0))
-                        else:
-                            f['counter_volume_wan'] = accepted
-                    inq['last_proposer'] = 'counter' if is_sent else 'our'
-                _enrich_inquiry_bid_ofr_highlight(inq)
+                _align_oral_done(state, inq, is_sent, act_vol)
                 if deal_results is not None and not deal_results:
                     _emit_oral_done_deal(
                         state,
@@ -7738,6 +9125,7 @@ def _process_utterance_text(
                 our_implied = 'ofr' if act_sub == 'B2' else ('bid' if act_sub == 'B1' else None)
                 our_dir_explicit = bool(
                     not newly_created_from_quote
+                    and before_f.get('our_direction_source') != 'default_bid'
                     and before_f.get('our_direction') in ('bid', 'ofr')
                     and (inq.get('created_by_our') or before_f.get('yield_pct') is not None or before_f.get('volume_wan') is not None)
                 )
@@ -7749,7 +9137,13 @@ def _process_utterance_text(
                     continue
                 if act_sub == 'B1':
                     f['our_direction'] = 'bid'
-                    if not newly_created_from_quote and before_f.get('our_direction') != 'bid' and anc is not None and anc.get('book_source') == 'received':
+                    f.pop('our_direction_source', None)
+                    if (not newly_created_from_quote and anc and anc.get('book_source') == 'received'
+                            and (before_f.get('our_direction') != 'bid' or (
+                                before_f.get('our_direction_source') == 'default_bid'
+                                and before_f.get('counter_market_quote_id') in (inq.get('related_quote_ids') or ())
+                                and before_f['counter_market_quote_id'] == anc.get('last_quote_id')
+                                and anc.get('last_quote_id') not in _closed_quote_ids(state)))):
                         dir_flipped = before_f.get('our_direction') == 'ofr'
                         if anc.get('ofr_yield_pct') is not None and (dir_flipped or f.get('counter_yield_pct') is None):
                             f['counter_yield_pct'] = anc['ofr_yield_pct']
@@ -7757,6 +9151,7 @@ def _process_utterance_text(
                             f['counter_volume_wan'] = anc['ofr_volume_wan']
                 elif act_sub == 'B2':
                     f['our_direction'] = 'ofr'
+                    f.pop('our_direction_source', None)
                     if not newly_created_from_quote and before_f.get('our_direction') != 'ofr' and anc is not None and anc.get('book_source') == 'received':
                         dir_flipped = before_f.get('our_direction') == 'bid'
                         if anc.get('bid_yield_pct') is not None and (dir_flipped or f.get('counter_yield_pct') is None):
@@ -7764,6 +9159,9 @@ def _process_utterance_text(
                         if anc.get('bid_volume_wan') is not None and (dir_flipped or f.get('counter_volume_wan') is None):
                             f['counter_volume_wan'] = anc['bid_volume_wan']
                 _accept_counter_terms(inq, newly_created_from_quote)
+                if constrained and take_size is not None:
+                    f['volume_wan'] = take_size
+                    f['remaining_volume_wan'] = max(0, take_size - (f.get('filled_volume_wan') or 0))
                 if act_sub == 'B4' and forced_ack_from_opp_deal_intent:
                     if f.get('counter_yield_pct') is None and f.get('yield_pct') is not None:
                         f['counter_yield_pct'] = f['yield_pct']
@@ -7774,8 +9172,13 @@ def _process_utterance_text(
             elif not is_sent and act_sub in ('B3', 'B4', 'B3_TKN', 'B3_GVN'):
                 # 对方发言不改已有询价的我方方向：只在我方方向尚未由我方明确时才按 tkn/gvn/给你/给我 推导
                 gvn_dir = 'ofr' if act_sub == 'B3_TKN' else ('bid' if act_sub == 'B3_GVN' else None)
+                # 对手单字“点”可接受本方已有的明确报价；仅在缺少方向证据时用作买入动作词。
+                if (act_sub == 'B3' and _strip_confirm_decor(ln) == '点'
+                        and (not before_f.get('our_direction') or before_f.get('our_direction_source') == 'default_bid')):
+                    gvn_dir = 'ofr'
                 our_dir_explicit = bool(
                     before_f.get('our_direction') in ('bid', 'ofr')
+                    and before_f.get('our_direction_source') != 'default_bid'
                     and (inq.get('created_by_our') or before_f.get('yield_pct') is not None or before_f.get('volume_wan') is not None)
                 )
                 if gvn_dir and our_dir_explicit and before_f.get('our_direction') != gvn_dir:
@@ -7797,6 +9200,7 @@ def _process_utterance_text(
                     continue
                 if gvn_dir and not our_dir_explicit:
                     f['our_direction'] = gvn_dir
+                    f.pop('our_direction_source', None)
                 # 对手刚发了同券正式盘口又自己确认时，不用旧本方价覆盖其独立有效报价。
                 # 保留双方各自的价格，正式回执仍须同券、同方向、同价型匹配。
                 prev_ids = state.get('seen_message_ids') or []
@@ -7849,6 +9253,12 @@ def _process_utterance_text(
                     raw_tokens={},
                     message_id=mid,
                 )
+            if constrained:
+                state['sources'][mid].pop('priced_take_blocked', None)
+                state['sources'][mid]['priced_take_confirmed'] = {
+                    'inquiry_id': inq['inquiry_id'], 'version': inq['version'],
+                    'accepted_volume_wan': f.get('volume_wan'),
+                }
             if oral_gvn:
                 _emit_oral_done_deal(
                     state, inq, anc, line_message, deal_results, current_items, raw_ln, proposal=before_f,
@@ -8240,9 +9650,17 @@ def _process_utterance_text(
             seg_rec.candidate_refs = list(dict.fromkeys(cand_refs_line))[:6]
 
         our_dir, speaker_side = _detect_direction(ln, direction, identity_profile=identity_profile)
+        if retreat:
+            # 本方退价后再请对方出券，按本方买入询价。只用原成交收益率，不带旧盘口、对手量或成交编号。
+            target_anc, volume_wan = retreat[1:]
+            our_dir = speaker_side = 'bid'
+            if target_inq and (_is_focus_closed(state, target_inq) or not _matches_anchor(target_inq, target_anc)
+                               or target_inq['fields'].get('our_direction') != 'bid'):
+                target_inq = None
+            attr_level, attr_reason = 'L1_EXPLICIT_BOND', '短称唯一命中原成交，按本方退价重新询券'
         if is_sent and _strip_confirm_decor(ln) == '拿' and our_dir is None:
             our_dir, speaker_side = 'bid', 'bid'
-        if (is_sent and not referenced and target_inq is None and target_anc and digit_tokens
+        if (is_sent and not retreat and not referenced and target_inq is None and target_anc and digit_tokens
                 and not target_anc.get('mention_source') and (new_code or new_name or explicit_ancs)):
             recent_bond = _sent_bond_anchor(state, message)
             if (recent_bond and _bond_key(target_anc.get('bond_code'), target_anc.get('bond_name')) == recent_bond['bond_key']
@@ -8274,7 +9692,7 @@ def _process_utterance_text(
             and target_anc is not None
             and (attr_level == 'L2_REPLY_REFERENCE' or target_anc.get('bond_key') in ref_bkeys)
         )
-        if referenced_target and digit_tokens:
+        if referenced_target and digit_tokens and not retreat:
             ref_anchor_y = _reference_price_for_anchor(reference, target_anc)
             if ref_anchor_y is not None:
                 anchor_ref_y = ref_anchor_y
@@ -8316,6 +9734,7 @@ def _process_utterance_text(
         price_notation = None
         raw_price_token = None
         adopted_yield_span: tuple[int, int] | None = None
+        reaffirmed = False
         adopted_yield_kind = 'yield'
         pending_unanchored_tok = None
 
@@ -8389,7 +9808,11 @@ def _process_utterance_text(
             price_notation = 'ABSOLUTE'
             raw_price_token = explicit_int_token or str(yield_pct)
         elif digit_tokens:
+            reaffirmed = not referenced and not is_sent and _reaffirmed_rate(
+                state, message, target_inq, digit_tokens, anchor_ref_y)
             for d_idx, dtok in enumerate(digit_tokens):
+                if reaffirmed and d_idx == 0:
+                    continue
                 resolved = resolve_shorthand_yield(dtok, anchor_ref_y, max_bp_diff=shorthand_cap_bp)
                 if resolved is None and anchor_ref_y is None and (new_code or new_name or explicit_ancs) and len(dtok) == 2:
                     cat_hint = classify_bond_category(new_name or (target_anc or {}).get('bond_name'), new_code or (target_anc or {}).get('bond_code'))
@@ -8670,7 +10093,17 @@ def _process_utterance_text(
         # 情况 A：对手方发来含明确券码/券名的单行新报价且当前无该券活跃询价（不含『给你/给我』定向意向）
         directed_intent = bool(re.search(r'给你|给我', ln))
         publish_sale = sale and (eff_code or eff_name)
-        if not is_sent and (publish_sale or ((new_code or new_name) and target_inq is None)) and not has_done_tail and not directed_intent:
+        explicit_single = (
+            speaker_side in ('bid', 'ofr') and not (dual_broker_m or you_side_m)
+            and bool(re.search(r'(?<![a-z])(?:bid|ofr|offer)(?![a-z])|买入|卖出|(?<![发退需不想])(?:出|卖|收|买|要)(?=\s*\d|请示|$)', ln, re.I))
+        )
+        named_side_quote = (
+            explicit_single and (new_code or new_name or explicit_ancs)
+            and any(p is not None for p in (yield_pct, net_price, full_price)) and volume_wan and not _LOT_ACTION_RE.search(ln)
+            and not (QUESTION_MARKER_RE.search(ln) or CONDITIONAL_RE.search(ln))
+        )
+        if (not is_sent and (publish_sale or ((new_code or new_name) and target_inq is None) or named_side_quote)
+                and not has_done_tail and not directed_intent):
             q_side = speaker_side or 'ofr'
             q_single = {
                 'bond_code': eff_code,
@@ -8679,6 +10112,7 @@ def _process_utterance_text(
                 'tenor_raw': None,
                 'exercise_flag': '行权' if '行权' in ln else ('到期' if '到期' in ln else None),
                 'quote_side': q_side,
+                'side_source': 'explicit' if explicit_single else 'default',
                 'bid_yield_pct': yield_pct if q_side == 'bid' else None,
                 'ofr_yield_pct': yield_pct if q_side != 'bid' else None,
                 'bid_volume_wan': volume_wan if q_side == 'bid' else None,
@@ -8704,8 +10138,11 @@ def _process_utterance_text(
             if publish_sale:
                 q_single['side_source'] = 'explicit'
                 q_single['market_prices'] = {'ofr': {'kind': 'Y', 'value': yield_pct}}
+            elif yield_pct is None and (net_price is not None or full_price is not None):
+                leg = {'kind': 'N', 'value': net_price} if net_price is not None else {'kind': 'F', 'value': full_price}
+                _put_market_prices(q_single, {q_side: leg})
             q_ent = _ingest_market_quote(state, q_single, line_message, quote_results, amendment_results, current_items,
-                                         intents, target_inquiry_ids=target_inquiry_ids if publish_sale else None)
+                                         intents, target_inquiry_ids=target_inquiry_ids)
             target_quote_ids.append(q_ent['quote_id'])
             if seg_rec is not None:
                 seg_rec.target_refs.append(q_ent['quote_id'])
@@ -8715,6 +10152,17 @@ def _process_utterance_text(
             continue
 
         prices = (yield_pct, net_price, full_price)
+        if (not referenced and is_sent and not volume_wan
+                and _market_observation(state, message, target_inq, our_dir, yield_pct)):
+            iid = target_inq['inquiry_id']
+            state['sources'][mid]['observed_market'] = {'inquiry_id': iid, 'side': our_dir, 'yield_pct': yield_pct}
+            _set_focus(state, iid)
+            target_inquiry_ids.append(iid)
+            _link_message_entity(state, mid, iid)
+            intents.append('CHAT')
+            gate_reasons.append('HOLD_CHAT')
+            attribution_records.append((attr_level, '本方转述对侧行情，不改变询价方向或议价'))
+            continue
         lot_key = _bond_key(eff_code, eff_name)
         explicit_lot = bool(
             is_sent and lot_key in (lot_bonds or ()) and (new_code or new_name or explicit_ancs)
@@ -8745,9 +10193,28 @@ def _process_utterance_text(
         if identify_lot and not (target_inq and _is_focus_closed(state, target_inq)):
             same_bond = [i for i in state['inquiries'] if _inquiry_matches_bond(i, eff_code, eff_name, eff_mkt)]
             candidates = [i for i in same_bond if not _is_focus_closed(state, i)]
+            # 同券独立报另一侧不继承先前询价的量和议价，原单即使已达成但未收到回执也保留。
+            named_offer = (
+                is_sent and explicit_single and (new_code or new_name or explicit_ancs)
+                and our_dir in ('bid', 'ofr') and any(p is not None for p in prices)
+                and not (refs or referenced or has_take_confirm or has_done_tail or _LOT_ACTION_RE.search(ln)
+                         or re.search(r'改|调|换|更正|报错|写错', ln))
+            )
+            other_side = [
+                i for i in candidates if i.get('our_participated')
+                and i['fields'].get('our_direction') in ('bid', 'ofr')
+                and i['fields'].get('our_direction') != our_dir
+                and i['fields'].get('our_direction_source') != 'default_bid'
+            ] if named_offer else []
             if explicit_lot:
                 candidates = [i for i in candidates if i.get('updated_message_id') != mid and _num_close(i['fields'].get('volume_wan'), volume_wan)]
                 target_inq = _inquiry_lot(candidates, refs, our_dir, prices, volume_wan)
+            elif other_side and len(other_side) == len(candidates):
+                target_inq = None
+                target_anc = None
+                attr_level, attr_reason = 'NEW_ENTITY', '本方同券另报反向价格，独立询价'
+            elif other_side and len(other_side) + 1 == len(candidates) and not (lot_bonds or refs):
+                target_inq = next(i for i in candidates if i not in other_side)
             elif len(candidates) > 1 or any(
                 i is not target_inq and i.get('created_message_id') == target_inq.get('created_message_id')
                 for i in same_bond
@@ -9142,6 +10609,7 @@ def _process_utterance_text(
                 take_implied = _our_deal_word_direction(ln)
                 take_dir_explicit = bool(
                     tf0.get('our_direction') in ('bid', 'ofr')
+                    and tf0.get('our_direction_source') != 'default_bid'
                     and (target_inq.get('created_by_our') or tf0.get('yield_pct') is not None or tf0.get('volume_wan') is not None)
                 )
                 if take_implied and take_dir_explicit and tf0.get('our_direction') != take_implied:
@@ -9153,6 +10621,12 @@ def _process_utterance_text(
             # 更新既有活跃询价（R6 铁律1/2/3：发言方单侧写槽隔离）
             before_f = copy.deepcopy(target_inq['fields'])
             f = target_inq['fields']
+            if (f.get('our_direction_source') == 'default_bid' and not f.get('filled_volume_wan')
+                    and not (CONDITIONAL_RE.search(ln) or ACK_CTX_NEGATION_RE.search(ln))):
+                supported = our_dir or (_our_deal_word_direction(ln) if is_sent and has_take_confirm else None)
+                if supported in ('bid', 'ofr'):
+                    f['our_direction'] = supported
+                    f.pop('our_direction_source', None)
             if eff_code and not f.get('bond_code'):
                 f['bond_code'] = eff_code
                 f['market'] = eff_mkt
@@ -9182,6 +10656,7 @@ def _process_utterance_text(
             if is_sent:
                 if our_dir:
                     f['our_direction'] = our_dir
+                    f.pop('our_direction_source', None)
                 if counter_override_y is not None:
                     f['counter_yield_pct'] = counter_override_y
                     raw_tok_map['counter_yield_pct'] = (str(counter_override_y), 'ABSOLUTE')
@@ -9189,13 +10664,21 @@ def _process_utterance_text(
                     is_partial_confirm = True
                     if not cash_offer and yield_pct is None and f.get('counter_yield_pct') is not None:
                         f['yield_pct'] = f['counter_yield_pct']
+                    elif not stated_price and not referenced and not issues and not gate_reasons:
+                        accepted = _take_size_from_mention(state, line_message, target_anc, target_inq, raw_ln, volume_wan)
+                        if accepted is not None:
+                            f.update(our_direction='bid', our_direction_source='action', yield_pct=accepted,
+                                     our_price_form='收益率', price_notation='ABSOLUTE',
+                                     price_reference_message_id=target_anc['mention_source'])
                 if yield_pct is not None:
+                    f.pop('price_reference_message_id', None)
                     f['yield_pct'] = yield_pct
                     f['our_price_form'] = '收益率'
                     f['price_notation'] = price_notation or f.get('price_notation') or 'ABSOLUTE'
                     f['raw_price_token'] = raw_price_token
                     raw_tok_map['yield_pct'] = (raw_price_token, price_notation)
                 if net_price is not None:
+                    f.pop('price_reference_message_id', None)
                     f['net_price'] = net_price
                     f['our_price_form'] = '净价'
                     if yield_pct is None:
@@ -9203,6 +10686,7 @@ def _process_utterance_text(
                         f['raw_price_token'] = raw_price_token
                     raw_tok_map['net_price'] = (raw_price_token, 'NET_PRICE')
                 if full_price is not None:
+                    f.pop('price_reference_message_id', None)
                     f['full_price'] = full_price
                     f['our_price_form'] = '全价'
                     if yield_pct is None:
@@ -9250,7 +10734,8 @@ def _process_utterance_text(
                 else:
                     is_trial = _is_trial_price(ln)
                     # 双边盘本身不确定方向。对手随后明确报价，且与原盘同券同侧同价时再补齐。
-                    if (not f.get('our_direction') and our_dir in ('bid', 'ofr') and yield_pct is not None
+                    if ((not before_f.get('our_direction') or before_f.get('our_direction_source') == 'default_bid')
+                            and our_dir in ('bid', 'ofr') and yield_pct is not None
                             and not is_trial and not issues and not gate_reasons and same_message_quote is None
                             and not (QUESTION_MARKER_RE.search(raw_ln) or CONDITIONAL_RE.search(raw_ln)
                                      or ACK_CTX_NEGATION_RE.search(raw_ln))):
@@ -9260,6 +10745,7 @@ def _process_utterance_text(
                         )
                         if book is not None:
                             f['our_direction'] = our_dir
+                            f['our_direction_source'] = 'counter_quote'
                             book_size = book.get(speaker_side + '_volume_wan')
                             if volume_wan is None and f.get('counter_volume_wan') is None and book_size:
                                 f['counter_volume_wan'] = book_size
@@ -9267,6 +10753,9 @@ def _process_utterance_text(
                     if yield_pct is not None:
                         f['counter_yield_pct'] = yield_pct
                         f['counter_price_form'] = '收益率'
+                        if digit_tokens and reaffirmed:
+                            state['sources'][mid].update(
+                                reaffirmed_inquiry_id=target_inq['inquiry_id'], dialog_signature=_dialog_signature(message))
                         raw_tok_map['counter_yield_pct'] = (raw_price_token, price_notation)
                         if not is_trial:
                             target_inq['firm_counter_yield_pct'] = yield_pct
@@ -9293,6 +10782,8 @@ def _process_utterance_text(
                             target_inq['firm_counter_yield_pct'] = f['yield_pct']
                         elif not stated_price and not referenced and not issues and not gate_reasons and volume_wan > 0:
                             carry = _price_for_counter_size(state, message, target_inq, before_f, raw_vol_token)
+                            if carry is None and _counter_accepts_quoted_size(state, line_message, target_inq, before_f, volume_wan):
+                                carry = before_f['yield_pct']
                             if carry is not None:
                                 f['counter_yield_pct'] = carry
                                 f['counter_price_form'] = '收益率'
@@ -9582,6 +11073,8 @@ def _process_utterance_text(
             enrich_delivery_date_fields(inq['fields'], message.get('message_time'))
             # 行情快照只供展示。与原档解绑不应擦掉可追溯的历史盘口。
             _stamp_counter_market_from_anchor(state, inq, target_anc)
+            if not is_sent and not referenced and closed_quote:
+                _renewed_counter_price(state, line_message, ln, inq)
             if is_sent and (eff_code or eff_name):
                 linked_fid = _link_inquiry_to_fuzzy_if_candidate(state, inq, _bond_key(eff_code, eff_name))
                 if linked_fid and target_fuzzy_inquiry_ids is not None and linked_fid not in target_fuzzy_inquiry_ids:
@@ -9710,14 +11203,60 @@ def _deal_chain(deal: dict) -> list[dict]:
     return [{'stage': stage, 'message_id': deal.get('source_message_id')}] if stage else []
 
 
-def _deal_bond_same(deal_fields: dict, deal_dict: dict) -> bool:
-    c1 = split_code_market(deal_fields['bond_code'])[0] if deal_fields.get('bond_code') else None
-    c2 = split_code_market(deal_dict['bond_code'])[0] if deal_dict.get('bond_code') else None
+def _deal_bond_same(deal_fields: dict, deal_dict: dict, *, complete_inquiry=False) -> bool:
+    def identity(fields):
+        code, _, suffix = str(fields.get('bond_code') or '').upper().partition('.')
+        return code, suffix or fields.get('market')
+
+    c1, a = identity(deal_fields)
+    c2, b = identity(deal_dict)
+    if a and b and a != b:
+        return False
     if c1 and c2:
-        a, b = deal_fields.get('market'), deal_dict.get('market')
-        return c1 == c2 and (not a or not b or a == b)
+        return c1 == c2 and not _bond_identity_conflict(deal_fields.get('bond_name'), deal_dict.get('bond_name'))
     n1, n2 = _norm_deal_bond_name(deal_fields.get('bond_name')), _norm_deal_bond_name(deal_dict.get('bond_name'))
-    return bool(n1 and n2 and n1 == n2)
+    return bool(n1 and n2 and (n1 == n2 or (
+        complete_inquiry and not c1 and c2 and deal_dict.get('our_direction')
+        and _bond_name_extension(n1, n2)
+    )))
+
+
+def _inquiry_on_message_day(state, inquiry, message):
+    source = state.get('sources', {}).get(inquiry.get('created_message_id')) or {}
+    day = _business_date(source) if source.get('message_time') else state.get('business_date')
+    return not day or day == _business_date(message)
+
+
+def _confirmed_receipt_target(state, candidates, ticket, message):
+    """双方在本日已明确点名确认且原询价无价量，仅以本日首张完整单补足价量。"""
+    if (len(candidates) != 1 or message.get('conversation_type') == 'group'
+            or ticket.get('confirmation_stage') != 'broker_ticket'
+            or not ticket.get('bond_code') or not ticket.get('bond_name')
+            or not ticket.get('volume_wan') or not any(ticket.get(k) is not None for k in _OFFER_PRICE_KEYS)):
+        return None
+    order = candidates[0]
+    f = order['fields']
+    src = state['sources'].get(order.get('unpriced_proposal_message_id'))
+    ack = state['sources'].get(order.get('unpriced_ack_message_id'))
+    if (not src or not ack or order.get('unpriced_ack_version') != order.get('version')
+            or order.get('updated_message_id') != src['message_id']
+            or {src.get('message_direction'), ack.get('message_direction')} != {'sent', 'received'}
+            or any(m.get('withdrawn') or _business_date(m) != _business_date(message) for m in (src, ack))
+            or order.get('status') != 'matched' or _is_focus_closed(state, order)
+            or ticket.get('our_direction') not in ('bid', 'ofr') or f.get('our_direction') != ticket['our_direction']
+            or f.get('our_direction_source') == 'default_bid' or _ticket_product_conflict(f, ticket)
+            or _norm_bond_name_key(f.get('bond_name')) != _norm_bond_name_key(ticket['bond_name'])
+            or any(f.get(prefix + k) is not None for prefix in ('', 'counter_', 'bid_', 'ofr_')
+                   for k in (*_OFFER_PRICE_KEYS, 'volume_wan'))):
+        return None
+    raw = norm_spot_text(src.get('raw_text') or '')
+    if not (ticket['bond_name'] in raw or str(ticket['bond_code']).split('.')[0] in raw):
+        return None
+    speaker = src if src['message_direction'] == message.get('message_direction') else ack
+    if (speaker.get('sender_id') and message.get('sender_id')
+            and str(speaker['sender_id']) != str(message['sender_id'])):
+        return None
+    return order
 
 
 _CP_ENTITY_SUBSIDIARY_TAGS = (
@@ -9745,7 +11284,7 @@ def _counterparty_names_compatible(cp: str, other: str) -> bool:
 
 def _ticket_product_conflict(fields: dict, ticket: dict) -> bool:
     return any(
-        fields.get(key) and ticket.get(key) and _norm_compare_text(fields[key]) != _norm_compare_text(ticket[key])
+        fields.get(key) and ticket.get(key) and _product_key(fields[key]) != _product_key(ticket[key])
         for key in ('our_account_raw', 'counterparty_account_raw')
     )
 
@@ -9813,22 +11352,71 @@ def _new_inquiry_since_deal(state: dict, deal: dict, ticket: dict) -> bool:
             continue
         source = state.get('sources', {}).get(inq['created_message_id']) or {}
         speech = norm_spot_text(source.get('raw_text') or '')
-        if _NEW_INQUIRY_VOLUME_RE.search(speech) or re.fullmatch(r'(?:来|拿|继续出|继续要)[吧啊哈哦\s]*', speech):
+        if (_NEW_INQUIRY_VOLUME_RE.search(speech) or _NEW_TRADE_RE.search(speech)
+                or re.fullmatch(r'(?:来|拿|继续出|继续要)[吧啊哈哦\s]*', speech)):
             return True
     return False
 
 
-def _same_trade_target(state: dict, ticket: dict, message: dict) -> tuple[dict | None, str | None]:
+def _independent_ticket(state, ticket, message):
+    """另开指令可在单据前单独发。不能因为那句尚未建询价就反向确认前一笔。"""
+    if message.get('target_quote_id') or _build_reference_context(state, message).get('has_reference'):
+        return False
+    identity = _bond_identity_keys(ticket.get('bond_code'), ticket.get('bond_name'))
+
+    def directed_here(line, *, inquiry=False):
+        if not (_NEW_TRADE_RE.search(line) or (inquiry and _NEW_INQUIRY_VOLUME_RE.search(line))):
+            return False
+        if (_AMEND_REFUSAL.search(line) or ACK_CTX_NEGATION_RE.search(line)
+                or CONDITIONAL_RE.search(line) or QUESTION_MARKER_RE.search(line)):
+            return False
+        # 同一消息可能既发另一只券的新询价，又确认本券。只在指令所在行找它点名的券。
+        keys = _mentioned_bond_keys(state, line)
+        return not keys or bool(keys & identity)
+
+    raw = _ack_core(message.get('raw_text') or '')
+    if any(directed_here(line) for line in raw.splitlines()):
+        return True
+    seen = state.get('seen_message_ids') or []
+    if len(seen) < 2:
+        return False
+    mid = seen[-2]
+    prev = state['sources'].get(mid) or {}
+    text = _ack_core(prev.get('raw_text') or '')
+    if (prev.get('withdrawn') or prev.get('has_reference') or _business_date(prev) != _business_date(message)
+            or not any(directed_here(line, inquiry=True) for line in text.splitlines())):
+        return False
+    linked = state.get('message_quote_links', {}).get(mid, ())
+    if any(d.get('deal_id') in linked for d in state.get('deals', ())):
+        return False
+    keys = _source_bond_keys(state, mid, prev)
+    return not keys or bool(keys & identity)
+
+
+def _different_trade_sender(state, deal, message):
+    previous = state['sources'].get(deal.get('source_message_id')) or {}
+    return bool(previous.get('sender_id') and message.get('sender_id')
+                and previous.get('message_direction') == message.get('message_direction')
+                and previous['sender_id'] != message['sender_id'])
+
+
+def _same_trade_target(state: dict, ticket: dict, message: dict, *, separate_legs=False,
+                       supplement=False, reserved=()) -> tuple[dict | None, str | None]:
     """同日同会话按约定号缩小范围，再核券、价、方向和数量。普通回单不授权改量。"""
     if ticket.get('confirmation_stage') not in (*_CHAIN_BROKER_STAGES, *_CHAIN_ROBOT_STAGES, 'summary_ticket'):
         return None, None
-    if message.get('reply_to_message_id') or message.get('target_quote_id'):
+    if message.get('target_quote_id') or _build_reference_context(state, message)['has_reference']:
         return None, None
     number = ticket.get('agreement_no')
+    used = (state.get('message_quote_links') or {}).get(message.get('message_id'), ())
     day = [d for d in _live_deals(state) if _deal_on_message_day(state, d, message)]
     numbered = [d for d in day if number and d['fields'].get('agreement_no') == number]
     candidates = []
     for d in numbered or day:
+        if d['deal_id'] in reserved and not (supplement and d['deal_id'] in used):
+            continue
+        if d.get('status') == 'matched' and _different_trade_sender(state, d, message):
+            continue
         f = d['fields']
         if (_agreement_conflict(f, ticket) or not _ticket_identity_matches(f, ticket)
                 or not _amendment_name_matches(f, ticket)
@@ -9839,12 +11427,38 @@ def _same_trade_target(state: dict, ticket: dict, message: dict) -> tuple[dict |
             or _new_inquiry_since_deal(state, d, ticket)
         ):
             continue
+        if separate_legs and d.get('confirmation_stage') == 'broker_ticket':
+            # 同一消息的每张完整单据独立判读。相同量价不能覆盖其他对手、产品或独立分笔。
+            if _opposite_institution_conflict(f, ticket, message):
+                continue
+            if supplement and d['deal_id'] in used:
+                # 两张完整回单之间的明确补要素提示，允许补原单产品。交易主体仍须一致。
+                candidates.append(d)
+                continue
+            if d['deal_id'] in used:
+                # 项号只在原消息内标识独立行。跨消息复核时允许重新编号、重排和同笔改户。
+                if (d.get('source_message_id') != message.get('message_id')
+                        or _ticket_product_conflict(f, ticket)
+                        or not (number and number == f.get('agreement_no'))
+                        or (ticket.get('leg_no') is not None and f.get('leg_no') is not None
+                            and ticket['leg_no'] != f['leg_no'])):
+                    continue
         candidates.append(d)
     if candidates and not numbered and all(
             _opposite_institution_conflict(d['fields'], ticket, message) for d in candidates):
         # 不同的明确交易主体没有同笔依据。保留独立完整分单供核对，不能覆盖原机构或核销原询价。
         return None, 'DEAL_COUNTERPARTY_CONFLICT'
+    if separate_legs and len(candidates) > 1:
+        same_product = [d for d in candidates if not _ticket_product_conflict(d['fields'], ticket)]
+        candidates = same_product or candidates
     if len(candidates) > 1:
+        # 无编号的相同档位整批重发，逐张消耗同一原消息内的未用目标，不重复核量。
+        if separate_legs:
+            evidence = ticket.get('evidence_text') or ''
+            same = [d for d in candidates if evidence and d.get('evidence_text') == evidence[:200]
+                    and d.get('confirmation_stage') == 'broker_ticket']
+            if same and len({d.get('source_message_id') for d in same}) == 1:
+                return same[0], None
         # 多笔四要素相同时，优先推进待确认的口头/未闭环成交，不让已确认成交上的绑定机构吞掉新一笔。
         stage = ticket.get('confirmation_stage')
         pending = [
@@ -9896,7 +11510,8 @@ def _same_own_product_number(fields: dict, ticket: dict) -> bool:
     return bool(old and old == number(ticket))
 
 
-def _ticket_terms_match(state: dict, deal: dict, ticket: dict, message: dict, *, compare_products=True) -> bool:
+def _ticket_terms_match(state: dict, deal: dict, ticket: dict, message: dict, *,
+                        compare_products=True, compare_settlement=True) -> bool:
     """确认与撤回共用同一组明示条件。缺失字段可以补全，冲突字段不能互相覆盖。"""
     fields = deal['fields']
     if (_agreement_conflict(fields, ticket) or not _ticket_identity_matches(fields, ticket)
@@ -9910,7 +11525,7 @@ def _ticket_terms_match(state: dict, deal: dict, ticket: dict, message: dict, *,
         return False
     if compare_products and _ticket_product_conflict(fields, ticket):
         return False
-    return not _settlement_conflict(
+    return not compare_settlement or not _settlement_conflict(
         _norm_settlement_key(fields.get('settlement_raw') or fields.get('clearing_time'), _deal_message_time(state, deal)),
         _norm_settlement_key(ticket.get('settlement_raw') or ticket.get('clearing_time'), message.get('message_time')),
     )
@@ -9928,7 +11543,8 @@ def _credited_volume(deal: dict, stated) -> float:
 def _volume_fits(state, deal, quantity):
     if quantity <= 0:
         return False
-    inq = _inquiry_by_id(state, deal.get('inquiry_id'))
+    iid = deal.get('inquiry_id')
+    inq = _ledger_inquiry(state, iid)
     if not inq or not inq['fields'].get('volume_wan'):
         return True
     f = inq['fields']
@@ -9945,7 +11561,7 @@ def _withdraw_deal(state: dict, deal: dict, mid: str, targets: list[str]) -> Non
     if state.get('pending_deal_amend_id') == deal['deal_id']:
         state.pop('pending_deal_amend_id')
     _link_message_entity(state, mid, deal['deal_id'])
-    inq = _inquiry_by_id(state, deal.get('inquiry_id'))
+    inq = _restore_booked_inquiry(state, deal.get('inquiry_id'))
     if not inq:
         return
     targets.append(inq['inquiry_id'])
@@ -9955,10 +11571,48 @@ def _withdraw_deal(state: dict, deal: dict, mid: str, targets: list[str]) -> Non
         filled = max(0.0, (f.get('filled_volume_wan') or 0.0) - _credited_volume(deal, deal['fields'].get('volume_wan')))
         f['filled_volume_wan'] = filled
         f['remaining_volume_wan'] = max(0.0, (f.get('volume_wan') or f.get('counter_volume_wan') or 0.0) - filled)
-        inq['status'] = 'matched' if not filled else ('partial_filled' if f['remaining_volume_wan'] else 'filled')
+        if inq.get('status') != 'expired':
+            inq['status'] = 'matched' if not filled else ('partial_filled' if f['remaining_volume_wan'] else 'filled')
     inq['deal_locked'] = _inquiry_has_deal(state, inq)
     inq['updated_message_id'] = mid
     inq['version'] += 1
+
+
+def _first_sized_confirmation(state, ticket, message, *, reserved=(), separate_legs=False):
+    """原口头单根本没报量时，仅按唯一在账的同券同向同价目标补首次正式数量。"""
+    if (ticket.get('confirmation_stage') not in _CHAIN_BROKER_STAGES
+            or not ticket.get('volume_wan') or not ticket.get('buyer_raw') or not ticket.get('seller_raw')
+            or ticket.get('our_direction') not in ('bid', 'ofr') or ticket.get('amend_only')
+            or message.get('conversation_type') == 'group'):
+        return None
+    ref = _build_reference_context(state, message)
+    refs = _lot_reference_ids(message, ref)
+    if ref.get('diverged') or (ref.get('has_reference') and not refs):
+        return None
+    candidates = []
+    for deal in _live_deals(state):
+        old = deal['fields']
+        if (deal['deal_id'] in reserved or deal.get('status') != 'matched'
+                or deal.get('confirmation_stage') != 'oral_done' or old.get('volume_wan') is not None
+                or _different_trade_sender(state, deal, message)
+                or deal.get('credited_volume_wan') or old.get('our_direction') != ticket['our_direction']
+                or not _deal_on_message_day(state, deal, message)
+                or (refs and deal.get('inquiry_id') not in refs)
+                or (separate_legs and not (old.get('agreement_no') and old['agreement_no'] == ticket.get('agreement_no')))):
+            continue
+        inq = _inquiry_by_id(state, deal.get('inquiry_id'))
+        if (not inq or inq.get('status') != 'matched' or not inq.get('deal_locked')
+                or not _ticket_party_fits_inquiry(inq, ticket, message)
+                or not _amendment_name_matches(old, ticket)
+                or _new_inquiry_since_deal(state, deal, ticket)):
+            continue
+        # 仅在临时副本中补上唯一缺失的量，其余价格、机构、产品、清算和约定号全部按原规则核对。
+        filled = dict(deal, fields=dict(old, volume_wan=ticket['volume_wan']))
+        if _ticket_terms_match(state, filled, ticket, message):
+            candidates.append(deal)
+    numbered = [d for d in candidates if ticket.get('agreement_no') and d['fields'].get('agreement_no') == ticket['agreement_no']]
+    choices = numbered or candidates
+    return choices[0] if len(choices) == 1 else None
 
 
 def _confirm_chain_target(state: dict, deal_dict: dict, message: dict | None = None,
@@ -9975,19 +11629,24 @@ def _confirm_chain_target(state: dict, deal_dict: dict, message: dict | None = N
     matching_number = []
     can_match_number = (target is None) if allow_same_number is None else allow_same_number
     for deal in ([target] if target is not None else reversed(_live_deals(state))):
-        if target is None and message and not refs and not _deal_on_message_day(state, deal, message):
+        if message and not _deal_on_message_day(state, deal, message) and _reply_targets_deal(state, message) is not deal:
             continue
         if refs and not _lot_is_referenced(deal, refs):
             continue
+        # 先核对锁定项与产品。清算同时变化不能让冲突单绕过下方产品门槛。
+        product_conflict = _ticket_product_conflict(deal['fields'], deal_dict)
         if not deal_dict.get('our_direction') or not _ticket_terms_match(
-                state, deal, deal_dict, message or {}, compare_products=False):
+                state, deal, deal_dict, message or {}, compare_products=False, compare_settlement=not product_conflict):
+            continue
+        if target is None and not refs and (_new_inquiry_since_deal(state, deal, deal_dict)
+                or (message and deal.get('status') == 'matched' and _different_trade_sender(state, deal, message))):
             continue
         stages = [c.get('stage') for c in _deal_chain(deal)]
         if target is not None and (stage in stages or any(s in _CHAIN_BROKER_STAGES for s in stages)):
             continue
         if stage in _CHAIN_BROKER_STAGES and any(s in _CHAIN_BROKER_STAGES for s in stages):
             continue
-        if _ticket_product_conflict(deal['fields'], deal_dict):
+        if product_conflict:
             # 首张中介确认给出的本方产品全称优先。只有完整条件已匹配且有口头成交时才按尾号确认。
             if (can_match_number and stage == 'broker_ticket' and 'oral_done' in stages
                     and 'summary_ticket' not in stages and _same_own_product_number(deal['fields'], deal_dict)):
@@ -10000,6 +11659,37 @@ def _confirm_chain_target(state: dict, deal_dict: dict, message: dict | None = N
     return matching_number[0] if len(matching_number) == 1 else None
 
 
+def _credit_ticket_inquiry(state, deal, stage, had_fill, mid, target_ids):
+    """普通回单与带更正的回单共用一次核量。明确引用的往日成交只更新历史余额。"""
+    inq = _restore_booked_inquiry(state, deal.get('inquiry_id'))
+    if not inq:
+        return
+    f, terms = inq['fields'], deal['fields']
+    if stage in _CHAIN_BROKER_STAGES and not had_fill:
+        size = terms.get('volume_wan') or 0.0
+        deal['credited_volume_wan'] = size
+        filled = (f.get('filled_volume_wan') or 0.0) + size
+        target = f.get('volume_wan') or f.get('counter_volume_wan') or size
+        remaining = max(0.0, target - filled)
+        f.update(filled_volume_wan=filled, remaining_volume_wan=remaining)
+        if inq.get('status') != 'expired':
+            inq['status'] = 'filled' if remaining <= 1e-6 else 'partial_filled'
+    elif inq.get('status') not in ('partial_filled', 'filled', 'expired'):
+        inq['status'] = 'matched'
+    inq['deal_locked'] = True
+    inq.pop('has_pending_ask', None)
+    if terms.get('counterparty_name'):
+        f['counterparty_institution_raw'] = terms['counterparty_name']
+        f['counterparty_institution_from_session'] = bool(terms.get('counterparty_from_session'))
+    if inq.get('updated_message_id') != mid:
+        inq['version'] += 1
+    inq['updated_message_id'] = mid
+    if mid not in inq.setdefault('source_message_ids', []):
+        inq['source_message_ids'].append(mid)
+    target_ids.append(inq['inquiry_id'])
+    _link_message_entity(state, mid, inq['inquiry_id'])
+
+
 def _absorb_confirmation_ticket(
     state: dict,
     deal: dict,
@@ -10010,8 +11700,10 @@ def _absorb_confirmation_ticket(
     intents: list[str],
     target_inquiry_ids: list[str],
     attribution_records: list[tuple[str, str]],
+    amendment_results: list[dict],
+    product_evidence: dict,
 ) -> None:
-    """把确认单并入已有成交：状态待成交→已成交，补充对手、清算、行权等非锁定字段；债券、价格、方向、量不动。"""
+    """把确认单并入已有成交。已有量不覆盖，仅对缺量口头单补首张正式回单的量。"""
     mid = message['message_id']
     stage = deal_dict.get('confirmation_stage')
     chain = list(_deal_chain(deal))
@@ -10019,7 +11711,14 @@ def _absorb_confirmation_ticket(
     chain.append({'stage': stage, 'message_id': mid})
     deal['confirmation_chain'] = chain
     f = deal.setdefault('fields', {})
-    _supplement_ticket_prices(f, deal_dict)
+    before = copy.deepcopy(f)
+    initial_volume = f.get('volume_wan') is None and deal_dict.get('volume_wan') is not None
+    if initial_volume:
+        f['volume_wan'] = deal_dict['volume_wan']
+        state.setdefault('_deal_amend_allow', []).append(deal['deal_id'])
+    if product_evidence:
+        deal.setdefault('product_evidence', {}).update(product_evidence)
+    price_added = _supplement_ticket_prices(f, deal_dict)
     if (deal_dict.get('our_account_raw') and f.get('our_account_raw') != deal_dict['our_account_raw']
             and len(f.get('account_allocations') or []) == 1):
         f['account_allocations'] = [{**f['account_allocations'][0], 'account': deal_dict['our_account_raw']}]
@@ -10051,36 +11750,20 @@ def _absorb_confirmation_ticket(
     deal['version'] = int(deal.get('version') or 1) + 1
     deal['updated_message_id'] = mid
     state.setdefault('_deal_confirm_allow', []).append(deal.get('deal_id'))
+    # 单纯进入下一确认阶段（包括等价清算日期的重述）不生成改成交事件。
+    if initial_volume or price_added or any(before.get(k) != f.get(k) and f.get(k) for k in ('our_account_raw', 'counterparty_account_raw')):
+        _record_amendment(
+            state, amendment_results, target_type='deal', entity=deal, before_fields=before, after_fields=f,
+            attribution_level='L1_EXPLICIT_BOND', raw_tokens={}, message_id=mid,
+        )
 
-    inq = _inquiry_by_id(state, deal.get('inquiry_id')) if deal.get('inquiry_id') else None
-    if inq is not None:
-        if stage in _CHAIN_BROKER_STAGES and not had_fill:
-            d_vol = f.get('volume_wan') or 0.0
-            deal['credited_volume_wan'] = d_vol
-            new_filled = (inq['fields'].get('filled_volume_wan') or 0.0) + d_vol
-            inq['fields']['filled_volume_wan'] = new_filled
-            target_vol = inq['fields'].get('volume_wan') or d_vol
-            rem = max(0.0, target_vol - new_filled)
-            inq['fields']['remaining_volume_wan'] = rem
-            inq['status'] = 'filled' if rem <= 1e-6 else 'partial_filled'
-        elif inq.get('status') not in ('partial_filled', 'filled'):
-            inq['status'] = 'matched'
-        inq['deal_locked'] = True
-        inq.pop('has_pending_ask', None)
-        if f.get('counterparty_name'):
-            inq['fields']['counterparty_institution_raw'] = f['counterparty_name']
-            inq['fields']['counterparty_institution_from_session'] = bool(f.get('counterparty_from_session'))
-        inq['version'] += 1
-        inq['updated_message_id'] = mid
-        if mid not in inq['source_message_ids']:
-            inq['source_message_ids'].append(mid)
-        target_inquiry_ids.append(inq['inquiry_id'])
-        _link_message_entity(state, mid, inq['inquiry_id'])
-    _set_focus(state, None)
-    state['last_closed_inquiry_id'] = deal.get('inquiry_id') or state.get('last_closed_inquiry_id')
-    state['last_closed_deal_id'] = deal.get('deal_id')
-    state['last_closed_turn_seq'] = state.get('turn_seq', 0)
-    state['last_closed_stage'] = stage
+    _credit_ticket_inquiry(state, deal, stage, had_fill, mid, target_inquiry_ids)
+    if _deal_on_message_day(state, deal, message):
+        _set_focus(state, None)
+        state['last_closed_inquiry_id'] = deal.get('inquiry_id') or state.get('last_closed_inquiry_id')
+        state['last_closed_deal_id'] = deal.get('deal_id')
+        state['last_closed_turn_seq'] = state.get('turn_seq', 0)
+        state['last_closed_stage'] = stage
     deal_results.append(copy.deepcopy(deal))
     current_items.append(copy.deepcopy(deal))
     _link_message_entity(state, mid, deal['deal_id'])
@@ -10089,17 +11772,39 @@ def _absorb_confirmation_ticket(
         intents.append(tag)
     attribution_records.append((
         'L1_EXPLICIT_BOND',
-        f"确认链：{stage} 与成交 {deal['deal_id']} 的债券、方向、价格、量一致，确认同一笔成交，不新开成交编号",
+        (f"成交 {deal['deal_id']} 由首张正式回单补齐数量，沿用原编号" if initial_volume
+         else f"确认链：{stage} 与成交 {deal['deal_id']} 的债券、方向、价格、量一致，确认同一笔成交，不新开成交编号"),
     ))
 
 
 def _supplement_ticket_prices(fields: dict, ticket: dict) -> bool:
-    if not _ticket_supplements_cash_price(fields, ticket):
+    if not _same_ticket_prices(fields, ticket):
         return False
-    for key in ('net_price', 'full_price'):
-        if ticket.get(key) is not None:
-            fields[key] = ticket[key]
-    return True
+    additions = {k: ticket[k] for k in _OFFER_PRICE_KEYS if fields.get(k) is None and ticket.get(k) is not None}
+    fields.update(additions)
+    return bool(additions)
+
+
+def _summary_receipts(state, ticket, message):
+    """汇总行只能核对同日同批、同券同向同价的完整分笔集合，不能跨消息凑量。"""
+    if (not ticket.get('our_direction') or not ticket.get('volume_wan')
+            or message.get('target_quote_id') or _build_reference_context(state, message)['has_reference']):
+        return []
+    groups = {}
+    for deal in _live_deals(state):
+        fields = deal['fields']
+        if (deal.get('confirmation_stage') != 'broker_ticket' or not _deal_on_message_day(state, deal, message)
+                or not fields.get('volume_wan') or not _ticket_identity_matches(fields, ticket)
+                or not _amendment_name_matches(fields, ticket)):
+            continue
+        source = _deal_chain(deal)[-1].get('message_id') or deal.get('source_message_id')
+        if source:
+            groups.setdefault(source, []).append(deal)
+    if len(groups) == 1:
+        group = next(iter(groups.values()))
+        if len(group) > 1 and sum(Decimal(str(d['fields']['volume_wan'])) for d in group) == Decimal(str(ticket['volume_wan'])):
+            return group
+    return []
 
 
 def _ingest_deal_ticket(
@@ -10113,6 +11818,7 @@ def _ingest_deal_ticket(
     attribution_records: list[tuple[str, str]],
     amendment_results: list[dict],
     issues: list[dict],
+    *, ticket_start=0, ticket_end=None, separate_legs=False, supplement=False, reserved=(),
 ) -> None:
     """摄入成交回执或首次/二次确认单，自动关联合并询价单成交进度（partial_filled -> filled）。"""
     mid = message['message_id']
@@ -10128,12 +11834,41 @@ def _ingest_deal_ticket(
     if volume is not None and volume <= 0:
         issues.append({'message_id': mid, 'code': 'DEAL_VOLUME_CONFLICT'})
         return
-    amend_target, conflict = _ticket_amend_target(state, message, deal_dict)
+    if deal_dict.get('confirmation_stage') == 'summary_ticket':
+        covered = _summary_receipts(state, deal_dict, message)
+        if covered:
+            for original in covered:
+                did = original['deal_id']
+                _link_message_entity(state, mid, did)
+                state['sources'][mid].setdefault('receipt_ids', {})[did] = original['fields'].get('leg_no')
+            if 'ACK' not in intents:
+                intents.append('ACK')
+            attribution_records.append(('L1_EXPLICIT_BOND', f'汇总量与同一批 {len(covered)} 张成交回执合计相符，不再核量'))
+            return
+    amend_target, conflict = _ticket_amend_target(
+        state, message, deal_dict, separate_legs=separate_legs, reserved=reserved,
+    )
     explicit = amend_target is not None
     receipt_issue = None
-    if not amend_target and not conflict:
-        amend_target, receipt_issue = _same_trade_target(state, deal_dict, message)
+    independent = not explicit and not conflict and _independent_ticket(state, deal_dict, message)
+    if independent:
+        number = deal_dict.get('agreement_no')
+        if number and any(d['fields'].get('agreement_no') == number and _deal_on_message_day(state, d, message)
+                          for d in _live_deals(state)):
+            receipt_issue = 'DEAL_AGREEMENT_REUSED'
+    elif not amend_target and not conflict:
+        if separate_legs and _reply_deals(state, message):
+            # 仅为本行解除属于另一张回单的引用，保留新单自己的当日询价匹配和约定号检查。
+            message = {k: v for k, v in message.items() if k not in (
+                'reply_to_message_id', 'reply_reference', 'reply_snapshot', 'reply_context', 'target_quote_id'
+            )}
+        amend_target, receipt_issue = _same_trade_target(
+            state, deal_dict, message, separate_legs=separate_legs, supplement=supplement, reserved=reserved,
+        )
         conflict = receipt_issue == 'DEAL_AMEND_TARGET_CONFLICT'
+    product_evidence = _deal_products(
+        message, deal_dict, amend_target, issues, start=ticket_start, end=ticket_end,
+    ) if deal_dict.get('our_direction') in ('bid', 'ofr') else {}
     if amend_target is not None:
         original = amend_target['fields']
         if _opposite_institution_conflict(original, deal_dict, message):
@@ -10177,12 +11912,19 @@ def _ingest_deal_ticket(
             _map_ticket_parties(projected, profile)
             if amend_target or _ticket_terms_match(state, prior[0], projected, message):
                 deal_dict = projected
+                product_evidence = _deal_products(
+                    message, deal_dict, prior[0], issues, start=ticket_start, end=ticket_end,
+                )
     # 引用只限缩候选。未改要素的首张确认单仍须补齐确认链和已成交量。
     product_conflicts = []
-    chain_target = None if receipt_issue else _confirm_chain_target(
+    chain_target = None if receipt_issue or independent else _confirm_chain_target(
         state, deal_dict, message, target=amend_target, product_conflicts=product_conflicts,
         allow_same_number=not explicit,
     )
+    if not (independent or chain_target or amend_target or product_conflicts) and receipt_issue in (None, 'DEAL_AGREEMENT_REUSED'):
+        chain_target = _first_sized_confirmation(
+            state, deal_dict, message, reserved=reserved, separate_legs=separate_legs,
+        )
     if volume is not None and (chain_target or amend_target) and not _volume_fits(state, chain_target or amend_target, volume):
         issues.append({'message_id': mid, 'code': 'DEAL_VOLUME_CONFLICT'})
         return
@@ -10190,6 +11932,7 @@ def _ingest_deal_ticket(
         state.pop('pending_deal_amend_id', None)
         _absorb_confirmation_ticket(
             state, chain_target, deal_dict, message, deal_results, current_items, intents, target_inquiry_ids, attribution_records,
+            amendment_results, product_evidence,
         )
         return
     # 未显式更正且无共同约定号的 oral_done → broker_ticket 产品名冲突时，不覆写原口头产品，转入分笔并报 DEAL_PRODUCT_CONFLICT。
@@ -10227,11 +11970,18 @@ def _ingest_deal_ticket(
             counterparty_account_raw=deal_dict.get('counterparty_account_raw'),
             agreement_no=deal_dict.get('agreement_no'),
             confirmation_ticket=deal_dict if ticket_stage and not should_promote else None,
+            product_evidence=product_evidence,
             attribution_level='L2_REPLY_REFERENCE' if explicit else 'L1_EXPLICIT_BOND',
         )
         if not changed and not should_promote:
             if ticket_stage:
                 _link_message_entity(state, mid, amend_target['deal_id'])
+                if not any(i.get('code') == 'DEAL_PRODUCT_AMBIGUOUS' and i.get('target_ref') == amend_target['deal_id']
+                           for i in issues):
+                    _confirm_deal_revision(state, amend_target, mid, product_evidence)
+                    if mid not in (amend_target.get('source_message_id'), amend_target.get('updated_message_id')):
+                        # 仅记录本轮回执所确认的原成交，不作为新增、修改或核量事件。
+                        state['sources'][mid].setdefault('receipt_ids', {})[amend_target['deal_id']] = deal_dict.get('leg_no')
                 attribution_records.append(('L1_EXPLICIT_BOND', '相同成交回执已登记，本轮不重复核量'))
                 if 'ACK' not in intents:
                     intents.append('ACK')
@@ -10258,31 +12008,9 @@ def _ingest_deal_ticket(
                 amend_target['updated_message_id'] = mid
                 _link_message_entity(state, mid, amend_target['deal_id'])
             state.setdefault('_deal_confirm_allow', []).append(amend_target.get('deal_id'))
-            state['last_closed_stage'] = ticket_stage
-            inq_a = _inquiry_by_id(state, amend_target.get('inquiry_id')) if amend_target.get('inquiry_id') else None
-            if inq_a is not None:
-                if ticket_stage in _CHAIN_BROKER_STAGES and not had_fill:
-                    d_vol_a = af.get('volume_wan') or 0.0
-                    amend_target['credited_volume_wan'] = d_vol_a
-                    new_filled_a = (inq_a['fields'].get('filled_volume_wan') or 0.0) + d_vol_a
-                    inq_a['fields']['filled_volume_wan'] = new_filled_a
-                    target_vol_a = inq_a['fields'].get('volume_wan') or d_vol_a
-                    rem_a = max(0.0, target_vol_a - new_filled_a)
-                    inq_a['fields']['remaining_volume_wan'] = rem_a
-                    inq_a['status'] = 'filled' if rem_a <= 1e-6 else 'partial_filled'
-                elif inq_a.get('status') not in ('partial_filled', 'filled'):
-                    inq_a['status'] = 'matched'
-                inq_a['deal_locked'] = True
-                inq_a.pop('has_pending_ask', None)
-                if af.get('counterparty_name'):
-                    inq_a['fields']['counterparty_institution_raw'] = af['counterparty_name']
-                    inq_a['fields']['counterparty_institution_from_session'] = bool(af.get('counterparty_from_session'))
-                inq_a['version'] = int(inq_a.get('version') or 1) + 1
-                inq_a['updated_message_id'] = mid
-                if mid not in inq_a['source_message_ids']:
-                    inq_a['source_message_ids'].append(mid)
-                target_inquiry_ids.append(inq_a['inquiry_id'])
-                _link_message_entity(state, mid, inq_a['inquiry_id'])
+            if _deal_on_message_day(state, amend_target, message):
+                state['last_closed_stage'] = ticket_stage
+            _credit_ticket_inquiry(state, amend_target, ticket_stage, had_fill, mid, target_inquiry_ids)
         deal_results.append(copy.deepcopy(amend_target))
         current_items.append(copy.deepcopy(amend_target))
         _link_message_entity(state, mid, amend_target['deal_id'])
@@ -10310,21 +12038,19 @@ def _ingest_deal_ticket(
             'target_ref': deal_id, 'related_deal_ids': [d['deal_id'] for d in product_conflicts],
             'reason': '与已有成交的产品名不一致，已分别保留，请核对成交编号和户名',
         })
-    bkey = _bond_key(deal_dict.get('bond_code'), deal_dict.get('bond_name'))
-
-    def _norm_exact_deal_bond_name(name: str | None) -> str:
-        return re.sub(r'\s+|\([^()]*\)|BC$', '', str(name or '')).upper()
-
     deal_code_clean = split_code_market(deal_dict['bond_code'])[0] if deal_dict.get('bond_code') else None
-    deal_name_norm = _norm_exact_deal_bond_name(deal_dict.get('bond_name'))
-    is_robot_stage = deal_dict.get('confirmation_stage') in ('first_confirm', 'double_confirm', 'robot_confirm')
+    deal_name_norm = _norm_deal_bond_name(deal_dict.get('bond_name'))
 
     matched_inq = None
     attr_lvl, attr_rsn = 'NEW_ENTITY', '独立成交明细接入'
     # 口语焦点关闭不等于核销完成。单档和多档均须通过身份及余量校验。
-    same_bond = [i for i in state['inquiries'] if _deal_bond_same(i['fields'], deal_dict)]
+    same_bond = [i for i in state['inquiries'] if _inquiry_on_message_day(state, i, message)
+                 and _deal_bond_same(i['fields'], deal_dict, complete_inquiry=True)]
     # 产品不一致时，新单不得核销另一户的询价量。
     excluded = {d.get('inquiry_id') for d in product_conflicts if d.get('inquiry_id')}
+    for d in _live_deals(state):
+        if independent or (d.get('status') == 'matched' and _different_trade_sender(state, d, message)):
+            excluded.add(d.get('inquiry_id'))
     if receipt_issue == 'DEAL_COUNTERPARTY_CONFLICT':
         excluded.update(i.get('inquiry_id') for i in same_bond)
     available = [i for i in same_bond if i.get('status') not in ('cancelled', 'expired', 'filled')
@@ -10333,6 +12059,13 @@ def _ingest_deal_ticket(
     refs = _lot_reference_ids(message, _build_reference_context(state, message))
     prices = (deal_dict.get('yield_pct'), deal_dict.get('net_price'), deal_dict.get('full_price'))
     matched_inq = _inquiry_lot(candidates, refs, deal_dict.get('our_direction'), prices, volume, ticket=True)
+    if not matched_inq and not (refs or receipt_issue or product_conflicts):
+        matched_inq = _confirmed_receipt_target(state, candidates, deal_dict, message) if len(available) == 1 else None
+        if matched_inq:
+            matched_inq['fields'].update({k: deal_dict.get(k) for k in _OFFER_PRICE_KEYS})
+            matched_inq['fields'].update(volume_wan=volume, our_price_form=deal_dict.get('price_form') or (
+                '收益率' if prices[0] is not None else '净价' if prices[1] is not None else '全价'))
+            matched_inq['receipt_terms_message_id'] = mid
     # 只有其他条件足以定位的询价才报告主体冲突，不能给同券、另一方向的报价附加警示。
     if (matched_inq is None and len(candidates) < len(available) and _dialog_institution(message)
             and _inquiry_lot(available, refs, deal_dict.get('our_direction'), prices, volume, ticket=True)):
@@ -10343,27 +12076,13 @@ def _ingest_deal_ticket(
     if matched_inq is not None:
         attr_lvl = 'L2_REPLY_REFERENCE' if refs else 'L1_EXPLICIT_BOND'
         attr_rsn = f"成交{('券码' if deal_code_clean and matched_inq['fields'].get('bond_code') else '债券简称')}匹配询价单 {matched_inq['inquiry_id']}"
-    # 2. 仅在机器人确认单券码笔误但完整规范化券名（含年份与期次）100% 相等时允许回退匹配
-    if not same_bond and not refs and is_robot_stage and deal_name_norm and not receipt_issue:
-        named = [
-            i for i in state['inquiries']
-            if i.get('status') not in ('cancelled', 'expired', 'filled')
-            and _ticket_party_fits_inquiry(i, deal_dict, message)
-            and deal_name_norm == _norm_exact_deal_bond_name(i['fields'].get('bond_name'))
-            and not (deal_dict.get('market') and i['fields'].get('market')
-                     and deal_dict['market'] != i['fields']['market'])
-        ]
-        matched_inq = _inquiry_lot(named, set(), deal_dict.get('our_direction'),
-                                   (deal_dict.get('yield_pct'), deal_dict.get('net_price'), deal_dict.get('full_price')),
-                                   volume, ticket=True)
-        if matched_inq:
-            attr_lvl = 'L1_EXPLICIT_BOND'
-            attr_rsn = f"机器人确认单完整债券简称和交易条件匹配询价单 {matched_inq['inquiry_id']}"
-    # 3. S6 保守回退（如 R197 询价「21中国信达债01」↔ 成交单「22中国信达债01 092280003」）：
+        if matched_inq.get('receipt_terms_message_id') == mid:
+            attr_rsn += '，双方已确认，按本日回单补齐价量'
+    # S6 保守回退仅允许无券码的唯一目标，机器人确认也不得忽略已知不同券码。
     #    只有候选唯一、询价无券码、状态 matched、去掉两位年份后券名相同、价量方向与成交单完全一致时才挂上，
     #    并用成交单的券码券名回写询价。
-    if not same_bond and not refs and matched_inq is None and deal_name_norm and not receipt_issue:
-        fb_cands = _deal_fallback_inquiry_candidates(state, deal_dict, deal_name_norm, _norm_exact_deal_bond_name)
+    if not same_bond and not refs and matched_inq is None and deal_name_norm and not receipt_issue and not independent:
+        fb_cands = _deal_fallback_inquiry_candidates(state, deal_dict, deal_name_norm, _norm_deal_bond_name, message)
         if len(fb_cands) == 1 and _ticket_party_fits_inquiry(fb_cands[0], deal_dict, message):
             matched_inq = fb_cands[0]
             attr_lvl = 'L1_EXPLICIT_BOND'
@@ -10371,15 +12090,17 @@ def _ingest_deal_ticket(
                 f"成交单券名年份与询价单 {matched_inq['inquiry_id']} 不同，但去年份后券名、价、量、方向完全一致且候选唯一，"
                 f"按成交单券码券名回写"
             )
-            if deal_dict.get('bond_name'):
-                matched_inq['fields']['bond_name'] = deal_dict['bond_name']
 
     rel_qid = None
     credited = 0.0
     if matched_inq is not None:
-        if deal_code_clean and not matched_inq['fields'].get('bond_code'):
-            matched_inq['fields']['bond_code'] = deal_code_clean
-            matched_inq['fields']['market'] = deal_dict.get('market') or infer_market(deal_code_clean)
+        fields = matched_inq['fields']
+        if deal_code_clean and not fields.get('bond_code'):
+            fields['bond_code'] = deal_code_clean
+            if deal_dict.get('bond_name'):
+                fields['bond_name'] = deal_dict['bond_name']
+        if deal_code_clean and not fields.get('market'):
+            fields['market'] = deal_dict.get('market') or split_code_market(deal_dict['bond_code'])[1]
         rel_qid = (matched_inq.get('related_quote_ids') or [None])[-1]
         stage = deal_dict.get('confirmation_stage')
         d_vol = deal_dict.get('volume_wan') or 0.0
@@ -10392,7 +12113,7 @@ def _ingest_deal_ticket(
                 new_filled = prev_filled + d_vol
             credited = new_filled - prev_filled
             matched_inq['fields']['filled_volume_wan'] = new_filled
-            target_vol = matched_inq['fields'].get('volume_wan') or d_vol
+            target_vol = fields.get('volume_wan') or fields.get('counter_volume_wan') or d_vol
             rem = max(0.0, target_vol - new_filled)
             matched_inq['fields']['remaining_volume_wan'] = rem
             matched_inq['status'] = 'filled' if rem <= 1e-6 else 'partial_filled'
@@ -10431,6 +12152,8 @@ def _ingest_deal_ticket(
         anc_for_deal = state['bond_anchors'].get(anc_k_deal)
     inq_f = matched_inq['fields'] if matched_inq else {}
     enriched_deal = {k: v for k, v in deal_dict.items() if k != 'evidence_text'}
+    if not enriched_deal.get('bond_name') and inq_f.get('bond_name') and deal_code_clean:
+        enriched_deal['bond_name'] = inq_f['bond_name']
     if not enriched_deal.get('tenor_raw'):
         enriched_deal['tenor_raw'] = inq_f.get('tenor_raw') or (anc_for_deal or {}).get('tenor_raw')
     ex_f = enriched_deal.get('exercise_flag')
@@ -10444,6 +12167,8 @@ def _ingest_deal_ticket(
             'source': 'deal_terms', 'target_ref': deal_id, 'reason': '本方买卖方向待核',
         })
     _map_ticket_parties(enriched_deal, profile)
+    if not product_evidence and enriched_deal.get('our_direction') in ('bid', 'ofr'):
+        product_evidence = _deal_products(message, enriched_deal, None, issues, start=ticket_start, end=ticket_end)
     if not enriched_deal.get('our_account_raw') and inq_f.get('our_account_raw'):
         enriched_deal['our_account_raw'] = inq_f['our_account_raw']
     enriched_deal['our_direction_cn'] = (
@@ -10478,6 +12203,7 @@ def _ingest_deal_ticket(
         'source_message_id': mid,
         'confirmation_stage': deal_dict.get('confirmation_stage'),
         'confirmation_chain': [{'stage': deal_dict.get('confirmation_stage'), 'message_id': mid}],
+        **({'product_evidence': product_evidence} if product_evidence else {}),
         'fields': enriched_deal,
         'evidence_text': str(deal_dict.get('evidence_text') or '')[:200],
     }
@@ -10504,7 +12230,7 @@ def _ingest_deal_ticket(
 _COUNTER_DIRECTED_TAIL_DECOR_RE = re.compile(r'^[\s~～!！。.,，]*$')
 
 
-def _deal_fallback_inquiry_candidates(state: dict, deal_dict: dict, deal_name_norm: str, norm_fn) -> list[dict]:
+def _deal_fallback_inquiry_candidates(state: dict, deal_dict: dict, deal_name_norm: str, norm_fn, message=None) -> list[dict]:
     """S6：成交单挂询价的保守回退候选。任一条件不满足就不算候选。"""
     def _strip_year(name: str) -> str:
         return re.sub(r'^\d{2}', '', name or '')
@@ -10518,29 +12244,46 @@ def _deal_fallback_inquiry_candidates(state: dict, deal_dict: dict, deal_name_no
         if inq.get('status') != 'matched':
             continue
         f = inq.get('fields') or {}
-        if f.get('bond_code'):
+        if f.get('bond_code') or (message and not _inquiry_on_message_day(state, inq, message)):
+            continue
+        if f.get('market') and deal_dict.get('market') and f['market'] != deal_dict['market']:
             continue
         inq_norm = norm_fn(f.get('bond_name'))
         if not inq_norm or inq_norm == deal_name_norm or _strip_year(inq_norm) != deal_core:
             continue
-        if not _num_close(f.get('yield_pct'), deal_dict.get('yield_pct')):
+        if not _ticket_inquiry_price_matches(f, tuple(deal_dict.get(k) for k in _OFFER_PRICE_KEYS)):
             continue
         inq_vol = f.get('volume_wan') if f.get('volume_wan') is not None else f.get('counter_volume_wan')
-        if not _num_close(inq_vol, deal_dict.get('volume_wan')):
+        if not _num_close(inq_vol, deal_dict.get('volume_wan')) or f.get('filled_volume_wan'):
             continue
-        if deal_dir and f.get('our_direction') and deal_dir != f.get('our_direction'):
+        if not deal_dir or deal_dir != f.get('our_direction'):
             continue
         cands.append(inq)
     return cands
 
 
-def _is_counter_directed_single_quote(state: dict, message: dict, mq: dict, remaining_utterance: str | None) -> bool:
+def _same_bond_quote_recap(quotes, text):
+    """首行无方向复述、次行同券同价且明确足量报盘。只由次行提供实际方向和对手量。"""
+    if len(quotes) != 2:
+        return False
+    lines = [ln.strip() for ln in strip_broker_decor(text).splitlines() if ln.strip()]
+    if len(lines) != 2 or not all(BOND_CODE_FULL_RE.search(ln) for ln in lines):
+        return False
+    first, offer = (q['fields'] for q in quotes)
+    return (first.get('side_source') == 'default' and offer.get('side_source') == 'explicit'
+            and all(first.get(k) and first[k] == offer.get(k) for k in ('bond_code', 'market', 'bond_name', 'yield_pct'))
+            and 0 < (first.get('volume_wan') or 0) <= (offer.get('volume_wan') or 0)
+            and not any(first.get(k) for k in ('rating_raw', 'tenor_raw', 'tags', 'has_trailing_phrase', 'market_prices'))
+            and not _LOT_ACTION_RE.search(text) and not _detect_direction(lines[0], 'received')[1])
+
+
+def _is_counter_directed_single_quote(state: dict, message: dict, mq: dict, remaining_utterance: str | None, *, wrapped=False) -> bool:
     """S2：对手发一只券、单边、写明出/卖/要/收且有价有量的单行推券，算定向提议。
 
     不建单的情形（K2 / RECEIVED_FALSE_INQUIRY 门禁）：我方发的、多券或编号批量、双边斜杠盘口、带估值/票面/评级等行情元数据、
-    没有方向词（默认 ofr）、缺价或缺量、同消息还有口语尾句（交给口语层处理）、该券已有在谈询价。
+    没有方向词、缺价或缺量、另有口语尾句、行情资料或非确定性提议。
     """
-    if (message.get('message_direction') or 'received') != 'received':
+    if (message.get('message_direction') or 'received') != 'received' or message.get('conversation_type') == 'group':
         return False
     if mq.get('side_source') != 'explicit':
         return False
@@ -10549,14 +12292,20 @@ def _is_counter_directed_single_quote(state: dict, message: dict, mq: dict, rema
         return False
     y = mq.get('bid_yield_pct') if side == 'bid' else mq.get('ofr_yield_pct')
     v = mq.get('bid_volume_wan') if side == 'bid' else mq.get('ofr_volume_wan')
-    if y is None or v is None:
+    other = 'ofr' if side == 'bid' else 'bid'
+    if (sum(p is not None for p in (y, mq.get('net_price'), mq.get('full_price'))) != 1
+            or not v or mq.get(other + '_yield_pct') is not None or mq.get(other + '_volume_wan') is not None
+            or other in (mq.get('market_prices') or {}) or mq.get('has_trailing_phrase')):
         return False
     if any(mq.get(k) is not None for k in ('valuation_cnbd', 'valuation_csi', 'coupon_pct', 'rating_raw')):
         return False
-    ev = str(mq.get('evidence_text') or '')
-    if '/' in ev or re.search(r'中债|中证|票面|久期|发行量|余额|到期日|行权日|出给|请示', ev):
+    ev = str(message.get('raw_text') or mq.get('evidence_text') or '')
+    if len([cell for cell in ev.split('\t') if cell.strip()]) >= 3:
         return False
-    if len([ln for ln in str(message.get('raw_text') or '').splitlines() if ln.strip()]) != 1:
+    if ('/' in ev or re.search(r'中债|中证|估值|票面|久期|发行量|余额|到期日|行权日|出给|请示|参考|行情|报价表|暗盘|待定|暂不|不出|不收|不卖|不买|不要|你\s*(?:bid|ofr|offer)', ev, re.I)
+            or QUESTION_MARKER_RE.search(ev) or CONDITIONAL_RE.search(ev)):
+        return False
+    if not wrapped and len([ln for ln in str(message.get('raw_text') or '').splitlines() if ln.strip()]) != 1:
         return False
     # 同行两券（两个不同券码）一律不建单，即使解析器只切出一条
     raw_codes = {c.upper() for c in re.findall(r'(?<![0-9A-Za-z])\d{6,9}(?:\.(?:IB|SH|SZ|BJ))?(?![0-9])', str(message.get('raw_text') or ''), re.I)}
@@ -10565,8 +12314,6 @@ def _is_counter_directed_single_quote(state: dict, message: dict, mq: dict, rema
     if remaining_utterance and not _COUNTER_DIRECTED_TAIL_DECOR_RE.fullmatch(remaining_utterance):
         return False
     if not (mq.get('bond_code') or mq.get('bond_name')):
-        return False
-    if any(_inquiry_matches_bond(i, mq.get('bond_code'), mq.get('bond_name')) for i in _active_inquiries(state)):
         return False
     return True
 
@@ -10588,6 +12335,7 @@ def _open_counter_directed_inquiry(
     our_dir = 'bid' if side == 'ofr' else 'ofr'
     c_y = qf.get('ofr_yield_pct') if side == 'ofr' else qf.get('bid_yield_pct')
     c_v = qf.get('ofr_volume_wan') if side == 'ofr' else qf.get('bid_volume_wan')
+    counter_form = '净价' if qf.get('net_price') is not None else '全价' if qf.get('full_price') is not None else '收益率'
     inq_id = _alloc_id(state, 'inquiry', 'si')
     inq = {
         'inquiry_id': inq_id,
@@ -10620,10 +12368,10 @@ def _open_counter_directed_inquiry(
             'remaining_volume_wan': None,
             'net_price': None,
             'full_price': None,
-            'counter_net_price': None,
-            'counter_full_price': None,
+            'counter_net_price': qf.get('net_price'),
+            'counter_full_price': qf.get('full_price'),
             'our_price_form': '收益率',
-            'counter_price_form': '收益率',
+            'counter_price_form': counter_form,
             'exercise_flag': qf.get('exercise_flag'),
             'settlement_raw': qf.get('settlement_raw'),
             'our_account_raw': None,
@@ -10712,14 +12460,28 @@ def build_business_records(state: dict, current_mid=None) -> list[dict]:
     return records
 
 
-_COMPACT_DEAL_FIELD_KEYS = (
+_RECEIPT_FIELD_KEYS = (
     'agreement_no', 'bond_code', 'market', 'bond_name', 'our_direction',
-    'yield_pct', 'net_price', 'full_price', 'price_form', 'volume_wan',
+    'yield_pct', 'net_price', 'full_price', 'volume_wan',
     'counterparty_name', 'seller_raw', 'buyer_raw',
     'our_account_raw', 'counterparty_account_raw',
-    'account_allocations', 'counterparty_account_allocations',
-    'settlement_raw', 'settlement_speed', 'exercise_flag',
+    'settlement_raw', 'clearing_time', 'exercise_flag',
 )
+_COMPACT_DEAL_FIELD_KEYS = _RECEIPT_FIELD_KEYS + (
+    'price_form', 'account_allocations', 'counterparty_account_allocations', 'settlement_speed', 'delivery_date',
+)
+
+
+def _receipt_snapshot(deal, mid, leg):
+    """只读回执固定在核对当轮，后续修改和同消息其他交易不能改变其价量与产品。"""
+    fields = deal.get('fields') or {}
+    return {
+        'deal_id': deal['deal_id'], 'original_deal_id': deal['deal_id'], 'version': deal.get('version', 1),
+        'original_source_message_id': deal.get('source_message_id'), 'source_message_id': mid,
+        'inquiry_id': deal.get('inquiry_id'), 'trade_day': deal.get('trade_day'), 'trade_time': deal.get('trade_time'),
+        'status': 'confirmed', 'counts_as_deal': False, 'leg_no': leg,
+        'fields': {k: fields[k] for k in _RECEIPT_FIELD_KEYS if fields.get(k) not in (None, '')},
+    }
 
 
 def _compact_deal_summary(deal: dict) -> dict:
@@ -10738,17 +12500,18 @@ def _compact_deal_summary(deal: dict) -> dict:
         'confirmation_stage': deal.get('confirmation_stage') or fields.get('confirmation_stage'),
         'fields': slim_fields,
     }
-    for k in ('trade_day', 'source_message_id', 'inquiry_id'):
+    for k in ('trade_day', 'trade_time', 'source_message_id', 'updated_message_id', 'inquiry_id', 'quote_id', 'last_revision', 'product_evidence'):
         if deal.get(k):
             summary[k] = deal[k]
-    if deal.get('credited_volume_wan'):
+    # 零核量表示汇总单只核对。省略零值会让旧状态的回退算法误扣整笔量。
+    if deal.get('credited_volume_wan') is not None:
         summary['credited_volume_wan'] = deal['credited_volume_wan']
     chain = deal.get('confirmation_chain')
     if isinstance(chain, list) and chain:
-        stages = [c.get('stage') for c in chain if isinstance(c, dict) and c.get('stage')]
-        cur_stage = summary.get('confirmation_stage')
-        if stages and (cur_stage not in stages or any(s in _CHAIN_BROKER_STAGES for s in stages) and cur_stage not in _CHAIN_BROKER_STAGES):
-            summary['confirmation_chain'] = [{'stage': s} for s in dict.fromkeys(stages)]
+        summary['confirmation_chain'] = [
+            {key: c[key] for key in ('stage', 'message_id') if c.get(key)}
+            for c in chain if isinstance(c, dict) and c.get('stage')
+        ]
     return summary
 
 
@@ -10773,10 +12536,16 @@ def _compaction_protected_deal_ids(state: dict) -> set[str]:
     ids = {str(state[k]) for k in ('pending_deal_amend_id', 'amendment_receipt_id') if state.get(k)}
     latest = (state.get('seen_message_ids') or [None])[-1]
     current = (state.get('sources') or {}).get(latest) or {}
-    today = _business_date(current) if current.get('message_time') else None
+    today = _business_date(current) if current.get('message_time') else state.get('business_date')
     for d in state.get('deals') or []:
+        day = d.get('trade_day')
+        source = (state.get('sources') or {}).get(d.get('source_message_id')) or {}
+        undated = not day and d.get('source_message_id') and not source.get('message_time')
+        # 时间缺失不能证明已跨日。待中介单的在途确认也须保留至正式核量。
+        pending = d.get('confirmation_stage') in _CHAIN_ROBOT_STAGES and not any(
+            c.get('stage') in _CHAIN_BROKER_STAGES for c in _deal_chain(d))
         if d.get('deal_id') and (d.get('status') == 'matched' or (
-                today and d.get('trade_day') == today and d.get('status') == 'confirmed')):
+                d.get('status') == 'confirmed' and (pending or undated or (day and (not today or day == today))))):
             ids.add(str(d['deal_id']))
     return ids
 
@@ -10862,6 +12631,11 @@ def _compact_spot_state(state: dict, current_mid: str | None = None, max_chars: 
             ))
         ):
             protected_inq_ids.add(iid)
+    # 只保留可冲回、可补核量的父询价，不据此钉住历史长原文或所有旧盘口。
+    booked_inq_ids = {
+        d['inquiry_id'] for d in (state.get('deals') or ()) if d.get('inquiry_id')
+        and d.get('deal_id') in protected_deal_ids and d.get('status') in ('matched', 'confirmed')
+    }
     kept_inq_ids = {i['inquiry_id'] for i in [*act_inqs, *term_inqs]} | protected_inq_ids
     state['inquiries'] = [i for i in inqs if i['inquiry_id'] in kept_inq_ids]
     for i in state['inquiries']:
@@ -11043,6 +12817,27 @@ def _compact_spot_state(state: dict, current_mid: str | None = None, max_chars: 
     state['sources'] = pruned_sources
 
     def _finish_window() -> None:
+        # 保留可反向核量的数据，不将已全额成交的旧询价、原行情和长原文留在当前列表。
+        cold = booked_inq_ids - {i['inquiry_id'] for i in state['inquiries']}
+        booked = {k: v for k, v in (state.get('booked_inquiries') or {}).items() if k in cold}
+        for row in inqs:
+            if row['inquiry_id'] not in cold or row.get('status') != 'filled':
+                continue
+            snapshot = {k: row[k] for k in ('inquiry_id', 'business_quote_id', 'version', 'status', 'deal_locked',
+                                             'created_message_id', 'updated_message_id', 'counterparty_sender_id') if k in row}
+            snapshot['source_message_ids'] = (row.get('source_message_ids') or [])[-2:]
+            snapshot['related_quote_ids'] = []
+            snapshot['fields'] = {k: v for k, v in row['fields'].items() if v is not None and k in (
+                'bond_code', 'bond_name', 'market', 'our_direction', 'volume_wan', 'counter_volume_wan',
+                'filled_volume_wan', 'remaining_volume_wan', 'yield_pct', 'net_price', 'full_price',
+                'counter_yield_pct', 'counter_net_price', 'counter_full_price', 'our_price_form', 'counter_price_form',
+                'our_account_raw', 'counterparty_account_raw', 'counterparty_institution_raw', 'settlement_raw',
+            )}
+            booked[row['inquiry_id']] = snapshot
+        if booked:
+            state['booked_inquiries'] = booked
+        else:
+            state.pop('booked_inquiries', None)
         # 失去结案记录的旧行情不能再被当成未承接的新档。
         retired = terminal_qids - {
             qid for i in state['inquiries'] for qid in i.get('related_quote_ids') or []
@@ -11151,6 +12946,7 @@ def _compact_spot_state(state: dict, current_mid: str | None = None, max_chars: 
             idx for idx, i in enumerate(state['inquiries'])
             if i.get('status') not in active_statuses
             and str(i.get('inquiry_id') or '') not in live_deal_inq_ids
+            and i.get('inquiry_id') not in booked_inq_ids
             and str(i.get('inquiry_id') or '') not in protected_inq_ids
         ]
         if term_indices:
@@ -11175,6 +12971,7 @@ def _compact_spot_state(state: dict, current_mid: str | None = None, max_chars: 
             idx for idx, i in enumerate(state['inquiries'])
             if i.get('status') not in active_statuses
             and str(i.get('inquiry_id') or '') not in kept_deal_inq_ids
+            and i.get('inquiry_id') not in booked_inq_ids
             and str(i.get('inquiry_id') or '') not in protected_inq_ids
         ]
         if term_indices:
@@ -11212,16 +13009,91 @@ def _compact_spot_state(state: dict, current_mid: str | None = None, max_chars: 
     return state
 
 
+def _ignore_spot_turn(state, message, reason):
+    """保留回执、顺序及应答分界，禁止用资讯或撤回包装反向修改业务。"""
+    mid = str(message['message_id'])
+    state['turn_seq'] += 1
+    state['version'] += 1
+    state['seen_message_ids'].append(mid)
+    state.pop('pending_deal_product_question', None)
+    state['sources'][mid] = {k: message.get(k) for k in (
+        'message_id', 'message_direction', 'message_time', 'sender_id', 'withdrawn_message_id')}
+    state['sources'][mid].update(raw_text='', ignored_reason=reason)
+    _compact_spot_state(state, current_mid=mid, for_wire=False)
+    result = _format_spot_output(
+        state, message, processing_status='ok', intents=['IGNORE_NON_SPOT'],
+        quote_results=[], amendment_results=[], deal_results=[], message_items=[], shorthands=[],
+        issues=[], attr_level='NONE', attr_reason='已忽略', target_inquiry_ids=[], target_quote_ids=[],
+        gate_reasons=[reason], gated_only=True)
+    result['message_analysis'].update(ignored_reason=reason, observation_only=True,
+                                      primary_intent_cn='已忽略', intents_cn=['已忽略'])
+    result.update(business_rows=[], entity_lookup_requests=[])
+    return result
+
+
+def _resolve_inferred_market_codes(state, raw):
+    """同市场同一完整简称的唯一在谈询价以新原文券码为准，保护已明确的代码与成交。"""
+    pending = [i for i in _active_inquiries(state)
+               if i['fields'].get('bond_code_source') == 'master' and not _is_focus_closed(state, i)
+               and not i.get('deal_locked') and not i['fields'].get('filled_volume_wan')]
+    if not pending:
+        return
+    pairs = {}
+    for line in raw.splitlines():
+        hit = BOND_CODE_FULL_RE.search(line)
+        if not hit:
+            continue
+        code, market = hit[1], hit[2].upper()
+        name = _bound_bond_name(line, code, market)
+        if name:
+            pairs.setdefault(_norm_bond_name_key(name), set()).add((code, market))
+    for inquiry in pending:
+        fields = inquiry['fields']
+        name = _norm_bond_name_key(fields.get('bond_name'))
+        if len(pairs.get(name, ())) != 1:
+            continue
+        code, market = next(iter(pairs[name]))
+        old = fields.get('bond_code')
+        if (not old or fields.get('market') not in (None, '', market)
+                or any(d.get('inquiry_id') == inquiry['inquiry_id'] for d in state['deals'])):
+            continue
+        if code == old:
+            fields.pop('bond_code_source', None)
+            continue
+        # 已有原文报价、并存多笔同名标的、或不同市场，均不能凭简称重新关联。
+        if (inquiry.get('related_quote_ids') or any(i is not inquiry and
+                _norm_bond_name_key(i['fields'].get('bond_name')) == name for i in _active_inquiries(state))):
+            continue
+        anchors = state['bond_anchors']
+        old_key = _find_anchor_key(state, old, None, fields.get('market'))
+        anchor = anchors.get(old_key)
+        new_key = _bond_key(code, None)
+        if (not anchor or anchor.get('bond_code_source') != 'master' or anchor.get('last_quote_id')
+                or new_key in anchors or _norm_bond_name_key(anchor.get('bond_name')) != name):
+            continue
+        fields.update(bond_code=code, market=market)
+        fields.pop('bond_code_source', None)
+        fields.pop('security_id', None)
+        del anchors[old_key]
+        anchor.pop('bond_code_source', None)
+        anchor.update(bond_key=new_key, bond_code=code, market=market,
+                      aliases=_build_bond_aliases(fields.get('bond_name'), code, market))
+        anchors[new_key] = anchor
+
+
 def process_spot_message(
     message: dict,
     state_input: str | dict | None = None,
     *,
     hints: dict | None = None,
     segment_sink: list | None = None,
+    product_resolver=None,
 ) -> dict:
     """逐消息执行现券上下文解析与状态演进，返回包含最新 state 和结构化结果的完整字典。"""
     validate_spot_message(message)
     state = load_spot_state(state_input, message)
+    message, ignored_reason = message_scope(message, 'spot', state=state)
+    message = scope_reply(message, 'spot')
     if (state.get('dialog_counterparty_institution') and not message.get('counterparty_institution')
             and message.get('conversation_type') != 'group'):
         message = dict(message, counterparty_institution=state['dialog_counterparty_institution'])
@@ -11280,11 +13152,29 @@ def process_spot_message(
         )
 
     # 引用：被引消息不在会话里且涉及的券全未知时，先把引文快照重放为前序消息；再归纳引用上下文
+    if ignored_reason:
+        if rep is not None:
+            rep.finish_message()
+        return _ignore_spot_turn(state, message, ignored_reason)
+    # 规则直调和历史重放也必须经过与工作流 pre 相同的短称续报判定。
+    if '_retreat_offer' not in state and '退' in raw_text and re.search(r'(?:再|继续)\s*出', raw_text):
+        handler = globals().get('prepare_reference')
+        if handler is None:
+            from huaxia.spot_reference import prepare_reference as handler
+        state, _ = handler(message, state)
     state = _maybe_replay_reply_snapshot(state, message)
     reference = _build_reference_context(state, message)
+    pending_product_question = state.pop('pending_deal_product_question', None)
+    if product_resolver is not None:
+        message = dict(message, _product_resolver=product_resolver)
 
     state['turn_seq'] = int(state.get('turn_seq', 0)) + 1
     _expire_stale_inquiries(state, message)
+    if (message.get('conversation_type') != 'group' and message.get('message_direction') == 'received'
+            and not reference.get('has_reference')
+            and not message.get('target_quote_id') and not ACK_CTX_NEGATION_RE.search(norm_raw)
+            and not CONDITIONAL_RE.search(norm_raw)):
+        _resolve_inferred_market_codes(state, norm_raw)
     state['seen_message_ids'].append(mid)
     state.setdefault('sources', {})[mid] = {
         'message_id': mid,
@@ -11521,7 +13411,68 @@ def process_spot_message(
         ticket_issues=issues,
         **_ticket_institutions(message),
     )
+    if deals and ticket_positions[0]:
+        after_deals_text = _receipt_transcript(after_deals_text, deals[0], ticket_positions[0])
+    supplement_rows = set()
+    for index in range(1, len(ticket_positions)):
+        between = after_deals_text[ticket_positions[index - 1]:ticket_positions[index]]
+        if (re.search(r'(?:补|更正|修改|变更|修正)[^\n]{0,12}(?:要素|户名|产品|账户)', between)
+                and not _AMEND_REFUSAL.search(between) and not CONDITIONAL_RE.search(between)):
+            supplement_rows.add(index)
     before_ticket, after_deals_text = _ticket_product_prefixes(after_deals_text, ticket_positions)
+    collective = not deals and _collective_action(
+        state, message, reference, norm_raw, intents=intents, deal_results=deal_results,
+        amendment_results=amendment_results, current_items=message_items, target_ids=target_inquiry_ids,
+        target_quote_ids=target_quote_ids, issues=issues, gates=gate_reasons, attribution=attribution_records,
+    )
+    followup = _deal_term_followup(state, message, norm_raw) if not deals and state.get('deals') and not collective else None
+    if collective:
+        after_deals_text, hints = '', None
+    elif followup:
+        did, gate, detail = followup
+        gate_reasons.append(gate)
+        attribution_records.append(('L5_TEMPORAL_FOCUS', f'成交 {did} {detail}'))
+        intents.append('CHAT')
+        after_deals_text, hints = '', None
+    elif not deals and state.get('deals'):
+        if '\n' in after_deals_text and _PRODUCT_LABEL_RE.search(after_deals_text):
+            lines = [line.strip() for line in after_deals_text.splitlines() if line.strip()]
+            if lines and all(_PRODUCT_CHANGE_RE.search(line) and (
+                    _PRODUCT_LABEL_RE.search(line) or re.match(r'^(?:改|更正)?(?:清算|交割|量|数量|净价|全价|价格|收益率|方向|行权|到期)', line)
+            ) for line in lines):
+                after_deals_text = ','.join(lines)
+        dialogue = _deal_product_dialogue(state, message, norm_raw, reference, pending_product_question, issues)
+        if dialogue is not None:
+            after_deals_text = ''
+            gate_reasons.append('DEAL_PRODUCT_DIALOGUE')
+            if dialogue:
+                target, updates = dialogue
+                evidence = _deal_products(message, updates, target, issues)
+                if updates and _apply_deal_amendment(
+                    state, target, message, amendment_results, attribution_level='L2_REPLY_REFERENCE',
+                    product_evidence=evidence, **updates,
+                ):
+                    deal_results.append(copy.deepcopy(target))
+                    message_items.append(copy.deepcopy(target))
+                    intents.append('DEAL_AMEND')
+                    attribution_records.append(('L2_REPLY_REFERENCE', '按唯一成交和问户侧更新产品'))
+            elif state.get('pending_deal_product_question'):
+                attribution_records.append(('L2_REPLY_REFERENCE', '询问原成交产品，等待对应方答复'))
+        elif _is_pure_ack(norm_raw) and len(state['seen_message_ids']) >= 2:
+            prev_mid = state['seen_message_ids'][-2]
+            previous = state['sources'].get(prev_mid) or {}
+            recent = [d for d in _live_deals(state) if (d.get('last_revision') or {}).get('source_message_id') == prev_mid
+                      and _deal_on_message_day(state, d, message)]
+            group_revision = set(previous.get('group_revision_ids') or ())
+            if (recent and (len(recent) == 1 or group_revision == {d['deal_id'] for d in recent})
+                    and previous.get('message_direction') != message.get('message_direction')
+                    and (not (reference['has_reference'] or message.get('target_quote_id'))
+                         or _reply_deals(state, message) == recent)):
+                for amended in recent:
+                    _confirm_deal_revision(state, amended, mid)
+                after_deals_text = ''
+                intents.append('ACK')
+                gate_reasons.append('DEAL_REVISION_CONFIRMED')
     allocation_parties = set()
     after_deals_text, allocations = _receipt_details(after_deals_text, deals, allocation_parties)
     for key in ('pending_deal_amend_id', 'amendment_receipt_id'):
@@ -11534,6 +13485,78 @@ def process_spot_message(
     if not deals or reference['has_reference']:
         state.pop('amendment_receipt_id', None)
     blocked_row = None
+    # 以解析出的完整转让单据计数，不按换行数拆单。汇总、补要素和改量指令继续走原路径。
+    independent = {i for i, d in enumerate(deals) if d.get('confirmation_stage') == 'broker_ticket'
+                   and d.get('seller_raw') and d.get('buyer_raw') and d.get('volume_wan') and not d.get('amend_only')}
+    # 否定的改单行不会成为成交候选，但它已明确指向被引原单。另一张独立新单
+    # 不应继承该引用。只认同一行内的否定、改口、原券码及转让标识，普通否定语无效。
+    separate_reply = False
+    if len(independent) == 1 and reference['has_reference'] and _AMEND_REFUSAL.search(after_deals_text):
+        prior = (_reply_targets_deal(state, message) or {}).get('fields') or {}
+        code = str(prior.get('bond_code') or '').split('.')[0]
+        single = deals[next(iter(independent))]
+        if code and single.get('bond_code') and not _deal_bond_same(prior, single):
+            separate_reply = any(
+                _AMEND_REFUSAL.search(row) and _TICKET_CORRECTION_RE.search(row)
+                and _TICKET_TRANSFER.search(row) and _ticket_has_code(row)
+                and re.search(r'(?<![0-9])' + re.escape(code) + r'(?![0-9])', row)
+                for row in after_deals_text.splitlines()
+            )
+    # 先用原成交尚未被本轮写回的要素确定竞争关系。不同产品均可改，但同文中与原户相符的
+    # 完整回单优先于另一张仅券向量价相同的单；交换两行的先后不能改变分配。
+    owners = {}
+    seen_legs = set()
+    if len(independent) > 1:
+        legs = {i: dict(deals[i]) for i in independent if not deals[i].get('direction_conflict')}
+        for leg in legs.values():
+            _map_ticket_parties(leg, identity_profile)
+        referenced_deals = {d['deal_id'] for d in _reply_deals(state, message)}
+        rankings = {}
+        unchanged = {}
+        for old in _live_deals(state):
+            did, original = old['deal_id'], old['fields']
+            if did not in referenced_deals and not _deal_on_message_day(state, old, message):
+                continue
+            scores = {}
+            for i, leg in legs.items():
+                if (_agreement_conflict(original, leg) or not _ticket_identity_matches(original, leg)
+                        or not _amendment_name_matches(original, leg)
+                        or _opposite_institution_conflict(original, leg, message)):
+                    continue
+                same_number = bool(leg.get('agreement_no') and leg['agreement_no'] == original.get('agreement_no'))
+                same_size = _num_close(original.get('volume_wan'), leg.get('volume_wan'))
+                if not same_size and did not in referenced_deals and did != pending_before:
+                    continue
+                product_match = not _ticket_product_conflict(original, leg)
+                scores[i] = (same_number, same_size, product_match)
+                if same_size and product_match:
+                    literal = bool(leg.get('evidence_text') and old.get('evidence_text') == leg['evidence_text'])
+                    same_account = any(original.get(k) and leg.get(k)
+                                       for k in ('our_account_raw', 'counterparty_account_raw'))
+                    if literal or same_account:
+                        unchanged.setdefault(i, {})[did] = (same_number, literal)
+            if scores:
+                rankings[did] = scores
+        # 同批同要素时优先核完产品户唯一一致的回单。原户也重复时，只用整行完全一致的
+        # 证据作消歧，不能单凭项号认领另一笔；余下单据才可依据唯一目标改户。
+        exact = {}
+        for i, matches in unchanged.items():
+            strongest = max(matches.values())
+            ids = [did for did, score in matches.items() if score == strongest]
+            if len(ids) == 1:
+                exact[i] = ids[0]
+        for did, scores in rankings.items():
+            available = {i: score for i, score in scores.items() if i not in exact or exact[i] == did}
+            best = max(available.values(), default=None)
+            rows = {i for i, score in available.items() if score == best}
+            if (len(rows) > 1 and not best[2] and len({
+                    (_product_key(legs[i].get('our_account_raw')), _product_key(legs[i].get('counterparty_account_raw')))
+                    for i in rows}) > 1):
+                rows.clear()
+                issues.append({'message_id': mid, 'code': 'DEAL_AMEND_TARGET_CONFLICT',
+                               'target_ref': did, 'source': 'deal_terms',
+                               'reason': '多张完整单据对应不同产品，无法唯一确定改户目标，保留原单并逐笔核对新单'})
+            owners[did] = rows
     for index, d in enumerate(deals):
         # 处理原文中位于本张单据之前的更正，此时“上一笔”不能指向尚未入账的新单。
         for line in before_ticket.get(index, ()):
@@ -11559,6 +13582,16 @@ def process_spot_message(
                     blocked_row = row
                     issues.append({'message_id': mid, 'code': 'DEAL_AMEND_TARGET_CONFLICT'})
                     continue
+        separate = (len(independent) > 1 or separate_reply) and index in independent
+        reserved = set()
+        if separate:
+            if d.get('leg_no') is not None and d.get('evidence_text'):
+                key = (d['leg_no'], d['evidence_text'])
+                if key in seen_legs:
+                    continue
+                seen_legs.add(key)
+            used = state.get('message_quote_links', {}).get(mid, ())
+            reserved = {did for did, rows in owners.items() if index not in rows or did in used}
         previous_count = len(deal_results)
         _ingest_deal_ticket(
             state,
@@ -11571,6 +13604,10 @@ def process_spot_message(
             attribution_records,
             amendment_results,
             issues,
+            ticket_start=ticket_positions[index],
+            ticket_end=ticket_positions[index + 1] if index + 1 < len(ticket_positions) else None,
+            separate_legs=separate, reserved=reserved,
+            supplement=index in supplement_rows,
         )
         if rep is not None and len(deal_results) > previous_count:
             rep.deal_lines.append({
@@ -11604,13 +13641,46 @@ def process_spot_message(
             gate_reasons.append('MARKET_TRADE_REFERENCE')
             after_deals_text = ''
 
+    if not deals and _quote_reference_conflict(state, message, reference, after_deals_text):
+        reason = '消息中的券码、市场或期次与引用报价不符，未修改原询价'
+        issues.append({'message_id': mid, 'code': 'BOND_REFERENCE_CONFLICT', 'reason': reason})
+        gate_reasons.append('BOND_REFERENCE_CONFLICT')
+        attribution_records.append(('UNRESOLVED', reason))
+        after_deals_text, hints = '', None
+
+    # 在匹配历史别名、恢复价格尾数之前处理整条券名，不能把纯标的登记为空行情。
+    name_only = (_single_name_evidence(after_deals_text) if after_deals_text and not deals
+                 and not reported_deal and message.get('message_direction') == 'received' else None)
+    if name_only:
+        completed, linked = _complete_counter_bond(state, message, reference, name_only)
+        if completed:
+            quote_results.append(copy.deepcopy(completed))
+            target_quote_ids.append(completed['quote_id'])
+            message_items.extend(copy.deepcopy([completed, *linked]))
+            target_inquiry_ids.extend(i['inquiry_id'] for i in linked)
+            intents.append('BOND_NAME_COMPLETED')
+            attribution_records.append(('L1_EXPLICIT_BOND', '同一报价方补全上轮唯一券名，原报价价量不变'))
+        elif any(_deal_bond_same(d['fields'], name_only) and _deal_on_message_day(state, d, message)
+                 for d in _live_deals(state)):
+            gate_reasons.append('DEAL_LOCKED')
+            name_only = None
+        after_deals_text = ''
+
     # 4. 提取结构化私域行情（单条或批量 2~33 条）
     if after_deals_text:
         after_deals_text = _split_multi_bond_lines(after_deals_text, state)
     q_seg_log: list[dict] | None = [] if rep is not None else None
-    market_quotes, remaining_utterance = (
-        parse_market_quotes(after_deals_text, segment_log=q_seg_log) if after_deals_text else ([], '')
-    )
+    wrapped_quote = (_wrapped_counter_quote(after_deals_text)
+                     if after_deals_text and not deals and message.get('message_direction') == 'received' else None)
+    if wrapped_quote:
+        market_quotes, remaining_utterance = [wrapped_quote], ''
+        if q_seg_log is not None:
+            q_seg_log.append({'line_no': 1, 'text': after_deals_text, 'span': (0, len(after_deals_text)),
+                              'status': 'PARSED', 'quote_index': 0})
+    else:
+        market_quotes, remaining_utterance = (
+            parse_market_quotes(after_deals_text, segment_log=q_seg_log) if after_deals_text else ([], '')
+        )
     lot_bonds = set()
     if not market_quotes and not deals and not reference.get('has_reference') and not message.get('target_quote_id'):
         simple, lot_bonds = _short_quote_lots(remaining_utterance)
@@ -11690,7 +13760,7 @@ def process_spot_message(
         target_quote_ids.append(q_ent['quote_id'])
 
     # F-C 的残余行和规则识别使用同样的收发边界。
-    if isinstance(hints, dict) and hints.get('extra_quote_lines'):
+    if isinstance(hints, dict) and hints.get('extra_quote_lines') and not name_only:
         residual_nos = {int(item['line_no']) for item in (q_seg_log or []) if item.get('status') == 'RESIDUAL' and item.get('line_no') is not None}
         allow_all_extra = not bool(q_seg_log)
         for eq_item in sorted(hints.get('extra_quote_lines') or [], key=lambda x: str((x or {}).get('source_patch_id') or '')):
@@ -11721,6 +13791,8 @@ def process_spot_message(
                 volume_wan=eq_item.get('ofr_volume_wan') if eq_item.get('ofr_volume_wan') is not None else eq_item.get('bid_volume_wan'),
             )
             q_extra['evidence_text'] = str(eq_item.get('evidence') or '')
+            if _detect_direction(q_extra['evidence_text'], 'received', identity_profile=identity_profile)[1] == q_extra['quote_side']:
+                q_extra['side_source'] = 'explicit'
             q_ent_ex = _ingest_market_quote(
                 state,
                 q_extra,
@@ -11778,24 +13850,6 @@ def process_spot_message(
         attribution_records.append(('L1_EXPLICIT_BOND' if reported_deal.get('bond_code') else 'UNRESOLVED',
                                     '独立明价成交，按明示收益率记录，缺少必要要素时待核'))
 
-    # S2 / FR-06.1：对手单券单行「价 量 出/还能要」是冲着我方的定向提议，建询价单
-    if (
-        same_msg_quote is not None
-        and len(market_quotes) == 1
-        and not deals
-        and _is_counter_directed_single_quote(state, message, market_quotes[0], remaining_utterance)
-    ):
-        _open_counter_directed_inquiry(
-            state,
-            same_msg_quote,
-            same_msg_anchor,
-            message,
-            message_items,
-            intents,
-            target_inquiry_ids,
-            attribution_records,
-        )
-
     # 5. 解析剩余口语询价/议价/非标数字/改价改量/户名交割补充
     if remaining_utterance:
         _process_utterance_text(
@@ -11825,11 +13879,31 @@ def process_spot_message(
             identity_profile=identity_profile,
         )
 
+    # S2 / FR-06.1：格式化、口语和补充行全部入簿后再判断本轮是否只有一个定向报价。
+    recap = not is_sent and _same_bond_quote_recap(quote_results, norm_raw)
+    if ((len(quote_results) == 1 or recap) and not (deals or deal_results or reported_deal or trade_offer or name_only)
+            and not is_sent and not issues and not gate_reasons):
+        quote = quote_results[-1]
+        qf = quote['fields']
+        tail = remaining_utterance if market_quotes else ''
+        if (quote.get('status') == 'active' and not quote.get('parent_fuzzy_inquiry_id')
+                and _is_counter_directed_single_quote(state, message, qf, tail, wrapped=bool(wrapped_quote or recap))):
+            live = [i for i in _active_inquiries(state) if not _is_focus_closed(state, i)
+                    and _inquiry_matches_bond(i, qf.get('bond_code'), qf.get('bond_name'), qf.get('market'))]
+            if not (live or target_inquiry_ids or reference.get('has_reference') or message.get('target_quote_id')):
+                _open_counter_directed_inquiry(
+                    state, quote, same_msg_anchor, message, message_items, intents,
+                    target_inquiry_ids, attribution_records,
+                )
+            if any(i['inquiry_id'] in target_inquiry_ids and quote['quote_id'] in i.get('related_quote_ids', ())
+                   for i in state['inquiries']):
+                quote['directed'] = True
+
     if trade_offer and not reported_deal and (quote_results or target_inquiry_ids) and not issues:
         notices.append({'code': 'TRADE_PRICE_OFFER'})
 
     # F-A/F-B 双确认后的高风险新建询价（hints.new_inquiries）
-    if (isinstance(hints, dict) and hints.get('new_inquiries') and not reported_deal and not sent_bonds
+    if (isinstance(hints, dict) and hints.get('new_inquiries') and not reported_deal and not sent_bonds and not name_only
             and 'UNASSIGNED_ACCOUNT' not in gate_reasons):
         is_sent_msg = (message.get('message_direction') or 'received') != 'received'
         for ni_item in sorted(hints.get('new_inquiries') or [], key=lambda x: str((x or {}).get('source_patch_id') or '')):
@@ -11928,12 +14002,32 @@ def process_spot_message(
     if rep is not None:
         rep.finish_message()
 
+    if name_only and not quote_results:
+        bond_mentions = [{k: name_only[k] for k in ('bond_code', 'market', 'bond_name')}]
+        if (not name_only['corrected'] and message.get('conversation_type') != 'group'
+                and not reference.get('has_reference') and not message.get('target_quote_id')):
+            state['sources'][mid].update(designated_bond=bond_mentions[0], dialog_signature=_dialog_signature(message))
     if bond_mentions and set(intents) <= {'ACK', 'CHAT'} and not target_inquiry_ids and not deal_results:
         intents = ['BOND_INFO']
         state['sources'][mid]['bond_info_only'] = True
     elif not intents:
         intents.append('NEW_QUOTE' if market_quotes and quote_results and not target_inquiry_ids and not deal_results else 'CHAT')
     source = state['sources'][mid]
+    receipt_ids = source.get('receipt_ids') or {}
+    if len(deal_results) + len(receipt_ids) == 1 and not (quote_results or amendment_results or issues):
+        # 仅核对的同号回单不在新增成交结果中，也能为下一句重复量提供唯一依据。
+        single = deal_results[0] if deal_results else _deal_by_id(state, next(iter(receipt_ids)))
+        if (single and single.get('status') in ('matched', 'confirmed')
+                and set(intents) <= ({'ACK'} if receipt_ids else {'MATCH_CONFIRM', 'DEAL_REPORT'})
+                and not set(target_inquiry_ids).difference({single.get('inquiry_id')})):
+            source['single_trade_id'] = single['deal_id']
+            source['dialog_signature'] = _dialog_signature(message)
+    # 实际新报价、补充及换券会建立自己的上下文。否定、单要素认可或等待不授权下一句裸成交。
+    if source.pop('check_take_interruption', False) and set(intents) <= {'CHAT', 'ACK', 'CANCEL'}:
+        source['priced_take_blocked'] = True
+        gate_reasons.append('HOLD_CHAT')
+        if not (quote_results or amendment_results or deal_results or 'CANCEL' in intents):
+            target_inquiry_ids.clear()
     # 中间的补量衔接语可能只带焦点询价 ID，尚未写入消息与询价的业务关联。
     if (is_sent and target_inquiry_ids) or (not is_sent and intents in (['ACK'], ['CHAT'])):
         source['dialog_signature'] = _dialog_signature(message)
@@ -12066,7 +14160,7 @@ def _bound_bond_name(raw, code, market):
         hit = matches[0]
         if market and hit[2] and market != hit[2].upper():
             continue
-        for name in NEW_BOND_NAME_RE.finditer(line):
+        for name in _bond_name_matches(line, NEW_BOND_NAME_RE):
             value = re.sub(r'\(\d{6,9}\)$', '', name[0])
             if any(w in value for w in NEW_BOND_NAME_STOPWORDS):
                 continue
@@ -12143,6 +14237,38 @@ def _bind_inquiry_evidence(state, message, target_ids, items, quotes):
                 item['fields'].update(patch)
 
 
+def _finish_inquiry_direction(state, message, targets, items):
+    """仅在已确定的新私聊询价上补方向，保留证据级别。默认方向不等于本方曾在该侧报过价。"""
+    if message.get('conversation_type') == 'group' or not targets:
+        return
+    selected = set(targets)
+    for inquiry in state.get('inquiries') or []:
+        if (inquiry.get('inquiry_id') not in selected or inquiry.get('created_message_id') != message['message_id']
+                or inquiry.get('status') in ('expired', 'cancelled', 'filled')):
+            continue
+        f = inquiry['fields']
+        if f.get('our_direction') in ('ofr', 'bid'):
+            continue
+        side = f.get('counter_market_quote_side')
+        direction = {'ofr': 'bid', 'bid': 'ofr'}.get(side)
+        reason = 'counter_quote'
+        if not direction and len(selected) == 1:
+            raw = str(message.get('raw_text') or '').strip()
+            if not (CONDITIONAL_RE.search(raw) or ACK_CTX_NEGATION_RE.search(raw) or '\n' in raw):
+                action = _our_deal_word_direction(raw)
+                if re.fullmatch(r'(?:\d+(?:万|亿|kw)?\s*)?给(?:你|您)?[了吧啦!！。~～]*', raw, re.I):
+                    action = 'ofr'
+                if action:
+                    direction = action if message.get('message_direction') == 'sent' else {'bid': 'ofr', 'ofr': 'bid'}[action]
+                    reason = 'action'
+        f['our_direction'] = direction or 'bid'
+        f['our_direction_source'] = reason if direction else 'default_bid'
+        _enrich_inquiry_bid_ofr_highlight(inquiry)
+        for item in items:
+            if item.get('inquiry_id') == inquiry['inquiry_id'] and not item.get('deal_id') and item.get('fields'):
+                item['fields'].update(f)
+
+
 def _format_spot_output(
     state: dict,
     message: dict,
@@ -12173,6 +14299,8 @@ def _format_spot_output(
     now_h = _message_epoch_hours(message.get('message_time'))
     if not deal_results and not gated_only and not issues:
         _bind_inquiry_evidence(state, message, target_inquiry_ids, message_items, quote_results)
+    if not gated_only:
+        _finish_inquiry_direction(state, message, target_inquiry_ids, message_items)
     current_results = [
         _enrich_inquiry_bid_ofr_highlight(copy.deepcopy(inq))
         for inq in state.get('inquiries', [])
@@ -12202,7 +14330,7 @@ def _format_spot_output(
     business_records = build_business_records(state, current_mid=message.get('message_id'))
     mid_str = str(message['message_id'])
     changes = []
-    if intents != ['DUPLICATE_IGNORED']:
+    if intents not in (['DUPLICATE_IGNORED'], ['BOND_NAME_COMPLETED']):
         for q in quote_results:
             changes.append({
                 'event_type': 'cancel_quote' if q.get('status') == 'cancelled' else 'quote',
@@ -12239,6 +14367,7 @@ def _format_spot_output(
                 'event_type': 'amend',
                 'amendment_id': am.get('amendment_id'),
                 'target_type': am.get('target_type'),
+                **({'deal_id': am['deal_id']} if am.get('deal_id') else {}),
                 'inquiry_id': am.get('inquiry_id'),
                 'quote_id': am.get('quote_id'),
                 'version': am.get('version'),
@@ -12274,10 +14403,19 @@ def _format_spot_output(
         primary_intent = 'NEEDS_CLARIFICATION'
     else:
         primary_intent = 'CHAT'
-    market_only = quote_results and is_market_quote_intent(intents, target_inquiry_ids, deal_results)
+    quote_scope = None
+    if 'BOND_NAME_COMPLETED' in intents:
+        quote_scope = 'identity'
+    elif quote_results and {'NEW_QUOTE', 'COUNTER_QUOTE'}.intersection(intents):
+        if len(quote_results) > 1:
+            quote_scope = 'batch'
+        elif quote_results[0].get('directed'):
+            quote_scope = 'directed'
+        elif is_market_quote_intent(intents, target_inquiry_ids, deal_results):
+            quote_scope = 'single'
+    quote_label = {'single': '单券报价', 'batch': '批量报价', 'directed': '定向报价'}.get(quote_scope)
     intents_cn = [
-        '批量报价' if ((market_only and it in ('NEW_QUOTE', 'COUNTER_QUOTE'))
-                   or (it == 'NEW_QUOTE' and len(quote_results) >= 2))
+        quote_label if (quote_label and it in ('NEW_QUOTE', 'COUNTER_QUOTE'))
         else SPOT_INTENT_LABELS_CN.get(it, it) for it in intents
     ]
     if intents_cn:
@@ -12303,6 +14441,10 @@ def _format_spot_output(
     confirmed_only = (
         'MATCH_CONFIRM' in intents
         and not issues and not re.search(r'\d|行权|到期|发|放|户|清算|交割', raw_for_fast)
+    ) or (
+        formal_ticket_in_message and set(intents) == {'ACK'} and not issues
+        and not (target_inquiry_ids or quote_results or amendment_results)
+        and bool((state.get('sources', {}).get(mid_str) or {}).get('receipt_ids'))
     )
     # 模型只能补缺失字段。对手发言不能改本方量、户名和清算，且只有明确复述本方价才可补它。
     # 唯一目标的券码和对手价量均已齐备、也无行权或复述信息时，不再请求一个必被丢弃的补充。
@@ -12317,10 +14459,18 @@ def _format_spot_output(
         selected = _inquiry_by_id(state, target_inquiry_ids[0])
         terms = (selected or {}).get('fields') or {}
         # 发言方可补的方向、收益率和量已齐，不能再用可选的模型输出改写这些证据。
+        # 已定位单券且唯一数字已还原为本方收益率时，没有第二个独立数量依据。
+        price_only = (terms.get('price_notation') == 'YIELD_SHORTHAND'
+                      and terms.get('bond_code') and terms.get('bond_name')
+                      and terms.get('our_direction_source') != 'default_bid'
+                      and selected.get('updated_message_id') == mid_str
+                      and not re.search(r'[\n万亿千百手张元份]|(?i:kw|[kwe])(?![a-z])', raw_for_fast)
+                      and re.findall(r'\d+(?:\.\d+)?', raw_for_fast) == [terms.get('raw_price_token')])
         complete_sender = (terms.get('our_direction') in ('bid', 'ofr') and terms.get('yield_pct') is not None
-                           and terms.get('volume_wan') is not None)
-    patch_allowed = not (gated_only or bond_mentions or 'CANCEL' in intents or 'DEAL_REPORT' in intents or deal_results or confirmed_only or complete_counter or complete_sender
-                         or {'MARKET_TRADE_REFERENCE', 'UNASSIGNED_ACCOUNT', 'DEAL_AMEND_CONFLICT'}.intersection(gate_reasons or ()))
+                           and (terms.get('volume_wan') is not None or price_only))
+    patch_allowed = not (gated_only or bond_mentions or 'BOND_NAME_COMPLETED' in intents or 'CANCEL' in intents or 'DEAL_REPORT' in intents or deal_results or confirmed_only or complete_counter or complete_sender
+                         or {'MARKET_TRADE_REFERENCE', 'UNASSIGNED_ACCOUNT', 'DEAL_AMEND_CONFLICT',
+                             'COLLECTIVE_INSTRUCTION'}.intersection(gate_reasons or ()))
     # 没有可写目标的普通文本不发起空仲裁。图像识别使用独立的工作流分支。
     no_open_target = not any(
         i.get('status') not in ('filled', 'cancelled', 'expired', 'withdrawn') and not i.get('deal_locked')
@@ -12341,7 +14491,7 @@ def _format_spot_output(
         'attribution_level': attr_level,
         'attribution_reason': attr_reason,
         'shorthand_recognitions': shorthands,
-        'quote_count_in_message': len(quote_results),
+        'quote_count_in_message': 0 if quote_scope == 'identity' else len(quote_results),
         'amendment_count_in_message': len(amendment_results),
         'deal_count_in_message': len([d for d in deal_results if d.get('status') != 'withdrawn']),
         'withdrawn_count_in_message': len(all_withdrawn),
@@ -12350,6 +14500,38 @@ def _format_spot_output(
         'gate_reasons': list(gate_reasons or []),
         'notices': list(notices or []),
     }
+    if intents != ['DUPLICATE_IGNORED']:
+        question = state.get('pending_deal_product_question')
+        if question and question.get('source_message_id') == mid_str:
+            analysis['deal_product_question'] = dict(question)
+        revisions = [_deal_revision(am) for am in amendment_results if am.get('target_type') == 'deal']
+        confirmed = (state.get('sources', {}).get(mid_str) or {}).pop('confirmed_deals', {})
+        for did, evidence in confirmed.items():
+            revision = (_deal_by_id(state, did) or {}).get('last_revision')
+            if revision and revision['source_message_id'] != mid_str:
+                revisions.append({**copy.deepcopy(revision), 'status': 'confirmed',
+                                  'confirmation_message_id': mid_str, 'confirmation_turn': state.get('turn_seq'),
+                                  'confirmation_evidence': evidence})
+        if revisions:
+            analysis['deal_revisions'] = revisions
+        receipt_ids = (state.get('sources', {}).get(mid_str) or {}).pop('receipt_ids', {})
+        if receipt_ids:
+            changed = {d.get('deal_id') for d in deal_results} | set(confirmed)
+            originals = {d['deal_id']: d for d in _live_deals(state) if d.get('deal_id') in receipt_ids}
+            receipts = [_receipt_snapshot(originals[did], mid_str, leg)
+                        for did, leg in receipt_ids.items() if did in originals and did not in changed]
+            if receipts:
+                analysis['receipt_confirmations'] = receipts
+                analysis['receipt_confirmation_count_in_message'] = len(receipts)
+    if quote_scope:
+        analysis['quote_scope'] = quote_scope
+    if quote_scope == 'identity':
+        f = quote_results[0]['fields']
+        start = norm_spot_text(raw_for_fast).find(f['bond_name'])
+        analysis['bond_name_evidence'] = {
+            **bond_name_parts(f['bond_name']), 'bond_code': f.get('bond_code'), 'market': f.get('market'),
+            'span': [start, start + len(f['bond_name'])] if start >= 0 else None,
+        }
     # 本轮明示要素供业务视图只读展示，避免宿主根据原文二次拆单，或将上轮报价要素套入口头确认。
     if quote_results or deal_results or target_inquiry_ids:
         analysis['formal_ticket_in_message'] = formal_ticket_in_message

@@ -195,7 +195,7 @@ def build():
     brokers_code=_strip_future((ROOT/'huaxia/money_brokers.py').read_text())
     matching_code='\n'.join(_strip_future((ROOT/('huaxia/'+name+'.py')).read_text()) for name in ('prompt_injection','source_evidence','entity_resolution','release_policy','context_matching'))
     core='\n'.join(_strip_future((ROOT/'huaxia'/name).read_text())
-                   for name in ('identity.py', 'workflow_wire.py', 'context_engine.py'))
+                   for name in ('identity.py', 'workflow_wire.py', 'message_scope.py', 'context_engine.py'))
     adapters=_strip_future((ROOT/'huaxia/context_workflow.py').read_text())
     guards=_strip_future((ROOT/'huaxia/context_guards.py').read_text())
     guards+='\n'+_strip_future((ROOT/'huaxia/funding_blocks.py').read_text())
@@ -248,7 +248,7 @@ def build():
     preimg_code=pre_body+'def main(message_json,state_json="{}",history_json="[]",master_data_json="[]",images_present=None):\n    return _pre_main(message_json,state_json,history_json,True,master_data_json,images_present)\n'
     # 修复 D3 + P1-1：prompt_code 剔除用不到的 entity_resolution/context_matching 并裁剪不可达顶层定义；所有节点无损剥离注释与文档字符串
     prompt_code='from __future__ import annotations\n\n'+core+'\n'+guards+'\n'+brokers_code+'\n'+ocr_code+'\n'+amendment_code+'\n'+security_code+'\n'+adapters+'\ndef main(message_json,state_json,history_json="[]",ocr_output="",security_base_state_json=""):\n    return prepare_money_model_prompt(message_json,state_json,history_json,ocr_output,security_base_state_json)\n'
-    prompt_code=prune_unused_top_level(prompt_code,('main','prepare_money_model_prompt','prepare_prompt','normalize_ocr_text','ocr_normalization_trace','load_state','_record_source','_state_output','_expire_stale_inquiries'))+'\napply_events = None\n'
+    prompt_code=prune_unused_top_level(prompt_code,('main','prepare_money_model_prompt','prepare_prompt','normalize_ocr_text','ocr_normalization_trace','load_state','_record_source','_state_output','_instant','am_link_inquiry_views','_expire_stale_inquiries'))+'\napply_events = None\n'
     finish_code='from __future__ import annotations\n\n'+core+repo_factory+collateral_factory+validator_factory+'\n'+quote_code+'\n'+collateral_code+'\n'+guards+'\n'+brokers_code+'\n'+amendment_code+'\n'+matching_code+'\n'+converged_repo_code+'\n'+adapters+'\ndef main(model_output,message_json,state_json,master_data_json="[]",security_base_state_json="",model_refs_json=""):\n    return contextual_result(model_output,message_json,state_json,master_data_json,security_base_state_json,model_refs_json)\n'
     # Dify 沙箱约定：无损瘦身并在每个 code 节点顶部（from __future__ 之后）注入 _DIFY_SANDBOX = True 与 DeprecationWarning 过滤
     pre_code,preimg_code,prompt_code,finish_code=(inject_sandbox_marker(minify_sandbox_code(c)) for c in (pre_code,preimg_code,prompt_code,finish_code))
@@ -341,6 +341,7 @@ def main():
     target_difytest=build_money_difytest(quiet=True)
     manifest={f.relative_to(ROOT).as_posix():hashlib.sha256(f.read_bytes()).hexdigest() for f in [p,target_118,target_difytest,ROOT/'huaxia/identity.py',ROOT/'huaxia/workflow_wire.py',ROOT/'huaxia/context_engine.py',ROOT/'huaxia/context_fast_rules.py',ROOT/'huaxia/repo_rules.py',ROOT/'huaxia/quote_conditions.py',ROOT/'huaxia/context_amendments.py',ROOT/'huaxia/context_guards.py',ROOT/'huaxia/ocr_normalize.py',ROOT/'huaxia/entity_resolution.py',ROOT/'huaxia/source_evidence.py',ROOT/'huaxia/release_policy.py',ROOT/'huaxia/context_matching.py',ROOT/'huaxia/collateral_rules.py',ROOT/'huaxia/context_collateral.py',ROOT/'huaxia/guard.py',ROOT/'schemas/contract.json',ROOT/'huaxia/context_workflow.py',ROOT/'prompts/context-events.txt',ROOT/'prompts/context-collateral-events.txt',ROOT/'schemas/context-contract.json',ROOT/'schemas/quote-conditions.json']}
     manifest['huaxia/prompt_injection.py']=hashlib.sha256((ROOT/'huaxia/prompt_injection.py').read_bytes()).hexdigest()
+    manifest['huaxia/message_scope.py']=hashlib.sha256((ROOT/'huaxia/message_scope.py').read_bytes()).hexdigest()
     manifest['huaxia/funding_blocks.py']=hashlib.sha256((ROOT/'huaxia/funding_blocks.py').read_bytes()).hexdigest()
     for extra_rel in ('huaxia/money_brokers.py','huaxia/bond_identity.py','huaxia/repo_parser/targets.py',
                       'huaxia/repo_parser/collateral_binding.py','huaxia/repo_parser/rules.py',

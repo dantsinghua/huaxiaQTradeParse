@@ -63,7 +63,7 @@ def _check_accounts(rows, message, es, *, allocated_slot=None):
             if not value:
                 continue
             binding = (es.get('slots') or {}).get(slot) or es.get(slot + '_entity') or {}
-            if (isinstance(binding, dict) and binding.get('entity_type') in ('product', 'plan')
+            if (slot == 'our_account' and isinstance(binding, dict) and binding.get('entity_type') == 'plan'
                     and binding.get('match_status') != 'ambiguous'
                     and not binding.get('review_required')
                     and value in (binding.get('short_name'), binding.get('full_name'))):
@@ -502,7 +502,7 @@ def money_review_flags(message, result, resolved, initial=()):
     return flags
 
 
-def project_money_workflow_rows(message, result, *, es_resolved, fast_path):
+def project_money_workflow_rows(message, result, *, es_resolved, fast_path, prior_review_flags=()):
     """在工作流中生成逐轮明细、同序主键和业务行。价量快照只随当前会话状态传递。"""
     state = result.get('state') or {}
     memory = state.get('money_price_memory') or {}
@@ -520,6 +520,9 @@ def project_money_workflow_rows(message, result, *, es_resolved, fast_path):
             if link.get(key):
                 prices[link[key]] = row
     result['review_flags'] = money_review_flags(message, result, es_resolved)
+    for flag in prior_review_flags:
+        if isinstance(flag, dict) and flag not in result['review_flags']:
+            result['review_flags'].append(flag)
     result['business_rows'] = build_repo_business_rows(
         result, message=message, es_resolved=es_resolved, projected_prices=prices,
         parser_trace={'fast_path': fast_path, 'risk_flags': result['review_flags']},

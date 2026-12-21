@@ -18,6 +18,7 @@ _FB_GREETING_RE = re.compile(
     r'|^(?:(?:[^\s]{1,20}(?:您好|你好|早安?|上午好|下午好|好)|早安?|您好|你好)\s+)'
 )
 _FB_RECIPIENT_PHRASE_RE = re.compile(r'(?:发给|转给|发到|给|对|向)\s*[^\s]+')
+_FB_SUBJECT_PAUSE = re.compile(r'[,，][ \t]*(?:(?:今天|今日|明天|明日|上午|下午|现在|暂时|暂|再|先)[ \t]*)*$')
 
 
 def _fb_is_explicit_external_subject(text, profile):
@@ -49,8 +50,20 @@ def _fb_dir_subject(seg, message, state=None):
     if not m:
         return 'sender'
     raw_lead = text[:m.start()]
-    # 只取紧邻方向动词之前的当前分句，避免跨逗号/问候语/受事短语误翻方向与户名归属。
+    # 只允许紧邻的裸机构、产品主语跨一个停顿逗号。称呼、受事及上一笔话题不能跨句判向。
     clause = re.split(r'[，,；;。！!？?\n]+', raw_lead)[-1].strip()
+    profile = extract_identity_profile(message, state)
+    pause = _FB_SUBJECT_PAUSE.search(raw_lead)
+    if pause:
+        lead = re.split(r'[，,；;。！!？?\n]', raw_lead[:pause.start()])[-1].strip()
+        lead = re.sub(r'^(?:我方|本方)\s*', '', lead).strip('【】[] ')
+        if (not lead or re.search(r'@|给|发到|对|向|您好|你好|老师|老板|那笔|这笔', lead)
+                or _fb_is_explicit_external_subject(lead, profile)):
+            return 'sender'
+        if (lead in (profile.get('org_aliases') or ()) or lead in (profile.get('own_account_names') or ())
+                or re.fullmatch(r'[\w（）()—－-]{2,48}(?:号|期|户|计划|产品|理财)', lead)):
+            return 'local' if has_explicit_own_institution_evidence(lead, profile) else 'sender'
+        return 'sender'
     if not clause:
         return 'sender'
     prev = None
@@ -60,7 +73,6 @@ def _fb_dir_subject(seg, message, state=None):
     clause = _FB_RECIPIENT_PHRASE_RE.sub(' ', clause).strip()
     if not clause:
         return 'sender'
-    profile = extract_identity_profile(message, state)
     tokens = clause.split()
     tail = tokens[-1] if tokens else clause
     if _fb_is_explicit_external_subject(tail, profile):
@@ -237,6 +249,18 @@ def fb_allocation(message, state, e, guard, lines):
 
 def fb_list(message, state, e, guard, lines):
     """一行一个明确账户和一组本方要素。重列保留明细，不能把旧单的存在当作拒绝拆行的理由。"""
+    # 清单的笔数声明可以和首笔同一行。只剥离不带交易要素的标题，原文仍是所有行的证据。
+    header = re.match(r'^([\u4e00-\u9fff\d \t]{1,18})[:：]\s*(.+)$', lines[0])
+    if header:
+        title = header[1].strip()
+        count = re.search(r'(\d{1,2}|[一二两三四五六七八九十]{1,3})\s*笔', title)
+        if (count and re.search(r'资金|回购|交易|询价|出|借|融入|融出', title)
+                and not re.search(r'报价|行情|更正|改|换|历史|昨天|昨日|已|撤|转|成交|作废|假设|考虑|暂|取消|合并|试|参考|预|待|不|或', title)
+                and not re.search(r'\d', title[:count.start()] + title[count.end():])
+                and fb_account(header[2], state, guard)):
+            if guard('cg_ordinal')(count[1], len(lines)) != len(lines):
+                return fb_fact(message, state, e, 'UNCONFIRMED_LIST', warning='清单声明笔数与明细不一致，请核对')
+            lines = [header[2], *lines[1:]]
     sent = message['message_direction'] == 'sent'
     fields_list = []
     subjects_list = []
@@ -469,6 +493,21 @@ def fb_direct_inquiry(message, state, e, guard, raw):
         return None
     # 单档和清单采用同一户名边界。只在识别副本里剥离句首时间，原始消息仍作为字段证据。
     account_text = FB_ACCOUNT_TIME_PREFIX.sub('', raw)
+    if subject == 'local':
+        verb = _FB_DIR_VERB_RE.search(account_text)
+        if verb:
+            lead = _FB_SUBJECT_PAUSE.sub('', account_text[:verb.start()])
+            lead = re.sub(r'^(?:我方|本方)\s*', '', lead).strip()
+            body = account_text[verb.end():]
+            # 裸机构的单档量价是本方行情，不能把机构当成产品开户。
+            if (lead in (extract_identity_profile(message, state).get('org_aliases') or ())
+                    and amounts and rates and re.fullmatch(
+                        r'\s*(?:' + FB_TENOR.pattern + r')\s*(?:' + FB_AMOUNT.pattern
+                        + r')\s+\d+(?:\.\d+)?\s*[%％]?[!！。~～\s]*', body, re.I)):
+                fields.update(rate_pct=rates[0], amount_wan=amounts[0])
+                return e['apply_events'](message, state, [{'event_type': 'quote', 'fields': fields,
+                                                          'direction_subject': 'local'}])
+            account_text = lead + account_text[verb.start():]
     accounts = list(re.finditer(
         r'(?:^|[\s，,：:；;。])([\w（）()—－-]{2,48}?(?:号|户|计划|产品))\s*(?=正回购|逆回购|借出|出借|借|出|融入|融出)', account_text))
     if len(accounts) != 1 or not rates or not guard('cg_account_shape_ok')(accounts[0][1], state):
@@ -655,14 +694,124 @@ def fb_pending_rate_turn(message, state, e, guard, raw):
                                               'fields': {'rate_pct': rate}}])
 
 
+def fb_multi_rate_reply(message, state, e, guard, raw):
+    """多档报息及同一问句下复报一档，只继承有明确来源的方向和期限。"""
+    rates = e['_rates'](raw)
+    single = len(rates) == 1
+    if (not 1 <= len(rates) <= 40 or len(set(rates)) != len(rates) or e['_amounts'](raw)
+            or not e['_exact_money_terms'](raw, [], rates) or any(e['_quote_limits'](raw).values())
+            or guard('CG_NONASSERTIVE').search(raw) or guard('CG_ACCOUNT_QUESTION').search(raw)
+            or re.search(r'起量|押|压|担保|评级|对券|只限|成交|撤|收|借|出|改|调整|户|发单|单笔|以上|以下|[+＋\-－/]|bp', raw, re.I)):
+        return None
+    mid = message['message_id']
+    closed = e['_interrupted_quote_refs'](state, message)
+    offers = [q for q in state.get('quotes') or []
+              if q.get('sender_id') == message.get('sender_id') and q.get('message_direction') == message['message_direction']
+              and q.get('source_text_complete') is not False and not q.get('superseded_by_quote_id')
+              and q.get('status') not in ('withdrawn', 'cancelled') and not q.get('unresolved_quote_conditions')
+              and not q.get('condition_evaluation_required') and q.get('quote_id') not in closed
+              and e['_proof_complete']((q.get('field_sources') or {}).get('funding_direction'), state)]
+    explicit = e['_source_tenors'](raw)
+    if explicit:
+        # 同一人紧接一条同期限行情再发多档利率，方向只能由上一条的同期限报价证明。
+        if single or len(explicit) != 1 or len(FB_TENOR.findall(raw)) != 1:
+            return None
+        tenor = next(iter(explicit))
+        previous = [q for q in offers if q.get('source_message_id') == state.get('last_message_id')
+                    and q.get('fields', {}).get('tenor') == tenor]
+        lines = [v.strip() for v in re.split(r'[,，、；;\n]', raw) if v.strip()]
+        if (len(lines) == len(rates) + 1 and re.fullmatch(r'[\u4e00-\u9fff]{1,8}', lines[0])
+                and not re.search(r'历史|昨日|均值|参考|传闻|听说|上次|他方|别家|对手|已|待|预计|可否|不|取消', lines[0])):
+            lines = lines[1:]
+        if (len(previous) != 1 or len(lines) != len(rates)
+                or any(len(e['_rates'](v)) != 1 or not re.search(r'\d+(?:\.\d+)?\s*[%％]', v) for v in lines)):
+            return None
+        direction = previous[0]['fields'].get('funding_direction')
+        direction_ids = previous[0]['field_sources']['funding_direction']['message_ids']
+        proof = {'tenor': [mid], 'funding_direction': [*direction_ids, mid], 'rate_pct': [mid]}
+    else:
+        # 未写期限时，要求对侧问句同时指明方向和期限，且中途没有新交易要素。
+        context = _fb_rate_reply_context(message, state, e, guard, offers, rates[0] if single else None)
+        lines = [line.strip() for line in raw.splitlines() if line.strip()]
+        if (not context or len(lines) != len(rates)
+                or any(not re.fullmatch(r'\d+(?:\.\d+)?\s*[%％][^\d，,；;]{0,18}', line) for line in lines)):
+            return None
+        tenor, direction, ref = context
+        proof = {'tenor': [ref], 'funding_direction': [ref], 'rate_pct': [mid]}
+    if not direction:
+        return None
+    events = [{'event_type': 'quote', 'fields': {'tenor': tenor, 'funding_direction': direction, 'rate_pct': rate},
+               'field_sources': proof} for rate in rates]
+    result = e['apply_events'](message, state, events)
+    return result if result['processing_status'] == 'ok' and len(result['quote_results']) == len(events) else None
+
+
+def _fb_rate_reply_context(message, state, e, guard, offers, repeated_rate=None):
+    pending = state.get('pending_question') or {}
+    ref = pending.get('message_id')
+    recent = state.get('seen_message_ids', [])[-16:]
+    if (ref not in recent or pending.get('question_field') not in ('acceptance', 'rate_pct')
+            or pending.get('asked_by') == message.get('message_direction')):
+        return None
+    sources = state.get('sources') or {}
+    question = sources.get(ref) or {}
+    periods = e['_source_tenors'](question.get('raw_text') or '')
+    if (len(periods) != 1 or question.get('message_direction') != pending.get('asked_by')
+            or question.get('sender_id') == message.get('sender_id')):
+        return None
+    direction = e['_direction_from_source'](question, _fb_dir_subject(question['raw_text'], question, state))
+    tenor = next(iter(periods))
+    repeated = False
+    for mid in recent[recent.index(ref):]:
+        src = sources.get(mid)
+        if not src or src.get('source_text_complete') is False or e['_privacy_filtered'](src):
+            return None
+        text = src.get('raw_text') or ''
+        if mid != ref and (not text or FB_OFFER_INTERRUPTED.search(text) or guard('cg_deal_intent')(text)
+                           or guard('CG_ANY_INSTRUCTION').search(text) or e['_source_tenors'](text)
+                           or e['_amounts'](text) or e['_direction_from_source'](src, 'sender')):
+            return None
+        if mid == ref or not e['_rates'](text):
+            continue
+        # 只允许穿过同一发言人、同一问句下完整有效的一组多档答息，不能借上轮总量。
+        tiers = [q for q in offers if q.get('source_message_id') == mid]
+        if (repeated_rate is None or repeated or len(tiers) < 2 or len(tiers) != len(e['_rates'](text))
+                or repeated_rate not in e['_rates'](text) or src.get('sender_id') != message.get('sender_id')
+                or src.get('message_direction') != message.get('message_direction')
+                or any(q.get('review_status') == 'needs_clarification'
+                       or q['fields'].get('tenor') != tenor or q['fields'].get('funding_direction') != direction
+                       or q['fields'].get('amount_wan') is not None
+                       or any(q['field_sources'].get(k, {}).get('message_ids') != [src_id]
+                              or not e['_proof_complete'](q['field_sources'].get(k), state)
+                              for k, src_id in (('tenor', ref), ('funding_direction', ref), ('rate_pct', mid)))
+                       for q in tiers)):
+            return None
+        repeated = True
+    if repeated_rate is not None and not repeated:
+        return None
+    if not any(q.get('fields', {}).get('tenor') == tenor and q['fields'].get('funding_direction') == direction
+               for q in offers):
+        return None
+    return tenor, direction, ref
+
+
 def fb_quote_reply(message, state, e, guard, raw):
     """无在办询价时，明确的问息、答息与对同一期限承量分别处理。"""
     if (not state.get('quotes') or state.get('inquiries') or state.get('deals')
             or message.get('reply_snapshot') is not None or message.get('conversation_type') == 'group'
             or guard('CG_CONDITION').search(raw) or guard('CG_NEGATED').search(raw)
             or guard('CG_ANY_INSTRUCTION').search(raw) or guard('CG_THIRD_PARTY').search(raw)
-            or e['_direction_from_source'](message, 'sender') or '\n' in raw):
+            or e['_direction_from_source'](message, 'sender')):
         return None
+    if '\n' in raw or len(e['_rates'](raw)) > 1:
+        return fb_multi_rate_reply(message, state, e, guard, raw)
+    if (re.fullmatch(r'\d+(?:\.\d+)?\s*[%％][a-zA-Z\u4e00-\u9fff~～。.!！\s]{0,10}', raw)
+            and not re.search(r'价|参考|行情|上限|下限|起|以内|以上|要|拿|成交|不|没|历史|昨天|明天|等|暂|问|考虑|只|给|昨日|传闻|听说|上次|他方|别家|对手|已|待|预计|可否', raw)
+            and not guard('cg_deal_intent')(raw) and not FB_OFFER_INTERRUPTED.search(raw)
+            and not any(token in raw for token in guard('CG_ACCOUNT_MARKERS'))):
+        repeated = fb_multi_rate_reply(message, state, e, guard, raw)
+        if repeated is not None:
+            return repeated
     rates, amounts, tenors = e['_rates'](raw), e['_amounts'](raw), e['_source_tenors'](raw)
     if not e['_exact_money_terms'](raw, amounts, rates):
         return None
@@ -822,10 +971,38 @@ def fb_market_terms(message, state, e, guard, raw):
     speaker = [q for q in offers if q.get('sender_id') == message['sender_id']
                and q.get('message_direction') == message['message_direction']
                and (not direction or q['fields']['funding_direction'] == direction)]
-    if len({q['fields']['tenor'] for q in speaker}) < 2:
-        return None
     pending = state.get('pending_question') or {}
     asked = state.get('sources', {}).get(pending.get('message_id')) or {}
+    # 对侧问过唯一的期限，本方紧接同一档再次明确报息。期限取问句，方向和利率取本句。
+    # 同价的其他期限不是本轮报价，禁止用旧库存或押品类别补出账户和数量。
+    if (direction and len(rates) == 1 and not state.get('deals') and '\n' not in raw
+            and pending.get('question_field') in ('acceptance', 'rate_pct') and not pending.get('target_id')
+            and pending.get('message_id') in state.get('seen_message_ids', [])[-16:]
+            and asked.get('message_direction') != message.get('message_direction')
+            and asked.get('sender_id') != message.get('sender_id')
+            and asked.get('source_text_complete') is not False and not e['_privacy_filtered'](asked)
+            and len(FB_GRADE.findall(raw)) <= 1 and not re.search(r'分别|多笔|分档|每档|[；;、]|另|上限|下限|只限', raw)
+            and not e['_structured_quote_events'](message, state)):
+        last = [q for q in speaker if q.get('source_message_id') == state.get('last_message_id')]
+        if (len(last) == 1 and last[0]['fields']['rate_pct'] == rates[0] and not last[0].get('min_ticket_wan')
+                and last[0].get('quote_id') not in e['_interrupted_quote_refs'](state, message)
+                and e['_source_tenors'](asked.get('raw_text') or '') == {last[0]['fields']['tenor']}
+                and e['_direction_from_source'](asked, 'sender') == direction):
+            fields = dict(tenor=last[0]['fields']['tenor'], funding_direction=direction, rate_pct=rates[0])
+            proof = dict(tenor=[pending['message_id']], funding_direction=[message['message_id']],
+                         rate_pct=[message['message_id']])
+            out = e['apply_events'](message, state, [{'event_type': 'quote', 'fields': fields, 'field_sources': proof}])
+            grade = FB_GRADE.search(raw)
+            if grade and out.get('processing_status') == 'ok' and len(out.get('quote_results') or []) == 1:
+                # 评级限定本轮这一档，不是产品名，不能从上条报价覆盖。
+                quote = out['quote_results'][0]
+                for q in (quote, *[v for v in out['state']['quotes'] if v.get('quote_id') == quote['quote_id']]):
+                    q['fields']['rating_requirement_raw'] = grade[0]
+                    q.setdefault('field_sources', {})['rating_requirement_raw'] = {
+                        'kind': 'explicit', 'message_ids': [message['message_id']], 'evidence_complete': True}
+            return out
+    if len({q['fields']['tenor'] for q in speaker}) < 2:
+        return None
     if ((pending and not asked) or asked.get('source_text_complete') is False or e['_privacy_filtered'](asked)
             or pending.get('target_id') or e['_source_tenors'](asked.get('raw_text') or '')
             or any(asked.get(k) for k in ('reply_to_message_id', 'reply_reference', 'target_quote_id'))):
@@ -1247,6 +1424,22 @@ def fb_restated_draft(event, message, state, e, guard):
         return event
     terms = ('tenor', 'funding_direction', 'amount_wan', 'rate_pct')
     required = terms if event['event_type'] == 'open' else ('amount_wan', 'rate_pct')
+    if event['event_type'] == 'update' and 'rate_pct' not in proposed:
+        # 补户时模型可能省略与前档相同的利率。必须由本轮完整报息加强依据，不能由单独报量触发。
+        proof = (item.get('field_sources') or {}).get('rate_pct') or {}
+        if (proof.get('kind') != 'matched_quote' or not proof.get('quote_id')
+                or not e['_proof_complete'](proof, state) or not re.search(r'\d+(?:\.\d+)?\s*[%％]', raw)
+                or guard('CG_NEGATED').search(raw) or not e['_exact_money_terms'](
+                    raw, e['_amounts'](raw), e['_rates'](raw))):
+            return event
+        matches = [q for q in state.get('quotes') or [] if q.get('quote_id') == proof['quote_id']
+                   and q.get('source_message_id') in proof['message_ids'] and q.get('source_text_complete') is not False
+                   and q.get('status') not in ('cancelled', 'withdrawn') and not q.get('superseded_by_quote_id')
+                   and all((q.get('fields') or {}).get(k) == fields.get(k)
+                           for k in ('tenor', 'funding_direction', 'rate_pct'))]
+        if len(matches) != 1 or proof['quote_id'] in e['_interrupted_quote_refs'](state, message):
+            return event
+        required = ('amount_wan',)
     if (any(fields.get(k) is None or (k in proposed and fields[k] != proposed.get(k)) for k in terms)
             or any(proposed.get(k) is None for k in required)
             or set(proposed) - set(terms) - {'our_account_raw', 'our_trader_raw'}

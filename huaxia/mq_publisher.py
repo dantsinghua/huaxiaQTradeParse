@@ -864,6 +864,33 @@ class MqQueuePublisher:
         """补投一条已落库记录：先 CAS 领取（status→sending + 租约），领到才发送；未领到则原样返回当前状态，不发送。"""
         return self._publish_record(rec, force=force, claimed=False)[0]
 
+    def _prepare_delivery(self, work: dict[str, Any]) -> tuple[bytes, dict, int, int]:
+        """只校验单行数据，发送、回写等外部操作均在此范围之外。"""
+        if work.get('_invalid_delivery_metadata'):
+            raise ImmutablePayloadViolationError('MQ_INVALID_DELIVERY_METADATA')
+        for field in ('domain', 'topic', 'session_id', 'parser_service', 'partition_key',
+                      'payload_json', 'payload_sha256'):
+            value = work.get(field)
+            # 早期数据库允许空 parser_service 和无键分区，但不能缺列。
+            if not isinstance(value, str) or (field not in ('parser_service', 'partition_key') and not value.strip()):
+                raise ImmutablePayloadViolationError(f'MQ_INVALID_FIELD:{field}')
+        try:
+            raw = self._verify_immutable_item(
+                work['domain'], work['topic'], work['parser_service'],
+                work['payload_json'], work['payload_sha256'],
+            )
+            payload = json.loads(work['payload_json'])
+        except (ValueError, RecursionError) as exc:
+            raise ImmutablePayloadViolationError('MQ_INVALID_PAYLOAD_JSON') from exc
+        if not isinstance(payload, dict):
+            raise ImmutablePayloadViolationError('MQ_INVALID_PAYLOAD_OBJECT')
+        try:
+            prior = int(work.get('attempts') or 0)
+        except (TypeError, ValueError, OverflowError) as exc:
+            raise ImmutablePayloadViolationError('MQ_INVALID_ATTEMPTS') from exc
+        send_time_ms = _extract_send_time_ms(work['payload_json'], work.get('send_time_ms'))
+        return raw, payload, send_time_ms, prior
+
     def _publish_record(
         self,
         rec: dict[str, Any],
@@ -881,29 +908,34 @@ class MqQueuePublisher:
             work, claim_token = self._claim_for_send(mq_id, rec, force=force)
             if work is None:
                 return self._current_view(mq_id, rec), False
-        raw_bytes = self._verify_immutable_item(
-            str(work['domain']),
-            str(work['topic']),
-            str(work['parser_service']),
-            str(work['payload_json']),
-            str(work['payload_sha256']),
-        )
-        send_time_ms = _extract_send_time_ms(str(work['payload_json']), work.get('send_time_ms'))
-        prior = int(work.get('attempts') or 0)
-        if prior >= self.max_attempts:
-            prior = 0
-        status, attempts, last_error, published_at, next_retry_ms, k_part, k_off = self._deliver_raw_bytes(
-            mq_message_id=mq_id,
-            domain=str(work['domain']),
-            route=str(work.get('route') or ''),
-            session_id=str(work['session_id']),
-            topic=str(work['topic']),
-            partition_key=str(work['partition_key']),
-            raw_bytes=raw_bytes,
-            payload_sha256=str(work['payload_sha256']),
-            send_time_ms=send_time_ms,
-            prior_attempts=prior,
-        )
+        try:
+            if not mq_id:
+                raise ImmutablePayloadViolationError('MQ_INVALID_FIELD:mq_message_id')
+            raw_bytes, payload, send_time_ms, prior = self._prepare_delivery(work)
+        except ImmutablePayloadViolationError as exc:
+            # 数据本身不可恢复。只回写当前领取令牌对应的状态，不外发或广播此条。
+            status, last_error = 'dead_letter', f'{type(exc).__name__}:{exc}'[:240]
+            prior = work.get('attempts')
+            attempts = (prior if isinstance(prior, int) and prior >= 0 else 0) + 1
+            published_at = k_part = k_off = None
+            next_retry_ms = 0
+            send_time_ms = work.get('send_time_ms')
+            payload = None
+        else:
+            if prior >= self.max_attempts:
+                prior = 0
+            status, attempts, last_error, published_at, next_retry_ms, k_part, k_off = self._deliver_raw_bytes(
+                mq_message_id=mq_id,
+                domain=work['domain'],
+                route=str(work.get('route') or ''),
+                session_id=work['session_id'],
+                topic=work['topic'],
+                partition_key=work['partition_key'],
+                raw_bytes=raw_bytes,
+                payload_sha256=work['payload_sha256'],
+                send_time_ms=send_time_ms,
+                prior_attempts=prior,
+            )
         updated = {
             **work,
             'mq_message_id': mq_id,
@@ -911,7 +943,7 @@ class MqQueuePublisher:
             'send_time_ms': send_time_ms,
             'kafka_partition': k_part if k_part is not None else work.get('kafka_partition'),
             'kafka_offset': k_off if k_off is not None else work.get('kafka_offset'),
-            'payload': json.loads(work['payload_json']),
+            'payload': payload,
             'status': status,
             'attempts': attempts,
             'max_attempts': self.max_attempts,
@@ -929,8 +961,9 @@ class MqQueuePublisher:
                 if str(r_old.get('mq_message_id') or '') == mq_id:
                     self._recent[idx_r] = updated
                     break
-            self._counts[f"{updated['topic']}:{status}"] = self._counts.get(f"{updated['topic']}:{status}", 0) + 1
-        if self.ws_hub is not None and hasattr(self.ws_hub, 'ingest_local_record'):
+            count_key = f"{updated.get('topic') or ''}:{status}"
+            self._counts[count_key] = self._counts.get(count_key, 0) + 1
+        if payload is not None and self.ws_hub is not None and hasattr(self.ws_hub, 'ingest_local_record'):
             self.ws_hub.ingest_local_record(updated)
         return copy.deepcopy(updated), True
 
@@ -960,7 +993,10 @@ class MqQueuePublisher:
             if self.db_store is not None and hasattr(self.db_store, 'claim_due_mq_outbox_records'):
                 try:
                     claimed_rows = self.db_store.claim_due_mq_outbox_records(limit=limit, lease_ms=self.claim_lease_ms)
-                except TypeError:
+                except TypeError as exc:
+                    # 仅兼容不接受 lease_ms 的旧 store，不能吞掉领取事务内部的类型错误。
+                    if "unexpected keyword argument 'lease_ms'" not in str(exc):
+                        raise
                     claimed_rows = self.db_store.claim_due_mq_outbox_records(limit=limit)
                 due_items = [x for x in claimed_rows if x.get('route') != 'staging']
                 due_items.sort(key=lambda r: _extract_send_time_ms(str(r.get('payload_json') or '{}'), r.get('send_time_ms')))

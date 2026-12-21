@@ -65,11 +65,20 @@ class SpotDecisions(unittest.TestCase):
             self.assertIsNone(out['deal_results'][0]['inquiry_id'])
             self.assertFalse(out['state']['inquiries'][0]['fields'].get('filled_volume_wan'))
 
-    def test_withdraw_target_and_its_fill_only(self):
-        out = replay(ASK, ticket(800), ticket(1600), '[withdraw msg] ' + ticket(800))
-        self.assertEqual([d['status'] for d in out['state']['deals']], ['withdrawn', 'confirmed'])
-        f = out['state']['inquiries'][0]['fields']
-        self.assertEqual((f['filled_volume_wan'], f['remaining_volume_wan']), (1600, 800))
+    def test_recall_copy_preserves_both_deals_and_their_fills(self):
+        initial_turns = (ASK, ticket(800), ticket(1600))
+        before = replay(*initial_turns)['state']
+        out = replay(*initial_turns, '[withdraw msg] ' + ticket(800))
+        self.assertEqual(out['message_analysis']['ignored_reason'], 'WITHDRAWN_COPY')
+        self.assertFalse(out.get('withdrawn_results'))
+        self.assertFalse(out['deal_results'])
+        self.assertEqual([d['status'] for d in out['state']['deals']], ['confirmed', 'confirmed'])
+        self.assertEqual(out['state']['deals'], before['deals'])
+        self.assertEqual(out['state']['inquiries'], before['inquiries'])
+        fields = out['state']['inquiries'][0]['fields']
+        filled = sum(d['fields']['volume_wan'] for d in before['deals'])
+        self.assertEqual(fields['filled_volume_wan'], filled)
+        self.assertEqual(fields['remaining_volume_wan'], fields['volume_wan'] - filled)
         self.assertFalse(replay(ASK, ticket(), '[withdraw msg] ' + ticket(1234))['deal_results'])
 
     def test_repeat_after_detached_ticket_does_not_trade_an_unpriced_size(self):

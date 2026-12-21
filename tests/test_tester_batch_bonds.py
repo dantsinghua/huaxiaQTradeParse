@@ -247,7 +247,8 @@ class PrivateBondLookupTest(_BatchCase):
         for path, request, authorized in self.lookups:
             self.assertEqual(path, "/v1/entities/fuzzy-match")
             self.assertTrue(authorized)
-            self.assertEqual(set(request), {"text", "entity_types", "size"})
+            self.assertEqual(set(request), {'text', 'entity_types', 'size', 'business_lookup'})
+            self.assertIs(request['business_lookup'], True)
             self.assertEqual(request["entity_types"], ["bond"])
             self.assertEqual(request["size"], 100)
 
@@ -277,13 +278,18 @@ class PrivateBondLookupTest(_BatchCase):
     def test_ordinary_receiver_even_on_loopback_is_not_a_private_bond_service(self):
         self.responses[NAME] = [hit("100001.IB")]
         self.quotes = [quote(name=NAME)]
-        for private, override in ((False, False), (True, True)):
-            with self.subTest(private=private, override=override):
-                job = self.execute(self.service(private=private, override=override))
-                (row,) = self.actual(job)
-                self.assertFalse(row["证券代码"])
-                self.assertEqual(row["证券简称"], NAME)
-                self.assertFalse(self.lookups)
+        for configured in (False, True):
+            source = {'BUSINESS_ES_MODE': 'configured'} if configured else {}
+            with patch.dict(self.env, source):
+                for private, override in ((False, False), (True, True)):
+                    with self.subTest(configured=configured, private=private, override=override):
+                        job = self.execute(self.service(private=private, override=override))
+                        row, = self.actual(job)
+                        self.assertFalse(row["证券代码"])
+                        self.assertEqual(row["证券简称"], NAME)
+                        self.assertFalse(self.lookups)
+                if not configured:
+                    self.local.assert_not_called()
         self.assertEqual(self.local.call_count, 2)
 
     def test_explicit_market_filters_other_venues_before_ranking(self):

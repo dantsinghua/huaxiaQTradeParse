@@ -486,9 +486,13 @@ class TestP112PipelineOverlayAndDirection(unittest.TestCase):
         })
         self.assertEqual([h['message_direction'] for h in norm_hist], ['received', 'received'])
 
-        # 省略时仍保持兼容默认
+        # 未提供任何本方证据的消息不能冒认本方，明确本方身份仍归为发送。
         _, norm_default, _, _, _ = pipe._prepare_payload({'message': {'message_id': 'd3', 'raw_text': 'hi'}})
-        self.assertEqual(norm_default['message_direction'], 'sent')
+        self.assertEqual(norm_default['message_direction'], 'received')
+        _, identified, _, _, _ = pipe._prepare_payload({
+            'message': {'message_id': 'own-identity', 'raw_text': '收到', 'sender_org': '华夏理财'},
+        })
+        self.assertEqual(identified['message_direction'], 'sent')
 
         # 显式传入无法识别的方向/角色必须拒收（同时兼容 ValueError 与 BondParserError）
         for bad_payload in (

@@ -84,7 +84,7 @@ from huaxia.im_protocol import (
     normalize_event, parse_time_ms, repair_digest,
 )
 from huaxia.media_store import FileUploadError, MediaStore, parse_upload
-from huaxia.parser_images import decode_images
+from huaxia.parser_images import available_images
 from huaxia.tester_jobs import ParseStoreUnavailable, SessionBusy, TesterJobs
 from huaxia.tester_live_runtime import LiveChannel, check_scope, exclusive_directory, make_channel, tester_paths, tester_settings
 
@@ -202,8 +202,10 @@ def _attachment_only_result(message: dict, prev_state: dict | None, attachments:
         'issues': [],
         'state': prev_state,
     }
+from huaxia.identity import slot_entity_matches
 from huaxia.es_sync_fuzzy import (
     EsFuzzyService,
+    business_es_override,
     NoRedirectHandler,
     _url_origin_tuple,
     validate_es_sync_dir,
@@ -211,17 +213,19 @@ from huaxia.es_sync_fuzzy import (
 )
 from huaxia.fuzzy_errors import log_fuzzy_error, match_error_response
 from huaxia.integrations import (
+    PARSE_LEASE_SECONDS,
     BackgroundIntegrationCoordinator,
     SourceAuthRegistry,
+    maintain_parse_lease,
     sign_webhook_payload,
     verify_webhook_signature,
 )
 from huaxia.master_db_source import MasterDataDbSource
 from huaxia.money_brokers import broker_label_id, broker_name
 from huaxia.spot_reference import add_reference_risk, prepare_reference
-from huaxia.terminal_messages import history_message, terminal_session_id, terminal_timestamp
+from huaxia.terminal_messages import history_message, private_context_rows, terminal_session_id, terminal_timestamp
 from huaxia.tester_replay import ReplayRegistry, validate_tester_result
-from huaxia.workflow_candidates import workflow_candidates
+from huaxia.workflow_candidates import effective_ocr_message, workflow_candidates
 from huaxia.mq_publisher import MqQueuePublisher
 from huaxia.parser_router import (
     DOMAIN_TO_PARSER,
@@ -244,12 +248,14 @@ from huaxia.persistence import (
 from huaxia.repo_parser import RepoPipeline
 from huaxia.repo_parser.business_view import build_repo_business_rows
 from huaxia.money_fields import money_view_rows
-from huaxia.repo_parser.money_rows import collateral_turn_records, displayed_bond, project_money_rows, project_money_workflow_rows
+from huaxia.repo_parser.money_rows import collateral_turn_records, displayed_bond, project_money_rows
+from huaxia.repo_parser.ocr_projection import complete_ocr_rows
 from huaxia.repo_parser.collateral_binding import collateral_inquiry_id, collateral_warnings
 from huaxia.repo_parser.fuzzy_enrichment import (
     account_binding,
     enrich_authoritative_ocr_result,
     enrich_repo_result_with_fuzzy_entities,
+    reconcile_ocr_review_flags,
 )
 from huaxia.repo_parser.targets import inquiry_targets, reconcile_money_target
 from huaxia.repo_parser.mq_format import build_repo_mq_messages, build_repo_raw_message_mq_item
@@ -1969,8 +1975,8 @@ def _format_spot_deal_info(
 
     cp_ent = None
     for it in ((es_entities or {}).get('items') or []):
-        if (isinstance(it, dict) and it.get('entity_type') == 'institution'
-                and it.get('role_code') != 'broker_institution' and it.get('match_status') == 'matched'):
+        if (slot_entity_matches('counterparty_institution', it)
+                and it.get('role_code') == 'counterparty_institution' and it.get('match_status') == 'matched'):
             if cp_raw and cp_raw in (it.get('short_name'), it.get('full_name'), it.get('raw_mention'), it.get('text')):
                 cp_ent = it
                 break
@@ -2021,11 +2027,57 @@ def _format_spot_deal_info(
     }
 
 
+def _inquiry_market_view(fields):
+    """原样呈现 Dify 给出的方向依据和行情快照，和双方的协商价量分开。"""
+    view = {k: fields[k] for k in (
+        'our_direction_source', 'price_reference_message_id', 'counter_market_quote_id', 'counter_market_source_message_id',
+        'counter_market_quote_side', 'counter_market_message_time',
+        'counter_market_bid_yield_pct', 'counter_market_bid_volume_wan',
+        'counter_market_ofr_yield_pct', 'counter_market_ofr_volume_wan', 'counter_market_prices',
+    ) if fields.get(k) is not None}
+    if not view.get('counter_market_quote_id'):
+        return view
+    # 追问通常没有新业务行，仍要能从当前询价看到原盘。不可用议价量填充空的市场量。
+    parts = []
+    for side, label in (('bid', '市场买盘'), ('ofr', '市场卖盘')):
+        leg = (view.get('counter_market_prices') or {}).get(side)
+        price = None
+        if leg is None:
+            rate = view.get(f'counter_market_{side}_yield_pct')
+            if rate is not None:
+                price = f'{rate}%'
+        elif isinstance(leg, dict) and not leg.get('risk') and leg.get('value') is not None:
+            kind, value = leg.get('kind'), leg['value']
+            price = {'Y': f'{value}%', 'N': f'净价 {value} 元', 'F': f'全价 {value} 元'}.get(kind)
+        size = view.get(f'counter_market_{side}_volume_wan')
+        if price or size is not None:
+            amount = str(size).removesuffix('.0') + ' 万' if size is not None else '—'
+            parts.append(f"{label} {price or '—'} / {amount}")
+    if parts:
+        view['counter_market_text'] = ' · '.join(parts)
+    return view
+
+
+def _ui_entity_summary(entities: dict | None) -> dict:
+    """未提供实体识别结果时按原文展示，不把空快照标为本地索引命中。"""
+    data = entities or {}
+    return {
+        'driver': data.get('driver') or ('unknown' if data.get('items') or data.get('slots') else 'raw'),
+        'es_index': data.get('es_index', ''),
+        'count': data.get('count', 0),
+        'counts_by_type': data.get('counts_by_type', {}),
+        'slots': data.get('slots', {}),
+        'items': data.get('items', []),
+        'elapsed_ms': data.get('elapsed_ms', 0.0),
+    }
+
+
 def build_spot_ui_view(message: dict, result: dict, elapsed_ms: float, *, es_entities: dict | None = None) -> dict:
     """构建现券统一结构化展示视图（覆盖询价ID、中文意图、双边价量与我方询价方向目标高亮、成交五要素、批量报价明细）。"""
     analysis = result.get('message_analysis') if isinstance(result.get('message_analysis'), dict) else {}
     intents = result.get('message_intents') or ['CHAT']
     intents_cn = analysis.get('intents_cn') or [SPOT_INTENT_LABELS_CN.get(it, it) for it in intents]
+    our_account_hit = ((es_entities or {}).get('slots') or {}).get('our_account')
     lookup = (es_entities or {}).get('bond_lookup') or {}
 
     def _display_record(record: dict) -> dict:
@@ -2050,9 +2102,12 @@ def build_spot_ui_view(message: dict, result: dict, elapsed_ms: float, *, es_ent
 
     primary_intent_cn = analysis.get('primary_intent_cn') or (intents_cn[0] if intents_cn else '日常沟通')
     mentions = [m for m in analysis.get('bond_mentions') or () if isinstance(m, dict)]
-    if q_list and (is_market_quote_intent(intents, analysis.get('target_inquiry_ids'), dl_list)
+    quote_scope = analysis.get('quote_scope') or ''
+    if analysis.get('ignored_reason'):
+        primary_intent_cn = '已忽略'
+    if not quote_scope and q_list and (is_market_quote_intent(intents, analysis.get('target_inquiry_ids'), dl_list)
                    or (len(q_list) >= 2 and 'NEW_QUOTE' in intents)):
-        primary_intent_cn = f'批量报价 ({len(q_list)}条)'
+        primary_intent_cn = f'批量报价 ({len(q_list)}条)' if len(q_list) > 1 else '单券报价'
 
     focus_inq = None
     for tid in (analysis.get('target_inquiry_ids') or []):
@@ -2123,9 +2178,12 @@ def build_spot_ui_view(message: dict, result: dict, elapsed_ms: float, *, es_ent
         q0 = q_list[0]
         qf = q0.get('fields') if isinstance(q0.get('fields'), dict) else {}
         parent_fuzzy_id = q0.get('parent_fuzzy_inquiry_id') or qf.get('parent_fuzzy_inquiry_id') or ''
-        q0_id = q0.get('quote_id') or 'sq-1'
-        qn_id = q_list[-1].get('quote_id') or f'sq-{len(q_list)}'
-        inquiry_id = q0_id if len(q_list) == 1 else f'{q0_id}..{qn_id} (共{len(q_list)}条)'
+        q0_id = q0.get('quote_id') or ''
+        qn_id = q_list[-1].get('quote_id') or ''
+        if len(q_list) == 1:
+            inquiry_id = q0_id
+        elif q0_id and qn_id:
+            inquiry_id = f'{q0_id}..{qn_id} (共{len(q_list)}条)'
         bond_code = qf.get('bond_code') or ''
         market = qf.get('market') or ''
         bond_name = (qf.get('bond_name') or '') if len(q_list) == 1 else f"{qf.get('bond_name') or qf.get('bond_code') or ''} 等 {len(q_list)} 只现券"
@@ -2157,11 +2215,15 @@ def build_spot_ui_view(message: dict, result: dict, elapsed_ms: float, *, es_ent
         bond_name = df.get('bond_name') or ''
         our_dir = df.get('our_direction') or ''
         our_dir_cn = {'bid': '我方买入 (收券 / Bid)', 'ofr': '我方卖出 (出券 / Ofr)'}.get(our_dir, '方向待核')
-        highlight_side = {'bid': 'ofr', 'ofr': 'bid'}.get(our_dir, '')
-        if highlight_side:
+        # 成交价不能镜像为两边的盘口。对手侧只沿用关联询价中的真实对手报盘。
+        parent = all_inqs.get(focus_deal.get('inquiry_id'))
+        parent_view = _format_spot_inquiry_summary(parent) if parent else {}
+        if our_dir == 'bid':
             bid_y, bid_v = df.get('yield_pct'), df.get('volume_wan')
-            ofr_y, ofr_v = bid_y, bid_v
-            highlight_yield = df.get('yield_pct')
+            ofr_y, ofr_v = parent_view.get('ofr_yield_pct'), parent_view.get('ofr_volume_wan')
+        elif our_dir == 'ofr':
+            ofr_y, ofr_v = df.get('yield_pct'), df.get('volume_wan')
+            bid_y, bid_v = parent_view.get('bid_yield_pct'), parent_view.get('bid_volume_wan')
         inquiry_status = 'filled'
         settlement_raw = df.get('settlement_raw') or df.get('clearing_time') or ''
         exercise_flag = df.get('exercise_flag') or ''
@@ -2192,6 +2254,15 @@ def build_spot_ui_view(message: dict, result: dict, elapsed_ms: float, *, es_ent
         if by_deal.get(item['deal_id']):
             item['risk_flags_text'] = by_deal[item['deal_id']]
     deal_info = deal_list_view[-1] if deal_list_view else None
+    revisions = analysis.get('deal_revisions') or []
+    revised_ids = {r.get('deal_id') for r in revisions}
+    revision_label = ''
+    if revisions and all(d.get('deal_id') in revised_ids for d in dl_list):
+        revision_label = ('已确认原成交修改' if all(r.get('status') == 'confirmed' for r in revisions)
+                          else '已修改原成交')
+    receipts = analysis.get('receipt_confirmations') or []
+    if receipts and not revisions and not dl_list:
+        revision_label = '已核对原成交'
 
     batch_quotes_view = []
     for idx, q in enumerate(q_list, 1):
@@ -2202,7 +2273,7 @@ def build_spot_ui_view(message: dict, result: dict, elapsed_ms: float, *, es_ent
         batch_quotes_view.append(
             {
                 'item_no': idx,
-                'quote_id': q.get('quote_id') or f'sq-{idx}',
+                'quote_id': q.get('quote_id') or '',
                 'parent_fuzzy_inquiry_id': q.get('parent_fuzzy_inquiry_id') or '',
                 'security_id': q_sec_id or '',
                 'bond_code': q_code,
@@ -2257,6 +2328,7 @@ def build_spot_ui_view(message: dict, result: dict, elapsed_ms: float, *, es_ent
         i_sec_id = inf.get('security_id') or (f'{i_code}.{i_mkt}' if (i_code and i_mkt and '.' not in str(i_code)) else i_code)
         active_inquiries_view.append({
             **_format_spot_inquiry_summary(inq),
+            **_inquiry_market_view(inf),
             **_inquiry_source_view(inq, message, result),
             'status': inq.get('status') or '',
             'version': inq.get('version', 1),
@@ -2341,8 +2413,9 @@ def build_spot_ui_view(message: dict, result: dict, elapsed_ms: float, *, es_ent
         'processing_status': result.get('processing_status', 'ok'),
         'inquiry_id': inquiry_id,
         'parent_fuzzy_inquiry_id': parent_fuzzy_id,
+        **_inquiry_market_view(_inquiry_view_fields(focus_inq) if focus_inq else {}),
         'intent_codes': intents,
-        'intent_cn': ' / '.join(dict.fromkeys(intents_cn)),
+        'intent_cn': '已忽略' if analysis.get('ignored_reason') else ' / '.join(dict.fromkeys(intents_cn)),
         'primary_intent_cn': primary_intent_cn,
         'attribution_level': analysis.get('attribution_level') or 'NONE',
         'attribution_reason': analysis.get('attribution_reason') or '',
@@ -2371,6 +2444,12 @@ def build_spot_ui_view(message: dict, result: dict, elapsed_ms: float, *, es_ent
         'deal_list': deal_list_view,
         'message_bond_contexts': msg_bond_contexts,
         'shorthands': analysis.get('shorthand_recognitions') or [],
+        'ignored_reason': analysis.get('ignored_reason') or '',
+        'quote_scope': quote_scope,
+        'deal_revisions': revisions,
+        'deal_revision_label': revision_label,
+        'receipt_confirmations': receipts,
+        'deal_product_question': analysis.get('deal_product_question'),
         'amendments': result.get('amendment_results') or [],
         'batch_quotes': [
             {
@@ -2380,17 +2459,9 @@ def build_spot_ui_view(message: dict, result: dict, elapsed_ms: float, *, es_ent
             for bq in batch_quotes_view
         ],
         'active_inquiries': active_inquiries_view,
-        'es_entities': {
-            'driver': (es_entities or {}).get('driver', 'es-local-index'),
-            'es_index': (es_entities or {}).get('es_index', ''),
-            'count': (es_entities or {}).get('count', 0),
-            'counts_by_type': (es_entities or {}).get('counts_by_type', {}),
-            'slots': (es_entities or {}).get('slots', {}),
-            'items': (es_entities or {}).get('items', []),
-            'elapsed_ms': (es_entities or {}).get('elapsed_ms', 0.0),
-        },
+        'es_entities': _ui_entity_summary(es_entities),
         'focus_bond_entity': ((es_entities or {}).get('slots') or {}).get('focus_bond'),
-        'our_account_entity': ((es_entities or {}).get('slots') or {}).get('our_account'),
+        'our_account_entity': (our_account_hit if slot_entity_matches('our_account', our_account_hit) else None),
     }
 
 
@@ -2411,7 +2482,7 @@ def _money_party_entities(fields, entities, *, standalone=False):
         if not hit:
             candidate = (entities.get('slots') or {}).get(role) or entities.get(role + '_entity')
             # 仅供展示的待复核候选可保留其状态和代码，不能用于确认账户。
-            if candidate and ((standalone and not raw) or (raw and raw in (
+            if slot_entity_matches(role, candidate) and ((standalone and not raw) or (raw and raw in (
                 candidate.get('raw_mention'), candidate.get('text'), candidate.get('matched_value'),
                 candidate.get('full_name'), candidate.get('short_name'),
             ))):
@@ -2591,6 +2662,8 @@ def build_money_ui_view(message: dict, result: dict, elapsed_ms: float, *, es_en
             'collateral_types': inf.get('collateral_types') or [],
             'rating_requirement_raw': inf.get('rating_requirement_raw') or '',
             'settlement_speed': inf.get('settlement_speed') or '',
+            'settlement_raw': inf.get('settlement_raw') or '',
+            'settlement_base_date': inf.get('settlement_base_date') or '',
             'our_account_raw': inf.get('our_account_raw') or '',
             'counterparty_account_raw': inf.get('counterparty_account_raw') or '',
             'counterparty_institution_raw': inf.get('counterparty_institution_raw') or '',
@@ -2712,6 +2785,8 @@ def build_money_ui_view(message: dict, result: dict, elapsed_ms: float, *, es_en
             'rate_pct': df.get('rate_pct'),
             'amount_wan': df.get('amount_wan'),
             'settlement_speed': df.get('settlement_speed') or 'T+0',
+            'settlement_raw': df.get('settlement_raw') or '',
+            'settlement_base_date': df.get('settlement_base_date') or '',
             'collateral_summary': df.get('collateral_summary') or '',
             'our_account_raw': df.get('our_account_raw') or '',
             'counterparty_account_raw': df.get('counterparty_account_raw') or '',
@@ -2812,8 +2887,18 @@ def build_money_ui_view(message: dict, result: dict, elapsed_ms: float, *, es_en
         if analysis.get('no_amount_reason'):
             intents_cn = ['押券条件']
         summary_badge = analysis.get('fact_warning') or (' / '.join(intents_cn) + f'（{len(records)}行）')
+        # “无当轮业务”还包括待核行情和缺图，只有工作流明确给出普通应答时才改变展示。
+        if analysis.get('ordinary_reply') is True and not (
+                records or issues_out or analysis.get('fact_warning') or changes or pending_q
+                or analysis.get('allocation') or analysis.get('no_amount_reason')):
+            intents_cn = ['普通应答']
+            summary_badge = intents_cn[0]
+    if analysis.get('ignored_reason'):
+        intents_cn = ['已忽略']
+        summary_badge = '已忽略'
     return {
         'domain': 'money_market',
+        'ignored_reason': analysis.get('ignored_reason') or '',
         'money_row_links': links,
         'money_rows': money_view_rows(
             {**message, 'raw_text': original_text} if original_text is not None else message,
@@ -2852,6 +2937,8 @@ def build_money_ui_view(message: dict, result: dict, elapsed_ms: float, *, es_en
         'collateral_types': collateral_types,
         'rating_requirement_raw': rating_req,
         'settlement_speed': ff.get('settlement_speed') or '',
+        'settlement_raw': ff.get('settlement_raw') or '',
+        'settlement_base_date': ff.get('settlement_base_date') or '',
         'our_account_raw': ff.get('our_account_raw') or '',
         'counterparty_account_raw': ff.get('counterparty_account_raw') or '',
         'counterparty_institution_raw': ff.get('counterparty_institution_raw') or '',
@@ -2870,15 +2957,7 @@ def build_money_ui_view(message: dict, result: dict, elapsed_ms: float, *, es_en
         'repo_deals': repo_deals_view,
         'fuzzy_recognitions': result.get('fuzzy_entity_recognitions') or {},
         **focus_entities,
-        'es_entities': {
-            'driver': (es_entities or {}).get('driver', 'es-local-index'),
-            'es_index': (es_entities or {}).get('es_index', ''),
-            'count': (es_entities or {}).get('count', 0),
-            'counts_by_type': (es_entities or {}).get('counts_by_type', {}),
-            'slots': (es_entities or {}).get('slots', {}),
-            'items': (es_entities or {}).get('items', []),
-            'elapsed_ms': (es_entities or {}).get('elapsed_ms', 0.0),
-        },
+        'es_entities': _ui_entity_summary(es_entities),
         # 资金没有现券三路推送与现券专属字段，保持空安全值以防通用日志读取报错
         'bond_name': summary_badge,
         'is_deal': False,
@@ -3624,6 +3703,11 @@ class SessionEngineHub:
             sync_dir=default_samples if default_samples.is_dir() else None,
             index_schema_path=_resolve_entity_index_schema_path(),
         )
+        self._business_es = (
+            workflow_source._business_es if workflow_source is not None else
+            business_es_override((tester_settings_snapshot or {}) if tester_sandbox else os.environ,
+                                 tester=self._managed_tester)
+        )
         eff_kafka = (
             kafka_bootstrap_servers
             if kafka_bootstrap_servers is not None
@@ -3649,8 +3733,8 @@ class SessionEngineHub:
             self.bond_pipeline = None
             self.repo_pipeline = None
         else:
-            self.bond_pipeline = self._init_domain_pipeline(BondPipeline, self.es_service)
-            self.repo_pipeline = self._init_domain_pipeline(RepoPipeline, self.es_service)
+            self.bond_pipeline = self._init_domain_pipeline(BondPipeline, self.business_es_service)
+            self.repo_pipeline = self._init_domain_pipeline(RepoPipeline, self.business_es_service)
         self._llm_policy: dict[str, str] = {
             k: 'assist' if True else 'off'
             for k in ('residual_slots', 'speech_act', 'quote_residual', 'vision', 'review')
@@ -3710,7 +3794,7 @@ class SessionEngineHub:
         self.spot_parser_driver = spot_parser_driver
         if self.spot_engine_driver in ('msg_parser', 'bond_parser') and self.spot_parser_driver is None:
             from huaxia.bond_parser import build_bond_parser_driver
-            self.spot_parser_driver = build_bond_parser_driver(fuzzy_service=self.es_service)
+            self.spot_parser_driver = build_bond_parser_driver(fuzzy_service=self.business_es_service)
 
         raw_repo_drv = (
             repo_engine_driver
@@ -3725,7 +3809,7 @@ class SessionEngineHub:
         self.repo_parser_driver = repo_parser_driver
         if self.repo_engine_driver == 'repo_parser' and self.repo_parser_driver is None:
             from huaxia.repo_parser import build_repo_parser_driver
-            self.repo_parser_driver = build_repo_parser_driver(fuzzy_service=self.es_service)
+            self.repo_parser_driver = build_repo_parser_driver(fuzzy_service=self.business_es_service)
         if not self.llm_enabled:
             self._llm_policy = {k: 'off' for k in self._llm_policy}
 
@@ -3806,6 +3890,11 @@ class SessionEngineHub:
         if start_background_workers and hasattr(self.mq_publisher, 'start_background_drain_from_env'):
             self.mq_publisher.start_background_drain_from_env(logger=self.logger)
 
+    @property
+    def business_es_service(self):
+        # 解析、回放和联网共享业务只读源。手工模糊匹配和后台同步仍使用管理入口自己的服务。
+        return self._business_es if self._business_es is not None else self.es_service
+
     @staticmethod
     def _init_domain_pipeline(cls, fuzzy_service: EsFuzzyService):
         try:
@@ -3875,6 +3964,8 @@ class SessionEngineHub:
             self.ws_hub.stop()
         if getattr(self, 'mq_publisher', None) is not None and hasattr(self.mq_publisher, 'close'):
             self.mq_publisher.close()
+        if self._business_es is not None and self.workflow_source is None:
+            self._business_es.close()
         if self.db_store is not None:
             self.db_store.close()
 
@@ -3917,10 +4008,15 @@ class SessionEngineHub:
             if isinstance(saved_mdm, dict):
                 es_upd_params = inspect.signature(self.es_service.update_config).parameters
                 if 'source_mode' in es_upd_params:
-                    self.es_service.update_config(
-                        source_mode=saved_mdm.get('source_mode'),
-                        master_db=saved_mdm.get('master_db'),
-                    )
+                    saved_source = saved_mdm.get('master_db')
+                    if isinstance(saved_source, dict):
+                        saved_source = {k: v for k, v in saved_source.items() if k != 'password'}
+                    try:
+                        self.es_service.update_config(
+                            source_mode=saved_mdm.get('source_mode'), master_db=saved_source,
+                        )
+                    except ValueError:
+                        self.logger.warning('[DB] master data configuration rejected, retaining startup settings')
             saved_id = self.db_store.load_config('own_identity')
             if isinstance(saved_id, dict):
                 with self._config_lock:
@@ -4460,10 +4556,11 @@ class SessionEngineHub:
             paused_until = self._quota_paused_until
         if now_mono < paused_until:
             return False
+        lease_ms = PARSE_LEASE_SECONDS * 1000
         with lock:
             claim = self.db_store.claim_next_queued_qidian_message(
                 exclude_session_keys=tuple(active_sessions),
-                lease_ms=120_000,
+                lease_ms=lease_ms,
             )
             if claim is None:
                 return False
@@ -4476,7 +4573,8 @@ class SessionEngineHub:
             # 租约来自消费线程，不能由外部消息指定，也不进入消息内容。
             self._tls.queue_claim = claim
             try:
-                self.parse_message(disp)
+                with maintain_parse_lease(lambda: self.db_store.renew_queued_qidian_message(claim, lease_ms=lease_ms)):
+                    self.parse_message(disp)
             finally:
                 self._tls.queue_claim = None
             return True
@@ -4510,21 +4608,16 @@ class SessionEngineHub:
                     pause_s,
                     err_s,
                 )
-                requeue_limit = max(int(claim.get('attempts') or 1) + 1, 1_000_000)
-                backoff_ms = max(60_000, int(pause_s * 1000))
-                quota_err = f'{DIFY_QUOTA_EXHAUSTED}:{err_s}'
-                try:
-                    self.db_store.finish_queued_qidian_message(
-                        claim,
-                        error=quota_err,
-                        max_attempts=requeue_limit,
-                        retry_base_ms=backoff_ms,
-                    )
-                except TypeError:
-                    self.db_store.finish_queued_qidian_message(claim, error=quota_err)
+                # 单条消息原有的一分钟最短退避保留，长暂停不得再被普通重试上限截断。
+                if not self.db_store.finish_queued_qidian_message(
+                    claim, error=DIFY_QUOTA_EXHAUSTED, quota_pause_ms=max(60_000, int(pause_s * 1000)),
+                ):
+                    self.logger.warning('[ASYNC-PARSE-QUOTA] QUEUE_LEASE_LOST message_id=%s', claim['message_id'])
                 return False
             self.logger.warning('[ASYNC-PARSE] message_id=%s attempt=%s failed: %s', claim.get('message_id'), claim.get('attempts'), err_s)
-            self.db_store.finish_queued_qidian_message(claim, error=err_s)
+            if not self.db_store.finish_queued_qidian_message(claim, error=err_s):
+                self.logger.warning('[ASYNC-PARSE] QUEUE_LEASE_LOST message_id=%s', claim['message_id'])
+                return False
             return True
         finally:
             with lock:
@@ -5305,6 +5398,10 @@ class SessionEngineHub:
         }
         if own_id != DEFAULT_OWN_IDENTITY_PROFILE:
             msg['identity_profile'] = own_id
+        if domain == 'spot_bond' and conv_type == 'single' and payload.get('preceding_private_messages'):
+            context = private_context_rows(payload['preceding_private_messages'])
+            if context:
+                msg['preceding_private_messages'] = context
         for key in ('source_account_id', 'counterparty_id', 'counterparty_institution', 'counterparty_type',
                     'counterparty_remark', 'our_institution', 'sender_org', 'receiver_org'):
             value = payload.get(key)
@@ -5381,58 +5478,8 @@ class SessionEngineHub:
             msg['route_decision'] = pre_decision
         return domain, session_id, msg
 
-    @staticmethod
-    def _extract_available_images(payload: dict) -> list[dict] | None:
-        orig_imgs = payload.get('original_images')
-        if not isinstance(orig_imgs, list) or not orig_imgs:
-            return None
-        if any(not isinstance(im, dict) or im.get('status') != 'available' for im in orig_imgs):
-            return None
-        return decode_images(orig_imgs)
-
-    @staticmethod
-    def _effective_ocr_message(message: dict, engine_out: dict) -> dict:
-        """若工作流结果带回归一化 OCR 转录文本，构造供下游 ES/Quebee/押券/业务投影使用的有效消息副本。
-
-        原 `message` 严禁修改；聊天原文完整保留在 `message['raw_text']` 与 `eff_msg['source_raw_text']` 中，
-        供持久化与 MQ `origMsg` 原样使用。
-        """
-        if not isinstance(message, dict) or not isinstance(engine_out, dict):
-            return message
-        if engine_out.get('processing_status') == 'security_blocked':
-            return message
-        ma_out = engine_out.get('message_analysis') if isinstance(engine_out.get('message_analysis'), dict) else {}
-        st_out = engine_out.get('state') if isinstance(engine_out.get('state'), dict) else {}
-        sources = st_out.get('sources') if isinstance(st_out.get('sources'), dict) else {}
-        src_entry = sources.get(str(message.get('message_id') or ''))
-        ocr_norm = str(
-            ma_out.get('ocr_text_normalized')
-            or ma_out.get('transcription')
-            or (src_entry.get('ocr_text_normalized') if isinstance(src_entry, dict) else '')
-            or (src_entry.get('transcription') if isinstance(src_entry, dict) else '')
-            or engine_out.get('ocr_text_normalized')
-            or ''
-        ).strip()
-        if not ocr_norm:
-            return message
-        orig_raw = str(message.get('raw_text') or '')
-        non_pic = re.sub(r'\[/pic/[^\]]+\]', '', orig_raw, flags=re.I).strip()
-        if ocr_norm in orig_raw and non_pic == orig_raw.strip():
-            return message
-        source_raw = message.get('source_raw_text') if message.get('source_raw_text') is not None else orig_raw
-        if not non_pic:
-            eff_raw = ocr_norm
-        elif ocr_norm in non_pic:
-            eff_raw = non_pic
-        else:
-            eff_raw = (non_pic + '\n' + ocr_norm).strip()
-        return {
-            **message,
-            'source_raw_text': source_raw,
-            'raw_text': eff_raw,
-            'ocr_text_normalized': ocr_norm,
-            'transcription': ocr_norm,
-        }
+    _extract_available_images = staticmethod(available_images)
+    _effective_ocr_message = staticmethod(effective_ocr_message)
 
     def release_replay_session(self, domain: str, session_id: str) -> None:
         if self.replay_scope is None:
@@ -5459,7 +5506,7 @@ class SessionEngineHub:
     def _workflow_inputs(self, domain, client, message, history):
         if not isinstance(client, LiveDify118Client):
             return {}
-        master = workflow_candidates(self.es_service, domain, message, history)
+        master = workflow_candidates(self.business_es_service, domain, message, history)
         return {'master_data': master} if master else {}
 
     def _record_workflow_path(self, domain: str, message: dict, parsed: dict, proof: dict) -> None:
@@ -5520,7 +5567,7 @@ class SessionEngineHub:
         if use_bond_parser:
             if sp_driver is None:
                 from huaxia.bond_parser import build_bond_parser_driver
-                sp_driver = build_bond_parser_driver(fuzzy_service=self.es_service)
+                sp_driver = build_bond_parser_driver(fuzzy_service=self.business_es_service)
                 self.spot_parser_driver = sp_driver
             opts = {'_reference_prepared': True} if eff_llm else {
                 '_reference_prepared': True,
@@ -5565,7 +5612,8 @@ class SessionEngineHub:
                 self._record_workflow_path('spot_bond', message, parsed, proof)
                 return parsed, f"dify-http:{proof.get('workflow_run_id', '')}"
             except (urllib.error.URLError, http.client.HTTPException, TimeoutError, ConnectionError, RuntimeError) as exc:
-                if self.tester_sandbox or spot_mode == 'dify' or spot_drv == 'dify_legacy':
+                if (is_dify_quota_exhausted(exc) or str(exc).strip() == DIFY_QUOTA_EXHAUSTED
+                        or self.tester_sandbox or spot_mode == 'dify' or spot_drv == 'dify_legacy'):
                     raise
                 self.logger.warning('[SPOT-FALLBACK] Dify HTTP failed (%s), falling back to deterministic DSL rules', exc)
         return dsl_exec.execute_spot_bond(message, prev_state, history)
@@ -5602,7 +5650,7 @@ class SessionEngineHub:
         if use_repo_parser:
             if rp_driver is None:
                 from huaxia.repo_parser import build_repo_parser_driver
-                rp_driver = build_repo_parser_driver(fuzzy_service=self.es_service)
+                rp_driver = build_repo_parser_driver(fuzzy_service=self.business_es_service)
                 self.repo_parser_driver = rp_driver
             opts = {'llm_enabled': bool(eff_llm)}
             image_args = {'image_paths': image_paths} if eff_llm and image_paths else {}
@@ -5647,7 +5695,8 @@ class SessionEngineHub:
                 self._record_workflow_path('money_market', message, parsed, proof)
                 return parsed, f"dify-http:{proof.get('workflow_run_id', '')}"
             except (urllib.error.URLError, http.client.HTTPException, TimeoutError, ConnectionError, RuntimeError) as exc:
-                if self.tester_sandbox or money_mode == 'dify' or repo_drv == 'dify_legacy':
+                if (is_dify_quota_exhausted(exc) or str(exc).strip() == DIFY_QUOTA_EXHAUSTED
+                        or self.tester_sandbox or money_mode == 'dify' or repo_drv == 'dify_legacy'):
                     raise
                 self.logger.warning('[MONEY-FALLBACK] Dify HTTP failed (%s), falling back to deterministic DSL rules', exc)
         out_res, out_tag = dsl_exec.execute_money_market(message, prev_state, history)
@@ -5844,7 +5893,7 @@ class SessionEngineHub:
                             effective_state, reference_risk = prev_state, None
                         else:
                             effective_state, reference_risk = prepare_reference(
-                                message, prev_state, self.es_service, active_history
+                                message, prev_state, self.business_es_service, active_history
                             )
                         engine_out, exec_tag = self._run_spot_engine(
                             message,
@@ -5868,10 +5917,10 @@ class SessionEngineHub:
                             analysis = engine_out.setdefault('message_analysis', {})
                             analysis.setdefault('stated_exercise_flag', _current_text_exercise_flag(eff_msg.get('raw_text')))
                             analysis.setdefault('stated_settlement_raw', _current_text_settlement_raw(eff_msg.get('raw_text')))
-                        if is_sec_blocked_spot:
+                        if is_sec_blocked_spot or (engine_out.get('message_analysis') or {}).get('ignored_reason'):
                             es_resolved = {
-                                'driver': 'security-blocked-skipped',
-                                'es_index': getattr(self.es_service, 'es_index', ''),
+                                'driver': 'security-blocked-skipped' if is_sec_blocked_spot else 'ignored',
+                                'es_index': getattr(self.business_es_service, 'es_index', ''),
                                 'count': 0,
                                 'counts_by_type': {},
                                 'slots': {},
@@ -5881,14 +5930,14 @@ class SessionEngineHub:
                         elif isinstance(p_meta_spot, dict) and isinstance(p_meta_spot.get('es_resolved'), dict):
                             es_resolved = p_meta_spot['es_resolved']
                         else:
-                            es_resolved = self.es_service.resolve_corpus_entities('spot_bond', eff_msg, engine_out)
+                            es_resolved = self.business_es_service.resolve_corpus_entities('spot_bond', eff_msg, engine_out)
                         # 正式工作流的 state 原样进入下一轮，ES 补全只在出站副本中进行。
                         if self.spot_engine_driver == 'auto' and not (p_meta_spot or {}).get('authoritative'):
                             if not is_sec_blocked_spot and not already_bond_parser:
                                 engine_out = enrich_spot_result_with_quebee_fields(
                                     engine_out,
                                     message=eff_msg,
-                                    fuzzy_service=self.es_service,
+                                    fuzzy_service=self.business_es_service,
                                     es_resolved=es_resolved,
                                 )
                             engine_out['es_entity_recognitions'] = {k: v for k, v in es_resolved.items() if k != 'bond_lookup'}
@@ -5912,7 +5961,7 @@ class SessionEngineHub:
                                     enriched_copy = enrich_spot_result_with_quebee_fields(
                                         engine_out,
                                         message=eff_msg,
-                                        fuzzy_service=self.es_service,
+                                        fuzzy_service=self.business_es_service,
                                         es_resolved=es_resolved,
                                     )
                                     prebuilt_mq_msgs = build_quebee_mq_messages(
@@ -5946,10 +5995,10 @@ class SessionEngineHub:
                         self.tester_jobs.phase('es')
                         p_meta_repo = getattr(self._tls, 'last_parser_meta', None)
                         is_sec_blocked_repo = engine_out.get('processing_status') == 'security_blocked'
-                        if is_sec_blocked_repo:
+                        if is_sec_blocked_repo or (engine_out.get('message_analysis') or {}).get('ignored_reason'):
                             es_resolved = {
-                                'driver': 'security-blocked-skipped',
-                                'es_index': getattr(self.es_service, 'es_index', ''),
+                                'driver': 'security-blocked-skipped' if is_sec_blocked_repo else 'ignored',
+                                'es_index': getattr(self.business_es_service, 'es_index', ''),
                                 'count': 0,
                                 'counts_by_type': {},
                                 'slots': {},
@@ -5976,28 +6025,20 @@ class SessionEngineHub:
                             )
                             if remote:
                                 es_resolved = engine_out.get('es_entity_recognitions') or {}
-                                if has_post_ocr and self.es_service is not None:
-                                    if hasattr(self.es_service, 'fuzzy_match') or hasattr(self.es_service, 'fuzzy_match_cached'):
+                                if has_post_ocr and self.business_es_service is not None:
+                                    previous_flags = list(engine_out.get('review_flags') or [])
+                                    if hasattr(self.business_es_service, 'fuzzy_match') or hasattr(self.business_es_service, 'fuzzy_match_cached'):
                                         engine_out, ocr_es = enrich_authoritative_ocr_result(
                                             engine_out,
                                             message=eff_msg,
-                                            fuzzy_service=self.es_service,
+                                            fuzzy_service=self.business_es_service,
                                             previous_collaterals=(prev_state or {}).get('collateral_records'),
                                             prev_deals=prev_deals_snap,
                                             prev_deal_seq=prev_deal_seq_snap,
                                         )
                                         es_resolved = ocr_es
-                                        engine_out['es_entity_recognitions'] = {
-                                            k: v for k, v in es_resolved.items() if k != 'bond_lookup'
-                                        }
-                                        project_money_workflow_rows(
-                                            eff_msg,
-                                            engine_out,
-                                            es_resolved=es_resolved,
-                                            fast_path=bool((p_meta_repo or {}).get('fast_path', False)),
-                                        )
                                     else:
-                                        ocr_es = self.es_service.resolve_corpus_entities('money_market', eff_msg, engine_out)
+                                        ocr_es = self.business_es_service.resolve_corpus_entities('money_market', eff_msg, engine_out)
                                         if isinstance(ocr_es, dict):
                                             merged_slots = dict(ocr_es.get('slots') or {})
                                             for sk, sv in (es_resolved.get('slots') or {}).items():
@@ -6030,12 +6071,17 @@ class SessionEngineHub:
                                                 'items': merged_items,
                                                 'risk_flags': merged_risks,
                                             }
-                                            engine_out['es_entity_recognitions'] = {k: v for k, v in es_resolved.items() if k != 'bond_lookup'}
+                                            reconcile_ocr_review_flags(engine_out, es_resolved, {})
+                                    engine_out['es_entity_recognitions'] = {k: v for k, v in es_resolved.items() if k != 'bond_lookup'}
+                                    complete_ocr_rows(engine_out, es_resolved, previous_flags=previous_flags)
+                                    p_meta_repo['review_flags'] = list(engine_out['review_flags'])
+                                    p_meta_repo['review_status'] = 'flagged' if engine_out['review_flags'] else ''
+                                    p_meta_repo['business_rows'] = engine_out['business_rows']
                             else:
                                 engine_out, es_resolved = enrich_repo_result_with_fuzzy_entities(
                                     engine_out,
                                     message=eff_msg,
-                                    fuzzy_service=self.es_service,
+                                    fuzzy_service=self.business_es_service,
                                     previous_collaterals=(prev_state or {}).get('collateral_records'),
                                     prev_deals=prev_deals_snap,
                                     prev_deal_seq=prev_deal_seq_snap,
@@ -6070,7 +6116,7 @@ class SessionEngineHub:
                                     session_id=session_id,
                                     session_epoch=sess_epoch,
                                     es_resolved=es_resolved,
-                                    fuzzy_service=(self.es_service if (not remote or has_post_ocr) else None),
+                                    fuzzy_service=(self.business_es_service if (not remote or has_post_ocr) else None),
                                     workflow_authoritative=remote,
                                     business_rows=b_rows_pre,
                                 )
@@ -6164,7 +6210,7 @@ class SessionEngineHub:
                                 message=eff_msg,
                                 parser_trace=p_trace or {'fast_path': fast_flag},
                                 review_flags=p_flags,
-                                fuzzy_service=self.es_service,
+                                fuzzy_service=self.business_es_service,
                                 es_resolved=es_resolved,
                             )
                         except TypeError:
@@ -6173,7 +6219,7 @@ class SessionEngineHub:
                                 message=eff_msg,
                                 parser_trace=p_trace or {'fast_path': fast_flag},
                                 review_flags=p_flags,
-                                fuzzy_service=self.es_service,
+                                fuzzy_service=self.business_es_service,
                             )
                     else:
                         try:
@@ -6407,6 +6453,7 @@ class SessionEngineHub:
                     'name': str(att.get('name') or ''),
                     'reason': str(ver.get('reason') or 'FILE_VERIFY_FAILED'),
                     'corrupted_purged': bool(ver.get('corrupted_purged', False)),
+                    'purge_failed': bool(ver.get('purge_failed', False)),
                 })
             else:
                 verified_records.append(ver)
@@ -6464,6 +6511,7 @@ class SessionEngineHub:
                     'name': str(item.get('name') or ''),
                     'reason': str(ver.get('reason') or 'FILE_NOT_UPLOADED'),
                     'corrupted_purged': bool(ver.get('corrupted_purged', False)),
+                    'purge_failed': bool(ver.get('purge_failed', False)),
                 })
                 item['status'] = 'missing'
                 item['verified'] = False
@@ -7530,53 +7578,59 @@ class SessionEngineHub:
             prepared.append(merged)
 
         if eff_mode == 'async':
-            if self.db_store is None:
-                return 422, {'error': 'ASYNC_INGEST_REQUIRES_DATABASE'}
-            batch_id = hashlib.sha256((str(body.get('batch_id') or uuid.uuid4().hex)).encode('utf-8')).hexdigest()[:32]
-            now_utc = utc_now_iso()
-            entries = []
-            for p_item in prepared:
-                dom, sid, norm_m = self.normalize_inbound_message(p_item)
-                p_disp = {**p_item, 'domain': dom, 'session_id': sid, 'message_id': norm_m['message_id'], 'message_time': norm_m['message_time']}
-                try:
-                    occ_ms = int(_instant(norm_m).timestamp() * 1000)
-                except Exception:
-                    occ_ms = epoch_ms_now()
-                msha = hashlib.sha256(json.dumps(norm_m, sort_keys=True, ensure_ascii=False).encode('utf-8')).hexdigest()
-                entries.append({
-                    'message_id': norm_m['message_id'],
-                    'immutable_sha256': msha,
-                    'domain': dom,
-                    'session_id': sid,
-                    'occurred_at_ms': occ_ms,
-                    'source_sequence': int(norm_m.get('source_sequence') or 0),
-                    'dispatch_payload': p_disp,
-                })
-            payload_sha = hashlib.sha256(raw_bytes or json.dumps(body, sort_keys=True, ensure_ascii=False).encode('utf-8')).hexdigest()
-            try:
-                prep_res = self.db_store.precheck_or_enqueue_qidian_batch(
-                    source_id=source_id,
-                    batch_id=batch_id,
-                    payload_sha256=payload_sha,
-                    status_meta={'client_running': True, 'logged_in': True, 'online': True, 'capture_status': 'webhook_ready', 'observed_at': now_utc},
-                    observed_iso=now_utc,
-                    msg_entries=entries,
-                    ingest_mode='async',
-                )
-            except StorageConflictError as ce:
-                return 409, {'error': str(ce)}
-            self._bg_coordinator.parse_wakeup.notify_all()
-            return 202, {
-                'accepted': True,
-                'ingest_mode': 'async',
-                'source_id': source_id,
-                'batch_id': batch_id,
-                'queued_messages': len(prep_res['to_dispatch']),
-            }
+            return self._enqueue_prepared_messages(source_id, prepared, body, raw_bytes)
 
         if is_single:
             return 200, self.parse_message(prepared[0])
         return 200, self.parse_batch(prepared, default_domain=prepared[0]['domain'])
+
+    def _enqueue_prepared_messages(
+        self, source_id: str, prepared: list[dict], body: dict, raw_bytes: bytes = b'',
+    ) -> tuple[int, dict]:
+        """分别完成渠道鉴权和逐条路由后，共用同一个持久队列入口。"""
+        if self.db_store is None:
+            return 422, {'error': 'ASYNC_INGEST_REQUIRES_DATABASE'}
+        batch_id = hashlib.sha256((str(body.get('batch_id') or uuid.uuid4().hex)).encode('utf-8')).hexdigest()[:32]
+        now_utc = utc_now_iso()
+        entries = []
+        for p_item in prepared:
+            dom, sid, norm_m = self.normalize_inbound_message(p_item)
+            p_disp = {**p_item, 'domain': dom, 'session_id': sid, 'message_id': norm_m['message_id'], 'message_time': norm_m['message_time']}
+            try:
+                occ_ms = int(_instant(norm_m).timestamp() * 1000)
+            except Exception:
+                occ_ms = epoch_ms_now()
+            msha = hashlib.sha256(json.dumps(norm_m, sort_keys=True, ensure_ascii=False).encode('utf-8')).hexdigest()
+            entries.append({
+                'message_id': norm_m['message_id'],
+                'immutable_sha256': msha,
+                'domain': dom,
+                'session_id': sid,
+                'occurred_at_ms': occ_ms,
+                'source_sequence': int(norm_m.get('source_sequence') or 0),
+                'dispatch_payload': p_disp,
+            })
+        payload_sha = hashlib.sha256(raw_bytes or json.dumps(body, sort_keys=True, ensure_ascii=False).encode('utf-8')).hexdigest()
+        try:
+            prep_res = self.db_store.precheck_or_enqueue_qidian_batch(
+                source_id=source_id,
+                batch_id=batch_id,
+                payload_sha256=payload_sha,
+                status_meta={'client_running': True, 'logged_in': True, 'online': True, 'capture_status': 'webhook_ready', 'observed_at': now_utc},
+                observed_iso=now_utc,
+                msg_entries=entries,
+                ingest_mode='async',
+            )
+        except StorageConflictError as ce:
+            return 409, {'error': str(ce)}
+        self._bg_coordinator.parse_wakeup.notify_all()
+        return 202, {
+            'accepted': True,
+            'ingest_mode': 'async',
+            'source_id': source_id,
+            'batch_id': batch_id,
+            'queued_messages': len(prep_res['to_dispatch']),
+        }
 
     def receive_collector_messages(
         self,
@@ -7699,10 +7753,7 @@ class SessionEngineHub:
             prepared.append(merged)
 
         if eff_mode == 'async':
-            code, res_async = self.receive_webhook_messages(
-                {'source_id': eff_cid, 'ingest_mode': 'async', 'messages': prepared},
-                ingest_mode='async',
-            )
+            code, res_async = self._enqueue_prepared_messages(eff_cid, prepared, body)
             if code in (200, 202):
                 res_async['collector_id'] = eff_cid
                 res_async['summary'] = {'bond_parser_count': bond_cnt, 'repo_parser_count': repo_cnt}
@@ -7865,7 +7916,7 @@ class MsgReceiverHTTPServer(http.server.HTTPServer):
     daemon_threads = True
     allow_reuse_address = True
     request_queue_size = 256
-    request_timeout = 900
+    request_timeout = 30
     # 仅供进程内显式装配的纯内存演示使用。不能跨进程写入部署中的接收器。
     embedded_pushers = weakref.WeakValueDictionary()
 
@@ -7882,8 +7933,14 @@ class MsgReceiverHTTPServer(http.server.HTTPServer):
             if max_workers is not None
             else _env_int('RECEIVER_HTTP_WORKERS', 64, 4, 512)
         )
+        # 套接字空闲超时只约束读写，不截断正在执行的工作流。
+        self.request_timeout = _env_int('RECEIVER_HTTP_IDLE_TIMEOUT_SECONDS', self.request_timeout, 1, 300)
+        max_ws = _env_int('RECEIVER_MAX_WS', 32, 1, 256)
+        self._http_slots = threading.BoundedSemaphore(self._http_max_workers)
+        self._ws_slots = threading.BoundedSemaphore(max_ws)
+        self._slot_tls = threading.local()
         self._http_pool = ThreadPoolExecutor(
-            max_workers=self._http_max_workers,
+            max_workers=self._http_max_workers + max_ws,
             thread_name_prefix='hx-http',
         )
         self._pool_closed = False
@@ -7894,18 +7951,46 @@ class MsgReceiverHTTPServer(http.server.HTTPServer):
             self._http_pool.shutdown(wait=False)
             raise
 
+    def transfer_to_ws(self) -> bool:
+        """升级后将连接转入独立的长连接配额，归还普通请求名额。"""
+        if self._slot_tls.ws:
+            return True
+        if not self._ws_slots.acquire(blocking=False):
+            return False
+        self._slot_tls.ws = True
+        self._http_slots.release()
+        return True
+
     def process_request_thread(self, request, client_address) -> None:
+        self._slot_tls.ws = False
         try:
             self.finish_request(request, client_address)
         except Exception:
             self.handle_error(request, client_address)
         finally:
-            self.shutdown_request(request)
+            try:
+                self.shutdown_request(request)
+            finally:
+                if self._slot_tls.ws:
+                    self._slot_tls.ws = False
+                    self._ws_slots.release()
+                else:
+                    self._http_slots.release()
 
     def process_request(self, request, client_address) -> None:
+        if not self._http_slots.acquire(blocking=False):
+            try:
+                request.settimeout(0.05)
+                request.sendall(b'HTTP/1.1 503 Service Unavailable\r\nConnection: close\r\n'
+                                b'Retry-After: 1\r\nContent-Length: 0\r\n\r\n')
+            except OSError:
+                pass
+            self.shutdown_request(request)
+            return
         try:
             self._http_pool.submit(self.process_request_thread, request, client_address)
         except RuntimeError:
+            self._http_slots.release()
             self.shutdown_request(request)
 
     def server_activate(self):
@@ -8053,11 +8138,16 @@ def make_receiver_handler(hub: SessionEngineHub, api_token: str | None = None, *
                     return False, None
 
             if api_token:
-                ok_adm = auth_hdr == f'Bearer {api_token}'
+                ok_adm = hmac.compare_digest(auth_hdr.encode('utf-8'), f'Bearer {api_token}'.encode('utf-8'))
                 if not ok_adm:
                     return False, None
                 return True, (gw_src.strip() if gw_src else None)
 
+            # 仅配置采集端身份时，管理面也已退出本机免鉴权模式。
+            if not hub.source_auth.has_admin_key() and (
+                hub.parser_router.has_collector_credentials() or (os.environ.get('MSG_RECEIVER_POST_SECRET') or '').strip()
+            ):
+                return False, None
             return hub.source_auth.authenticate_http_request(
                 auth_hdr,
                 gw_src,
@@ -8085,6 +8175,12 @@ def make_receiver_handler(hub: SessionEngineHub, api_token: str | None = None, *
         def _check_auth(self) -> bool:
             ok, _ = self._authenticate(allow_source_token=False)
             return ok
+
+        def _check_download_auth(self, qs) -> bool:
+            if self._check_auth():
+                return True
+            query_key = (qs.get('api_key') or [''])[0]
+            return bool(api_token and hmac.compare_digest(query_key.encode('utf-8'), api_token.encode('utf-8')))
 
         def _write_cors_headers(self) -> None:
             allowed_origin = _resolve_allowed_cors_origin(self.headers.get('Origin'))
@@ -8183,7 +8279,7 @@ def make_receiver_handler(hub: SessionEngineHub, api_token: str | None = None, *
             qs = urllib.parse.parse_qs(parsed.query)
             if public_only():
                 return self._send_json(404, {'error': 'NOT_FOUND'})
-            if tester_private and api_token and not self._check_auth():
+            if tester_private and not self._check_auth():
                 return self._send_json(401, {'error': 'UNAUTHORIZED'})
             if tester_private and path in ('/v1/tester/live/state', '/v1/tester/live/events'):
                 if not live:
@@ -8202,10 +8298,8 @@ def make_receiver_handler(hub: SessionEngineHub, api_token: str | None = None, *
                 return self._send_json(200, hub.health_snapshot())
             if path in ('/v1/templates/import.xlsx', '/v1/templates/import.csv') or path.startswith('/v1/entities/es-samples/'):
                 # 下载模板与公开示例文件允许前端直接 `<a href>` 或带 token 下载
-                if api_token:
-                    q_tok = (qs.get('api_key') or [''])[0]
-                    if not self._check_auth() and q_tok != api_token:
-                        return self._send_json(401, {'error': 'UNAUTHORIZED'})
+                if not self._check_download_auth(qs):
+                    return self._send_json(401, {'error': 'UNAUTHORIZED'})
                 if path == '/v1/templates/import.xlsx':
                     return self._send_bytes(
                         200,
@@ -8233,10 +8327,10 @@ def make_receiver_handler(hub: SessionEngineHub, api_token: str | None = None, *
                 )
 
             if path == '/v1/mq/ws':
-                if api_token:
-                    q_tok = (qs.get('api_key') or [''])[0]
-                    if not self._check_auth() and q_tok != api_token:
-                        return self._send_json(401, {'error': 'UNAUTHORIZED'})
+                if not self._check_download_auth(qs):
+                    return self._send_json(401, {'error': 'UNAUTHORIZED'})
+                if not self.server.transfer_to_ws():
+                    return self._send_json(503, {'error': 'WS_CAPACITY_EXCEEDED'}, {'Retry-After': '1'})
                 return hub.ws_hub.serve_http_upgrade(self, qs)
 
             if not self._check_auth():
@@ -8466,8 +8560,10 @@ def make_receiver_handler(hub: SessionEngineHub, api_token: str | None = None, *
                     ts_h = (self.headers.get('X-Huaxia-Timestamp') or '').strip()
                     sig_h = (self.headers.get('X-Huaxia-Signature') or '').strip().lower()
                     if ts_h and sig_h:
-                        exp_sig = hmac.new(cb_secret.encode('utf-8'), ts_h.encode('utf-8') + b'.' + raw_rf, hashlib.sha256).hexdigest()
-                        authed_rf = hmac.compare_digest(sig_h, exp_sig)
+                        # 兼容旧复核回调的裸摘要，与采集端执行相同的有效期检查。
+                        if not sig_h.startswith('sha256='):
+                            sig_h = 'sha256=' + sig_h
+                        authed_rf, _ = verify_webhook_signature(cb_secret, raw_rf, ts_h, sig_h)
                 elif self._check_auth():
                     authed_rf = True
                 if not authed_rf:
@@ -8842,10 +8938,11 @@ def make_receiver_handler(hub: SessionEngineHub, api_token: str | None = None, *
                     return self._send_json(200, probe_res)
                 if path in ('/v1/entities/fuzzy-match', '/v1/es/fuzzy-match'):
                     try:
-                        if hasattr(hub.es_service, 'fuzzy_match_cached'):
-                            match_res = hub.es_service.fuzzy_match_cached(body, respect_circuit_breaker=True)
+                        service = hub.business_es_service if tester_private and body.get('business_lookup') is True else hub.es_service
+                        if hasattr(service, 'fuzzy_match_cached'):
+                            match_res = service.fuzzy_match_cached(body, respect_circuit_breaker=True)
                         else:
-                            match_res = hub.es_service.fuzzy_match(body)
+                            match_res = service.fuzzy_match(body)
                     except Exception as exc:
                         code, data = match_error_response(exc, request_id=self._request_id())
                         if code >= 500:
@@ -8898,15 +8995,15 @@ def make_receiver_handler(hub: SessionEngineHub, api_token: str | None = None, *
                         )
                     return self._send_json(200, sync_res)
                 if path == '/v1/entities/db-probe':
-                    if isinstance(body.get('master_db'), dict):
-                        tmp_db = MasterDataDbSource() if tester_private else MasterDataDbSource.from_env()
-                        tmp_db.update_settings(hub.es_service.db_source.public_config_snapshot())
-                        if hub.es_service.db_source.password:
-                            tmp_db.password = hub.es_service.db_source.password
-                        tmp_db.update_settings(body['master_db'])
+                    config = body.get('master_db')
+                    if config is not None and not isinstance(config, dict):
+                        return self._send_json(422, {'error': 'MASTER_DB_CONFIG_INVALID'})
+                    tmp_db = hub.es_service.db_source.copy_for_probe(config)
+                    try:
                         probe_res = tmp_db.probe_connection()
-                    else:
-                        probe_res = hub.es_service.db_source.probe_connection()
+                    except Exception as exc:
+                        hub.logger.warning('[DB] master data probe failed: %s', type(exc).__name__)
+                        return self._send_json(422, {'error': 'MASTER_DB_PROBE_FAILED'})
                     return self._send_json(200, probe_res)
                 if path == '/v1/entities/es-config':
                     raw_cfg_dir = body.get('sync_dir')
@@ -8932,8 +9029,6 @@ def make_receiver_handler(hub: SessionEngineHub, api_token: str | None = None, *
                         saved_db_cfg.pop('password_masked', None)
                         saved_db_cfg.pop('password_configured', None)
                         saved_db_cfg.pop('configured', None)
-                        if hub.es_service.db_source.password:
-                            saved_db_cfg['password'] = hub.es_service.db_source.password
                         hub.db_store.save_config('master_data_fuzzy_config', {
                             'source_mode': hub.es_service.source_mode,
                             'master_db': saved_db_cfg,
@@ -8959,8 +9054,8 @@ def make_receiver_handler(hub: SessionEngineHub, api_token: str | None = None, *
                             'ES_INDEX': hub.es_service.es_index,
                             'ES_API_KEY': hub.es_service.es_api_key,
                         }
-                        if hub.es_service.db_source.password:
-                            env_updates['MASTER_DB_PASSWORD'] = hub.es_service.db_source.password
+                        env_updates['MASTER_DB_PASSWORD'] = hub.es_service.db_source.password
+                        env_updates['MASTER_DB_SQLITE_PATH'] = hub.es_service.db_source.sqlite_path
                         persist_env_updates(hub.env_file_path, env_updates)
                     return self._send_json(200, {'updated': True, **snap})
             except SessionBusy:
@@ -8992,6 +9087,12 @@ def build_hub_from_env(logger: logging.Logger, env_file_path: Path | None = None
     raw_data_dir = os.environ.get('MSG_RECEIVER_DATA_DIR', str(ROOT / 'outputs' / 'msg_receiver_runtime'))
     data_dir = Path(raw_data_dir) if Path(raw_data_dir).is_absolute() else (ROOT / raw_data_dir)
     db_store = build_relational_store_from_env(default_data_dir=data_dir)
+    if db_store is not None:
+        try:
+            db_store.check_schema()
+        except Exception:
+            db_store.close()
+            raise
     source_auth = SourceAuthRegistry.from_env()
     pusher = ThreeRouteDownstreamPusher(
         inquiry_url=os.environ.get('DOWNSTREAM_INQUIRY_URL'),

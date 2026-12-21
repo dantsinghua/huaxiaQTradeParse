@@ -21,7 +21,7 @@ from contextlib import ExitStack, contextmanager
 from functools import partial
 from pathlib import Path
 from unittest.mock import patch
-from urllib.parse import urlsplit
+from urllib.parse import parse_qs, urlsplit
 
 ROOT = Path(__file__).resolve().parents[2]
 if str(ROOT) not in sys.path:
@@ -67,6 +67,37 @@ def prepare_data(root):
 def safe_path(url):
     path = urlsplit(url).path
     return re.sub(r'(/v1/(?:sessions|deliveries|inquiries))/.*', r'\1/:id', path)
+
+
+def _completed_turn(request, initial, polls, *, dropped=False):
+    """核对浏览器本次提交和回查的同一条消息，不在探针里另发请求。"""
+    keys = ('domain', 'session_id', 'message_id')
+    posted = request.post_data_json
+    ticket = {k: posted[k] for k in keys}
+    assert all(ticket.values())
+    assert initial.status in (200, 202)
+    body = initial.json()
+    if initial.status == 202:
+        assert body.get('status') in ('queued', 'running')
+        assert all(body.get(k) == value for k, value in ticket.items())
+    if initial.status == 202 or dropped:
+        origin = urlsplit(request.url)
+        expected_query = {k: [value] for k, value in ticket.items()}
+        completed = []
+        for reply in polls:
+            url = urlsplit(reply.url)
+            if ((url.scheme, url.netloc) == (origin.scheme, origin.netloc)
+                    and parse_qs(url.query) == expected_query and reply.status == 200):
+                completed.append(reply)
+        assert len(completed) == 1
+        body = completed[0].json()
+    if 'turn' in body:
+        assert body.get('status') == 'succeeded'
+        assert all(body.get(k) == value for k, value in ticket.items())
+    turn = body.get('turn', body)
+    assert turn['domain'] == ticket['domain'] and turn['session_id'] == ticket['session_id']
+    assert turn['message']['message_id'] == ticket['message_id'] and turn['ui_view']
+    return turn
 
 
 def audit(events, backend):
@@ -239,6 +270,7 @@ def run(page, base_url, out_dir):
     page.context.grant_permissions(['clipboard-read', 'clipboard-write'], origin=base_url)
     page.set_viewport_size({'width': 1536, 'height': 960})
     passed, failures, events = [], [], []
+    parse_polls = []
     current = 'init'
     began = time.monotonic()
     loc = page.locator
@@ -247,6 +279,8 @@ def run(page, base_url, out_dir):
         events.append({'case': current, 'ms': round((time.monotonic() - began) * 1000), 'event': event, **fields})
 
     def response(r):
+        if r.request.method == 'GET' and safe_path(r.url) == '/v1/messages/parse/status':
+            parse_polls.append(r)
         if r.request.method != 'OPTIONS':
             record('response', method=r.request.method, path=safe_path(r.url), code=r.status,
                    request_id=r.headers.get('x-request-id'))
@@ -279,15 +313,15 @@ def run(page, base_url, out_dir):
 
     def submit(text, *, key=False):
         loc('#msg-input').fill(text)
+        parse_polls.clear()
         with page.expect_response(lambda r: safe_path(r.url) == '/v1/messages/parse' and r.request.method == 'POST') as p:
             if key:
                 loc('#msg-input').press('Control+Enter')
             else:
                 loc('#btn-primary-send').click()
-        assert p.value.status == 200
         expect(loc('#btn-primary-send')).to_be_enabled()
         expect(loc('#pending-msg-row')).to_have_count(0)
-        return p.value.json()
+        return _completed_turn(p.value.request, p.value, parse_polls)
 
     def case(case_id, callback):
         nonlocal current
@@ -663,23 +697,27 @@ def run(page, base_url, out_dir):
             page.unroute(path)
 
     def lost_receipt():
-        # 让 POST 真正到达接收器，确认 200 后只丢回执。浏览器必须以原编号回查。
-        path = '**/v1/messages/parse'
+        # 让 POST 真正到达接收器，只丢初次回执。浏览器必须以原编号回查。
+        path = re.compile(r'/v1/messages/parse(?:\?[^#]*)?$')
         attempts = []
         def drop_reply(route):
+            if route.request.method != 'POST':
+                return route.continue_()
             response = route.fetch()
-            attempts.append(response.status)
+            attempts.append((route.request, response))
             route.abort('connectionclosed')
         loc('#tab-spot').click()
         change('#session-id', 'receipt')
+        parse_polls.clear()
         page.route(path, drop_reply)
         try:
             loc('#radio-our').click()
             loc('#msg-input').fill(SPOT)
             loc('#btn-primary-send').click()
             expect(loc('#btn-primary-send')).to_be_enabled()
-            assert attempts == [200]
             expect(loc('#pending-msg-row')).to_have_count(0)
+            assert len(attempts) == 1
+            _completed_turn(*attempts[0], parse_polls, dropped=True)
             expect(loc('#chat-list .msg-row')).to_have_count(1)
             expect(loc('#res-bond-name')).to_contain_text('260003')
             expect(loc('#spot-turn-indicator')).to_contain_text('#1 ')

@@ -336,14 +336,17 @@ def build_parse_report(message: dict[str, Any], outcome: Any) -> ParseReport:
 
     if not segments:
         raw_txt = str(message.get('raw_text') or '')
-        msg_gate = msg_meta.get('gate_reason')
+        # 资讯、附件、撤回包装在分段前已经被工作流过滤。沿用该轮原因，不重新阅读正文。
+        ignored = (res.get('message_analysis') or {}).get('ignored_reason')
+        msg_gate = ignored or msg_meta.get('gate_reason')
         if msg_gate:
             segments.append(SegmentReport(
                 segment_id='s1',
                 text=raw_txt,
                 span=(0, len(raw_txt)),
                 status=SegmentStatus.HARD_GATED,
-                speech_act=SpeechAct.CANCEL_INTENT if 'WITHDRAW' in str(msg_gate) or 'CANCEL' in str(msg_gate) else SpeechAct.HOLD_CHAT,
+                speech_act=(SpeechAct.CANCEL_INTENT if not ignored and (
+                    'WITHDRAW' in str(msg_gate) or 'CANCEL' in str(msg_gate)) else SpeechAct.HOLD_CHAT),
                 gate_reason=str(msg_gate),
                 consumed=[],
                 residual_masked='',

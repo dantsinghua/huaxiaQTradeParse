@@ -144,6 +144,7 @@
   let resolving = false;
   // 只提交一次当前修订；确认请求超时也仅回查，不自动重试。
   const submitted = new WeakSet();
+  const pendingReviews = new WeakSet();
   const failedReviews = new WeakSet();
   let generation = 0;
   let timer = 0;
@@ -163,7 +164,8 @@
   function showReviewControls() {
     const allowed = mayReview();
     get('live-resolve').hidden = !allowed || submitted.has(selected);
-    get('live-recheck').hidden = !allowed || !failedReviews.has(selected);
+    // 重新进入时，上一页面的核对请求可能仍在途。允许只读查询，保留防重提交标记。
+    get('live-recheck').hidden = !allowed || !(failedReviews.has(selected) || pendingReviews.has(selected));
     if (selected?.status === 'unknown') {
       get('live-progress-title').textContent = failedReviews.has(selected)
         ? '核对未确认，请重新查询原任务'
@@ -371,7 +373,10 @@
       const date = new Date(event.occurred_at_ms || event.received_at_ms);
       const options = { hour12: false, timeZone: 'Asia/Shanghai' };
       time.textContent = date.toLocaleTimeString('zh-CN', options);
-      time.title = date.toLocaleString('zh-CN', options) + ' · 源序号 ' + (event.sequence_text ?? event.sequence ?? '—');
+      const sequence = event.sequence_text ?? event.sequence ?? '—';
+      time.title = date.toLocaleString('zh-CN', options) + (event.source_sequence_text != null
+        ? ' · 采集序号 ' + sequence + ' · 原表序号 ' + event.source_sequence_text
+        : ' · 源序号 ' + sequence);
       header.append(time);
     }
     row.onclick = () => {
@@ -651,7 +656,8 @@
   // 增量同步无更新不能证明旧状态仍有效。人工回查精确修订，不移动当前游标。
   progress.querySelector('#live-recheck').onclick = async () => {
     const snapshot = selected;
-    if (!mayReview() || !failedReviews.has(snapshot)) return;
+    const afterFailure = failedReviews.has(snapshot);
+    if (!mayReview() || !(afterFailure || pendingReviews.has(snapshot))) return;
     const stream = state.stream_id;
     const ticket = invalidate();
     resolving = true;
@@ -660,7 +666,7 @@
       const batch = await request(`events?after=${snapshot.seq - 1}&limit=1&stream_id=${encodeURIComponent(stream)}`);
       if (!valid(ticket) || selected !== snapshot) return;
       const latest = batch.events?.[0];
-      if (batch.state?.stream_id === stream && batch.state.enabled && batch.state.can_switch === true &&
+      if (afterFailure && batch.state?.stream_id === stream && batch.state.enabled && batch.state.can_switch === true &&
           latest?.id === snapshot.id && latest.seq === snapshot.seq && latest.status === 'unknown') {
         failedReviews.delete(snapshot);
         submitted.delete(snapshot);
@@ -682,6 +688,7 @@
     if (snapshot !== selected || !mayResolve()) return;
     const ticket = invalidate();
     submitted.add(snapshot);
+    pendingReviews.add(snapshot);
     resolving = true;
     showControls();
     showResult(snapshot);
@@ -696,6 +703,7 @@
       failedReviews.add(snapshot);
       if (valid(ticket)) warning('核对结果未确认，正在回查原任务，不会重复提交。');
     } finally {
+      pendingReviews.delete(snapshot);
       if (valid(ticket)) startSync();
     }
   };

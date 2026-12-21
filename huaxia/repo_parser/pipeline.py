@@ -18,7 +18,7 @@ from huaxia.context_engine import (
 from huaxia.context_guards import cg_account_shape_ok, cg_is_single_term_ack, cg_nonassertive_instruction, cg_strip_broker
 from huaxia.funding_blocks import _fb_dir_subject
 from huaxia.identity import extract_identity_profile, has_explicit_own_institution_evidence
-from huaxia.es_sync_fuzzy import EsFuzzyService
+from huaxia.es_sync_fuzzy import EsFuzzyService, business_es_override
 from huaxia.master_db_source import MasterDataDbSource
 from huaxia.repo_parser.business_view import build_repo_business_rows
 from huaxia.repo_parser.contracts import (
@@ -33,11 +33,12 @@ from huaxia.repo_parser.fuzzy_enrichment import (
     enrich_authoritative_ocr_result,
     enrich_repo_result_with_fuzzy_entities,
 )
-from huaxia.repo_parser.money_rows import money_review_flags, project_money_workflow_rows, validate_money_workflow_rows
+from huaxia.repo_parser.money_rows import money_review_flags, validate_money_workflow_rows
+from huaxia.repo_parser.ocr_projection import complete_ocr_rows
 from huaxia.repo_parser.mq_format import build_repo_mq_messages
 from huaxia.repo_parser.rules import RepoRuleEngine, RepoRuleOutcome, _num_same, sync_repo_deals
 from huaxia.repo_parser.targets import money_effect_blocked, pending_amendment, reconcile_money_target
-from huaxia.workflow_candidates import workflow_candidates
+from huaxia.workflow_candidates import effective_ocr_message, workflow_candidates
 
 ROOT = Path(__file__).resolve().parents[2]
 
@@ -78,6 +79,9 @@ def _workflow_input_options(client, service, message, history, master_json, imag
 
 
 def _default_fuzzy_service() -> EsFuzzyService:
+    reader = business_es_override(os.environ)
+    if reader is not None:
+        return reader
     samples = ROOT / 'datasets' / 'es_sync_samples'
     schema_p = ROOT / 'deploy' / 'intranet' / 'runtime' / 'entity_index.json'
     es_url = (os.environ.get('ES_BASE_URL') or '').strip()
@@ -448,6 +452,7 @@ class RepoPipeline:
                 message,
                 prev_deals=copy.deepcopy((rule_out.state_before or {}).get('deals') or []),
                 prev_deal_seq=int((rule_out.state_before or {}).get('deal_seq') or 0),
+                deal_condition_rule=message.get('deal_condition_rule') or self.deal_condition_rule,
                 force=True,
             )
             base_res['state'] = base_state
@@ -471,6 +476,11 @@ class RepoPipeline:
         money_mode_override: str | None = None,
     ) -> RepoParseResponse:
         req = parse_repo_request(req_or_payload)
+        # 各解析路径与消息出口取同一份成交口径，不改写调用方传入的请求。
+        deal_rule = req.message.get('deal_condition_rule') or self.deal_condition_rule
+        if deal_rule and not req.message.get('deal_condition_rule'):
+            req = copy.copy(req)
+            req.message = {**req.message, 'deal_condition_rule': deal_rule}
         if image_paths is None and isinstance(req_or_payload, dict) and 'original_images' in req_or_payload:
             from huaxia.parser_images import decode_images
             try:
@@ -533,8 +543,6 @@ class RepoPipeline:
                 # 正式工作流一次返回完整终态。失败或缺少输出时禁止混入离线规则结果。
                 history = req.history[-16:]
                 workflow_message = req.message
-                if self.deal_condition_rule and not workflow_message.get('deal_condition_rule'):
-                    workflow_message = dict(workflow_message, deal_condition_rule=self.deal_condition_rule)
                 options = _workflow_input_options(
                     client, eff_fuzzy, workflow_message, history, req.options.master_data_json, image_paths,
                 )
@@ -611,7 +619,8 @@ class RepoPipeline:
                         ):
                             final_res = reconcile_money_target(req.message, req.state, copy.deepcopy(llm_parsed))
                             final_state = final_res.get('state') if isinstance(final_res.get('state'), dict) else {}
-                            sync_repo_deals(final_state, final_res, req.message, prev_deals=prev_deals, prev_deal_seq=prev_deal_seq)
+                            sync_repo_deals(final_state, final_res, req.message, prev_deals=prev_deals,
+                                            prev_deal_seq=prev_deal_seq, deal_condition_rule=deal_rule)
                             final_res['state'] = final_state
                             exec_tag = f'dify-http:{run_id}'
                             fast_flag = False
@@ -635,54 +644,10 @@ class RepoPipeline:
                         })
                         fallbacks.append(f'REPO-LLM:{type(exc).__name__}')
 
-            # 若 Dify 视觉 OCR 已在工作流内完成转录，将归一化 OCR 文本回传给宿主消息副本，供后续 ES/押券/业务行/MQ 使用
-            eff_msg = req.message
-            ma_out = final_res.get('message_analysis') if isinstance(final_res.get('message_analysis'), dict) else {}
-            src_entry = (
-                ((final_state or {}).get('sources') or {}).get(str(req.message.get('message_id') or ''))
-                if isinstance(final_state, dict)
-                else None
-            )
-            ocr_norm = str(
-                ma_out.get('ocr_text_normalized')
-                or ma_out.get('transcription')
-                or (src_entry.get('ocr_text_normalized') if isinstance(src_entry, dict) else '')
-                or (src_entry.get('transcription') if isinstance(src_entry, dict) else '')
-                or ''
-            ).strip()
-            ocr_produced = bool(ocr_norm and ocr_norm not in str(req.message.get('raw_text') or ''))
-            if ocr_produced:
-                eff_msg = {
-                    **req.message,
-                    'source_raw_text': (
-                        req.message.get('source_raw_text')
-                        if req.message.get('source_raw_text') is not None
-                        else req.message.get('raw_text', '')
-                    ),
-                    'raw_text': (str(req.message.get('raw_text') or '') + '\n' + ocr_norm).strip(),
-                    'ocr_text_normalized': ocr_norm,
-                    'transcription': ocr_norm,
-                }
-
+            eff_msg = effective_ocr_message(req.message, final_res)
             needs_post_ocr_es = (
-                use_dify_direct
-                and eff_fuzzy is not None
-                and not money_effect_blocked(final_res)
-                and (
-                    ocr_produced
-                    or (
-                        bool(ocr_norm)
-                        and (
-                            bool(image_paths)
-                            or req.message.get('content_type') in ('image', 'mixed')
-                            or any(
-                                isinstance(fl, dict) and fl.get('code') == 'BOND_IDENTITY_UNRESOLVED'
-                                for fl in [*(final_res.get('review_flags') or []),
-                                           *((final_res.get('es_entity_recognitions') or {}).get('risk_flags') or [])]
-                            )
-                        )
-                    )
-                )
+                use_dify_direct and eff_fuzzy is not None
+                and eff_msg is not req.message and not money_effect_blocked(final_res)
             )
 
             t_fz0 = time.perf_counter()
@@ -691,12 +656,6 @@ class RepoPipeline:
                 es_resolved = final_res.get('es_entity_recognitions') or {}
                 risk_flags = list(final_res.get('review_flags') or [])
             elif needs_post_ocr_es:
-                prev_workflow_flags = [
-                    fl for fl in (final_res.get('review_flags') or [])
-                    if isinstance(fl, dict) and fl.get('code') not in (
-                        'BOND_IDENTITY_UNRESOLVED', 'NEEDS_CLARIFICATION', 'COLLATERAL_REPLY_PENDING',
-                    ) and fl.get('source') != 'es_fuzzy'
-                ]
                 enriched_res, es_resolved = enrich_authoritative_ocr_result(
                     final_res,
                     message=eff_msg,
@@ -704,20 +663,17 @@ class RepoPipeline:
                     previous_collaterals=(req.state or {}).get('collateral_records'),
                     prev_deals=prev_deals,
                     prev_deal_seq=prev_deal_seq,
-                    deal_condition_rule=self.deal_condition_rule or eff_msg.get('deal_condition_rule'),
+                    deal_condition_rule=deal_rule,
                 )
                 final_state = enriched_res.get('state') if isinstance(enriched_res.get('state'), dict) else final_state
-                project_money_workflow_rows(eff_msg, enriched_res, es_resolved=es_resolved, fast_path=fast_flag)
-                for p_fl in prev_workflow_flags:
-                    if p_fl not in enriched_res['review_flags']:
-                        enriched_res['review_flags'].append(p_fl)
+                complete_ocr_rows(enriched_res, es_resolved, previous_flags=final_res.get('review_flags') or [])
                 risk_flags = list(enriched_res.get('review_flags') or [])
             else:
                 enriched_res, es_resolved = enrich_repo_result_with_fuzzy_entities(
                     final_res, message=eff_msg, fuzzy_service=eff_fuzzy,
                     previous_collaterals=(req.state or {}).get('collateral_records'),
                     prev_deals=prev_deals, prev_deal_seq=prev_deal_seq,
-                    deal_condition_rule=self.deal_condition_rule or eff_msg.get('deal_condition_rule'),
+                    deal_condition_rule=deal_rule,
                 )
                 final_state = enriched_res.get('state') if isinstance(enriched_res.get('state'), dict) else final_state
                 risk_flags = money_review_flags(eff_msg, enriched_res, es_resolved, risk_flags)
@@ -782,6 +738,7 @@ class RepoPipeline:
                 es_resolved=es_resolved,
                 fuzzy_service=eff_fuzzy if needs_post_ocr_es else (None if use_dify_direct else eff_fuzzy),
                 business_rows=b_rows,
+                deal_condition_rule=deal_rule,
                 workflow_authoritative=use_dify_direct,
             )
             final_state = enriched_res.get('state') if isinstance(enriched_res.get('state'), dict) else final_state

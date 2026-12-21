@@ -91,6 +91,7 @@ _INPUTS = (
     'role', 'message_direction', 'source_sequence', 'session_id', 'message_id', 'our_party', 'counterparty', 'message_time',
     'raw_text', 'counterparty_type', 'counterparty_remark', 'counterparty_institution', 'our_institution',
     'reply_to_message_id', 'target_ordinal', 'sender_org', 'receiver_org', 'sender_party_role',
+    'preceding_private_messages',
 )
 
 

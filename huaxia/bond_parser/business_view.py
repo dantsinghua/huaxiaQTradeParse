@@ -216,12 +216,8 @@ def _extract_price_and_form(fields: dict[str, Any], side: str) -> tuple[float | 
     else:
         form = fields.get('counter_price_form')
         y = fields.get('counter_yield_pct')
-        if fields.get('counter_market_prices') and not any(
-            fields.get(k) is not None for k in ('counter_yield_pct', 'counter_net_price', 'counter_full_price')
-        ):
-            return None, None
-        fp = fields.get('counter_full_price') if fields.get('counter_full_price') is not None else fields.get('full_price')
-        np = fields.get('counter_net_price') if fields.get('counter_net_price') is not None else fields.get('net_price')
+        fp = fields.get('counter_full_price')
+        np = fields.get('counter_net_price')
 
     if form == '全价' and fp is not None:
         return format_business_price(fp), '全价'
@@ -352,6 +348,9 @@ def build_bond_business_rows(
     msg_time = msg.get('message_time')
     state = engine_result.get('state') if isinstance(engine_result.get('state'), dict) else {}
     intents = list(engine_result.get('message_intents') or [])
+    if intents == ['DUPLICATE_IGNORED']:
+        # 已处理的消息 ID 自然与旧单来源相同，不是这一轮又更新了询价。
+        return []
     mid = str(msg.get('message_id') or engine_result.get('message_id') or '')
 
     trace = parser_trace or {}
@@ -460,6 +459,8 @@ def build_bond_business_rows(
         }
 
     # 1. 成交记录（独立 deal_id，行权与清算日严格基于当前消息自身格式化成交要素，done/tkn/gvn不无中生有）
+    revisions = {r['deal_id']: r for r in (engine_result.get('message_analysis') or {}).get('deal_revisions') or []
+                 if isinstance(r, dict) and r.get('deal_id') and r.get('status') == 'modified'}
     for d in engine_result.get('deal_results') or []:
         if not isinstance(d, dict):
             continue
@@ -508,6 +509,7 @@ def build_bond_business_rows(
             'account_allocations_text': _allocation_summary(df),
             'deal_version': d_ver,
             'deal_status': d_status,
+            **({'deal_revision': revisions[d['deal_id']]} if d.get('deal_id') in revisions else {}),
             'deal_price_form': p_form,
             'settlement_raw': df.get('settlement_raw') or df.get('clearing_time') or '',
             'inquiry_id': d.get('inquiry_id') or '',
@@ -561,9 +563,12 @@ def build_bond_business_rows(
             inq_items.append(full_inq)
             seen_iids.add(iid)
 
+    identity_only = intents == ['BOND_NAME_COMPLETED']
     turn_deals = [d for d in engine_result.get('deal_results') or [] if isinstance(d, dict)]
     is_pure_ack_or_chat = set(intents) <= {'CHAT', 'ACK', 'IGNORE', 'DUPLICATE_IGNORED', 'BOND_INFO'} and not amended_iids
     for inq in inq_items:
+        if identity_only:
+            continue
         iid_cur = str(inq.get('inquiry_id') or '')
         if (
             is_pure_ack_or_chat
@@ -595,6 +600,16 @@ def build_bond_business_rows(
             sub = f'{actor_lbl}修改询价'
 
         bcode, bname, row_flags = row_identity(inf, inq.get('inquiry_id') or '')
+        # 行情与本轮询价合为一行时，保留原报价的身份风险。历史盘口不能把旧风险带到新消息。
+        current_quote_id = inf.get('counter_market_quote_id')
+        if (not current_quote_id or current_quote_id not in (inq.get('related_quote_ids') or ())
+                or not any(q.get('quote_id') == current_quote_id for q in quote_results_list)):
+            current_quote_id = None
+        if current_quote_id:
+            row_flags = list(dict.fromkeys([*row_flags, *(
+                flag['reason'] for flag in all_flags if isinstance(flag, dict) and flag.get('source') == 'bond_identity'
+                and flag.get('target_ref') == current_quote_id and flag.get('reason')
+            )]))
         our_p, our_pf = _extract_price_and_form(inf, 'our')
         cnt_p, cnt_pf = _extract_price_and_form(inf, 'counter')
         cnt_vol = inf.get('counter_volume_wan')
@@ -645,6 +660,7 @@ def build_bond_business_rows(
             'counter_volume_wan': cnt_vol,
             'deal_id': '',
             'inquiry_id': inq.get('inquiry_id') or '',
+            **({'quote_id': current_quote_id} if current_quote_id else {}),
             'inquiry_status': inq.get('status') or '',
             'counter_market_quote_id': inf.get('counter_market_quote_id') or '',
             **_inquiry_market_legs(inq, quote_results_list, mid),
@@ -665,7 +681,19 @@ def build_bond_business_rows(
     for q in quote_results_list:
         qf = q.get('fields') or {}
         bcode, bname, row_flags = row_identity(qf, q.get('quote_id') or '')
-        if any(_same_display_bond(row, bcode, bname) for row in prior_business_rows):
+        if identity_only:
+            rows.append({
+                'intent_category': '券信息', 'sub_intent': '补全券名',
+                'bond_name': bname or '', 'bond_code': bcode or '', 'quote_id': q.get('quote_id') or '',
+                'inquiry_id': tids[0] if len(tids) == 1 else '', 'deal_id': '', 'our_direction': '',
+                'our_price': None, 'our_volume_wan': None, 'counter_price': None, 'counter_volume_wan': None,
+                'exercise_type': '', 'settlement_date': '', 'fast_path': fast_path, 'fast_path_label': fast_label,
+                'risk_flags': row_flags, 'risk_flags_text': ' / '.join(row_flags),
+            })
+            continue
+        if any(_same_display_bond(row, bcode, bname) and (
+                row.get('intent_category') != '询价' or len(quote_results_list) == 1
+                or row.get('counter_market_quote_id') == q.get('quote_id')) for row in prior_business_rows):
             continue
         q_status = str(q.get('status') or 'active')
         q_side = qf.get('quote_side')
@@ -718,7 +746,7 @@ def build_bond_business_rows(
             our_dir_q = ''
 
         q_ev_ex = q.get('stated_exercise_flag', cur_msg_ex)
-        leg_flags = row_flags
+        leg_flags = list(row_flags)
         for sd, decision in (qf.get('market_prices') or {}).items():
             if decision.get('risk'):
                 leg_flags.append(('买侧' if sd == 'bid' else '卖侧') + '价格待核')

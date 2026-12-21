@@ -372,10 +372,10 @@
                 <select id="mode"><option value="auto">自动识别</option><option value="raw">原始语料</option><option value="gold">带标注语料</option></select>
               </label>
               <label id="trader-label">旧表本方发言人
-                <input id="trader" type="text" autocomplete="off" placeholder="选填，与发送方名称一致">
+                <input id="trader" type="text" autocomplete="off" placeholder="选填，填写本方姓名或账号">
               </label>
             </div>
-            <p class="tip"><svg aria-hidden="true"><use href="#info"/></svg><span id="role-hint">消息角色填发送或接收。姓名固定为本方，对方姓名固定为对方，收发改变时两列不互换。旧版表格仍按发送方、接收方填写。</span></p>
+            <p class="tip"><svg aria-hidden="true"><use href="#info"/></svg><span id="role-hint">八列的消息角色填发送或接收，姓名固定为本方，对方姓名固定为对方。旧五列的发送方、接收方随发言人切换。使用真实姓名时，请先配置本方交易员，或在上方指定本方发言人。</span></p>
           </section>
           <section class="panel guide">
             <h3>下载空白模板</h3>
@@ -391,7 +391,8 @@
             </a>
             <p class="tip"><svg aria-hidden="true"><use href="#info"/></svg><span id="columns-hint">两人会话分别保留历史，同一时间按工作表和行号排序。加入「行方反馈（三类核对）」列后，本方误报行情、上文给价未承接、退价未识别三类按消息固定计错，其余含空白计正确。复跑结果单列。旧「行方标注复核」中的三类反馈单独核对，其余复核文字仍按档排除。</span></p>
             <p class="muted">同一消息有多档标注时，续行留空前八列。旧版留空原有消息列。所有工作表合计最多 50,000 个非空数据行，最多 128 列。</p>
-            <p class="muted legacy">旧版模板　<a href="/api/batch/template.xlsx?mode=raw">原始 5 列</a>　<a href="/api/batch/template.xlsx?mode=gold">带标注</a></p>
+            <p class="muted legacy">旧版模板　<a href="/api/batch/template.xlsx?mode=raw&amp;layout=legacy" download>原始 5 列</a>　<a href="/api/batch/template.xlsx?mode=gold" download>带标注</a></p>
+            <p class="muted">旧五列依次为发送方、接收方、序号、发送时间、消息内容。也接受“消息时间”，无需批注。</p>
           </section>
         </div>
       </section>
@@ -594,8 +595,6 @@
       updateTemplates(panel, API);
       $('file').setAttribute('aria-label','选择资金语料');
       $('import-title').textContent = '导入资金语料';
-      $('trader-label').hidden = true;
-      $('mode').parentElement.style.gridColumn = '1 / -1';
       $('gold-title').textContent = '带标注语料 · 26 列（兼容旧版 23 列）';
       $('gold-hint').textContent = '追加 18 个业务字段，支持行情、询价、成交、验券、对券。多笔分行，兼容旧版原始和带标注文件。';
       $('columns-hint').textContent = '只核对已填字段，意图用于配对。数量填万元，利率、折扣按百分数填。同一会话按时间接续，同一时间按工作表和行号排序。';
@@ -1438,7 +1437,7 @@
         if (creating) {
           query.set('mode',$('mode').value);
           const trader = $('trader').value.trim();
-          if (!money && trader) query.set('trader',trader);
+          if (trader) query.set('trader',trader);
         }
       }
       busy = true;

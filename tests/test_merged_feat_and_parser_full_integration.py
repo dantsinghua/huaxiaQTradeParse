@@ -287,6 +287,11 @@ class MergedFeatAndParserFullIntegrationTests(unittest.TestCase):
 
     def test_02_atomic_424_file_barrier_with_quebee_and_ws_ordered_release(self) -> None:
         """IM 缺失文件触发 424 原子退回与队头屏障，补传文件重发后按严格顺序产出 Quebee 报文并保留 4 位小数。"""
+        for with_transcription in (False, True):
+            with self.subTest(with_transcription=with_transcription):
+                self._check_image_and_quote_replay(with_transcription)
+
+    def _check_image_and_quote_replay(self, with_transcription):
         with tempfile.TemporaryDirectory() as tmp:
             tmp_p = Path(tmp)
             store = UnifiedRelationalStore.from_sqlite(tmp_p / 'barrier_quebee.sqlite3')
@@ -294,8 +299,31 @@ class MergedFeatAndParserFullIntegrationTests(unittest.TestCase):
                 db_store=store,
                 spot_engine_driver='bond_parser',
                 media_store=MediaStore(tmp_p / 'media', db_store=store),
-                llm_enabled=False,
+                llm_enabled=with_transcription,
             )
+            if with_transcription:
+                # 只模拟 F-E 的上传和转录返回。原附件仍经过接收、重试、规则和实际消息队列。
+                from unittest.mock import Mock
+                from huaxia.bond_parser.driver import EmbeddedBondParserDriver
+                from huaxia.bond_parser.pipeline import BondPipeline
+                from huaxia.msg_parser.config import ParserConfig
+                from huaxia.msg_parser.llm.executor import FlowResult
+                from huaxia.msg_parser.policy import LlmPolicy
+
+                transcript = '备忘记录'
+                pipeline = BondPipeline(
+                    config=ParserConfig(initial_policy=LlmPolicy(vision='assist')),
+                    fuzzy_service=hub.business_es_service,
+                    spot_mode='msg_parser',
+                )
+                image_client = Mock()
+                image_client.upload_image.return_value = {'id': 'local-file'}
+                pipeline.executor.get_client = lambda flow: image_client if flow == 'F-E' else None
+                pipeline.executor.run_one = Mock(return_value=FlowResult(
+                    flow='F-E', segment_id='vision', status='ok', output={'transcription': transcript},
+                ))
+                pipeline.rule_engine.run = Mock(wraps=pipeline.rule_engine.run)
+                hub.spot_parser_driver = EmbeddedBondParserDriver(pipeline)
             srv = MsgReceiverHTTPServer(('127.0.0.1', 0), make_receiver_handler(hub, api_token='tok-b'))
             th = threading.Thread(target=srv.serve_forever, kwargs={'poll_interval': 0.02}, daemon=True)
             th.start()
@@ -354,6 +382,37 @@ class MergedFeatAndParserFullIntegrationTests(unittest.TestCase):
                 sess = hub.get_session_detail('spot_bond', '1001:private:2002')
                 self.assertIsNotNone(sess)
                 self.assertEqual([t['turn_no'] for t in sess['turns']], [1, 2])
+                initial_turn, later_turn = sess['turns']
+                self.assertTrue(initial_turn['message'].get('images_present'))
+                self.assertTrue(initial_turn['message'].get('attachments'))
+                self.assertFalse(initial_turn['engine_result']['deal_results'])
+                self.assertFalse(later_turn['engine_result']['deal_results'])
+                if not with_transcription:
+                    # 禁用转录时，附件正文不能独自开询价。后一条只能提供对手行情。
+                    self.assertEqual(initial_turn['engine_result']['message_analysis']['ignored_reason'], 'MEDIA_CAPTION')
+                    self.assertFalse(initial_turn['business_rows'])
+                    only_market, = later_turn['business_rows']
+                    self.assertEqual(only_market['intent_category'], '行情')
+                    self.assertIsNone(only_market.get('our_price'))
+                    self.assertFalse(only_market.get('inquiry_id'))
+                    self.assertEqual(only_market['ofr_price'], 2.1575)
+                    self.assertEqual(later_turn['engine_result']['quote_results'][0]['fields']['ofr_yield_pct'], 2.1575)
+                    self.assertFalse(hub.mq_publisher.list_messages(limit=20))
+                    return
+
+                image_client.upload_image.assert_called_once()
+                self.assertEqual(image_client.upload_image.call_args.args[0], PNG_1X1)
+                pipeline.executor.run_one.assert_called_once()
+                self.assertEqual(pipeline.executor.run_one.call_args.args[0].flow, 'F-E')
+                first_pass = pipeline.rule_engine.run.call_args_list[0].args[0]
+                self.assertEqual(first_pass['source_raw_text'], initial_turn['message']['raw_text'])
+                self.assertEqual(first_pass['raw_text'], (initial_turn['message']['raw_text'] + '\n' + transcript).strip())
+                self.assertEqual(first_pass['ocr_status'], 'ok')
+                earlier_row, = initial_turn['business_rows']
+                retained_row, = later_turn['business_rows']
+                self.assertTrue(earlier_row['inquiry_id'])
+                self.assertEqual(retained_row['inquiry_id'], earlier_row['inquiry_id'])
+                self.assertEqual(earlier_row['our_price'], 2.1575)
                 self.assertEqual(sess['turns'][1]['business_rows'][0]['our_price'], 2.1575)
                 mq_msgs = hub.mq_publisher.list_messages(limit=20)
                 self.assertTrue(any(m['topic'] == 'quebee.quote_new' for m in mq_msgs))

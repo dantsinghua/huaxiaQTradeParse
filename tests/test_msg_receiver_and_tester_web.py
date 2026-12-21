@@ -557,8 +557,22 @@ class MsgReceiverAndTesterWebIntegrationTests(unittest.TestCase):
                 'raw_text': sample['raw_text'],
             })
             self.assertEqual(code, 200)
-            self.assertEqual(len(res['ui_view']['batch_quotes']), exp_n, f'{cell} quote count mismatch')
-            self.assertEqual(res['downstream_deliveries'][0]['route'], 'batch_quote')
+            from tests.spot_market_receipt_checks import is_unsolicited_terminal_block
+
+            if is_unsolicited_terminal_block(sample['raw_text']):
+                from huaxia.spot_bond_parser import parse_market_quotes
+
+                parsed, _ = parse_market_quotes(sample['raw_text'])
+                self.assertEqual(len(parsed), exp_n)
+                view = res['ui_view']
+                self.assertEqual(view['ignored_reason'], 'MARKET_SCREEN')
+                self.assertFalse(view['batch_quotes'])
+                self.assertFalse(view['deal_list'])
+                self.assertFalse(view['active_inquiries'])
+                self.assertFalse(res['downstream_deliveries'])
+            else:
+                self.assertEqual(len(res['ui_view']['batch_quotes']), exp_n, f'{cell} quote count mismatch')
+                self.assertEqual(res['downstream_deliveries'][0]['route'], 'batch_quote')
 
         gbk_csv = (
             '消息角色,我方,对方,消息内容\r\n'
@@ -734,7 +748,7 @@ class MsgReceiverAndTesterWebIntegrationTests(unittest.TestCase):
         self.assertEqual(up_out['files_synced'], 4)
         self.assertEqual(up_out['ok_markers_seen'], 4)
 
-        # 5. 验证资金语料解析（特别是理财产品 汇盈2号 + 对手资管 海岳信托锦程8号 + 押券 1105001/1680102.IB/102400866.IB）自动识别四类 ES 实体
+        # 资金预设的债券、本方户和对手户按各自的业务槽位核对。
         _, mm_batch = self._web_post_json('/api/presets/run', {'preset_id': 'money_collateral_check'})
         mm_turns = mm_batch['batch']['results']
         # Turn 2: 纯数字券码 "券清单\n1105001\n1680102\n102400866" 自动通过 ES 代码包含识别出 3 只标准债券 (1105001.IB / 1680102.IB / 102400866.IB)
@@ -743,14 +757,60 @@ class MsgReceiverAndTesterWebIntegrationTests(unittest.TestCase):
         # Turn 3 & Turn 4: 验券对券清单每只质押券均挂载完整 ES 债券主数据 (full_name / short_name / code)
         t3_bonds = [b for c in mm_turns[3]['ui_view']['money_collaterals'] for b in c['bond_items']]
         self.assertEqual([b['es_entity']['code'] for b in t3_bonds], ['1105001.IB', '1680102.IB', '102400866.IB'])
-        # Turn 5: "好，发海岳信托锦程8号" -> 本方户识别为【产品】(汇盈2号/PROD800000)，对手户识别为【资管计划】(海岳信托锦程8号/PLAN202600)
+        # 同一索引里的手工命中不能越过本方、对手户的类型约束。
         v_last = mm_turns[-1]['ui_view']
-        self.assertEqual(v_last['our_account_entity']['entity_type'], 'product')
-        self.assertEqual(v_last['our_account_entity']['code'], 'PROD800000')
-        self.assertEqual(v_last['our_account_entity']['full_name'], '华夏理财固收纯债汇盈2号理财产品')
-        self.assertEqual(v_last['counterparty_account_entity']['entity_type'], 'plan')
-        self.assertEqual(v_last['counterparty_account_entity']['code'], 'PLAN202600')
-        self.assertEqual(v_last['counterparty_account_entity']['full_name'], '海岳国际信托锦程8号集合资金资产管理计划')
+        ours, theirs = v_last['our_account_raw'], v_last['counterparty_account_raw']
+        self.assertTrue(ours and theirs)
+        self.assertNotEqual(ours, theirs)
+        plan_code = 'PLAN202600'
+        plan_name = '海岳国际信托锦程8号集合资金资产管理计划'
+        for text, kind, code, name in (
+            (ours, 'product', 'PROD800000', '华夏理财固收纯债汇盈2号理财产品'),
+            (theirs, 'plan', plan_code, plan_name),
+        ):
+            status, matches = self._web_post_json('/api/es/fuzzy-match', {'text': text})
+            self.assertEqual(status, 200)
+            self.assertIn((kind, code, name), [
+                (m['entity_type'], m['code'], m['full_name']) for m in matches['matches']
+            ])
+
+        def assert_raw_accounts(view):
+            self.assertEqual(view['our_account_raw'], ours)
+            self.assertEqual(view['counterparty_account_raw'], theirs)
+            self.assertIsNone(view['our_account_entity'])
+            self.assertIsNone(view['counterparty_account_entity'])
+            slots = view['es_entities']['slots']
+            self.assertIsNone(slots.get('our_account'))
+            self.assertIsNone(slots.get('counterparty_account'))
+            self.assertFalse(any(m['entity_type'] in ('plan', 'product') for m in view['es_entities']['items']))
+
+        assert_raw_accounts(v_last)
+
+        # 只交换消息中的两个户名，再经同一套页面和接收器解析。仅本方的计划允许绑定。
+        domain, original = self.presets[mm_batch['preset_id']]
+        swapped = copy.deepcopy(original)
+
+        def swap_accounts(text):
+            names = {ours: theirs, theirs: ours}
+            return re.sub('|'.join(map(re.escape, names)), lambda hit: names[hit[0]], text)
+
+        for msg in swapped:
+            msg['raw_text'] = swap_accounts(msg['raw_text'])
+        self.presets['account-roles-swapped'] = (domain, swapped)
+        status, batch = self._web_post_json('/api/presets/run', {'preset_id': 'account-roles-swapped'})
+        self.assertEqual(status, 200)
+        view = batch['batch']['results'][-1]['ui_view']
+
+        def assert_plan_binding(view):
+            self.assertEqual(view['our_account_raw'], theirs)
+            self.assertEqual(view['counterparty_account_raw'], ours)
+            self.assertIsNone(view['counterparty_account_entity'])
+            plan = view['our_account_entity']
+            self.assertEqual(plan['entity_type'], 'plan')
+            self.assertEqual(plan['code'], plan_code)
+            self.assertEqual(plan['full_name'], plan_name)
+
+        assert_plan_binding(view)
 
         # 6. 验证独立 msg_receiver 原生兼容 QTrade / 企点 windows_reader POST /v1/qidian/batches (huaxia.qidian.v1) 协议
         batch_id = 'a' * 32
@@ -801,8 +861,7 @@ class MsgReceiverAndTesterWebIntegrationTests(unittest.TestCase):
         self.assertEqual(sess_code, 200)
         sess_detail = json.loads(sess_raw.decode('utf-8'))
         self.assertEqual(sess_detail['turn_count'], 1)
-        self.assertEqual(sess_detail['turns'][0]['ui_view']['our_account_entity']['code'], 'PROD800000')
-        self.assertEqual(sess_detail['turns'][0]['ui_view']['counterparty_account_entity']['code'], 'PLAN202600')
+        assert_raw_accounts(sess_detail['turns'][0]['ui_view'])
 
         # 篡改相同 message_id 内容以新 batch_id 重放必须返回 409 MESSAGE_ID_CONTENT_CONFLICT
         tampered = copy.deepcopy(qidian_payload)
@@ -817,6 +876,26 @@ class MsgReceiverAndTesterWebIntegrationTests(unittest.TestCase):
         with self.assertRaises(urllib.error.HTTPError) as ctx_409:
             self._opener.open(t_req, timeout=15)
         self.assertEqual(ctx_409.exception.code, 409)
+
+        # 企点入口也要能识别确属本方的计划，且不能把对方产品当成计划。
+        swapped_payload = copy.deepcopy(qidian_payload)
+        swapped_payload['batch_id'] = ('1' if batch_id[0] != '1' else '2') * len(batch_id)
+        swapped_msg = swapped_payload['messages'][0]
+        swapped_msg['message_id'] += '-swapped'
+        swapped_msg['raw_text'] = swap_accounts(swapped_msg['raw_text'])
+        swapped_req = urllib.request.Request(
+            q_req.full_url,
+            data=json.dumps(swapped_payload, ensure_ascii=False).encode('utf-8'),
+            headers={'Content-Type': 'application/json'},
+            method='POST',
+        )
+        with self._opener.open(swapped_req, timeout=15) as resp:
+            self.assertEqual(resp.status, 200)
+        sess_code, sess_raw, _ = self._web_get('/api/sessions/money_market/' + urllib.parse.quote('华夏资金交易员-券商对手席位'))
+        self.assertEqual(sess_code, 200)
+        updated = json.loads(sess_raw.decode('utf-8'))
+        self.assertEqual(updated['turn_count'], 2)
+        assert_plan_binding(updated['turns'][-1]['ui_view'])
 
     def test_es_ui_layout_cleanup_and_configurable_directory_fetch_scheduler(self):
         """验证 ES 模糊匹配页删除冗余顶部词片标签与四类统计指标、命中标签去“匹配”不换行，以及目录与抓取时间热配置和自动同步。"""

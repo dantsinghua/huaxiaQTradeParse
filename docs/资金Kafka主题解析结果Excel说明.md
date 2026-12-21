@@ -37,7 +37,12 @@ python scripts/export_money_kafka_excel.py --runs-dir outputs/corpus_regression_
 | `stored` | 只用已有报文。没有报文时直接报错 |
 | `rebuild` | 总是用当前 `mq_format` 重建 |
 
-离线重建的做法：按 案例 + 会话 的顺序重放每轮公开结果。先把消息按 repo_parser 入口归一（`parse_repo_request`，补对手方、本方交易员这些缺省值），再调 `build_repo_mq_messages`。账本放在伪 state 里跨轮传递，`state.inquiries`、`state.deals` 用此前各轮的 `current_results`、`deal_results` 累积。`--fuzzy local` 使用 repo_parser 默认的本地主数据样本（`datasets/es_sync_samples`，不连 ES）。`--fuzzy none` 不做名称匹配。
+离线重建按案例与会话的原顺序重放每轮公开结果。先由 `parse_repo_request` 补齐对手方和本方交易员等缺省字段，再调用 `build_repo_mq_messages`。账本用 `state.inquiries` 与 `state.deals` 传递此前各轮的 `current_results` 和 `deal_results`。
+
+2026 年 12 月 22 日起，跑批有验券或对券记录时保留本轮实际的 `es_entity_recognitions.bond_lookup`。重建优先使用当时的主数据证据。明确空命中和歧义也保留，不能用导出机本地样本或另一台 ES 改写历史结果。
+
+- `--fuzzy none` 不发起新检索，保留已有绑定。
+- `--fuzzy local` 仅在旧轮次完全没有主数据快照、显式设置 `BUSINESS_ES_MODE=configured`、指定本地同步目录且选择文件来源时允许补查。独立离线重建不连接远端 ES 或业务数据库。无符合条件的数据来源时，未命中主键留空。
 
 重建保真度（2026-12-11 实测）：
 
@@ -139,7 +144,7 @@ python scripts/export_money_kafka_excel.py --runs-dir outputs/corpus_regression_
 ## 5. 已知限制
 
 - 跑批的 sessionId 取 `conversation_id`（与 repo_parser 一致）。不同案例回放同一个 fixture 会话时，编号和 eventId 可能跨案例重复，因此唯一性按 案例 + 会话 校验。
-- 离线重建拿不到运行时的债券 `bond_lookup`，对券、验券的 `bondCode`/`bondName` 可能和当时的实时报文不同（见 1.1）。最终数据以重跑后的实时报文为准。
+- 旧目录若没有保留原轮次的逐券证据，无法从当前主数据还原历史时点。应优先核对原始报文，未命中时保留原文和空主键。旧批次曾出现的差异见 1.1。
 - 旧跑批目录里的报文如果是旧格式，`auto` 会整批改为离线重建，不会新旧格式混用。
 
 ## 6. 验收点

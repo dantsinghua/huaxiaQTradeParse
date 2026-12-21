@@ -56,7 +56,7 @@ from huaxia.bond_parser import (
     build_bond_business_rows,
     build_bond_parser_driver,
 )
-from huaxia.bond_parser.business_sheets import SpotBusinessSheetBuilder
+from huaxia.bond_parser.business_sheets import SpotBusinessSheetBuilder, reported_quotes
 from huaxia.bond_parser.pipeline import parse_spot_workflow
 from huaxia.context_client import (
     DIFY_QUOTA_EXHAUSTED,
@@ -66,6 +66,8 @@ from huaxia.context_client import (
     workflow_used_model,
 )
 from huaxia.es_sync_fuzzy import EsFuzzyService
+from huaxia.parser_images import available_images
+from huaxia.terminal_messages import history_message
 from huaxia.session_dispatcher import (
     SessionParallelDispatcher, bind_session_scope, derive_session_key, make_spot_bond_step_handler,
 )
@@ -78,6 +80,9 @@ from scripts.build_and_test_multi_quote_single_reply import build_cases as build
 from scripts.export_excel_results import NS, RNS, Workbook, colname
 from scripts.export_spot_business_excel import (
     DEFAULT_BATCH_CORPUS,
+    SpotBatchClient,
+    batch_identity_profile,
+    make_fuzzy_service,
     read_batch_corpus,
     run_batch_corpus,
     write_spot_business_workbook,
@@ -586,7 +591,30 @@ def _normalize_digest_value(val):
 
 
 def _spot_message_input_digest(message: dict, session_key: str) -> str:
-    return digest([session_key, _normalize_digest_value(message)])
+    parts = [session_key, _normalize_digest_value(message)]
+    # 旧程序把附件计入摘要却没有交给工作流。仅让此类旧断点失效，纯文本断点继续可用。
+    if message.get('original_images') or message.get('images_present'):
+        parts.append('spot-original-images-v1')
+    return digest(parts)
+
+
+def _spot_content_type(message: dict):
+    kind = message.get('content_type')
+    if message.get('original_images') or message.get('images_present'):
+        text = str(message.get('raw_text') or '').strip()
+        if kind in (None, '', 'text') or (text and kind == 'image'):
+            return 'mixed' if text else 'image'
+    return kind
+
+
+def _spot_wire_message(message: dict) -> tuple[dict, list[dict] | None]:
+    """图片只通过单独的上传参数传递。缺件时保留图文标记供工作流整条过滤。"""
+    images = available_images(message)
+    wire = {k: v for k, v in message.items() if k not in ('original_images', 'verified_files')}
+    if message.get('original_images') or message.get('images_present'):
+        wire.update(content_type=_spot_content_type(message), images_present=bool(images))
+        wire.setdefault('raw_text', '')
+    return wire, images
 
 
 def _spot_options_digest(
@@ -605,6 +633,13 @@ def _spot_options_digest(
     app_name = (dify_app_info or {}).get('name')
     payload = {
         'schema_version': _SPOT_CHECKPOINT_SCHEMA_VERSION,
+        # 同一工作流换了候选源或身份配置也不能复用旧会话。凭据只参与摘要。
+        'business_source': digest({k: os.environ.get(k, '') for k in (
+            'BUSINESS_ES_MODE', 'BUSINESS_ES_BASE_URL', 'BUSINESS_ES_INDEX', 'BUSINESS_ES_API_KEY',
+            'BUSINESS_ES_TIMEOUT_SECONDS', 'BUSINESS_ES_CA_FILE', 'MASTER_DATA_SOURCE_MODE',
+            'ES_SYNC_DIR', 'SYNC_DATA_DIR', 'ES_BASE_URL', 'ES_INDEX', 'ES_API_KEY',
+        )}),
+        'identity_profile': batch_identity_profile(),
         'mode': effective_mode,
         'dify_base_url': resolved_url if effective_mode == 'dify' else None,
         'dify_workflow_name': resolved_wf_name,
@@ -1176,6 +1211,8 @@ def run_batch(
     resources = contextlib.ExitStack()
     try:
         dsl_sha256 = hashlib.sha256(dsl_path.read_bytes()).hexdigest() if dsl_path.is_file() else 'missing'
+        es_fuzzy_svc = make_fuzzy_service(output_dir, local_factory=EsFuzzyService)
+        resources.callback(_close_quietly, es_fuzzy_svc)
         if effective_mode == 'dify':
             dify_client = SpotBondDifyClient(
                 resolved_url,
@@ -1197,7 +1234,7 @@ def run_batch(
                 dify_timeout,
             )
         elif effective_mode == 'bond_parser':
-            bond_driver = build_bond_parser_driver()
+            bond_driver = build_bond_parser_driver(fuzzy_service=es_fuzzy_svc)
             resources.callback(_close_quietly, bond_driver)
             bp_histories = {}
             bp_hist_lock = threading.Lock()
@@ -1208,8 +1245,8 @@ def run_batch(
                 with bp_hist_lock:
                     hist_slice = list(bp_histories.get(conv_key, ()))
                 prev_state = json.loads(prev_state_json) if prev_state_json and prev_state_json != '{}' else {}
-                wire_msg = {k: v for k, v in message.items() if k != 'original_images'}
-                drv_res = bond_driver.parse(wire_msg, prev_state, hist_slice)
+                wire_msg, images = _spot_wire_message(message)
+                drv_res = bond_driver.parse(wire_msg, prev_state, hist_slice, **({'image_paths': images} if images else {}))
                 eng_out = drv_res.engine_out
                 validate_workflow_identity(message, eng_out, eng_out.get('state') or {})
                 is_blocked = eng_out.get('processing_status') == 'security_blocked'
@@ -1219,7 +1256,7 @@ def run_batch(
                     next_st = json.dumps(eng_out.get('state', {}), ensure_ascii=False, allow_nan=False)
                     with bp_hist_lock:
                         arr = bp_histories.setdefault(conv_key, [])
-                        arr.append(wire_msg)
+                        arr.append(history_message(wire_msg, legacy=True))
                         if len(arr) > 16:
                             del arr[:-16]
                 clean_res = {k: v for k, v in eng_out.items() if k != 'state'}
@@ -1253,6 +1290,7 @@ def run_batch(
             options_digest = digest([options_digest, resolved_key, 'spot_workflow_rows_v1'])
 
         messages = []
+        profile = batch_identity_profile()
         with messages_path.open(encoding='utf-8') as fp:
             for line in fp:
                 if not line.strip():
@@ -1260,6 +1298,8 @@ def run_batch(
                 msg = json.loads(line)
                 if sheet_filter and msg.get('source_sheet') != sheet_filter:
                     continue
+                if profile and msg.get('identity_profile') is None:
+                    msg['identity_profile'] = profile
                 messages.append(msg)
                 if limit and 0 < limit <= len(messages):
                     break
@@ -1295,18 +1335,8 @@ def run_batch(
         msg_table_rows = _report_rows()
         fast_path_msg_count = 0
         risk_flagged_msg_count = 0
-        es_fuzzy_svc = EsFuzzyService(
-            sync_dir=ROOT / 'datasets/es_sync_samples',
-            storage_path=output_dir / '.batch_es_master_cache.json',
-            preserve_existing=True,
-        )
-        resources.callback(_close_quietly, es_fuzzy_svc)
-        try:
-            if (es_fuzzy_svc.status_snapshot().get('total_entities') or 0) == 0 and (ROOT / 'datasets/es_sync_samples').is_dir():
-                es_fuzzy_svc.sync_from_directory(replace_type=False, push_remote=False)
-        except Exception:
-            pass
-        sheet_builder = SpotBusinessSheetBuilder(fuzzy_service=es_fuzzy_svc, row_factory=_report_rows)
+        # 导出只读工作流的逐轮事实和状态，不用当前主数据重新解析或覆盖未命中。
+        sheet_builder = SpotBusinessSheetBuilder(fuzzy_service=None, row_factory=_report_rows)
         core_walkthrough_rows = _report_rows()
         full30_session_rows = _report_rows()
         quote_detail_rows = _report_rows()
@@ -1479,7 +1509,7 @@ def run_batch(
                     step_payload.get('message_id'),
                     exec_val,
                     res_obj.get('processing_status'),
-                    len(res_obj.get('quote_results') or ()),
+                    len(reported_quotes(res_obj)),
                     len(res_obj.get('current_results') or ()),
                     proof.get('workflow_run_id') or 'local-node',
                     step_payload.get('elapsed_ms', 0.0),
@@ -1497,8 +1527,8 @@ def run_batch(
                 with dify_hist_lock:
                     hist_slice = list(dify_hist_map.get(conv_key, ()))
                 prev_state = json.loads(prev_state_json) if prev_state_json and prev_state_json != '{}' else {}
-                wire_msg = {k: v for k, v in message.items() if k != 'original_images'}
-                res, proof = parse_spot_workflow(dify_client, es_fuzzy_svc, wire_msg, prev_state, hist_slice, [])
+                wire_msg, images = _spot_wire_message(message)
+                res, proof = parse_spot_workflow(dify_client, es_fuzzy_svc, wire_msg, prev_state, hist_slice, images or [])
                 validate_workflow_identity(message, res, res.get('state') or {})
                 workflow_version.check(proof)
                 is_blocked = res.get('processing_status') == 'security_blocked'
@@ -1508,7 +1538,7 @@ def run_batch(
                     next_st = json.dumps(res.get('state', {}), ensure_ascii=False, allow_nan=False)
                     with dify_hist_lock:
                         arr = dify_hist_map.setdefault(conv_key, [])
-                        arr.append(wire_msg)
+                        arr.append(history_message(wire_msg, legacy=True))
                         if len(arr) > 16:
                             del arr[:-16]
                 clean_res = {k: v for k, v in res.items() if k != 'state'}
@@ -1522,6 +1552,14 @@ def run_batch(
                 # used_llm 未知（None）时不写入，留给出表阶段 workflow_used_model() 依 token/llm_invoked 判定
                 if proof.get('used_llm') is not None:
                     clean_res['_dify_proof']['used_llm'] = proof.get('used_llm')
+                if images and proof.get('images'):
+                    # 只留下已核对上传件的摘要与长度，不复制原始字节或上传凭据。
+                    clean_res['_dify_proof']['images'] = [
+                        {'sha256': image['sha256'], 'bytes': len(image['bytes']), 'resized': False}
+                        for image, evidence in zip(images, proof['images'])
+                        if isinstance(evidence, dict) and evidence.get('sha256') == image['sha256']
+                        and evidence.get('bytes') == len(image['bytes']) and not evidence.get('resized')
+                    ]
                 return clean_res, next_st
 
             eff_step_handler = _dify_step
@@ -1627,6 +1665,14 @@ def run_batch(
                 fuzzy_service=es_fuzzy_svc, runs_out=output_dir / 'batch_corpus_runs.jsonl',
                 row_factory=_report_rows,
             )
+        # 附加多报价专项与主批使用同一候选源，并在客户端关闭前完成。
+        if run_multi_quote_eval and not quota_exhausted_event.is_set():
+            client = SpotBatchClient(dify_client, es_fuzzy_svc) if dify_client is not None else None
+            mq_eval = evaluate_mq_cases(build_mq_cases(), dify_client=client, max_workers=max_workers)
+            mq_excel_rows = mq_eval.pop('excel_rows')
+        else:
+            mq_eval = {'total_cases': 0, 'passed_cases': 0, 'all_passed': True}
+            mq_excel_rows = []
     finally:
         resources.close()
         bond_driver = None
@@ -1748,7 +1794,7 @@ def run_batch(
                     message=msg,
                     parser_trace=p_trace,
                     review_flags=r_flags,
-                    fuzzy_service=es_fuzzy_svc,
+                    fuzzy_service=None,
                 )
             speaker_lbl = '我方' if msg.get('message_direction') == 'sent' else '对方'
             sheet_builder.add_message(
@@ -1779,7 +1825,8 @@ def run_batch(
             status_counts[result['processing_status']] += 1
 
             sheet_stats[sh_name]['messages'] += 1
-            sheet_stats[sh_name]['quotes'] += len(result['quote_results'])
+            quotes = reported_quotes(result)
+            sheet_stats[sh_name]['quotes'] += len(quotes)
             sheet_stats[sh_name]['amendments'] += len(result['amendment_results'])
             sheet_stats[sh_name]['deals'] += len(result['deal_results'])
             sheet_stats[sh_name]['shorthands'] += len(analysis['shorthand_recognitions'])
@@ -1799,6 +1846,11 @@ def run_batch(
                     else '已执行（会话并发/同会话串行 Dify 1.18 节点）'
                 )
             )
+            media_metadata = {}
+            if msg.get('original_images') or msg.get('images_present') or msg.get('content_type') in ('mixed', 'image'):
+                media_metadata = {'content_type': _spot_content_type(msg), 'input_digest': step_out['input_digest']}
+                if dify_proof and dify_proof.get('images'):
+                    media_metadata['images'] = dify_proof['images']
             run_rec = {
                 'source_sheet': sh_name,
                 'source_cell': msg.get('source_cell', ''),
@@ -1810,8 +1862,10 @@ def run_batch(
                 'session_seq': sess_seq,
                 'message_id': msg['message_id'],
                 'conversation_id': cid,
+                'message_time': msg.get('message_time'),
                 'message_direction': msg.get('message_direction'),
-                'raw_text': msg['raw_text'],
+                **media_metadata,
+                'raw_text': msg.get('raw_text') or '',
                 'execution_status': step_exec,
                 'execution': exec_display,
                 'error': step_err,
@@ -1829,9 +1883,12 @@ def run_batch(
                 *analysis.get('target_quote_ids', []),
             ]))
             sh_summary = '\n'.join(_fmt_shorthand_line(s) for s in analysis['shorthand_recognitions'])
-            q_summary = '\n'.join(_fmt_quote_line(q) for q in result['quote_results'][:12])
-            if len(result['quote_results']) > 12:
-                q_summary += f"\n...（共 {len(result['quote_results'])} 条格式化现券报价，详见“逐笔格式化报价明细”）"
+            q_summary = '\n'.join(_fmt_quote_line(q) for q in quotes[:12])
+            if result['message_intents'] == ['BOND_NAME_COMPLETED']:
+                q_summary = '\n'.join(f"补全券名 {(q.get('fields') or {}).get('bond_name') or ''}，原报价 {q.get('quote_id') or ''}"
+                                      for q in result['quote_results'])
+            elif len(quotes) > 12:
+                q_summary += f"\n...（共 {len(quotes)} 条格式化现券报价，详见“逐笔格式化报价明细”）"
             inq_summary = '\n'.join(_fmt_inquiry_line(i) for i in result['current_results'])
             am_summary = '\n'.join(_fmt_amendment_line(a) for a in result['amendment_results'])
             dl_summary = '\n'.join(_fmt_deal_line(d) for d in result['deal_results'])
@@ -1906,12 +1963,18 @@ def run_batch(
                     if found_inq is not None:
                         matched_inqs.append(found_inq)
                         seen_walk_iids.add(tid)
-                q_list = result.get('quote_results') or []
+                q_list = quotes
                 fz_list = result.get('fuzzy_inquiry_results') or []
                 dl_list = result.get('deal_results') or []
 
                 walk_specs: list[tuple] = []
-                if matched_inqs:
+                if result['message_intents'] == ['BOND_NAME_COMPLETED'] and result['quote_results']:
+                    for q in result['quote_results']:
+                        fields = q.get('fields') or {}
+                        walk_specs.append((q.get('quote_id') or '', fields.get('bond_code') or '',
+                                           fields.get('market') or '', fields.get('bond_name') or '',
+                                           '', None, None, None, None, None, '补全券名', '', ''))
+                elif matched_inqs:
                     for focus_inq in matched_inqs:
                         ff = focus_inq['fields']
                         pfid = focus_inq.get('parent_fuzzy_inquiry_id') or ff.get('parent_fuzzy_inquiry_id')
@@ -2029,7 +2092,7 @@ def run_batch(
                         full30_session_rows.append(walk_row)
 
             # 逐笔格式化报价明细
-            for idx, q in enumerate(result['quote_results'], 1):
+            for idx, q in enumerate(quotes, 1):
                 qf = q['fields']
                 quote_detail_rows.append({
                     'source_sheet': sh_name,
@@ -2146,15 +2209,6 @@ def run_batch(
     os.replace(runs_tmp_path, runs_path)
     partial_runs_path.unlink(missing_ok=True)
     resume_partial_path.unlink(missing_ok=True)
-
-    # 同步执行 20 组『多报价->单券回复』专项验证集并写入主表专页
-    if run_multi_quote_eval:
-        mq_cases = build_mq_cases()
-        mq_eval = evaluate_mq_cases(mq_cases, dify_client=dify_client, max_workers=max_workers)
-        mq_excel_rows = mq_eval.pop('excel_rows')
-    else:
-        mq_eval = {'total_cases': 0, 'passed_cases': 0, 'all_passed': True}
-        mq_excel_rows = []
 
     # 构建统计汇总页
     summary_rows = [
@@ -2403,7 +2457,7 @@ def run_batch(
             ('tags', '标签'),
             ('evidence_text', '分项原文依据'),
         ],
-        quote_detail_rows,
+        sheet_builder.corrected_quote_details(quote_detail_rows),
         note='每行对应一条格式化后的单券私域行情（含批量语料拆解出的全部单券记录）。',
         source=src_info,
         freeze=3,
@@ -2499,11 +2553,6 @@ def run_batch(
         title='华夏理财现券业务可感知解析结果',
     )
     verify_biz_report = verify_xlsx(biz_report_xlsx)
-    try:
-        (output_dir / '.batch_es_master_cache.json').unlink(missing_ok=True)
-    except Exception:
-        pass
-
     # 同步导出在原表右侧追加解析结果列的对照工作簿
     appended_xlsx = None
     append_info = {}

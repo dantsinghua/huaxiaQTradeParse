@@ -195,12 +195,30 @@ class NoClockDependencyTests(unittest.TestCase):
         sig = 'sha256=' + hmac.new(self.SECRET.encode(), ts.encode() + b'.' + raw, hashlib.sha256).hexdigest()
         return raw, {'X-Huaxia-Timestamp': ts, 'X-Huaxia-Signature': sig, 'X-Huaxia-Collector-Id': 'im:10001'}
 
-    def test_signature_accepted_with_any_timestamp_skew(self) -> None:
-        for i, ts in enumerate(('1', '946684800', '4102444800', '99999999999')):
-            raw, hdrs = self._signed(_event(f'skew-{i}', i + 1, i, f'msg {i}'), ts)
-            code, body, _ = self.h.call('POST', '/v1/messages', raw, headers=hdrs, content_type='application/json')
-            self.assertEqual(code, 200, (ts, body))
-            self.assertFalse(body.get('duplicate'), ts)
+    def test_signature_time_window_includes_300_seconds_and_rejects_301(self) -> None:
+        from unittest.mock import patch
+
+        # 只固定验签模块的当前时刻，签名计算和本地 HTTP 接收均沿用正式实现。
+        now = 1797825600
+        with patch('huaxia.integrations.time') as clock:
+            clock.time.return_value = now
+            for i, ts in enumerate(('1', '946684800', '4102444800', '99999999999')):
+                raw, hdrs = self._signed(_event(f'skew-{i}', i + 1, i, f'msg {i}'), ts)
+                code, body, _ = self.h.call('POST', '/v1/messages', raw, headers=hdrs, content_type='application/json')
+                self.assertEqual(code, 401)
+                self.assertEqual(body.get('error'), 'UNAUTHORIZED')
+
+            for i, delta in enumerate((-301, -300, 0, 300, 301), start=5):
+                with self.subTest(offset=delta):
+                    ts = str(now + delta)
+                    raw, hdrs = self._signed(_event(f'skew-{i}', i + 1, i, f'msg {i}'), ts)
+                    code, body, _ = self.h.call('POST', '/v1/messages', raw, headers=hdrs, content_type='application/json')
+                    if abs(delta) <= 300:
+                        self.assertEqual(code, 200)
+                        self.assertFalse(body.get('duplicate'))
+                    else:
+                        self.assertEqual(code, 401)
+                        self.assertEqual(body.get('error'), 'UNAUTHORIZED')
 
     def test_bad_signature_still_rejected(self) -> None:
         raw, hdrs = self._signed(_event('skew-bad', 1, 0, 'x'), '1')
@@ -210,12 +228,22 @@ class NoClockDependencyTests(unittest.TestCase):
 
     def test_message_time_far_from_server_clock_accepted(self) -> None:
         # 采集端时钟慢 25 年 / 快 70 年：只要在 2000–2100 之间就接收，不与服务器时间比较
-        for i, t in enumerate((978307200, 4092599349)):
-            ev = _event(f'clk-{i}', i + 1, 0, f'clock {i}')
-            ev['time'] = t
-            raw, hdrs = self._signed(ev, '0')
-            code, body, _ = self.h.call('POST', '/v1/messages', raw, headers=hdrs, content_type='application/json')
-            self.assertEqual(code, 200, (t, body))
+        from unittest.mock import patch
+
+        now = 1797825600
+        with patch('huaxia.integrations.time') as clock:
+            clock.time.return_value = now
+            for i, t in enumerate((978307200, 4092599349)):
+                with self.subTest(index=i):
+                    ev = _event(f'clk-{i}', i + 1, 0, f'clock {i}')
+                    ev['time'] = t
+                    raw, hdrs = self._signed(ev, '0')
+                    code, body, _ = self.h.call('POST', '/v1/messages', raw, headers=hdrs, content_type='application/json')
+                    self.assertEqual(code, 401)
+                    self.assertEqual(body.get('error'), 'UNAUTHORIZED')
+                    raw, hdrs = self._signed(ev, str(now))
+                    code, body, _ = self.h.call('POST', '/v1/messages', raw, headers=hdrs, content_type='application/json')
+                    self.assertEqual(code, 200)
 
 
 class ConfigAndNginxTests(unittest.TestCase):

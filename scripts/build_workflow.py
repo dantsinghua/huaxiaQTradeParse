@@ -40,6 +40,24 @@ def strip_future(code: str) -> str:
     return re.sub(r'^\s*from __future__ import annotations[ \t]*$', '', code, flags=re.M)
 
 
+def _compact_indentation(source: str) -> str:
+    """大节点只压缩行首缩进。跨行字面量和语法树必须保持原样。"""
+    lines = source.splitlines(keepends=True)
+    literal_lines: set[int] = set()
+    for token in tokenize.generate_tokens(io.StringIO(source).readline):
+        if token.start[0] < token.end[0]:
+            literal_lines.update(range(token.start[0] + 1, token.end[0] + 1))
+    for n, line in enumerate(lines):
+        if n + 1 in literal_lines or not line.startswith('    '):
+            continue
+        indent = len(line) - len(line.lstrip(' '))
+        lines[n] = line[2 * (indent // 4):]
+    packed = ''.join(lines)
+    if ast.dump(ast.parse(source)) != ast.dump(ast.parse(packed)):
+        raise ValueError('SANDBOX_INDENTATION_CHANGED_AST')
+    return packed
+
+
 def minify_sandbox_code(code: str) -> str:
     """无损剥离 Dify 沙箱代码中的注释、纯文档字符串与多余空行，减小单节点体积与冷编译耗时。"""
     if not isinstance(code, str) or not code.strip():
@@ -92,6 +110,8 @@ def minify_sandbox_code(code: str) -> str:
             continue
         cleaned_lines.append(stripped)
     result = '\n'.join(cleaned_lines) + '\n'
+    if len(result.encode('utf-8')) > 930_000:
+        result = _compact_indentation(result)
     compile(result, '<dify-sandbox-minified>', 'exec')
     return result
 
@@ -125,6 +145,16 @@ def prune_unused_top_level(code: str, roots: tuple[str, ...]) -> str:
                 sl = sub.slice
                 if isinstance(sl, ast.Constant) and isinstance(sl.value, str) and sl.value.isidentifier():
                     refs.add(sl.value)
+            elif isinstance(sub, ast.Compare):
+                # 内联模块用成员检查选择沙箱实现。只收集 globals() 的键，不把一般文本当作依赖。
+                left = sub.left
+                for op, right in zip(sub.ops, sub.comparators):
+                    if (isinstance(op, (ast.In, ast.NotIn)) and isinstance(right, ast.Call)
+                            and isinstance(right.func, ast.Name) and right.func.id == 'globals'
+                            and isinstance(left, ast.Constant) and isinstance(left.value, str)
+                            and left.value.isidentifier()):
+                        refs.add(left.value)
+                    left = right
             elif isinstance(sub, ast.Call):
                 for arg in sub.args:
                     if isinstance(arg, ast.Constant) and isinstance(arg.value, str) and arg.value.isidentifier():

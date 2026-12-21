@@ -254,13 +254,32 @@ class SpotWorkflowVisionAndGateTests(unittest.TestCase):
         mixed = prepare_spot_context(self._img('v2', '23国开1 2.02 2000 [/pic/x.png]', 'mixed', 'off'), images_present=True)
         self.assertEqual(mixed['image_mode'], 'no')
         res = json.loads(mixed['result_json'])
+        self.assertEqual(mixed['fast'], 'yes')
         self.assertEqual(res['processing_status'], 'ok')
-        self.assertIn({'message_id': 'v2', 'code': 'IMAGE_SKIPPED'}, res['message_analysis']['notices'])
-        if mixed['fast'] == 'no':
-            p_out = prepare_spot_prompt(mixed['message_json'], mixed['state_json'], security_base_state_json=mixed['security_base_state_json'])
-            self.assertEqual(p_out['security_blocked'], 'no')
-            fin = finalize_spot_context('{"events":[]}', p_out['message_json'], mixed['state_json'], security_base_state_json=mixed['security_base_state_json'])
-            self.assertNotIn('OCR_FAILED', fin['result_json'])
+        self.assertEqual(res['message_analysis']['ignored_reason'], 'MEDIA_CAPTION')
+        self.assertFalse(res['issues'])
+        self.assertFalse(any(res.get(k) for k in ('quote_results', 'deal_results', 'business_rows', 'current_results')))
+        self.assertNotIn('OCR_FAILED', mixed['result_json'])
+        # 视觉关闭时没有可用转录，保留原消息供回看。
+        # 视觉关闭时已短路，不能再将残缺正文送入后续节点。
+        self.assertFalse(json.loads(mixed['message_json']))
+        self.assertFalse(res.get('entity_lookup_requests'))
+        with_vision = prepare_spot_context(self._img('v2', '23国开1 2.02 2000 [/pic/x.png]', 'mixed', 'on'), images_present=True)
+        self.assertEqual((with_vision['fast'], with_vision['image_mode']), ('no', 'yes'))
+        prompt = prepare_spot_prompt(
+            with_vision['message_json'], with_vision['state_json'],
+            ocr_output=json.dumps({'transcription': '补充凭证'}),
+            security_base_state_json=with_vision['security_base_state_json'],
+        )
+        self.assertEqual(prompt['security_blocked'], 'no')
+        prepared = json.loads(prompt['message_json'])
+        caption = json.loads(with_vision['message_json'])['raw_text']
+        self.assertEqual(prepared['raw_text'], caption + '\n补充凭证')
+        fin = finalize_spot_context(
+            '{}', prompt['message_json'], with_vision['state_json'],
+            security_base_state_json=with_vision['security_base_state_json'],
+        )
+        self.assertNotIn('OCR_FAILED', fin['result_json'])
 
     def test_llm_bond_code_patch_must_look_like_a_code(self) -> None:
         # 真实 Dify 回归发现：模型把简称 22国开05 填进 bond_code，后续“22国开05 我要”被当成另一只券新开询价

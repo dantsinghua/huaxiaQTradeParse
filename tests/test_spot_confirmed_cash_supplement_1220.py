@@ -62,9 +62,29 @@ def test_distinct_ticket_cannot_fill_another_orders_missing_price(changed):
 
 
 @pytest.mark.parametrize("cash", ["净价101", "全价100.0123"])
-def test_later_ticket_cannot_replace_a_locked_price_or_type(cash):
+def test_match_yield_allows_missing_full_price_but_different_net_price_is_independent(cash):
     first = _ticket(cash="净价100.0123")
     second = _ticket(first, cash=cash)
+    if cash.strip().startswith('全价'):
+        # 两单收益率一致，后单只补全价，已锁定的净价仍取首单。
+        prior, = first['state']['deals']
+        revised, = second['state']['deals']
+        assert revised['deal_id'] == prior['deal_id']
+        assert revised['version'] == prior['version'] + 1
+        assert prior['fields']['yield_pct'] is not None and prior['fields']['net_price'] is not None
+        assert prior['fields'].get('full_price') is None
+        assert revised['fields']['full_price'] == float(cash.strip().removeprefix('全价'))
+        for key in ('yield_pct', 'net_price', 'our_direction', 'bond_code', 'volume_wan'):
+            assert revised['fields'][key] == prior['fields'][key]
+        revision, = second['amendment_results']
+        operation, = revision['operations']
+        assert operation['field'] == 'full_price' and operation['old_value'] is None
+        assert operation['new_value'] == revised['fields']['full_price']
+        assert all(x['code'] != 'DEAL_AGREEMENT_REUSED' for x in second['issues'])
+        again = _ticket(second, cash=cash)
+        assert [d['version'] for d in again['state']['deals']] == [revised['version']]
+        assert not again['amendment_results']
+        return
     original, other = second["state"]["deals"]
     assert original == first["state"]["deals"][0]
     assert other["deal_id"] != original["deal_id"]

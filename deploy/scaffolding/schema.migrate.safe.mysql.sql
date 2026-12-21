@@ -3,8 +3,8 @@
 -- 安全红线承诺：
 --   1. 全脚本【零 DROP TABLE、零 TRUNCATE、零 DELETE】，100% 保留线上已有全部历史业务数据；
 --   2. 新环境首次部署：通过 CREATE TABLE IF NOT EXISTS 一次性创建全部 13 张核心业务表（所有索引 <= 767 Bytes，禁用整数显示宽度与 8.0 专属校对规则）；
---   3. 存量库平滑升级：通过 INFORMATION_SCHEMA 动态探测缺失字段与缺失索引，仅执行增量 ADD COLUMN / ADD INDEX；
---   4. 可重复执行任意次（100% 幂等），普通业务库账号（CREATE/ALTER/SELECT/INSERT/UPDATE 权限）即可执行，无需 root/SUPER。
+--   3. 存量库升级时增补缺列和索引，回填缺失会话键，非标准旧键先保留，冲突时拒绝更新。
+--   4. DBA 在停写窗口执行。除建表、改表和读写权限外，还需要创建、执行和清理临时存储过程的权限。
 -- =============================================================================
 
 -- 第一部分：核心 13 张业务表幂等初始化（若表已存在则原样跳过，绝不覆盖已有数据）
@@ -23,6 +23,7 @@ CREATE TABLE IF NOT EXISTS hx_sessions (
     histories_by_date_json LONGTEXT NOT NULL,
     lease_id VARCHAR(64) CHARACTER SET ascii COLLATE ascii_bin NULL,
     lease_until_ms BIGINT NOT NULL DEFAULT 0,
+    im_last_order_json TEXT NULL,
     created_at VARCHAR(40) CHARACTER SET ascii COLLATE ascii_bin NOT NULL,
     updated_at VARCHAR(40) CHARACTER SET ascii COLLATE ascii_bin NOT NULL,
     PRIMARY KEY (domain, session_id),
@@ -137,6 +138,7 @@ CREATE TABLE IF NOT EXISTS hx_qidian_messages (
     dispatch_json LONGTEXT NULL,
     status VARCHAR(24) CHARACTER SET ascii COLLATE ascii_bin NOT NULL DEFAULT 'processed',
     attempts INT UNSIGNED NOT NULL DEFAULT 0,
+    quota_attempts INT UNSIGNED NOT NULL DEFAULT 0,
     available_at_ms BIGINT NOT NULL DEFAULT 0,
     lease_id VARCHAR(64) CHARACTER SET ascii COLLATE ascii_bin NULL,
     last_error VARCHAR(255) NULL,
@@ -145,7 +147,9 @@ CREATE TABLE IF NOT EXISTS hx_qidian_messages (
     updated_at VARCHAR(40) CHARACTER SET ascii COLLATE ascii_bin NOT NULL,
     PRIMARY KEY (message_id),
     KEY ix_hx_qidian_msg_queue (status, available_at_ms, occurred_at_ms, source_sequence),
-    KEY ix_hx_qidian_msg_session (domain, session_id(120), status, occurred_at_ms, source_sequence)
+    KEY ix_hx_qidian_msg_session (domain, session_id(120), status, occurred_at_ms, source_sequence),
+    KEY ix_hx_qidian_msg_batch (source_id, batch_id, status),
+    KEY ix_hx_qidian_msg_sid (session_id, status, occurred_at_ms)
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_bin;
 
 CREATE TABLE IF NOT EXISTS hx_collector_sources (
@@ -300,6 +304,9 @@ CREATE TABLE IF NOT EXISTS hx_mq_outbox (
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_bin;
 
 -- 第二部分：存量已有表增量补列与补索引（兼容 MySQL 5.6 / 5.7 / 8.0 / OceanBase MySQL，零数据清理，索引 <= 767 Bytes）
+DROP PROCEDURE IF EXISTS hx_safe_add_column;
+DROP PROCEDURE IF EXISTS hx_safe_add_index;
+DROP PROCEDURE IF EXISTS hx_safe_session_scopes;
 DELIMITER $$
 
 CREATE PROCEDURE hx_safe_add_column(
@@ -344,6 +351,33 @@ END$$
 
 DELIMITER ;
 
+CALL hx_safe_add_column('hx_sessions', 'scope_key',
+    'ALTER TABLE hx_sessions ADD COLUMN scope_key CHAR(64) CHARACTER SET ascii COLLATE ascii_bin NOT NULL DEFAULT ''''');
+CALL hx_safe_add_column('hx_sessions', 'our_party',
+    'ALTER TABLE hx_sessions ADD COLUMN our_party VARCHAR(255) NOT NULL DEFAULT ''''');
+CALL hx_safe_add_column('hx_sessions', 'counterparty',
+    'ALTER TABLE hx_sessions ADD COLUMN counterparty VARCHAR(255) NOT NULL DEFAULT ''''');
+CALL hx_safe_add_column('hx_sessions', 'session_epoch',
+    'ALTER TABLE hx_sessions ADD COLUMN session_epoch VARCHAR(32) CHARACTER SET ascii COLLATE ascii_bin NOT NULL DEFAULT ''''');
+CALL hx_safe_add_column('hx_sessions', 'version',
+    'ALTER TABLE hx_sessions ADD COLUMN version BIGINT UNSIGNED NOT NULL DEFAULT 0');
+CALL hx_safe_add_column('hx_sessions', 'total_turns',
+    'ALTER TABLE hx_sessions ADD COLUMN total_turns BIGINT UNSIGNED NOT NULL DEFAULT 0');
+CALL hx_safe_add_column('hx_sessions', 'state_json',
+    'ALTER TABLE hx_sessions ADD COLUMN state_json LONGTEXT NULL');
+CALL hx_safe_add_column('hx_sessions', 'history_json',
+    'ALTER TABLE hx_sessions ADD COLUMN history_json LONGTEXT NULL');
+CALL hx_safe_add_column('hx_sessions', 'states_by_date_json',
+    'ALTER TABLE hx_sessions ADD COLUMN states_by_date_json LONGTEXT NULL');
+CALL hx_safe_add_column('hx_sessions', 'histories_by_date_json',
+    'ALTER TABLE hx_sessions ADD COLUMN histories_by_date_json LONGTEXT NULL');
+CALL hx_safe_add_column('hx_sessions', 'lease_id',
+    'ALTER TABLE hx_sessions ADD COLUMN lease_id VARCHAR(64) CHARACTER SET ascii COLLATE ascii_bin NULL');
+CALL hx_safe_add_column('hx_sessions', 'lease_until_ms',
+    'ALTER TABLE hx_sessions ADD COLUMN lease_until_ms BIGINT NOT NULL DEFAULT 0');
+CALL hx_safe_add_column('hx_sessions', 'im_last_order_json',
+    'ALTER TABLE hx_sessions ADD COLUMN im_last_order_json TEXT NULL');
+
 CALL hx_safe_add_column('hx_messages', 'reply_to_message_id',
     'ALTER TABLE hx_messages ADD COLUMN reply_to_message_id VARCHAR(191) NOT NULL DEFAULT ''''');
 CALL hx_safe_add_column('hx_messages', 'reply_snapshot_json',
@@ -356,6 +390,8 @@ CALL hx_safe_add_column('hx_messages', 'review_status',
     'ALTER TABLE hx_messages ADD COLUMN review_status VARCHAR(16) CHARACTER SET ascii COLLATE ascii_bin NOT NULL DEFAULT ''none''');
 CALL hx_safe_add_column('hx_qidian_messages', 'required_files_json',
     'ALTER TABLE hx_qidian_messages ADD COLUMN required_files_json TEXT NULL');
+CALL hx_safe_add_column('hx_qidian_messages', 'quota_attempts',
+    'ALTER TABLE hx_qidian_messages ADD COLUMN quota_attempts INT UNSIGNED NOT NULL DEFAULT 0');
 
 CALL hx_safe_add_column('hx_mq_outbox', 'mq_message_id',
     'ALTER TABLE hx_mq_outbox ADD COLUMN mq_message_id VARCHAR(96) CHARACTER SET ascii COLLATE ascii_bin NOT NULL DEFAULT ''''');
@@ -395,6 +431,10 @@ CALL hx_safe_add_index('hx_messages', 'ix_hx_messages_msgid',
     'ALTER TABLE hx_messages ADD KEY ix_hx_messages_msgid (message_id(180))');
 CALL hx_safe_add_index('hx_messages', 'ix_hx_messages_review',
     'ALTER TABLE hx_messages ADD KEY ix_hx_messages_review (domain, review_status, created_at)');
+CALL hx_safe_add_index('hx_qidian_messages', 'ix_hx_qidian_msg_batch',
+    'ALTER TABLE hx_qidian_messages ADD KEY ix_hx_qidian_msg_batch (source_id, batch_id, status)');
+CALL hx_safe_add_index('hx_qidian_messages', 'ix_hx_qidian_msg_sid',
+    'ALTER TABLE hx_qidian_messages ADD KEY ix_hx_qidian_msg_sid (session_id, status, occurred_at_ms)');
 CALL hx_safe_add_index('hx_inquiries', 'ix_hx_inquiries_bond',
     'ALTER TABLE hx_inquiries ADD KEY ix_hx_inquiries_bond (bond_code, updated_at)');
 CALL hx_safe_add_index('hx_downstream_outbox', 'ix_hx_outbox_msg',
@@ -408,5 +448,122 @@ CALL hx_safe_add_index('hx_mq_outbox', 'ix_hx_mq_outbox_topic',
 CALL hx_safe_add_index('hx_mq_outbox', 'ix_hx_mq_outbox_sendtime',
     'ALTER TABLE hx_mq_outbox ADD KEY ix_hx_mq_outbox_sendtime (send_time_ms, turn_no)');
 
+-- 与 make_scope_key 一致，按 UTF-8 的 domain::session_id 计算。预检通过后才写业务行。
+DELIMITER $$
+CREATE PROCEDURE hx_safe_session_scopes()
+BEGIN
+    DECLARE v_unique INT DEFAULT 0;
+    DECLARE v_legacy INT DEFAULT 0;
+    DECLARE v_empty INT DEFAULT 0;
+    DECLARE v_quota_restored BIGINT DEFAULT 0;
+    DECLARE EXIT HANDLER FOR SQLEXCEPTION
+    BEGIN
+        ROLLBACK;
+        RESIGNAL;
+    END;
+
+    -- 老版没有 IS_VISIBLE，分开编译条件语句，避免在旧版本解析不存在的字段。
+    IF EXISTS (SELECT 1 FROM INFORMATION_SCHEMA.COLUMNS
+               WHERE TABLE_SCHEMA='information_schema' AND TABLE_NAME='STATISTICS' AND COLUMN_NAME='IS_VISIBLE') THEN
+        SET @hx_invisible = 0;
+        SET @hx_index_check = CONCAT(
+            'SELECT COUNT(*) INTO @hx_invisible FROM INFORMATION_SCHEMA.STATISTICS ',
+            'WHERE TABLE_SCHEMA=DATABASE() AND TABLE_NAME=''hx_qidian_messages'' ',
+            'AND INDEX_NAME IN (''ix_hx_qidian_msg_batch'',''ix_hx_qidian_msg_sid'') AND IS_VISIBLE=''NO''');
+        PREPARE hx_visible_stmt FROM @hx_index_check;
+        EXECUTE hx_visible_stmt;
+        DEALLOCATE PREPARE hx_visible_stmt;
+        IF @hx_invisible > 0 THEN
+            SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT='DB_MIGRATION_CONFLICT:hx_qidian_messages:INDEX_COLUMNS';
+        END IF;
+    END IF;
+    IF (SELECT COUNT(DISTINCT INDEX_NAME) FROM INFORMATION_SCHEMA.STATISTICS
+         WHERE TABLE_SCHEMA=DATABASE() AND TABLE_NAME='hx_qidian_messages'
+           AND INDEX_NAME IN ('ix_hx_qidian_msg_batch','ix_hx_qidian_msg_sid'))<>2 OR EXISTS (
+        SELECT INDEX_NAME FROM INFORMATION_SCHEMA.STATISTICS
+         WHERE TABLE_SCHEMA=DATABASE() AND TABLE_NAME='hx_qidian_messages'
+           AND INDEX_NAME IN ('ix_hx_qidian_msg_batch','ix_hx_qidian_msg_sid')
+         GROUP BY INDEX_NAME
+        HAVING COUNT(*)<>3 OR COUNT(SUB_PART)>0 OR MIN(NON_UNIQUE)<>1 OR
+               MIN(INDEX_TYPE)<>'BTREE' OR MAX(COLLATION)='D' OR
+               GROUP_CONCAT(COLUMN_NAME ORDER BY SEQ_IN_INDEX) <>
+               CASE INDEX_NAME WHEN 'ix_hx_qidian_msg_batch' THEN 'source_id,batch_id,status'
+                               ELSE 'session_id,status,occurred_at_ms' END
+    ) THEN
+        SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT='DB_MIGRATION_CONFLICT:hx_qidian_messages:INDEX_COLUMNS';
+    END IF;
+    SELECT COUNT(*) INTO v_unique FROM (
+        SELECT INDEX_NAME FROM INFORMATION_SCHEMA.STATISTICS
+         WHERE TABLE_SCHEMA=DATABASE() AND TABLE_NAME='hx_sessions' AND NON_UNIQUE=0
+         GROUP BY INDEX_NAME
+        HAVING COUNT(*)=1 AND MAX(COLUMN_NAME)='scope_key' AND COUNT(SUB_PART)=0
+    ) AS full_scope_indexes;
+    IF v_unique=0 AND EXISTS (
+        SELECT 1 FROM INFORMATION_SCHEMA.STATISTICS WHERE TABLE_SCHEMA=DATABASE()
+         AND TABLE_NAME='hx_sessions' AND INDEX_NAME='uk_hx_sessions_scope'
+    ) THEN
+        SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT='DB_MIGRATION_CONFLICT:hx_sessions.scope_key:INDEX_COLUMNS';
+    END IF;
+    IF SHA2('test',256) IS NULL OR EXISTS (
+        SELECT 1 FROM hx_sessions
+         WHERE domain IS NULL OR session_id IS NULL OR TRIM(domain)='' OR TRIM(session_id)=''
+            OR (scope_key REGEXP '^[0-9A-Fa-f]{64}$' AND BINARY scope_key <>
+                BINARY SHA2(CONCAT(CONVERT(domain USING utf8mb4),'::',CONVERT(session_id USING utf8mb4)),256))
+    ) THEN
+        SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT='DB_MIGRATION_CONFLICT:hx_sessions.scope_key:WRONG_OWNER';
+    END IF;
+    SELECT COUNT(*) INTO v_empty FROM hx_sessions WHERE scope_key IS NULL OR OCTET_LENGTH(scope_key)=0;
+    SELECT COUNT(*) INTO v_legacy FROM hx_sessions
+     WHERE OCTET_LENGTH(scope_key)>0 AND scope_key NOT REGEXP '^[0-9A-Fa-f]{64}$';
+    IF v_empty+v_legacy>0 AND EXISTS (
+        SELECT 1 FROM INFORMATION_SCHEMA.KEY_COLUMN_USAGE WHERE REFERENCED_TABLE_SCHEMA=DATABASE()
+           AND REFERENCED_TABLE_NAME='hx_sessions' AND REFERENCED_COLUMN_NAME='scope_key'
+    ) THEN
+        SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT='DB_MIGRATION_CONFLICT:hx_sessions.scope_key:FOREIGN_KEY';
+    END IF;
+    IF v_legacy>0 THEN
+        IF EXISTS (SELECT 1 FROM hx_sessions WHERE OCTET_LENGTH(scope_key)>0 GROUP BY scope_key HAVING COUNT(*)>1) THEN
+            SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT='DB_MIGRATION_CONFLICT:hx_sessions.scope_key:DUPLICATE_LEGACY';
+        END IF;
+        CALL hx_safe_add_column('hx_sessions','legacy_scope_key','ALTER TABLE hx_sessions ADD COLUMN legacy_scope_key TEXT NULL');
+    END IF;
+
+    START TRANSACTION;
+    IF v_legacy>0 THEN
+        UPDATE hx_sessions SET legacy_scope_key=scope_key,
+               scope_key=SHA2(CONCAT(CONVERT(domain USING utf8mb4),'::',CONVERT(session_id USING utf8mb4)),256)
+         WHERE OCTET_LENGTH(scope_key)>0 AND scope_key NOT REGEXP '^[0-9A-Fa-f]{64}$'
+           AND (legacy_scope_key IS NULL OR BINARY legacy_scope_key=BINARY scope_key);
+    END IF;
+    IF v_empty>0 THEN
+        UPDATE hx_sessions SET scope_key=SHA2(CONCAT(CONVERT(domain USING utf8mb4),'::',CONVERT(session_id USING utf8mb4)),256)
+         WHERE scope_key IS NULL OR OCTET_LENGTH(scope_key)=0;
+    END IF;
+    IF EXISTS (SELECT 1 FROM hx_sessions WHERE scope_key IS NULL OR BINARY scope_key <>
+               BINARY SHA2(CONCAT(CONVERT(domain USING utf8mb4),'::',CONVERT(session_id USING utf8mb4)),256))
+       OR EXISTS (SELECT 1 FROM hx_sessions GROUP BY scope_key HAVING COUNT(*)>1) THEN
+        SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT='DB_MIGRATION_CONFLICT:hx_sessions.scope_key:VERIFY';
+    END IF;
+    -- 旧账本只有最后一次错误。仅给仍在待处理且未被领取的旧额度记录一次新预算。
+    -- 不修改累计领取数、原始错误或可领取时间。已有新计数的混合历史不重算。
+    IF NOT EXISTS (SELECT 1 FROM hx_runtime_configs WHERE config_key='migration.qidian_quota_attempts.v1') THEN
+        UPDATE hx_qidian_messages SET quota_attempts=attempts
+         WHERE status='queued' AND lease_id IS NULL AND attempts>0 AND quota_attempts=0
+           AND INSTR(last_error,'DIFY_QUOTA_EXHAUSTED:')=1;
+        SET v_quota_restored=ROW_COUNT();
+        IF v_quota_restored>0 THEN
+            INSERT INTO hx_runtime_configs (config_key,config_json,updated_at)
+            VALUES ('migration.qidian_quota_attempts.v1',CONCAT('{"restored":',v_quota_restored,'}'),
+                    DATE_FORMAT(UTC_TIMESTAMP(6),'%Y-%m-%dT%H:%i:%s.%fZ'));
+        END IF;
+    END IF;
+    COMMIT;
+    IF v_unique=0 THEN
+        CREATE UNIQUE INDEX uk_hx_sessions_scope ON hx_sessions (scope_key);
+    END IF;
+END$$
+DELIMITER ;
+CALL hx_safe_session_scopes();
+DROP PROCEDURE IF EXISTS hx_safe_session_scopes;
 DROP PROCEDURE IF EXISTS hx_safe_add_column;
 DROP PROCEDURE IF EXISTS hx_safe_add_index;

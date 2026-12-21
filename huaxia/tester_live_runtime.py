@@ -213,7 +213,8 @@ class LiveChannel:
         payload = build_dispatch_payload({**task['event'], 'session_id': sid}, mode, route_decision=decision)
         payload['source_account_id'] = task['account_id']
         for key in ('counterparty_id', 'counterparty_institution', 'counterparty_type',
-                    'counterparty_remark', 'sender_name', 'identity_profile'):
+                    'counterparty_remark', 'sender_name', 'identity_profile', 'preceding_private_messages',
+                    'source_sequence'):
             if key in task['event']:
                 payload[key] = task['event'][key]
         jobs = self.engine.tester_jobs
@@ -296,7 +297,7 @@ def tester_settings(path, parse_value):
                 continue
             key, value = line.split('=', 1)
             key = key.strip().removeprefix('export ').strip()
-            if key.startswith(('DIFY_', 'ES_', 'MASTER_DB_', 'OWN_')) or key in (
+            if key.startswith(('DIFY_', 'ES_', 'BUSINESS_ES_', 'MASTER_DB_', 'OWN_')) or key in (
                 'LLM_ENABLED', 'ENGINE_MODE', 'MASTER_DATA_SOURCE_MODE', 'HTTP_CA_FILE',
                 'REPO_DEAL_CONDITION_RULE',
             ):

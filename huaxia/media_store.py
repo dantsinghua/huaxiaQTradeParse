@@ -193,7 +193,21 @@ class MediaStore:
         self.root = Path(root)
         self.max_bytes = int(max_bytes)
         self.db_store = db_store
-        self._lock = threading.Lock()
+        # 同一附件的上传、校验、清理及台账更新串行，其他附件可并发。
+        self._locks = tuple(threading.RLock() for _ in range(64))
+
+    def _file_lock(self, sha: str):
+        return self._locks[int(sha[:2], 16) % len(self._locks)]
+
+    @staticmethod
+    def _publish(path: Path, data: bytes) -> None:
+        fd, tmp = tempfile.mkstemp(prefix='.up-', dir=str(path.parent))
+        try:
+            with os.fdopen(fd, 'wb') as fh:
+                fh.write(data)
+            os.replace(tmp, path)
+        finally:
+            Path(tmp).unlink(missing_ok=True)
 
     def _blob_path(self, sha: str) -> Path:
         return self.root / sha[:2] / sha
@@ -237,7 +251,7 @@ class MediaStore:
             )
         path = self._blob_path(sha)
         meta_path = path.with_name(sha + '.json')
-        with self._lock:
+        with self._file_lock(sha):
             existed = False
             if path.is_file():
                 try:
@@ -247,63 +261,54 @@ class MediaStore:
                     existed = False
             if not existed:
                 path.parent.mkdir(parents=True, exist_ok=True)
-                fd, tmp = tempfile.mkstemp(prefix='.up-', dir=str(path.parent))
-                try:
-                    with os.fdopen(fd, 'wb') as fh:
-                        fh.write(data)
-                    os.replace(tmp, path)
-                except BaseException:
-                    try:
-                        os.unlink(tmp)
-                    except OSError:
-                        pass
-                    raise
+                self._publish(path, data)
             meta = {
                 'file_id': sha, 'sha256': sha, 'size': len(data), 'mime': upload.get('mime') or '',
                 'type': upload.get('type') or 'file', 'name': upload.get('name') or '',
                 'self_id': upload.get('self_id') or '', 'message_id': upload.get('message_id') or '',
                 'storage_path': str(path), 'created_at': datetime.now(timezone.utc).strftime('%Y-%m-%dT%H:%M:%SZ'),
             }
+            publish_meta = True
             if existed and meta_path.is_file():
                 try:
                     loaded_meta = json.loads(meta_path.read_text(encoding='utf-8'))
                     if isinstance(loaded_meta, dict) and int(loaded_meta.get('size', len(data))) == len(data):
                         meta = {**meta, **loaded_meta, 'size': len(data), 'sha256': sha, 'file_id': sha}
-                    else:
-                        meta_path.write_text(json.dumps(meta, ensure_ascii=False), encoding='utf-8')
+                        publish_meta = False
                 except (OSError, ValueError, TypeError):
-                    meta_path.write_text(json.dumps(meta, ensure_ascii=False), encoding='utf-8')
-            else:
-                meta_path.write_text(json.dumps(meta, ensure_ascii=False), encoding='utf-8')
-        if self.db_store is not None:
-            self.db_store.record_file(meta)
+                    pass
+            if publish_meta:
+                self._publish(meta_path, json.dumps(meta, ensure_ascii=False).encode('utf-8'))
+            if self.db_store is not None:
+                self.db_store.record_file(meta)
         out = {k: meta[k] for k in ('file_id', 'sha256', 'size', 'mime', 'type', 'name')}
         out['duplicate'] = existed
         out['verified'] = True
         return out
 
     def purge(self, file_id: str | None) -> bool:
-        """原子清理损坏或校验失败的文件实体、元数据旁挂与数据库 hx_files 记录。"""
+        """按附件串行清理。任一步失败，均不能声称已完整清理。"""
         if not file_id or not _SHA_RE.match(str(file_id)):
             return False
         fid = str(file_id)
         removed = False
         path = self._blob_path(fid)
         meta_path = path.with_name(fid + '.json')
-        with self._lock:
+        with self._file_lock(fid):
             for p in (path, meta_path):
                 try:
-                    if p.exists() or p.is_symlink():
-                        p.unlink()
-                        removed = True
-                except OSError:
-                    pass
-        if self.db_store is not None and hasattr(self.db_store, 'delete_file'):
-            try:
-                if self.db_store.delete_file(fid):
+                    p.unlink()
                     removed = True
-            except Exception:
-                pass
+                except FileNotFoundError:
+                    pass
+                except OSError:
+                    return False
+            if self.db_store is not None and hasattr(self.db_store, 'delete_file'):
+                try:
+                    if self.db_store.delete_file(fid):
+                        removed = True
+                except Exception:
+                    return False
         return removed
 
     def verify(self, file_id: str | None) -> dict:
@@ -324,7 +329,7 @@ class MediaStore:
             }
         path = self._blob_path(raw_fid)
         meta_path = path.with_name(raw_fid + '.json')
-        with self._lock:
+        with self._file_lock(raw_fid):
             if not path.is_file():
                 return {
                     'ok': False,
@@ -338,95 +343,82 @@ class MediaStore:
                 data = None
             loaded_meta: dict | None = None
             meta_corrupt = False
-            if meta_path.is_file():
-                try:
-                    obj = json.loads(meta_path.read_text(encoding='utf-8'))
-                    if isinstance(obj, dict):
-                        loaded_meta = obj
-                    else:
-                        meta_corrupt = True
-                except (OSError, ValueError):
-                    meta_corrupt = True
-        if data is None:
-            return {
-                'ok': False,
-                'file_id': raw_fid,
-                'reason': 'FILE_READ_FAILED',
-                'corrupted_purged': False,
-            }
-        if len(data) == 0:
-            self.purge(raw_fid)
-            return {
-                'ok': False,
-                'file_id': raw_fid,
-                'reason': 'FILE_EMPTY_CORRUPTED',
-                'corrupted_purged': True,
-            }
-        actual_sha = hashlib.sha256(data).hexdigest()
-        if actual_sha != raw_fid:
-            self.purge(raw_fid)
-            return {
-                'ok': False,
-                'file_id': raw_fid,
-                'reason': 'FILE_SHA256_CORRUPTED',
-                'actual_sha256': actual_sha,
-                'corrupted_purged': True,
-            }
-        if meta_corrupt:
-            self.purge(raw_fid)
-            return {
-                'ok': False,
-                'file_id': raw_fid,
-                'reason': 'FILE_META_CORRUPTED',
-                'corrupted_purged': True,
-            }
-        if loaded_meta is not None and loaded_meta.get('size') is not None:
             try:
-                expected_sz = int(loaded_meta['size'])
-            except (ValueError, TypeError):
-                expected_sz = -1
-            if expected_sz != len(data):
-                self.purge(raw_fid)
+                obj = json.loads(meta_path.read_text(encoding='utf-8'))
+                if isinstance(obj, dict):
+                    loaded_meta = obj
+                else:
+                    meta_corrupt = True
+            except FileNotFoundError:
+                pass
+            except OSError:
+                return {'ok': False, 'file_id': raw_fid, 'reason': 'FILE_META_READ_FAILED',
+                        'corrupted_purged': False, 'retryable': True}
+            except ValueError:
+                meta_corrupt = True
+            if data is None:
                 return {
                     'ok': False,
                     'file_id': raw_fid,
-                    'reason': 'FILE_META_SIZE_MISMATCH',
-                    'expected_size': expected_sz,
-                    'actual_size': len(data),
-                    'corrupted_purged': True,
+                    'reason': 'FILE_READ_FAILED',
+                    'corrupted_purged': False,
                 }
-        inferred_type, inferred_mime = infer_file_type((loaded_meta or {}).get('mime') or '', (loaded_meta or {}).get('name') or '', data)
-        meta = {
-            'file_id': raw_fid,
-            'sha256': raw_fid,
-            'size': len(data),
-            'type': (loaded_meta or {}).get('type') or inferred_type,
-            'name': (loaded_meta or {}).get('name') or '',
-            'mime': (loaded_meta or {}).get('mime') or inferred_mime,
-            'storage_path': str(path),
-        }
-        return {
-            'ok': True,
-            'file_id': raw_fid,
-            'sha256': raw_fid,
-            'size': len(data),
-            'meta': meta,
-            'bytes': data,
-        }
+            def damaged(reason, **extra):
+                cleared = self.purge(raw_fid)
+                return {'ok': False, 'file_id': raw_fid, 'reason': reason,
+                        'corrupted_purged': cleared, 'purge_failed': not cleared, **extra}
+
+            if not data:
+                return damaged('FILE_EMPTY_CORRUPTED')
+            actual_sha = hashlib.sha256(data).hexdigest()
+            if actual_sha != raw_fid:
+                return damaged('FILE_SHA256_CORRUPTED', actual_sha256=actual_sha)
+            if meta_corrupt:
+                return damaged('FILE_META_CORRUPTED')
+            if loaded_meta is not None and loaded_meta.get('size') is not None:
+                try:
+                    expected_sz = int(loaded_meta['size'])
+                except (ValueError, TypeError, OverflowError):
+                    expected_sz = -1
+                if expected_sz != len(data):
+                    return damaged('FILE_META_SIZE_MISMATCH', expected_size=expected_sz, actual_size=len(data))
+            inferred_type, inferred_mime = infer_file_type((loaded_meta or {}).get('mime') or '', (loaded_meta or {}).get('name') or '', data)
+            meta = {
+                'file_id': raw_fid,
+                'sha256': raw_fid,
+                'size': len(data),
+                'type': (loaded_meta or {}).get('type') or inferred_type,
+                'name': (loaded_meta or {}).get('name') or '',
+                'mime': (loaded_meta or {}).get('mime') or inferred_mime,
+                'storage_path': str(path),
+            }
+            return {
+                'ok': True,
+                'file_id': raw_fid,
+                'sha256': raw_fid,
+                'size': len(data),
+                'meta': meta,
+                'bytes': data,
+            }
 
     def meta(self, file_id: str | None) -> dict | None:
         if not file_id or not _SHA_RE.match(file_id):
             return None
         path = self._blob_path(file_id)
-        if not path.is_file():
-            return None
-        meta_path = path.with_name(file_id + '.json')
-        try:
-            meta = json.loads(meta_path.read_text(encoding='utf-8'))
-        except (OSError, ValueError):
-            meta = {'file_id': file_id, 'sha256': file_id, 'type': 'file', 'name': '', 'mime': ''}
-        meta['size'] = path.stat().st_size
-        return meta
+        with self._file_lock(file_id):
+            meta_path = path.with_name(file_id + '.json')
+            try:
+                size = path.stat().st_size
+            except OSError:
+                return None
+            try:
+                meta = json.loads(meta_path.read_text(encoding='utf-8'))
+            except (OSError, ValueError):
+                meta = None
+            if not isinstance(meta, dict):
+                meta = {'file_id': file_id, 'sha256': file_id, 'type': 'file', 'name': '', 'mime': ''}
+            meta['size'] = size
+            return meta
 
     def read(self, file_id: str | None) -> bytes | None:
         if not file_id or not _SHA_RE.match(file_id):

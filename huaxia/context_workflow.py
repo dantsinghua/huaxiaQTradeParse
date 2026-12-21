@@ -4,6 +4,12 @@ import hashlib
 import json
 import re
 
+if 'message_scope' not in globals():
+    from huaxia.message_scope import message_scope, scope_history, scope_reply
+
+if 'slot_entity_type' not in globals():
+    from huaxia.identity import collateral_own_account, counterparty_org_text, slot_entity_type
+
 if 'pack_workflow_object' not in globals():
     from huaxia.workflow_wire import (
         loads_workflow_field, loads_workflow_object, pack_workflow_field, pack_workflow_object,
@@ -237,15 +243,26 @@ def _truncate_money_sources(state, cap, *, skip_mid=None):
     return changed
 
 
-def _compact_money_state(state, *, current_mid=None, max_chars=74000):
+def _compact_money_state(state, *, current_mid=None, max_chars=74000, preserve_input=False):
     """只清理不再需要的历史。活跃记录、来源和关联表超长时使用可还原快照。"""
     if not isinstance(state, dict):
         return '{}'
     state = restore_workflow_object(state, 'state')
     state = {k: v for k, v in state.items() if k != '_repo_mq_ledger'}
+    # 规则与模型分支有时会在解除待核时初始化空表。没有阻断项时统一省略，
+    # 避免相同业务状态在下一轮得到两份不同的输入。
+    if not preserve_input and state.get('blocked_inquiries') == {}:
+        state.pop('blocked_inquiries')
     raw = _compact_money_json(state)
     if len(raw) <= max_chars:
         return raw
+
+    # 领取时的快照优先无损传输。压缩也超过节点预算时沿用已有大状态降级策略。
+    if preserve_input:
+        try:
+            return pack_workflow_object(state, 'state', max_chars)
+        except ValueError:
+            pass
 
     # 调用方可能继续用当前状态生成结果或在失败后重试，不能原地改写。
     state = copy.deepcopy(state)
@@ -295,6 +312,8 @@ def _compact_money_state(state, *, current_mid=None, max_chars=74000):
         }
     if isinstance(state.get('blocked_inquiries'), dict):
         state['blocked_inquiries'] = {k: v for k, v in state['blocked_inquiries'].items() if k in live_inqs}
+        if not preserve_input and not state['blocked_inquiries']:
+            state.pop('blocked_inquiries')
     if isinstance(state.get('resolved_entities'), dict):
         re_cache = state['resolved_entities']
         live_acct_names = set()
@@ -358,17 +377,6 @@ def _compact_money_state(state, *, current_mid=None, max_chars=74000):
     return pack_workflow_object(state, 'state', max_chars, allow_bare_index=True, **pack_kw)
 
 
-def _classify_money_entity_types(raw_name, *, default_types):
-    s = str(raw_name or '').strip()
-    if not s:
-        return []
-    if _MONEY_PLAN_NUM_RE.search(s):
-        return [t for t in default_types if t in ('plan', 'product')] or ['plan', 'product']
-    if _MONEY_CORP_INST_RE.search(s):
-        return ['institution']
-    return list(default_types)
-
-
 def _build_money_entity_lookup_requests(result_with_state, message=None):
     """在资金 Dify 工作流内部生成按角色和形态裁剪后的 ES 批量查询请求清单。"""
     broker_label_fn = globals().get('broker_label_id')
@@ -380,18 +388,18 @@ def _build_money_entity_lookup_requests(result_with_state, message=None):
     reqs = []
     seen = set()
 
-    def _add_slot(ref, role, raw_val, default_types):
+    def _add_slot(ref, role, raw_val):
         s = str(raw_val or '').strip()
         if not s or (broker_label_fn and broker_label_fn(s)):
             return
-        etypes = _classify_money_entity_types(s, default_types=default_types)
-        if not etypes:
+        kind = slot_entity_type(role)
+        if not kind:
             return
-        key = ('slot', role, s, tuple(etypes))
+        key = ('slot', role, s)
         if key in seen:
             return
         seen.add(key)
-        reqs.append({'ref': ref, 'role': role, 'raw_text': s, 'entity_types': etypes})
+        reqs.append({'ref': ref, 'role': role, 'raw_text': s, 'entity_types': [kind]})
 
     def _add_bond(ref, bond_item):
         if not isinstance(bond_item, dict):
@@ -424,21 +432,14 @@ def _build_money_entity_lookup_requests(result_with_state, message=None):
             continue
         iid = str(inq.get('inquiry_id') or f'inq-{idx}')
         inf = inq.get('fields') or {}
-        if inf.get('our_account_raw'):
-            _add_slot(f'{iid}#our_account', 'our_account', inf['our_account_raw'], ('product', 'plan', 'institution'))
-        if inf.get('counterparty_account_raw'):
-            _add_slot(f'{iid}#cp_account', 'counterparty_account', inf['counterparty_account_raw'], ('plan', 'product', 'institution'))
-        if inf.get('counterparty_institution_raw'):
-            _add_slot(f'{iid}#cp_inst', 'counterparty_institution', inf['counterparty_institution_raw'], ('institution', 'plan', 'product'))
+        _add_slot(f'{iid}#our_account', 'our_account', inf.get('our_account_raw'))
+        _add_slot(f'{iid}#cp_inst', 'counterparty_institution', counterparty_org_text(inf))
 
     for c_idx, col in enumerate(result_with_state.get('collateral_results') or [], 1):
         if not isinstance(col, dict):
             continue
         cid = str(col.get('record_id') or f'collateral-{c_idx}')
-        if col.get('borrower_account_raw'):
-            _add_slot(f'{cid}#borrower', 'our_account', col['borrower_account_raw'], ('product', 'plan', 'institution'))
-        if col.get('lender_account_raw'):
-            _add_slot(f'{cid}#lender', 'counterparty_account', col['lender_account_raw'], ('plan', 'product', 'institution'))
+        _add_slot(f'{cid}#our_account', 'our_account', collateral_own_account(col, all_inqs))
         for b_idx, b in enumerate(col.get('bond_items') or [], 1):
             _add_bond(f'{cid}#{b_idx}', b)
     return reqs
@@ -449,6 +450,8 @@ def _finalize_money_workflow_result(result_with_state, message, security_base_st
     if not isinstance(result_with_state, dict) or result_with_state.get('processing_status') == 'security_blocked':
         return result_with_state
 
+    if message.get('business_ranges'):
+        result_with_state.setdefault('message_analysis', {})['business_ranges'] = message['business_ranges']
     if 'project_money_workflow_rows' in globals():
         reconcile_fn = globals()['reconcile_money_target']
         snapshot_type = globals()['_MoneyMasterSnapshot']
@@ -536,7 +539,10 @@ def _pack_money_output(result_with_state, *, extra=None):
     mid_str = str(res.get('message_id') or '')
     if 'entity_lookup_requests' not in res:
         res['entity_lookup_requests'] = _build_money_entity_lookup_requests(result_with_state)
-    state_json_str = _compact_money_state(state, current_mid=mid_str, max_chars=74000)
+    state_json_str = _compact_money_state(
+        state, current_mid=mid_str, max_chars=74000,
+        preserve_input=res.get('processing_status') in ('security_blocked', 'duplicate'),
+    )
     result_json_str = pack_workflow_object(res, 'result', 74999)
     packed = {
         'result_json': result_json_str,
@@ -636,14 +642,66 @@ def _context_collateral_only(candidate):
     return all(i['kind'] in ('COLLATERAL_REQUEST','COLLATERAL_RESULT','BOND_LIST') for i in candidate['items'])
 
 
+def _volume_change_notice(text):
+    """只通知加减量、尚未报数。其他要素或追问留给原解析路径。"""
+    if not _guard_handler('cg_no_numeric_volume_change')({'raw_text': text}):
+        return False
+    rest = _guard_handler('CG_VOLUME_CHANGE').sub(' ', text)
+    rest = re.sub(r'我方|本方|我们|我|这边|这笔|老板|老师|准备|打算|计划|稍等|稍候|等会儿?|等下|'
+                  r'等一等|等一下|等等|一会儿?|待会儿?|稍后|晚点|一下|请|先|再|要|想|了|哈', '', rest)
+    return not re.search(r'[^\s,，。.!！~～、]', rest)
+
+
+def _verification_ack_without_target(message, state):
+    """先区分验券话题与明确结果，再用现有券单归属规则核实是否只有一只可答的券。"""
+    if message.get('reply_snapshot') is not None or not _guard_handler('cg_unbound_verification_ack')(message, {}):
+        return False
+    records = state.get('collateral_records') or []
+    if not records:
+        return True
+    select = globals().get('cc_select_parent')
+    if select is None:
+        from huaxia.context_collateral import cc_select_parent as select
+    parent, _ = select(records, message, {'kind': 'COLLATERAL_RESULT', 'short_scope': 'one', 'bond_items': []},
+                       state=state)
+    return not parent or len(parent.get('bond_items') or []) != 1
+
+
+def _money_needs_historical_reference(text, message, state, e):
+    """历史指令须能指向真实发生的原消息，否则也不能误改当日焦点。"""
+    # “昨天那笔不改，今天另借”只对本日有动作。先排除否定和维持原状的分句。
+    if not re.search(r'昨天|昨日|前天|前日|上一?个?交易日', text):
+        return False
+    text = ' '.join(_guard_handler('cg_action_clauses')(text))
+    if not re.search(r'昨天|昨日(?!中债)|前天|前日|上一?个?交易日', text):
+        return False
+    if not re.search(r'改|更正|写错|调(?:整|到|为|量)|换(?:户|成|为)|撤|取消|作废|确认成交|都成交|全成交|成交了|(?i:\bdone\b)', text):
+        return False
+    ref, _, error = _amendment_handler('am_reference')(message)
+    if error or not ref or (state.get('business_date') or '') >= e['_date'](message):
+        return True
+    # 已归档原文时，仍可由本会话保留的业务链接核对引用。
+    return not (ref in (state.get('sources') or {}) or (state.get('message_quote_links') or {}).get(ref)
+                or any(ref in (doc.get('source_message_ids') or []) for doc in state.get('collateral_records') or ()))
+
+
 def _structured_turn(message, state, e):
     """同一入口处理纯文本与 OCR 的可核清单，统一在安全和来源校验之后执行。"""
     if (message['message_id'] in state.get('seen_message_ids', []) or e['_privacy_filtered'](message)
             or re.match(r'^\s*\[withdraw msg\]', message['raw_text'], re.I)):
         return None, None
     text = _guard_handler('cg_strip_broker')(message['raw_text'])
-    if _guard_handler('cg_unbound_verification_ack')(message, state):
-        return _funding_handler('fb_fact')(message, state, e, 'COLLATERAL_ACK'), None
+    if _money_needs_historical_reference(text, message, state, e):
+        return _funding_handler('fb_fact')(
+            message, state, e, 'HISTORICAL_REFERENCE_REQUIRED',
+            warning='跨日修改请引用原消息，当前未变更任何单据',
+        ), None
+    if _verification_ack_without_target(message, state):
+        return _funding_handler('fb_fact')(message, state, e, 'COLLATERAL_ACK', ordinary_reply=True), None
+    if (_volume_change_notice(text) and message.get('source_text_complete') is not False
+            and not any(message.get(k) for k in ('reply_to_message_id', 'reply_reference', 'reply_snapshot',
+                                                'target_quote_id', 'target_ordinal'))):
+        return _funding_handler('fb_fact')(message, state, e, 'VOLUME_CHANGE_NOTICE', ordinary_reply=True), None
     if _guard_handler('cg_is_single_term_ack')(text):
         return _funding_handler('fb_fact')(message, state, e, 'SINGLE_TERM_ACK'), None
     if (_guard_handler('CG_DEAL_DOCUMENT').search(text)
@@ -734,6 +792,53 @@ def _guard_model_events(parsed,message,state):
     return guarded,actions
 
 
+def _money_ignored_source(engine, state, message, reason):
+    """只保留原文摘要用于校验历史，防止旧资讯以后被当成报价依据。"""
+    engine['_record_source'](state, message)
+    item = state['sources'][message['message_id']]
+    original = item.pop('source_raw_text', None)
+    if reason == 'WITHDRAWN_COPY' and message.get('withdrawn_message_id'):
+        item['withdrawn_message_id'] = message['withdrawn_message_id']
+    item.update(raw_text='', ignored_reason=reason,
+                _raw_text_sha256=hashlib.sha256(str(original or '').encode('utf-8')).hexdigest())
+
+
+def _money_ignored(message, state, reason):
+    engine = _engine()
+    mid = message['message_id']
+    status = 'ok'
+    prior = state.get('sources', {}).get(mid) or {}
+    if mid in state['seen_message_ids'] or mid in state.get('message_quote_links', {}):
+        original = message.get('source_raw_text') or ''
+        same = (prior.get('_raw_text_sha256') == hashlib.sha256(original.encode('utf-8')).hexdigest()
+                and all(prior.get(k) == message.get(k) for k in ('sender_id', 'message_time', 'message_direction')))
+        status = 'duplicate' if same or not prior else 'needs_clarification'
+    else:
+        _money_ignored_source(engine, state, message, reason)
+        state['version'] += 1
+        state['last_message_id'] = mid
+        if not state.get('last_message_time') or engine['_instant'](message) >= engine['_instant']({'message_time': state['last_message_time']}):
+            state['last_message_time'] = message['message_time']
+        state['seen_message_ids'] = (state['seen_message_ids'] + [mid])[-200:]
+        state['pending_question'] = None
+        state['last_content'] = {'kind': 'other', 'message_id': mid}
+        state['ack_proposals'] = []
+        for key, source in list(state['sources'].items()):
+            if source.get('ignored_reason') and key not in state['seen_message_ids']:
+                del state['sources'][key]
+    out = engine['_state_output'](state, [], message, status)
+    for group in ('current_results', 'final_results'):
+        _amendment_handler('am_link_inquiry_views')(out.get(group), state.get('business_quotes') or {})
+    out.update(message_analysis={'intent': 'OTHER', 'observation_only': True, 'ignored_reason': reason,
+                                 'money_effect_blocked': True, 'primary_intent_cn': '已忽略'},
+               business_rows=[], money_rows=[], message_intents=[], entity_lookup_requests=[],
+               targets_reconciled=True, deals_synced=True, business_records=[], deal_results=[],
+               collateral_results=[], quote_results=[], amendment_results=[], message_items=[],
+               issues=([{'code': 'MESSAGE_ID_CONTENT_CONFLICT', 'message_id': mid}]
+                       if status == 'needs_clarification' else []))
+    return _pack_money_output(out)
+
+
 def prepare_context(message_json, state_json='{}', history_json='[]', images_present=False, master_data_json='[]'):
     e = _engine()
     # Dify 的可选输入可能以空值传入。统一成默认空列表，非空畸形 JSON 仍交主数据校验。
@@ -774,7 +879,18 @@ def prepare_context(message_json, state_json='{}', history_json='[]', images_pre
                 if not raw_same:
                     raise ValueError('SOURCE_CONTENT_CHANGED')
             else:
-                e['_record_source'](state, old)
+                prev, ignored = message_scope(old, 'money')
+                if ignored:
+                    _money_ignored_source(e, state, prev, ignored)
+                else:
+                    e['_record_source'](state, prev)
+    history = scope_history(history, 'money')
+    message, reason = message_scope(message, 'money', images_present=images_present)
+    if reason:
+        result = _money_ignored(message, state, reason)
+        return dict(result, fast='yes', image_mode='no', security_base_state_json=result['state_json'],
+                    message_json='{}', history_json='[]', master_data_json='[]')
+    message = scope_reply(message, 'money')
     fast = None
     detail = None
     raw_orig = message['raw_text'].strip()
@@ -857,7 +973,8 @@ def prepare_context(message_json, state_json='{}', history_json='[]', images_pre
     elif text_fast and active and re.fullmatch('(?:(?:刚才|刚刚|之前|已经)?(?:说|他说|对方说)?(?:已经|已)?还[钱款]了?|(?:我|我们)?(?:去)?(?:看|查|核实|确认)(?:一下|下))[。！!~～]?', raw):
         fast = e['apply_events'](message, state, [{'event_type': 'noop'}])
     elif (text_fast and not e['_source_tenors'](raw) and not e['_rates'](raw)
-          and e['_collateral_label'](re.sub('^(?:我|我们)?(?:押|压)?', '', raw).replace(' ', ''))):
+          and (e['_collateral_label'](re.sub('^(?:我|我们)?(?:押|压)?', '', raw).replace(' ', ''))
+               or _guard_handler('cg_asset_class_only')(raw))):
         fast = e['apply_events'](message, state, [{'event_type': 'collateral'}])
     elif text_fast and len(active) == 1 and (len(e['_amounts'](raw)) == 1) and re.fullmatch('(?:只剩|改为|改成|减到|减至|合计|总计)\\s*\\d+(?:\\.\\d+)?\\s*(?:kw|k|w|e|亿元|万元|亿|万)[。！!~～]?', raw, re.I) and (not raw.startswith('只剩') or message['message_direction'] == 'received'):
         fast = e['apply_events'](message, state, [{'event_type': 'update', 'target_id': active[0]['inquiry_id'], 'fields': {'amount_wan': e['_amounts'](raw)[0]}}])
@@ -886,6 +1003,11 @@ def prepare_context(message_json, state_json='{}', history_json='[]', images_pre
                         or re.fullmatch('(?:早早?|谢谢|稍等)(?:[，,\\s~～!！。]*)', raw, re.I)):
         # 应答语通用口径: an acknowledgement never reaches the model; its meaning comes from the most recent content (am_finalize).
         fast = e['apply_events'](message, state, [{'event_type': 'ack'}])
+    elif (text_fast and len(raw) <= 36 and re.search('谢谢|感谢|辛苦|多谢', raw)
+          and not re.sub(r'谢谢|感谢|辛苦|多谢|麻烦|老板|老师|经理|您好|你好|你|您|早上|上午|下午|晚上|'
+                         r'好(?:的)?|了|啦|哈|呀|啊|哒|嗯|嘞|滴|呢|哦|噢|[,，.!！。~～\s]', '', raw)):
+        # 单纯致谢没有机构、账户或交易员依据。带有明确交易动作的句子仍走原流程。
+        fast = e['apply_events'](message, state, [{'event_type': 'noop'}])
     elif text_fast and (not state['inquiries']) and (not state['quotes']) and (not re.search('借|出|回购|隔夜|券|\\d|账户|户|利率|金额|价格|资金|整量|散量|早还|宽松', raw)):
         fast = e['apply_events'](message, state, [{'event_type': 'noop'}])
     if fast is None and text_fast:
@@ -921,7 +1043,7 @@ def prepare_context(message_json, state_json='{}', history_json='[]', images_pre
                 'security_base_state_json': _compact_money_state(
                     copy.deepcopy(security_base_state),
                     current_mid=security_base_state.get('last_message_id'),
-                    max_chars=70000,
+                    max_chars=70000, preserve_input=True,
                 ),
                 'message_json': pack_workflow_field(message, 'message'),
                 'history_json': pack_workflow_field(history, 'history'),
@@ -934,7 +1056,7 @@ def prepare_context(message_json, state_json='{}', history_json='[]', images_pre
         'security_base_state_json': _compact_money_state(
             copy.deepcopy(security_base_state),
             current_mid=security_base_state.get('last_message_id'),
-            max_chars=70000,
+            max_chars=70000, preserve_input=True,
         ),
         'result_json': '{}',
         'state_json': _compact_money_state(state, current_mid=message.get('message_id'), max_chars=70000),
@@ -1100,6 +1222,7 @@ def _money_current_events(parsed, message, state):
     target = message.get('target_quote_id')
     # 指定了报价时以该档为准。同一原消息上的其他档不能扩大可修改目标。
     allowed = {target} if target else ({reply} if reply else set())
+    cited_quotes = []
     if allowed:
         linked = (state.get('message_quote_links') or {}).get(reply) or []
         for key, record in (state.get('business_quotes') or {}).items():
@@ -1116,6 +1239,10 @@ def _money_current_events(parsed, message, state):
                 allowed.update(keys)
                 if source:
                     allowed.add(source)
+                    if ((not reply or source == reply or keys.intersection(linked))
+                            and quote.get('status') not in ('cancelled', 'withdrawn')
+                            and not quote.get('superseded_by_quote_id') and quote.get('source_text_complete') is not False):
+                        cited_quotes.append(keys | {source})
     targets, active = set(), set()
     if target:
         for item in state.get('inquiries') or []:
@@ -1141,6 +1268,8 @@ def _money_current_events(parsed, message, state):
             continue
         if event.get('event_type') == 'question':
             # 只有本轮确实在问要素时才建立待答状态，历史追问不能重新占用本轮焦点。
+            if _volume_change_notice(raw):
+                continue
             if (not state.get('inquiries') and not reply and not target
                     and not _guard_handler('CG_FIELD').search(raw)
                     and not _guard_handler('CG_NUMERIC').search(raw) and not engine['_source_tenors'](raw)):
@@ -1150,11 +1279,28 @@ def _money_current_events(parsed, message, state):
                     or re.search(r'询问|问下|请问|请教|麻烦报|报一下|报个|谁|几[天笔个家]|有无|有没|有没有|可不|能不能|是不是|对不对|行不|呢|[么嘛][。！!~～\s]*$', raw)):
                 continue
             topics = {m.lastgroup for m in _guard_handler('CG_FIELD').finditer(raw)}
+            # 进度追问不能凭在谈询价补出报户请求。加减量的过程通知也没有金额待答项。
+            if (event.get('question_field') in ('our_account_raw', 'counterparty_account_raw')
+                    and re.search(r'进度|进展|结果|消息|如何|怎么|咋样|反馈|出来|顺利|搞定', raw)
+                    and 'account' not in topics and not re.search(r'户|产品|机构|哪家|哪个|谁|发给|发到|收款|付款|用什么|走什么', raw)):
+                continue
+            if (event.get('question_field') == 'amount_wan' and _guard_handler('cg_no_numeric_volume_change')(message)
+                    and not any(_guard_handler(k).search(raw) for k in ('CG_ACCOUNT_QUESTION', 'CG_INSTRUCTION_QUESTION', 'CG_QUESTION'))
+                    and not re.search(r'多少|几|有无|能否|问|报量|呢', raw)):
+                continue
             if (topics == {'rate'} and _guard_handler('CG_ACCOUNT_QUESTION').search(raw)
                     and not re.search(r'利率债|押|券|结算|清算|交易员|户名|评级', raw)):
                 event = dict(event, question_field='rate_pct')
         # 在来源列表加上本轮编号并不能证明之前的价量是新行情。
         fields = event.get('fields') or {}
+        # 先剔除误填进产品栏的押品类别，再按报价要素和证据判重。真实产品和其他有效档位仍独立处理。
+        if event.get('event_type') == 'quote':
+            classes = {key for key in ('our_account_raw', 'counterparty_account_raw')
+                       if _guard_handler('cg_asset_class_only')(fields.get(key))}
+            if classes:
+                fields = {k: v for k, v in fields.items() if k not in classes}
+                event = dict(event, fields=fields, field_sources={
+                    k: v for k, v in (event.get('field_sources') or {}).items() if k not in classes})
         # 对手身份来自会话或明确的机构角色，不能把押品、报价条件中的片段写成对方机构。
         institution = fields.get('counterparty_institution_raw')
         if (event.get('event_type') in ('quote', 'open', 'update') and institution
@@ -1171,8 +1317,18 @@ def _money_current_events(parsed, message, state):
                 and not _guard_handler('cg_deal_intent')(raw)
                 and not any(isinstance(v, str) and v and v in raw for k, v in fields.items() if k.endswith('_raw'))):
             continue
-        if (event.get('event_type') == 'quote' and fields and not has_amount and not has_rate
+        if (event.get('event_type') == 'quote' and not has_amount and not has_rate
                 and not engine['_source_tenors'](raw) and not engine['_explicit_quote_reprice'](raw)):
+            # 无字段的引用只传递归属。须同时引用当轮和同一有效档位，不能借此补价量或混入其他档。
+            refs = set(event.get('source_message_ids') or [])
+            prior = refs - {current}
+            if (fields or current not in refs or not prior or not any(prior <= aliases for aliases in cited_quotes)):
+                continue
+        # 无字段依据的单字称谓或代词不是改户动作，不能使本来没有业务的轮次产生变更。
+        if (event.get('event_type') == 'update' and fields and not (reply or target)
+                and not (event.get('clear_fields') or event.get('amount_delta_wan') or event.get('resolve_issues'))
+                and all(k in ('our_account_raw', 'counterparty_account_raw', 'counterparty_institution_raw')
+                        and isinstance(v, str) and len(v.strip()) < 2 for k, v in fields.items())):
             continue
         clear = event.get('clear_fields')
         if (event.get('event_type') == 'update' and clear and isinstance(clear, list)
@@ -1236,13 +1392,17 @@ def _money_current_events(parsed, message, state):
             and not any(engine['_quote_limits'](raw).values())
             and not re.search(r'分别|每档|每家|分档|另|多笔|[、；;]', raw)):
         allowed_terms = {'funding_direction', 'rate_pct', 'tenor'}
-        first = keep[0]
-        values = first.get('fields') or {}
-        if set(values) <= allowed_terms and values.get('rate_pct') in engine['_rates'](raw):
-            # 说明文字不代表另一档。目标、凭证、方向、期限或其他条件不同，保留每一档。
-            facts = [{k: v for k, v in item.items() if k != 'reason'} for item in keep]
-            if all(item == facts[0] for item in facts[1:]):
-                keep = [first]
+        distinct, seen = [], set()
+        for item in keep:
+            values = item.get('fields') or {}
+            if set(values) <= allowed_terms and values.get('rate_pct') in engine['_rates'](raw):
+                # 目标、凭证、方向、期限或条件不同仍保留。独立档位不能阻止其他重复项去重。
+                key = json.dumps({k: v for k, v in item.items() if k != 'reason'}, sort_keys=True)
+                if key in seen:
+                    continue
+                seen.add(key)
+            distinct.append(item)
+        keep = distinct
     return dict(parsed, events=keep)
 
 
@@ -1314,6 +1474,12 @@ def prepare_prompt(message_json, state_json, history_json='[]', ocr_output='', s
         or bool(re.search(r'\[/pic/[^\]]+\]', str(message.get('raw_text') or ''), re.I))
     )
     if needs_ocr and (not has_ocr_text):
+        if message.get('content_type') == 'mixed':
+            scoped, reason = message_scope(message, 'money')
+            if reason:
+                base = e['load_state'](original_state, scoped)
+                return dict(_money_ignored(scoped, base, reason), payload_json='', message_json='{}',
+                            collateral_mode='no', security_blocked='yes')
         return _security_prompt_output(message, original_state, {'rule_version': 'prompt-security-1.0', 'verdict': 'block', 'rule_ids': ['OCR_TRANSCRIPTION_MISSING'], 'findings': []})
     if ocr_output:
         ocr_failed = False
@@ -1361,7 +1527,7 @@ def prepare_prompt(message_json, state_json, history_json='[]', ocr_output='', s
                 )
                 return packed
         else:
-            message['source_raw_text'] = message['raw_text']
+            message.setdefault('source_raw_text', message['raw_text'])
             # OCR 转录同义词归一化（只作用于 OCR 文本，聊天原文保留在 source_raw_text）；留痕原文与替换明细。
             trace = _ocr_trace(transcription)
             transcription = trace['ocr_text_normalized'] or transcription
@@ -1371,7 +1537,13 @@ def prepare_prompt(message_json, state_json, history_json='[]', ocr_output='', s
             message['raw_text'] = (message['raw_text'] + '\n' + transcription).strip()
             message['transcription'] = transcription
             message['ocr_status'] = 'ok'
-    payload = e['model_prompt_payload'](message, state, history)
+    message, reason = message_scope(message, 'money')
+    if reason:
+        base = e['load_state'](original_state, message)
+        return dict(_money_ignored(message, base, reason), payload_json='', message_json='{}',
+                    collateral_mode='no', security_blocked='yes')
+    message = scope_reply(message, 'money')
+    payload = e['model_prompt_payload'](message, state, scope_history(history, 'money'))
     payload['business_records'] = list(_amendment_handler('am_sync')(state).values())
     payload['reference'] = {'reply_to_message_id': message.get('reply_to_message_id'), 'reply_reference': e['_message_model_view'](message).get('reply_reference')}
     raw = message['raw_text']
@@ -1399,6 +1571,10 @@ def contextual_result(model_output, message_json, state_json, master_data_json='
     security = _context_security_scan({'message': message, 'raw_model_output': model_output, 'model_output': parsed_for_scan})
     if security['verdict'] == 'block':
         return _security_context_output(message, security_base_state, security)
+    message, reason = message_scope(message, 'money')
+    if reason:
+        return _money_ignored(message, state, reason)
+    message = scope_reply(message, 'money')
     if model_refs_json != '':
         try:
             refs = _money_bound_refs(model_refs_json, message, state_json)

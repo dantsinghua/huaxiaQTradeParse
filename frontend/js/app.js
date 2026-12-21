@@ -124,6 +124,7 @@ function messageMetadata(source) {
   }
   if (source?.source_sequence != null) meta.source_sequence = source.source_sequence;
   if (source?.our_institution) meta.our_institution = source.our_institution;
+  if (source?.preceding_private_messages) meta.preceding_private_messages = source.preceding_private_messages;
   if (source?.terminal_import) meta.terminal_import = true;
   return meta;
 }
@@ -602,6 +603,7 @@ async function showAcceptedTurn(turn) {
       turn.turn_no === (last?.turn_no ?? 0) + 1 &&
       !sessionTurns.some(item => item.message?.message_id === mid)) {
     sessionTurns.push(turn);
+    clearBondFocus();
     selectedTurnIdx = sessionTurns.length - 1;
     settleLatestTurnBubble(turn, selectedTurnIdx);
     renderTurnResult(turn);
@@ -681,9 +683,12 @@ async function playMessagesSequentially(rawMessages, { domain, resetBefore = tru
       const item = rawMessages[i];
       const mOur = item.our_party || our;
       const mPeer = item.counterparty || peer;
-      const mSid = item.session_id || (typeof buildTerminalSessionId === 'function'
-        ? buildTerminalSessionId(mOur, mPeer, item.counterparty_institution || '', item.counterparty_type || '')
-        : `${mOur}-${mPeer}`);
+      let mSid = String(item.session_id || '').trim();
+      if (!mSid) {
+        mSid = buildTerminalSessionId(mOur, mPeer, item.counterparty_institution || '', item.counterparty_type || '');
+      } else if (Array.from(mSid).length > 110 || /[/#?%]/.test(mSid)) {
+        mSid = capSessionId(mSid);
+      }
       const roleStr = String(item.role || item.message_direction || '我方').trim().toLowerCase();
       const dir = ['对方', '对手', '对手方', 'received', 'peer'].includes(roleStr) ? 'received' : 'sent';
       const key = `${currentDomain}::${mSid}`;
@@ -726,7 +731,11 @@ async function playMessagesSequentially(rawMessages, { domain, resetBefore = tru
         counterparty: mPeer,
         role: item.role || dir,
         raw_text: item.raw_text, ...metadata,
-      });
+      }, () => playback.aborted);
+      if (playback.aborted && !ok) {
+        renderChatList();
+        break;
+      }
       if (!ok) {
         renderChatList();
         document.getElementById('send-hint').textContent = `第 ${i + 1} 条消息解析未完成`;
@@ -886,8 +895,16 @@ function selectFocusedBond(bondKey, evt, quoteId = '') {
   }
 }
 
+function clearBondFocus() {
+  if (!focusedBondKey && !focusedQuoteId) return;
+  focusedBondKey = '';
+  focusedQuoteId = '';
+  applyChatBondFocusClasses();
+}
+
 function selectTurnInPlace(idx) {
   if (idx < 0 || idx >= sessionTurns.length) return;
+  if (selectedTurnIdx !== idx) clearBondFocus();
   selectedTurnIdx = idx;
   const box = document.getElementById('chat-list');
   box.querySelectorAll('.msg-row').forEach((el, i) => {
@@ -973,9 +990,13 @@ function renderSpotBusinessCard(turn) {
     const market = ['bid', 'ofr'].map(side => {
       const price = r['counter_market_' + side + '_price'];
       const form = r['counter_market_' + side + '_type'];
-      if (price == null || !['净价', '全价'].includes(form)) return '';
+      const amount = r['counter_market_' + side + '_volume_wan'];
+      if (price == null && amount == null) return '';
       const label = side === 'bid' ? '买盘' : '卖盘';
-      return '<div class="market-cash">' + label + escapeHtml(form) + ' ' + escapeHtml(price) + '</div>';
+      const cash = form === '净价' || form === '全价';
+      const px = price == null ? '—' : (cash ? escapeHtml(form) + ' ' : '') + escapeHtml(price) + (cash ? '元' : '%');
+      const qty = amount == null ? '—' : escapeHtml(fmtNum(amount, ' 万'));
+      return '<div class="market-cash">市场' + label + px + ' / ' + qty + '</div>';
     }).join('');
     const idCol = r.deal_id
       ? `<span style="color:#6EE7B7;font-weight:700;">${escapeHtml(r.deal_id)}</span>${r.inquiry_id ? '<br><span style="font-size:10px;color:var(--text-muted);">源:' + escapeHtml(r.inquiry_id) + '</span>' : ''}`
@@ -1090,7 +1111,8 @@ function buildTurnRowElement(turn, idx, { animateIn = false } = {}) {
   let statusTag = '';
   if (turn.domain === 'spot_bond') {
     const dealCnt = (v.deal_list && v.deal_list.length) || (v.is_deal ? 1 : 0);
-    if (v.is_deal) statusTag = `<span class="mini-badge deal">✅ 已成交${dealCnt > 1 ? ' ' + dealCnt + '笔' : ''}</span>`;
+    if (v.deal_revision_label) statusTag = `<span class="mini-badge deal">${escapeHtml(v.deal_revision_label)}</span>`;
+    else if (v.is_deal) statusTag = `<span class="mini-badge deal">✅ 已成交${dealCnt > 1 ? ' ' + dealCnt + '笔' : ''}</span>`;
     else if (v.is_match_pending) statusTag = `<span class="mini-badge quote">拍板待确认</span>`;
     if (v.batch_quotes && v.batch_quotes.length >= 2) {
       statusTag += `<span class="mini-badge quote">多券报价 ${v.batch_quotes.length} 条</span>`;
@@ -1294,6 +1316,20 @@ function renderTurnNotices(turn, prefix, root) {
   box.replaceChildren();
   // 只展示所选消息的工作流提示，不跟随下方询价卡片切换历史轮次。
   const result = turn.engine_result;
+  const ignored = result?.message_analysis?.ignored_reason || turn.ui_view?.ignored_reason;
+  if (ignored) {
+    const reasons = {MEDIA_CAPTION:'图片附件文案', WITHDRAWN_COPY:'撤回消息', CD_CALENDAR:'存单到期日历',
+      MARKET_REVIEW:'市场资讯', MARKET_SCREEN:'对手制式行情', PUBLIC_OPERATIONS:'公开市场统计', PROMOTION:'推广信息'};
+    box.textContent = '已忽略 · ' + (reasons[ignored] || '非业务信息') + '。原文保留，本轮未生成业务记录。';
+    return;
+  }
+  const question = turn.ui_view?.deal_product_question;
+  if (question) {
+    const cue = root.createElement ? root.createElement('div') : document.createElement('div');
+    cue.textContent = '等待确认' + (question.field === 'counterparty_account_raw' ? '对方产品' : '本方产品') +
+      ' · 成交编号 ' + question.deal_id;
+    box.appendChild(cue);
+  }
   const pending = (result?.processing_status ?? turn.ui_view?.processing_status) === 'needs_clarification';
   const issues = result?.issues ?? turn.ui_view?.issues;
   const labels = {
@@ -1399,125 +1435,23 @@ function buildQuebeeChipsHtml(item) {
 }
 
 function collectSpotActiveBondsForTurn(turn) {
-  const uptoIdx = sessionTurns.indexOf(turn);
-  const sliceTurns = uptoIdx >= 0 ? sessionTurns.slice(0, uptoIdx + 1) : [turn];
-  const bondMap = new Map();
-
-  const upsertBond = (bKey, patch) => {
-    const key = String(bKey || '').trim();
-    if (!key || key.startsWith('[模糊询盘]')) return;
-    const prev = bondMap.get(key) || {
-      bond_key: key,
-      security_id: '',
-      bond_code: '',
-      market: '',
-      bond_name: key,
-      tenor_raw: '',
-      our_direction: '',
-      our_direction_cn: '',
-      bid_yield_pct: null,
-      bid_volume_wan: null,
-      ofr_yield_pct: null,
-      ofr_volume_wan: null,
-      status: 'open',
-      stage_label: '询价中',
-      step_idx: 2,
-      inquiry_id: '',
-      send_time_ms: 0,
-      bargain_flag: '0',
-      bid_bargain_flag: '0',
-      ofr_bargain_flag: '0',
-      quote_divided_flag: 'N',
-      bid_quote_divided_flag: 'N',
-      ofr_quote_divided_flag: 'N',
-      oco_flag: '0',
-      private_quote: 'N',
-      yield_type: 'MATURITY',
-      price_type: '3',
-      on_behalf_of_comp_id: '',
-      settlement_raw: '',
-    };
-    // 行情每次都是该档的完整快照。空侧不能继承早先的价格或数量。
-    if (patch.stage_label === '市场报价') {
-      bondMap.set(key, { ...patch, bond_key: key });
-      return;
-    }
-    const merged = { ...prev };
-    Object.entries(patch).forEach(([k, val]) => {
-      if (val !== undefined && val !== null && val !== '') {
-        merged[k] = val;
-      }
-    });
-    bondMap.set(key, merged);
-  };
-
-  sliceTurns.forEach((t) => {
-    const tv = t.ui_view || {};
-    const stMs = Number(tv.send_time_ms || 0);
-    (tv.active_inquiries || []).forEach((inq) => {
-      const secId = inq.security_id || (inq.bond_code ? `${inq.bond_code}${inq.market ? '.' + inq.market : ''}` : '');
-      const bKey = secId || inq.bond_name || inq.inquiry_id;
-      const st = inq.status || 'open';
-      let stageLbl = '询价中';
-      let stepIdx = 2;
-      if (st === 'filled' || st === 'partial_filled') { stageLbl = '✅ 已成交'; stepIdx = 3; }
-      else if (st === 'matched') { stageLbl = '⏳ 意向拍板'; stepIdx = 2; }
-      else if (st === 'cancelled') { stageLbl = '已撤单'; stepIdx = 1; }
-      else if (inq.bid_yield_pct != null && inq.ofr_yield_pct != null) { stageLbl = '双方对峙'; stepIdx = 2; }
-      upsertBond(bKey, {
-        ...inq,
-        security_id: secId,
-        stage_label: stageLbl,
-        step_idx: stepIdx,
-        send_time_ms: stMs,
-      });
-    });
-
-    (tv.batch_quotes || []).slice(0, 12).forEach((bq) => {
-      const secId = bq.security_id || (bq.bond_code ? `${bq.bond_code}${bq.market ? '.' + bq.market : ''}` : '');
-      const bKey = secId || bq.bond_name || bq.quote_id;
-      if (!bondMap.has(bKey) || (tv.batch_quotes || []).length <= 8) {
-        upsertBond(bKey, {
-          ...bq,
-          inquiry_id: bq.quote_id,
-          security_id: secId,
-          our_direction_cn: bq.quote_side === 'bilateral' ? '双边行情' : (bq.quote_side ? `${bq.quote_side.toUpperCase()} 报价` : '格式化报价'),
-          stage_label: '市场报价',
-          step_idx: 2,
-          send_time_ms: stMs,
-        });
-      }
-    });
-
-    (tv.deal_list || []).forEach((dl) => {
-      const secId = dl.security_id || (dl.bond_code ? `${dl.bond_code}${dl.market ? '.' + dl.market : ''}` : '');
-      const bKey = secId || dl.bond_name || dl.deal_id;
-      upsertBond(bKey, {
-        security_id: secId,
-        bond_code: dl.bond_code,
-        market: dl.market,
-        bond_name: dl.bond_name,
-        tenor_raw: dl.remaining_tenor,
-        our_direction: dl.our_direction,
-        our_direction_cn: dl.our_direction_cn,
-        bid_yield_pct: dl.our_direction === 'bid' ? dl.yield_pct : undefined,
-        bid_volume_wan: dl.our_direction === 'bid' ? dl.volume_wan : undefined,
-        ofr_yield_pct: dl.our_direction === 'ofr' ? dl.yield_pct : undefined,
-        ofr_volume_wan: dl.our_direction === 'ofr' ? dl.volume_wan : undefined,
-        yield_type: dl.yield_type,
-        price_type: dl.price_type,
-        price_display: dl.price_display,
-        status: 'filled',
-        stage_label: '✅ 已成交',
-        step_idx: 3,
-        inquiry_id: dl.deal_id || dl.inquiry_id,
-        settlement_raw: dl.clearing_time,
-        send_time_ms: stMs,
-      });
-    });
-  });
-
-  return Array.from(bondMap.values()).sort((a, b) => Number(b.send_time_ms || 0) - Number(a.send_time_ms || 0));
+  const v = turn.ui_view || {};
+  // 使用所选消息的对象快照，不能按券名聚合整段会话的价量。
+  const entries = [];
+  const key = r => quoteBondKey(r) || r.inquiry_id;
+  for (const item of v.active_inquiries || []) {
+    const done = ['filled', 'withdrawn', 'expired', 'cancelled'].includes(item.status);
+    const stage = {filled:'已成交', partial_filled:'部分成交', matched:'已达成待成交',
+      cancelled:'已撤单', withdrawn:'已撤回', expired:'已过期'}[item.status] || '询价中';
+    entries.push({...item, bond_key:key(item), step_idx:done ? 3 : 2, stage_label:stage,
+      group:item.is_current_turn ? 0 : done ? 2 : 1});
+  }
+  for (const quote of v.batch_quotes || []) {
+    if (!quote.quote_id || entries.some(i => i.is_current_turn && (i.related_quote_ids || []).includes(quote.quote_id))) continue;
+    entries.push({...quote, bond_key:key(quote), inquiry_id:quote.quote_id, step_idx:1, group:0,
+      stage_label:'市场报价', our_direction_cn:quote.quote_side ? quote.quote_side.toUpperCase() + ' 盘口' : ''});
+  }
+  return entries.filter(item => item.bond_key).sort((a,b) => a.group - b.group);
 }
 
 function renderSpotActiveBondsCard(activeBonds) {
@@ -1539,8 +1473,11 @@ function renderSpotActiveBondsCard(activeBonds) {
     resetBtn.textContent = focusedBondKey ? `全部在聊（取消聚焦 ${focusedBondKey}）` : '全部在聊';
   }
 
-  grid.innerHTML = activeBonds.map((b) => {
-    const isFocused = focusedBondKey === b.bond_key;
+  grid.innerHTML = activeBonds.map((b, idx) => {
+    const isFocused = focusedBondKey === b.bond_key && (!focusedQuoteId || focusedQuoteId === b.inquiry_id);
+    const group = ['本轮涉及的记录', '同会话其他询价', '已结询价'][b.group];
+    const heading = !idx || activeBonds[idx-1].group !== b.group
+      ? '<div style="grid-column:1/-1;color:#BFDBFE">' + group + '</div>' : '';
     const isDone = b.step_idx >= 3 || b.status === 'filled';
     const cardPrice = (side) => {
       if (b.stage_label === '市场报价') return quoteSidePrice(b, side);
@@ -1555,7 +1492,7 @@ function renderSpotActiveBondsCard(activeBonds) {
     const badgeCls = isDone ? 'deal' : (b.status === 'cancelled' ? 'cancel' : 'quote');
     const chipsHtml = buildQuebeeChipsHtml(b);
     return `
-      <div class="rb-card${isFocused ? ' focused' : ''}${isDone ? ' deal-done' : ''}" data-bond="${escapeHtml(b.bond_key)}" onclick="window.hxApp.selectFocusedBond(this.dataset.bond, event)">
+      ${heading}<div class="rb-card${isFocused ? ' focused' : ''}${isDone ? ' deal-done' : ''}" data-bond="${escapeHtml(b.bond_key)}" data-record="${escapeHtml(b.inquiry_id || '')}" onclick="window.hxApp.selectFocusedBond(this.dataset.bond, event, this.dataset.record)">
         <div class="rb-top">
           <div>
             <div class="rb-bond-title">${escapeHtml(b.bond_name || b.bond_key)}</div>
@@ -1587,12 +1524,6 @@ function quoteBondKey(q) {
 }
 
 function quoteSidePrice(q, side, empty = '--') {
-  const part = q.market_prices?.[side];
-  if (part) {
-    if (part.risk || part.value == null) return empty;
-    const text = { N: '元净价', F: '元全价', Y: '%' }[part.kind];
-    return part.value + text + (part.ref_yield_pct == null ? '' : '（参考收益率 ' + part.ref_yield_pct + '%）');
-  }
   const leg = q.market_prices?.[side];
   if (leg) {
     if (leg.risk || leg.value == null) return empty;
@@ -1665,6 +1596,55 @@ function spotDealPrice(deal) {
   return values.join(' / ') || deal.price_display || '—';
 }
 
+function revisionLines(v) {
+  const lines = [];
+  for (const receipt of v.receipt_confirmations || []) {
+    const id = receipt?.original_deal_id || receipt?.deal_id;
+    if (!id || receipt.status !== 'confirmed' || receipt.counts_as_deal !== false) continue;
+    const f = receipt.fields || {};
+    const code = String(f.bond_code || '');
+    const security = code && f.market && !code.includes('.') ? code + '.' + f.market : code;
+    const side = f.our_direction === 'bid' ? '本方买入' : f.our_direction === 'ofr' ? '本方卖出' : '';
+    const price = spotDealPrice(f);
+    const title = ['核对原成交', id, receipt.version != null && 'v' + receipt.version, '未重复核量'];
+    const terms = [f.bond_name, security, side, f.exercise_flag, price !== '—' && price,
+      f.volume_wan != null && f.volume_wan + ' 万'];
+    const parties = [f.our_account_raw && '本方产品 ' + f.our_account_raw,
+      f.counterparty_account_raw && '对方产品 ' + f.counterparty_account_raw,
+      f.counterparty_name && '对手机构 ' + f.counterparty_name];
+    const settlement = [...new Set([f.settlement_raw, f.clearing_time].filter(Boolean))].join(' / ');
+    const refs = [settlement && '清算 ' + settlement, f.agreement_no != null && '约定号 ' + f.agreement_no];
+    const info = [terms, parties, refs].map(row => row.filter(Boolean).join(' · ')).filter(Boolean);
+    lines.push('<div class="amend-item deal-confirmation" style="overflow-wrap:anywhere"><strong>' +
+      escapeHtml(title.filter(Boolean).join(' · ')) + '</strong>' +
+      info.map(line => '<div>' + escapeHtml(line) + '</div>').join('') + '</div>');
+  }
+  const changes = v.deal_revisions || [];
+  const labels = {our_account_raw: '本方产品', counterparty_account_raw: '对方产品',
+    settlement_raw: '清算', clearing_time: '清算', volume_wan: '成交量（万）', exercise_flag: '行权类型',
+    seller_raw: '卖出方', buyer_raw: '买入方', counterparty_name: '对手机构'};
+  const source = {es: 'ES', raw: '原文', review: '原文 · 待核'};
+  for (const change of changes) {
+    const confirm = change.status === 'confirmed';
+    const version = confirm ? 'v' + change.version : 'v' + change.base_version + ' → v' + change.version;
+    const origin = change.source_turn ? '第 ' + change.source_turn + ' 轮' : change.source_message_id;
+    const confirmed = (change.operations || []).some(op => op.field === 'our_account_raw') ? '本方产品已确认' : '确认已有修改';
+    const title = [confirm ? confirmed : '修改成交', change.deal_id, version, origin && '修改来源 ' + origin,
+      confirm && change.confirmation_turn && '第 ' + change.confirmation_turn + ' 轮确认'].filter(Boolean);
+    const ops = (change.operations || []).map(op => {
+      const meta = [source[op.match_source], op.product_id, op.score != null ? '得分 ' + op.score : '',
+        op.raw_token && op.raw_token !== op.new_value ? '原文 ' + op.raw_token : ''].filter(Boolean);
+      return '<div>' + escapeHtml(labels[op.field] || FIELD_LABELS_CN[op.field] || op.field || '要素') +
+        '　' + escapeHtml(String(op.old_value ?? '—')) + ' → <strong style="color:#6EE7B7;">' +
+        escapeHtml(String(op.new_value ?? '—')) + '</strong>' +
+        (meta.length ? '<div class="inquiry-source">' + escapeHtml(meta.join(' · ')) + '</div>' : '') + '</div>';
+    });
+    lines.push('<div class="amend-item deal-revision"><strong>' + escapeHtml(title.join(' · ')) +
+      '</strong>' + ops.join('') + '</div>');
+  }
+  return lines;
+}
+
 function renderSpotTurnResult(turn) {
   const v = turn.ui_view;
   const activeBonds = collectSpotActiveBondsForTurn(turn);
@@ -1675,8 +1655,9 @@ function renderSpotTurnResult(turn) {
     : null;
   const focusedObj = selectedQuote
     ? { ...selectedQuote, inquiry_id: selectedQuote.quote_id, stage_label: '市场报价' }
-    : (focusedBondKey ? activeBonds.find((b) => b.bond_key === focusedBondKey) : null);
-  const singleQuote = !focusedObj && v.batch_quotes?.length === 1 && v.primary_intent_cn?.startsWith('批量报价');
+    : (focusedBondKey ? activeBonds.find((b) => b.bond_key === focusedBondKey && (!focusedQuoteId || focusedQuoteId === b.inquiry_id)) : null);
+  const singleQuote = !focusedObj && v.batch_quotes?.length === 1 &&
+    (v.inquiry_id === v.batch_quotes[0].quote_id || v.primary_intent_cn?.startsWith('批量报价'));
   const eff = focusedObj || (singleQuote ? { ...v, ...v.batch_quotes[0], stage_label: '市场报价' } : v);
 
   const stClock = v.send_time_ms ? ` · sendTime ${formatSendTimeMs(v.send_time_ms)}` : '';
@@ -1744,10 +1725,14 @@ function renderSpotTurnResult(turn) {
     banner.style.display = 'none';
   }
 
-  const flagSource = focusedObj || (v.active_inquiries && v.active_inquiries[0]) || (v.batch_quotes && v.batch_quotes[0]) || v;
+  const flagSource = focusedObj || (v.active_inquiries || []).find(i => i.inquiry_id === v.inquiry_id) ||
+    (v.batch_quotes || []).find(q => q.quote_id === v.inquiry_id) || v;
   document.getElementById('res-quebee-flags').innerHTML = buildQuebeeChipsHtml(flagSource);
 
   const extraNotes = [];
+  if (eff.our_direction_source === 'default_bid') extraNotes.push('方向未明示，默认本方买入');
+  if (eff.counter_market_text) extraNotes.push(eff.counter_market_text + ' · 来源 ' + eff.counter_market_quote_id);
+  if (eff.price_reference_message_id) extraNotes.push('本方点价依据 ' + eff.price_reference_message_id);
   if (v.attribution_reason) extraNotes.push(`上下文归属：[${v.attribution_level}] ${v.attribution_reason}`);
   if (eff.exercise_flag) extraNotes.push(`行权/到期：${eff.exercise_flag}`);
   if (eff.our_account_raw) extraNotes.push(`本方产品户：${eff.our_account_raw}`);
@@ -1828,12 +1813,17 @@ function renderSpotTurnResult(turn) {
     dealCard.style.display = 'none';
   }
 
+  if (v.deal_revision_label || v.ignored_reason) {
+    badge.className = v.deal_revision_label ? 'status-badge done' : 'status-badge';
+    badge.textContent = v.deal_revision_label || '已忽略';
+  }
   const saCard = document.getElementById('shorthand-amend-card');
-  const saLines = [];
+  const saLines = revisionLines(v);
   (v.shorthands || []).forEach((s) => {
     saLines.push(`<div class="amend-item">🎯 <strong>[非标数字还原]</strong> <code class="mono">${escapeHtml(s.raw_token)}</code> → <strong style="color:#FCD34D;">${escapeHtml(s.resolved_value)}${escapeHtml(s.unit || '')}</strong>（${escapeHtml(s.explanation || '')}）</div>`);
   });
   (v.amendments || []).forEach((am) => {
+    if (am.deal_id && (v.deal_revisions || []).some(item => item.deal_id === am.deal_id && item.version === am.version)) return;
     (am.operations || []).forEach((op) => {
       const fldCn = FIELD_LABELS_CN[op.field] || op.field;
       saLines.push(`<div class="amend-item">🔄 <strong>[要素修改 v${escapeHtml(am.version)}]</strong> ${escapeHtml(fldCn)}：${escapeHtml(fmtNum(op.old_value))} → <strong style="color:#6EE7B7;">${escapeHtml(fmtNum(op.new_value))}${escapeHtml(op.unit || '')}</strong>${op.delta != null ? ' (变动 ' + (op.delta > 0 ? '+' : '') + escapeHtml(op.delta) + escapeHtml(op.delta_unit || '') + ')' : ''}</div>`);
@@ -1862,21 +1852,6 @@ function renderSpotTurnResult(turn) {
       type_disp: quoteTypeDisplay(q),
       chips_html: buildQuebeeChipsHtml(q),
       val_clear: [q.valuation_cnbd != null ? `估值:${q.valuation_cnbd}` : '', q.clear_speed || q.settlement_raw || '', q.rating_raw || ''].filter(Boolean).join(' · ') || '—',
-    }));
-  } else if (v.active_inquiries && v.active_inquiries.length >= 2) {
-    quoteRows = v.active_inquiries.map((inq, i) => ({
-      idx: i + 1,
-      id: inq.inquiry_id,
-      bond_key: inq.security_id || (inq.bond_code ? `${inq.bond_code}${inq.market ? '.' + inq.market : ''}` : inq.bond_name),
-      security_id: inq.security_id || (inq.bond_code ? `${inq.bond_code}${inq.market ? '.' + inq.market : ''}` : ''),
-      bond_name: inq.bond_name || '—',
-      tenor: inq.tenor_raw || '—',
-      dir_label: inq.our_direction === 'bid' ? '我方买入(Bid)' : (inq.our_direction === 'ofr' ? '我方卖出(Ofr)' : '议价中'),
-      bid_disp: `${inq.bid_yield_pct != null ? inq.bid_yield_pct + '%' : (inq.price_type === '1' && inq.net_price != null && inq.our_direction === 'bid' ? inq.net_price + '净' : '--')} / ${inq.bid_volume_wan != null ? inq.bid_volume_wan : '--'}`,
-      ofr_disp: `${inq.ofr_yield_pct != null ? inq.ofr_yield_pct + '%' : (inq.price_type === '1' && inq.net_price != null && inq.our_direction === 'ofr' ? inq.net_price + '净' : '--')} / ${inq.ofr_volume_wan != null ? inq.ofr_volume_wan : '--'}`,
-      type_disp: `${inq.yield_type === 'EXERCISE' ? '行权' : '到期'} · ${inq.price_type === '1' ? '净价' : (inq.price_type === '2' ? '全价' : '收益率')}`,
-      chips_html: buildQuebeeChipsHtml(inq),
-      val_clear: [inq.settlement_raw || '', inq.settl_date || ''].filter(Boolean).join(' · ') || '—',
     }));
   }
 
@@ -2043,14 +2018,8 @@ function renderMoneyPanels(turn, focused) {
     const subHtml = oe ? `<span class="acct-ent-sub">${escapeHtml(oe.full_name)}</span>` : '';
     acctLines.push(`<div class="acct-ent-line"><span>本方户: <strong>${escapeHtml(rawOur)}</strong></span>${badgeHtml}${subHtml}</div>`);
   }
-  if (v.counterparty_account_raw || v.counterparty_account_entity) {
-    const ce = v.counterparty_account_entity;
-    const rawCpAcc = v.counterparty_account_raw || (ce && (ce.short_name || ce.full_name)) || '';
-    const badgeHtml = ce
-      ? `<span class="ent-badge ${escapeHtml(ce.entity_type)}" title="${escapeHtml('全称: ' + ce.full_name + ' | 简称: ' + (ce.short_name || '—') + ' | 代码: ' + ce.code)}">${escapeHtml(ce.entity_type_label)} · ${escapeHtml(ce.code)}</span>`
-      : '';
-    const subHtml = ce ? `<span class="acct-ent-sub">${escapeHtml(ce.full_name)}</span>` : '';
-    acctLines.push(`<div class="acct-ent-line"><span>对手户: <strong>${escapeHtml(rawCpAcc)}</strong></span>${badgeHtml}${subHtml}</div>`);
+  if (v.counterparty_account_raw) {
+    acctLines.push(`<div class="acct-ent-line"><span>对手户: <strong>${escapeHtml(v.counterparty_account_raw)}</strong></span></div>`);
   }
   if (v.counterparty_institution_raw || v.counterparty_institution_entity) {
     const ie = v.counterparty_institution_entity;
@@ -2118,7 +2087,7 @@ function renderMoneyPanels(turn, focused) {
         <div class="repo-party-banner" style="margin-bottom:0;">
           ${renderFuzzyPartyBoxHtml('交易对手（模糊匹配机构）', rd.counterparty_institution_raw, rd.counterparty_institution_entity, '待识别交易对手')}
           ${renderFuzzyPartyBoxHtml('本方产品户（模糊匹配）', rd.our_account_raw, rd.our_account_entity, '待识别本方产品户')}
-          ${renderFuzzyPartyBoxHtml('对手产品户 / 资管计划（模糊匹配）', rd.counterparty_account_raw, rd.counterparty_account_entity, '未指定对手产品户')}
+          ${renderFuzzyPartyBoxHtml('对手产品户（原文）', rd.counterparty_account_raw, null, '未指定对手产品户')}
         </div>
       </div>
     `).join('');
@@ -2152,7 +2121,7 @@ function renderMoneyPanels(turn, focused) {
     document.getElementById('mm-collateral-party-banner').innerHTML = [
       renderFuzzyPartyBoxHtml('交易对手（模糊匹配机构）', c0.counterparty_institution_raw || v.counterparty_institution_raw, c0.counterparty_institution_entity || v.counterparty_institution_entity, '待识别交易对手'),
       renderFuzzyPartyBoxHtml('本方产品户（模糊匹配）', c0.our_account_raw || v.our_account_raw, c0.our_account_entity || v.our_account_entity, '待识别本方产品户'),
-      renderFuzzyPartyBoxHtml('对手产品户 / 资管计划（模糊匹配）', c0.counterparty_account_raw || v.counterparty_account_raw, c0.counterparty_account_entity || v.counterparty_account_entity, '未指定对手产品户'),
+      renderFuzzyPartyBoxHtml('对手产品户（原文）', c0.counterparty_account_raw || v.counterparty_account_raw, null, '未指定对手产品户'),
     ].join('');
 
     const rows = [];
@@ -2161,7 +2130,7 @@ function renderMoneyPanels(turn, focused) {
       const partyNote = [
         (c.counterparty_institution_entity && (c.counterparty_institution_entity.short_name || c.counterparty_institution_entity.full_name)) || c.counterparty_institution_raw,
         (c.our_account_entity && (c.our_account_entity.short_name || c.our_account_entity.full_name)) || c.our_account_raw,
-        (c.counterparty_account_entity && (c.counterparty_account_entity.short_name || c.counterparty_account_entity.full_name)) || c.counterparty_account_raw,
+        c.counterparty_account_raw,
       ].filter(Boolean).join(' / ');
       if (c.bond_items && c.bond_items.length) {
         c.bond_items.forEach((b) => {

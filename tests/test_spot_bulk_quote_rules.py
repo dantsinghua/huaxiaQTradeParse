@@ -154,7 +154,7 @@ class BulkQuoteRulesTest(unittest.TestCase):
         self.assertEqual([(q['quote_side'], q['bid_volume_wan'], q['ofr_volume_wan']) for q in rows],
                          [('bid', 520, None), ('ofr', None, 860)])
 
-    def test_one_market_quote_is_a_batch_for_either_sender(self):
+    def test_one_market_quote_keeps_compatible_route_and_single_quote_label(self):
         driver = build_bond_parser_driver({'LLM_POLICY_ALL': 'off'})
         self.addCleanup(driver.close)
         for role in ('sent', 'received'):
@@ -175,7 +175,10 @@ class BulkQuoteRulesTest(unittest.TestCase):
                 else:
                     self.assertEqual([key for key, _ in routes], ['batch_quote'])
                     self.assertEqual(routes[0][1]['quote_count'], 1)
-                    self.assertTrue(view['primary_intent_cn'].startswith('批量报价'))
+                    # 下游兼容路由仍发送一条单腿报价，界面按业务条数标为单券。
+                    self.assertEqual(view['primary_intent_cn'], '单券报价')
+                    self.assertEqual(view['quote_scope'], 'single')
+                    self.assertEqual(len(view['batch_quotes']), 1)
                     self.assertEqual(out.result['message_intents'], ['NEW_QUOTE'])
                     self.assertEqual(view['batch_quotes'][0]['ofr_volume_wan'], 800)
                     self.assertEqual(out.state['quotes'][0]['fields']['ofr_volume_wan'], 800)

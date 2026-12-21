@@ -24,6 +24,7 @@ import json
 import os
 from pathlib import Path
 import queue
+import re
 import sqlite3
 import sys
 import threading
@@ -308,6 +309,7 @@ CREATE TABLE IF NOT EXISTS hx_qidian_messages (
     dispatch_json TEXT NULL,
     status TEXT NOT NULL DEFAULT 'processed',
     attempts INTEGER NOT NULL DEFAULT 0,
+    quota_attempts INTEGER NOT NULL DEFAULT 0,
     available_at_ms INTEGER NOT NULL DEFAULT 0,
     lease_id TEXT NULL,
     last_error TEXT NULL,
@@ -505,6 +507,12 @@ SCHEMA_COLUMN_MIGRATIONS: tuple[tuple[str, str, str, str], ...] = (
         'ALTER TABLE hx_qidian_messages ADD COLUMN required_files_json TEXT NULL',
     ),
     (
+        'hx_qidian_messages',
+        'quota_attempts',
+        'ALTER TABLE hx_qidian_messages ADD COLUMN quota_attempts INTEGER NOT NULL DEFAULT 0',
+        'ALTER TABLE hx_qidian_messages ADD COLUMN quota_attempts INT UNSIGNED NOT NULL DEFAULT 0',
+    ),
+    (
         'hx_mq_outbox',
         'mq_message_id',
         "ALTER TABLE hx_mq_outbox ADD COLUMN mq_message_id TEXT NOT NULL DEFAULT ''",
@@ -681,21 +689,25 @@ SCHEMA_COLUMN_MIGRATIONS: tuple[tuple[str, str, str, str], ...] = (
     ),
 )
 
-# 增量索引补齐（SQLite 用 IF NOT EXISTS，MySQL 兼容 5.6/5.7/8.0 无 CREATE INDEX IF NOT EXISTS 语法，初始化前通过 SHOW INDEX 探测）
-SCHEMA_INDEX_MIGRATIONS: tuple[tuple[str, str, str, str], ...] = (
-    # (table, index_name, sqlite_ddl, mysql_ddl)
+# 增量迁移和只读预检共用有序列清单。MySQL 5.6/5.7 不支持 CREATE INDEX IF NOT EXISTS。
+REQUIRED_QUEUE_INDEXES = {
+    'ix_hx_qidian_msg_batch': ('source_id', 'batch_id', 'status'),
+    'ix_hx_qidian_msg_sid': ('session_id', 'status', 'occurred_at_ms'),
+}
+LEGACY_SCOPE_COLUMN_DDL = 'ALTER TABLE hx_sessions ADD COLUMN legacy_scope_key TEXT NULL'
+UNIQUE_SCOPE_INDEX_DDL = 'CREATE UNIQUE INDEX uk_hx_sessions_scope ON hx_sessions (scope_key)'
+LEGACY_QUOTA_MARKER = 'migration.qidian_quota_attempts.v1'
+LEGACY_QUOTA_PENDING = (
+    "status='queued' AND lease_id IS NULL AND attempts>0 "
+    "AND INSTR(last_error, 'DIFY_QUOTA_EXHAUSTED:')=1"
+)
+SCHEMA_INDEX_MIGRATIONS: tuple[tuple[str, str, str, str], ...] = tuple(
     (
-        'hx_qidian_messages',
-        'ix_hx_qidian_msg_batch',
-        'CREATE INDEX IF NOT EXISTS ix_hx_qidian_msg_batch ON hx_qidian_messages (source_id, batch_id, status)',
-        'CREATE INDEX ix_hx_qidian_msg_batch ON hx_qidian_messages (source_id, batch_id, status)',
-    ),
-    (
-        'hx_qidian_messages',
-        'ix_hx_qidian_msg_sid',
-        'CREATE INDEX IF NOT EXISTS ix_hx_qidian_msg_sid ON hx_qidian_messages (session_id, status, occurred_at_ms)',
-        'CREATE INDEX ix_hx_qidian_msg_sid ON hx_qidian_messages (session_id, status, occurred_at_ms)',
-    ),
+        'hx_qidian_messages', name,
+        f"CREATE INDEX IF NOT EXISTS {name} ON hx_qidian_messages ({', '.join(columns)})",
+        f"CREATE INDEX {name} ON hx_qidian_messages ({', '.join(columns)})",
+    )
+    for name, columns in REQUIRED_QUEUE_INDEXES.items()
 )
 
 
@@ -775,7 +787,7 @@ REQUIRED_TABLE_COLUMNS: dict[str, tuple[str, ...]] = {
     'hx_qidian_messages': (
         'message_id', 'source_id', 'batch_id', 'domain', 'session_id',
         'immutable_sha256', 'occurred_at_ms', 'source_sequence', 'dispatch_json',
-        'status', 'attempts', 'available_at_ms', 'lease_id', 'last_error',
+        'status', 'attempts', 'quota_attempts', 'available_at_ms', 'lease_id', 'last_error',
         'required_files_json', 'created_at', 'updated_at',
     ),
     'hx_collector_sources': (
@@ -1543,6 +1555,8 @@ def merge_inquiry_results(*groups) -> dict[str, dict]:
 
 def inquiry_turn_status(item: dict, result: dict, mid: str) -> bool | None:
     """区分本轮涉及、已知历史和缺少来源的旧快照，不按默认主卡推断。"""
+    if result.get('message_intents') == ['DUPLICATE_IGNORED']:
+        return False
     iid = item.get('inquiry_id')
     updated = str(item.get('updated_message_id') or '')
     if mid and mid in (updated, str(item.get('created_message_id') or '')):
@@ -1765,7 +1779,11 @@ class UnifiedRelationalStore:
     def __init__(self, driver: _SQLiteDriver | _MySQLDriver, *, auto_init: bool = True) -> None:
         self._driver = driver
         if auto_init:
-            self.init_schema()
+            try:
+                self.init_schema()
+            except BaseException:
+                self.close()
+                raise
 
     @classmethod
     def from_sqlite(cls, db_path: str | Path = ':memory:', *, auto_init: bool = True) -> UnifiedRelationalStore:
@@ -1801,7 +1819,164 @@ class UnifiedRelationalStore:
         return self._driver.display_target()
 
     def init_schema(self) -> None:
+        # 同名错误索引绝不能等到会话回填后才发现。只允许本次升级补齐缺项。
+        with self._driver.transaction(write=False) as cur:
+            self.check_queue_indexes(cur, allow_missing=True)
         self._driver.init_schema()
+        with self._driver.transaction(write=False) as cur:
+            self.check_queue_indexes(cur)
+            plan = self.session_scope_migration_plan(cur)
+            recover_quota = self.legacy_quota_recovery_count(cur)
+        if plan['add_legacy_column']:
+            # MySQL DDL 隐式提交。回填必须另开事务，不能让后续逐行更新落到自动提交。
+            with self._driver.transaction(write=True) as cur:
+                cur.execute(LEGACY_SCOPE_COLUMN_DDL)
+        if plan['empty'] or plan['legacy'] or plan['add_unique_index']:
+            with self._driver.transaction(write=True) as cur:
+                self._migrate_session_scopes(cur, plan)
+        if recover_quota:
+            with self._driver.transaction(write=True) as cur:
+                # 旧库只保留末次错误，无法复原每次拒绝。以累计次数作为一次性豁免基数，
+                # 保留总次数、错误、冷却时间及已完成的记录，标记和更新必须同事务提交。
+                if self.legacy_quota_recovery_count(cur):
+                    cur.execute('UPDATE hx_qidian_messages SET quota_attempts=attempts WHERE '
+                                + LEGACY_QUOTA_PENDING + ' AND quota_attempts=0')
+                    restored = cur.rowcount
+                    if restored:
+                        cur.execute('INSERT INTO hx_runtime_configs (config_key, config_json, updated_at) VALUES (?, ?, ?)',
+                                    (LEGACY_QUOTA_MARKER, _json_dumps({'restored': restored}), utc_now_iso()))
+
+    @staticmethod
+    def legacy_quota_recovery_count(cur, *, has_counter=True, has_configs=True) -> int:
+        if has_configs:
+            cur.execute('SELECT 1 FROM hx_runtime_configs WHERE config_key=?', (LEGACY_QUOTA_MARKER,))
+            if cur.fetchone():
+                return 0
+        cur.execute('SELECT COUNT(*) AS n FROM hx_qidian_messages WHERE ' + LEGACY_QUOTA_PENDING
+                    + (' AND quota_attempts=0' if has_counter else ''))
+        return int(cur.fetchone()['n'])
+
+    def _table_indexes(self, cur, table: str) -> dict:
+        """读取完整索引的唯一性和有序列，部分索引、前缀索引不能替代完整约束。"""
+        if self.dialect == 'mysql':
+            try:
+                cur.execute(f'SHOW INDEX FROM {table}')
+            except sqlite3.OperationalError:
+                # SQLite 兼容驱动无 SHOW INDEX。真实 MySQL 的权限或连接错误直接上抛。
+                pass
+            else:
+                grouped = {}
+                for row in cur.fetchall():
+                    grouped.setdefault(row['Key_name'], []).append(row)
+                result = {}
+                for name, parts in grouped.items():
+                    parts.sort(key=lambda part: int(part['Seq_in_index']))
+                    cols = tuple(
+                        part['Column_name'] if part.get('Sub_part') is None
+                        and part.get('Collation') != 'D' and part.get('Index_type', 'BTREE') == 'BTREE'
+                        and part.get('Visible', 'YES') == 'YES' else None
+                        for part in parts
+                    )
+                    result[name] = (int(parts[0]['Non_unique']) == 0, cols)
+                return result
+        # 表值 PRAGMA 经普通 SELECT 刷新 WAL 只读连接的结构快照，避免重用建表前的缓存。
+        cur.execute('SELECT * FROM pragma_index_list(?)', (table,))
+        result = {}
+        for index in cur.fetchall():
+            name = index['name']
+            cur.execute('SELECT * FROM pragma_index_xinfo(?) WHERE "key"=1 ORDER BY seqno', (name,))
+            cols = tuple(row['name'] if not row['desc'] and row['coll'] == 'BINARY' else None
+                         for row in cur.fetchall())
+            result[name] = (bool(index['unique']), () if index.get('partial') else cols)
+        return result
+
+    def check_queue_indexes(self, cur, *, allow_missing=False) -> None:
+        try:
+            indexes = self._table_indexes(cur, 'hx_qidian_messages')
+        except Exception as exc:
+            # 新建 MySQL 库在建表前 SHOW INDEX 返回 ER_NO_SUCH_TABLE。权限和其他故障照常上报。
+            if allow_missing and self.dialect == 'mysql' and exc.args[:1] == (1146,):
+                return
+            raise
+        for name, columns in REQUIRED_QUEUE_INDEXES.items():
+            if allow_missing and name not in indexes:
+                continue
+            if indexes.get(name) != (False, columns):
+                reason = 'DB_MIGRATION_CONFLICT' if name in indexes else 'DB_MIGRATION_REQUIRED'
+                raise RuntimeError(f"{reason}:hx_qidian_messages.{name}({','.join(columns)})")
+
+    @staticmethod
+    def _scope_updates(cur, missing_column=False):
+        # 按主键分页，只读取身份列。旧格式不等同于错误归属的标准键。
+        column = 'NULL AS scope_key' if missing_column else 'scope_key'
+        after = ()
+        while True:
+            where = ' WHERE (domain, session_id) > (?, ?)' if after else ''
+            cur.execute(f'SELECT domain, session_id, {column} FROM hx_sessions' + where
+                        + ' ORDER BY domain, session_id LIMIT 512', after)
+            rows = cur.fetchall()
+            for row in rows:
+                domain, sid = row['domain'], row['session_id']
+                if not domain or not sid or not domain.strip() or not sid.strip():
+                    raise RuntimeError('DB_MIGRATION_CONFLICT:hx_sessions.scope_key:EMPTY_IDENTITY')
+                expected = make_scope_key(domain, sid)
+                key = row['scope_key']
+                if key == expected:
+                    continue
+                if key and (not isinstance(key, str) or re.fullmatch(r'[a-fA-F0-9]{64}', key)):
+                    raise RuntimeError('DB_MIGRATION_CONFLICT:hx_sessions.scope_key:WRONG_OWNER')
+                yield domain, sid, key, expected
+            if len(rows) < 512:
+                break
+            after = (rows[-1]['domain'], rows[-1]['session_id'])
+
+    def session_scope_migration_plan(self, cur, *, missing_column=False) -> dict:
+        indexes = self._table_indexes(cur, 'hx_sessions')
+        unique = (True, ('scope_key',)) in indexes.values()
+        if not unique and 'uk_hx_sessions_scope' in indexes:
+            raise RuntimeError('DB_MIGRATION_CONFLICT:hx_sessions.scope_key:uk_hx_sessions_scope')
+        plan = {'empty': 0, 'legacy': 0, 'add_legacy_column': False, 'add_unique_index': not unique}
+        for _, _, key, _ in self._scope_updates(cur, missing_column):
+            plan['legacy' if key else 'empty'] += 1
+        if missing_column or not (plan['legacy'] or plan['empty']):
+            return plan
+        if self.dialect == 'mysql':
+            cur.execute("SELECT 1 FROM information_schema.KEY_COLUMN_USAGE WHERE REFERENCED_TABLE_SCHEMA=DATABASE() "
+                        "AND REFERENCED_TABLE_NAME='hx_sessions' AND REFERENCED_COLUMN_NAME='scope_key' LIMIT 1")
+        else:
+            cur.execute("""SELECT 1 FROM sqlite_master m JOIN pragma_foreign_key_list(m.name) fk
+                           WHERE m.type='table' AND fk."table"='hx_sessions' AND fk."to"='scope_key' LIMIT 1""")
+        if cur.fetchone():
+            raise RuntimeError('DB_MIGRATION_CONFLICT:hx_sessions.scope_key:FOREIGN_KEY')
+        if plan['legacy']:
+            cur.execute("SELECT 1 FROM hx_sessions WHERE scope_key<>'' GROUP BY scope_key HAVING COUNT(*)>1 LIMIT 1")
+            if cur.fetchone():
+                raise RuntimeError('DB_MIGRATION_CONFLICT:hx_sessions.scope_key:DUPLICATE_LEGACY')
+            if self.dialect == 'mysql':
+                cur.execute("SELECT 1 FROM information_schema.COLUMNS WHERE TABLE_SCHEMA=DATABASE() "
+                            "AND TABLE_NAME='hx_sessions' AND COLUMN_NAME='legacy_scope_key'")
+            else:
+                cur.execute("SELECT 1 FROM pragma_table_info('hx_sessions') WHERE name='legacy_scope_key'")
+            plan['add_legacy_column'] = cur.fetchone() is None
+        return plan
+
+    def _migrate_session_scopes(self, cur, plan: dict) -> None:
+        for domain, sid, key, expected in self._scope_updates(cur):
+            if key:
+                cur.execute("UPDATE hx_sessions SET legacy_scope_key=scope_key, scope_key=? "
+                            "WHERE domain=? AND session_id=? AND scope_key=? AND "
+                            "(legacy_scope_key IS NULL OR legacy_scope_key=scope_key)", (expected, domain, sid, key))
+            else:
+                cur.execute("UPDATE hx_sessions SET scope_key=? WHERE domain=? AND session_id=? "
+                            "AND (scope_key IS NULL OR scope_key='')", (expected, domain, sid))
+            if cur.rowcount != 1:
+                raise RuntimeError('DB_MIGRATION_CONFLICT:hx_sessions.scope_key:ROW_CHANGED')
+        if plan['add_unique_index']:
+            # MySQL 的 DDL 会隐式提交，在此之前确认没有冲突，出错时可回滚本批回填。
+            cur.execute('SELECT 1 FROM hx_sessions GROUP BY scope_key HAVING COUNT(*)>1 LIMIT 1')
+            if cur.fetchone() is not None:
+                raise RuntimeError('DB_MIGRATION_CONFLICT:hx_sessions.scope_key:DUPLICATE')
+            cur.execute(UNIQUE_SCOPE_INDEX_DDL)
 
     def check_schema(self) -> dict:
         migrated_by_table: dict[str, list[str]] = {}
@@ -1816,6 +1991,11 @@ class UnifiedRelationalStore:
                 col_expr = ', '.join(cols) if cols else '1'
                 cur.execute(f'SELECT {col_expr} FROM {tbl} LIMIT 0')
                 cur.fetchall()
+            if next(self._scope_updates(cur), None) is not None:
+                raise RuntimeError('DB_MIGRATION_REQUIRED:hx_sessions.scope_key:BACKFILL')
+            if (True, ('scope_key',)) not in self._table_indexes(cur, 'hx_sessions').values():
+                raise RuntimeError('DB_MIGRATION_REQUIRED:hx_sessions.scope_key:UNIQUE')
+            self.check_queue_indexes(cur)
         return {'ok': True, 'dialect': self.dialect, 'tables': list(ALL_UNIFIED_TABLES)}
 
     def close(self) -> None:
@@ -3402,7 +3582,7 @@ class UnifiedRelationalStore:
                     self._check_ingress_alias(cur, message_id, sync_key)
                     cur.execute(
                         "UPDATE hx_qidian_messages SET source_id=?, domain=?, session_id=?, immutable_sha256=?, "
-                        "occurred_at_ms=?, source_sequence=?, dispatch_json=?, status='queued', attempts=0, "
+                        "occurred_at_ms=?, source_sequence=?, dispatch_json=?, status='queued', attempts=0, quota_attempts=0, "
                         "available_at_ms=?, lease_id=NULL, last_error=NULL, required_files_json=NULL, updated_at=? "
                         "WHERE message_id=?",
                         (
@@ -3701,7 +3881,7 @@ class UnifiedRelationalStore:
             cur.execute(
                 'UPDATE hx_qidian_messages SET lease_id=?, attempts=attempts+1, available_at_ms=?, updated_at=? '
                 'WHERE message_id=?',
-                (lease, now_ms + max(5000, int(lease_ms)), utc_now_iso(), chosen['message_id']),
+                (lease, epoch_ms_now() + max(5000, int(lease_ms)), utc_now_iso(), chosen['message_id']),
             )
             cur.execute('SELECT session_epoch, total_turns FROM hx_sessions WHERE domain=? AND session_id=?',
                         (chosen['domain'], chosen['session_id']))
@@ -3718,6 +3898,28 @@ class UnifiedRelationalStore:
                 'dispatch_payload': self._rehydrate_queued_images(cur, chosen, _json_loads(chosen['dispatch_json'], {})),
             }
 
+    def renew_queued_qidian_message(self, claim: dict, *, lease_ms: int) -> bool:
+        """只给仍在队列中且持有同一租约的任务续期，不增加尝试次数。"""
+        with self._driver.transaction(write=True) as cur:
+            # 等待行锁的时间可能跨过截止时间。取得锁后重新取时，且不能接管新持有者。
+            cur.execute(
+                "SELECT available_at_ms FROM hx_qidian_messages WHERE message_id=? AND source_id=? AND batch_id=? "
+                "AND status='queued' AND lease_id=?" + self._driver.for_update_suffix(),
+                (claim['message_id'], claim['source_id'], claim['batch_id'], claim['lease_id']),
+            )
+            owned = cur.fetchone()
+            now = epoch_ms_now()
+            if not owned or owned['available_at_ms'] <= now:
+                return False
+            cur.execute(
+                "UPDATE hx_qidian_messages SET available_at_ms=?, updated_at=? "
+                "WHERE message_id=? AND source_id=? AND batch_id=? AND status='queued' "
+                "AND lease_id=? AND available_at_ms>?",
+                (now + max(5000, int(lease_ms)), utc_now_iso(), claim['message_id'], claim['source_id'],
+                 claim['batch_id'], claim['lease_id'], now),
+            )
+            return cur.rowcount == 1
+
     def finish_queued_qidian_message(
         self,
         claim: dict,
@@ -3725,10 +3927,9 @@ class UnifiedRelationalStore:
         error: str | None = None,
         max_attempts: int = 6,
         retry_base_ms: int = 1000,
+        quota_pause_ms: int | None = None,
         cursor=None,
     ) -> bool:
-        now_s = utc_now_iso()
-        now_ms = epoch_ms_now()
         mid = claim['message_id']
         src = claim['source_id']
         bid = claim['batch_id']
@@ -3736,12 +3937,28 @@ class UnifiedRelationalStore:
             # 截止时间决定何时可以重领。提交时在行锁内校验实际持有者，
             # 长耗时任务若没有被接管，仍可登记成功或失败，防止整条会话无限重跑。
             cur.execute(
-                "SELECT message_id FROM hx_qidian_messages WHERE message_id=? AND source_id=? AND batch_id=? "
+                "SELECT attempts, quota_attempts FROM hx_qidian_messages WHERE message_id=? AND source_id=? AND batch_id=? "
                 "AND status='queued' AND lease_id=?" + self._driver.for_update_suffix(),
                 (mid, src, bid, claim['lease_id']),
             )
-            if cur.fetchone() is None:
+            owned = cur.fetchone()
+            if owned is None:
                 return False
+            now_s = utc_now_iso()
+            now_ms = epoch_ms_now()
+            if quota_pause_ms is not None:
+                # attempts 保留领取总数，额度拒绝单独记账并保留原投递内容。
+                # 额度等待按配置落库，不使用普通错误的指数退避及一分钟上限。
+                if not error or quota_pause_ms <= 0:
+                    raise ValueError('QUEUE_QUOTA_PAUSE_INVALID')
+                cur.execute(
+                    "UPDATE hx_qidian_messages SET lease_id=NULL, quota_attempts=quota_attempts+1, "
+                    "last_error=?, available_at_ms=?, updated_at=? "
+                    "WHERE message_id=? AND status='queued' AND lease_id=? AND attempts>quota_attempts",
+                    (error[:250], now_ms + quota_pause_ms, now_s, mid, claim['lease_id']),
+                )
+                return cur.rowcount == 1
+            ordinary_attempt = max(1, int(owned['attempts']) - int(owned['quota_attempts']))
             if error is None:
                 cur.execute(
                     "UPDATE hx_qidian_messages SET status='processed', lease_id=NULL, last_error=NULL, dispatch_json=NULL, updated_at=? "
@@ -3754,13 +3971,13 @@ class UnifiedRelationalStore:
                         "WHERE domain=? AND session_id=? AND message_id=? AND role='body'",
                         (now_s, claim['domain'], claim['session_id'], mid),
                     )
-            elif int(claim.get('attempts') or 1) >= max_attempts:
+            elif ordinary_attempt >= max_attempts:
                 cur.execute(
                     "UPDATE hx_qidian_messages SET status='failed', lease_id=NULL, last_error=?, updated_at=? WHERE message_id=?",
                     (error[:250], now_s, mid),
                 )
             else:
-                delay_ms = min(60000, retry_base_ms * (2 ** max(0, int(claim.get('attempts') or 1) - 1)))
+                delay_ms = min(60000, retry_base_ms * (2 ** (ordinary_attempt - 1)))
                 cur.execute(
                     "UPDATE hx_qidian_messages SET status='queued', lease_id=NULL, last_error=?, available_at_ms=?, updated_at=? "
                     "WHERE message_id=?",
@@ -4262,6 +4479,18 @@ class UnifiedRelationalStore:
             val = self.MQ_OUTBOX_DEFAULT_LEASE_MS
         return max(1000, val)
 
+    def _format_claimed_mq_outbox_row(self, row: dict, token: str) -> dict:
+        """投递须核验库内原值。历史查询展示用的空载荷、摘要回填不能作为投递依据。"""
+        try:
+            result = self._format_mq_outbox_row(row)
+        except (TypeError, ValueError, OverflowError):
+            # 仅隔离本行格式转换错误。领取事务、查询和状态写回错误照常上抛。
+            result = {**row, '_invalid_delivery_metadata': True}
+        result['payload_json'] = row.get('payload_json')
+        result['payload_sha256'] = row.get('payload_sha256')
+        result['claim_token'] = token
+        return result
+
     def claim_due_mq_outbox_records(
         self,
         *,
@@ -4304,12 +4533,7 @@ class UnifiedRelationalStore:
                 row = cur.fetchone()
                 if row is not None:
                     rows_out.append(row)
-        out: list[dict] = []
-        for r in rows_out:
-            fr = self._format_mq_outbox_row(r)
-            fr['claim_token'] = token
-            out.append(fr)
-        return out
+        return [self._format_claimed_mq_outbox_row(row, token) for row in rows_out]
 
     def claim_mq_outbox_record(
         self,
@@ -4349,9 +4573,7 @@ class UnifiedRelationalStore:
             row = cur.fetchone()
         if row is None:
             return None
-        fr = self._format_mq_outbox_row(row)
-        fr['claim_token'] = token
-        return fr
+        return self._format_claimed_mq_outbox_row(row, token)
 
     def list_mq_outbox_records(
         self,

@@ -48,8 +48,6 @@ from huaxia.bond_identity import (
     bond_code_display,
     bond_code_parts,
     bond_lookup_key,
-    bond_name_key,
-    bond_span_matches,
     resolve_bond_identity,
 )
 from huaxia.circuit_permit import CircuitPermit, CircuitPermits
@@ -59,8 +57,9 @@ from huaxia.fuzzy_errors import (
     fuzzy_error_response, match_error_response,
 )
 from huaxia.fuzzy_http import SearchBudget, SearchHandler, ThreadResourceCache
+from huaxia.identity import collateral_own_account, counterparty_org_text, slot_entity_matches, slot_entity_type
 from huaxia.master_db_source import MasterDataDbSource, normalize_source_mode
-from huaxia.money_brokers import BROKERS, broker_id, broker_label_id, mask_broker_mentions
+from huaxia.money_brokers import BROKERS, broker_id, broker_label_id
 
 # 四类启用实体类型及其中文标准标签
 ENABLED_ENTITY_TYPES: tuple[str, ...] = ('institution', 'bond', 'plan', 'product')
@@ -2485,6 +2484,20 @@ def align_span_to_field(span_text: str, field_value: str, field_kind: str, entit
     return round(min(0.83, base_typo_sc), 6)
 
 
+def _business_request_types(request: dict) -> tuple[str, ...]:
+    # 已有槽位时旧图、模型或调用方即使要求跨类查询，也只能使用该槽位对应的索引。
+    role = str(request.get('role') or '').strip()
+    if role:
+        kind = slot_entity_type(role)
+        return (kind,) if kind else ()
+    # 不带业务角色的兼容请求也必须明确提供一种类型；手工模糊搜索独立走原四类接口。
+    raw_types = request.get('entity_types')
+    if not isinstance(raw_types, (list, tuple)) or len(raw_types) != 1:
+        return ()
+    kind = ENTITY_TYPE_ALIASES.get(str(raw_types[0]))
+    return (kind,) if kind in ('bond', 'plan', 'institution') else ()
+
+
 def normalize_requested_types(raw_types, enabled: tuple[str, ...] = ENABLED_ENTITY_TYPES) -> list[str]:
     """解析请求中的实体类型过滤列表；若省略、为空或传 auto/all，则自动启用全部 4 种类型（机构、债券、资管计划、产品）。"""
     if raw_types is None or raw_types == '' or raw_types == [] or raw_types in ('auto', 'all', '全部'):
@@ -3374,6 +3387,71 @@ class _MatchQueryCache:
             self._store.clear()
 
 
+class BusinessEsReader:
+    """独立的只读业务检索入口。无地址时不加载样本、测试快照或数据库。"""
+
+    def __init__(self, settings, *, remote):
+        endpoint = str(settings.get('BUSINESS_ES_BASE_URL') or '').strip() if remote else ''
+        index = str(settings.get('BUSINESS_ES_INDEX') or '').strip() if remote else ''
+        self.business_disabled = not (endpoint and index)
+        self.es_index = index if not self.business_disabled else ''
+        self.es_base_url = endpoint if not self.business_disabled else ''
+        self._reader = None
+        if not self.business_disabled:
+            if not re.fullmatch(r'[a-z0-9._-]{1,255}', index) or index in ('.', '..'):
+                raise ValueError('BUSINESS_ES_INDEX_INVALID')
+            # 不接管理入口，不复用其他地址的凭据。无同步目录、无本地快照、无数据库预热。
+            self._reader = EsFuzzyService(
+                es_base_url=endpoint, es_index=index, es_api_key=settings.get('BUSINESS_ES_API_KEY'),
+                es_timeout=int(settings.get('BUSINESS_ES_TIMEOUT_SECONDS') or settings.get('ES_TIMEOUT_SECONDS') or 10),
+                ca_file=settings.get('BUSINESS_ES_CA_FILE') or settings.get('HTTP_CA_FILE'),
+                use_env_credentials=False, auto_start_scheduler=False, source_mode='file_schedule',
+            )
+
+    def fuzzy_match_cached(self, payload, *, respect_circuit_breaker=True):
+        if self._reader is None:
+            return {'driver': 'raw', 'matches': []}
+        types = _business_request_types(payload)
+        if not types:
+            raise MatchInputError('BUSINESS_ES_TYPE_REQUIRED')
+        return self._reader.fuzzy_match_cached(
+            {**payload, 'entity_types': list(types)}, respect_circuit_breaker=True,
+        )
+
+    def fuzzy_match(self, payload):
+        return self.fuzzy_match_cached(payload)
+
+    def lookup_best_entity(self, raw_mention, preferred_types, *, warnings=None):
+        if self._reader is None or not _business_request_types({'entity_types': preferred_types}):
+            return None
+        return self._reader.lookup_best_entity(raw_mention, preferred_types, warnings=warnings)
+
+    def resolve_corpus_entities(self, domain, message, engine_out, **options):
+        if self._reader is None:
+            return {'driver': 'raw', 'es_index': '', 'count': 0, 'counts_by_type': {},
+                    'slots': {}, 'items': [], 'bond_lookup': {}, 'risk_flags': [], 'es_warnings': [], 'elapsed_ms': 0.0}
+        return self._reader.resolve_corpus_entities(domain, message, engine_out, **options)
+
+    def close(self):
+        if self._reader is not None:
+            self._reader.close()
+
+
+def business_es_override(settings, *, tester=False):
+    """显式生产主数据源继续使用原服务。测试仅从明确选定的只读源取数。"""
+    mode = str(settings.get('BUSINESS_ES_MODE') or '').strip().lower()
+    if not mode:
+        if settings.get('BUSINESS_ES_BASE_URL'):
+            mode = 'remote'
+        elif settings.get('MASTER_DATA_SOURCE_MODE') == 'db_direct':
+            mode = 'configured'
+        else:
+            mode = 'raw' if tester else 'configured'
+    if mode not in ('configured', 'raw', 'remote'):
+        raise ValueError('BUSINESS_ES_MODE_INVALID')
+    return None if mode == 'configured' else BusinessEsReader(settings, remote=mode == 'remote')
+
+
 class EsFuzzyService:
     """支持真实远端 Elasticsearch 7.17 集群与本地纯离线索引镜像双模式的四类主数据同步与分词模糊搜索服务。"""
 
@@ -3402,6 +3480,8 @@ class EsFuzzyService:
         self._lock = threading.RLock()
         self._http_lock = threading.Lock()
         self._sync_io_lock = threading.Lock()
+        self._db_config_epoch = 0
+        self._db_publish_lock = threading.Lock()
         self._db_refresh_lock = threading.Lock()
         self._db_refresh_state_lock = threading.Lock()
         self._db_refresh_in_progress: bool = False
@@ -4190,7 +4270,17 @@ class EsFuzzyService:
             else:
                 clear_sync_dir = True
 
-        with self._lock:
+        if es_index is not None and not isinstance(es_index, str):
+            raise ValueError('ES_INDEX_INVALID')
+        if es_api_key is not None and not isinstance(es_api_key, str):
+            raise ValueError('ES_API_KEY_INVALID')
+        if master_db is not None and not isinstance(master_db, dict):
+            raise ValueError('MASTER_DB_CONFIG_INVALID')
+        with self._db_publish_lock, self._lock:
+            # 所有其他入参已校验，先尝试提交完整的主数据配置，失败时不切换 ES。
+            if master_db is not None:
+                self.db_source.update_settings(master_db)
+            self._db_config_epoch += 1
             old_origin = _url_origin_tuple(self.es_base_url)
             has_new_real_key = bool(
                 es_api_key is not None
@@ -4218,11 +4308,7 @@ class EsFuzzyService:
                 self.require_ok_file = bool(require_ok_file)
             if new_src_mode is not None:
                 self.source_mode = new_src_mode
-                self._last_db_direct_refresh_ts = 0.0
-                self._last_db_refresh_started_ns = 0
-                self._db_bg_retry_after = 0.0
-            if isinstance(master_db, dict):
-                self.db_source.update_settings(master_db)
+            if new_src_mode is not None or master_db is not None:
                 self._last_db_direct_refresh_ts = 0.0
                 self._last_db_refresh_started_ns = 0
                 self._db_bg_retry_after = 0.0
@@ -4579,12 +4665,23 @@ class EsFuzzyService:
         DB 读取、远端 ES _bulk、倒排索引构建与快照写盘全部在 `self._lock` 外完成，避免阻塞并发检索。
         """
         t0 = time.perf_counter()
-        docs_by_type = self.db_source.fetch_all_documents(force_refresh=force_refresh)
+        with self._lock:
+            source = self.db_source
+            config_epoch = self._db_config_epoch
+            source_epoch = getattr(source, 'config_epoch', None)
+
+        def check_generation():
+            if (config_epoch != self._db_config_epoch or source is not self.db_source
+                    or source_epoch != getattr(source, 'config_epoch', None)):
+                raise RuntimeError('MASTER_DB_CONFIG_CHANGED')
+
+        docs_by_type = source.fetch_all_documents(force_refresh=force_refresh)
         now_iso = datetime.now(timezone.utc).strftime('%Y-%m-%dT%H:%M:%SZ')
         sync_date = datetime.now().strftime('%Y%m%d')
 
         with self._sync_io_lock:
             with self._lock:
+                check_generation()
                 existing_docs_by_type = {t: dict(self._docs[t]) for t in ENABLED_ENTITY_TYPES}
                 existing_keys_by_type = {t: set(existing_docs_by_type[t].keys()) for t in ENABLED_ENTITY_TYPES}
                 has_remote = bool(self.es_base_url)
@@ -4620,7 +4717,9 @@ class EsFuzzyService:
                         raise err
                 try:
                     options = {'_for_match': True} if _for_match else {}
-                    remote_result = {'mode': 'es_http_bulk', **self._push_docs_to_remote_es(all_new_docs, delete_ids, **options)}
+                    with self._db_publish_lock:
+                        check_generation()
+                        remote_result = {'mode': 'es_http_bulk', **self._push_docs_to_remote_es(all_new_docs, delete_ids, **options)}
                     if cb is not None and push_permit is not None:
                         push_permit.finish(cb.record_success)
                 except (OSError, http.client.HTTPException, RuntimeError, json.JSONDecodeError, UnicodeDecodeError) as exc:
@@ -4658,6 +4757,7 @@ class EsFuzzyService:
 
             snapshot_payload: dict | None = None
             with self._lock:
+                check_generation()
                 for etype in ENABLED_ENTITY_TYPES:
                     final_map = merged_docs_by_type[etype]
                     self._docs[etype] = final_map
@@ -4839,6 +4939,8 @@ class EsFuzzyService:
         except (OSError, http.client.HTTPException, sqlite3.Error, ImportError) as exc:
             raise MasterRefreshError('MASTER_REFRESH_FAILED') from exc
         except Exception as exc:
+            if exc.args == ('MASTER_DB_CONFIG_CHANGED',):
+                raise MasterRefreshError('MASTER_DB_CONFIG_CHANGED') from exc
             if type(exc).__module__.split('.')[0] in ('pymysql', 'oracledb', 'cx_Oracle'):
                 raise MasterRefreshError('MASTER_REFRESH_FAILED') from exc
             raise
@@ -4863,6 +4965,7 @@ class EsFuzzyService:
                 if time.monotonic() < getattr(self, '_db_bg_retry_after', 0.0):
                     return
                 self._db_refresh_in_progress = True
+                refresh_epoch = self._db_config_epoch
 
             def _bg_swr_refresh() -> None:
                 try:
@@ -4874,10 +4977,14 @@ class EsFuzzyService:
                             force_refresh=False,
                             respect_circuit_breaker=respect_circuit_breaker,
                         )
-                        self._last_db_refresh_started_ns = refresh_start_ns
-                        self._db_bg_retry_after = 0.0
+                        with self._lock:
+                            if refresh_epoch == self._db_config_epoch:
+                                self._last_db_refresh_started_ns = refresh_start_ns
+                                self._db_bg_retry_after = 0.0
                 except Exception as exc:  # noqa: BLE001
-                    self._db_bg_retry_after = time.monotonic() + min(5.0, max(0.5, ttl * 0.25))
+                    with self._lock:
+                        if refresh_epoch == self._db_config_epoch:
+                            self._db_bg_retry_after = time.monotonic() + min(5.0, max(0.5, ttl * 0.25))
                     logging.getLogger(__name__).warning(
                         '[ES_FUZZY] db_direct background refresh failed: %s',
                         type(exc).__name__,
@@ -4903,11 +5010,14 @@ class EsFuzzyService:
             if ttl == 0 and getattr(self, '_last_db_refresh_started_ns', 0) > t_enter_ns:
                 return
             refresh_start_ns = time.monotonic_ns()
+            refresh_epoch = self._db_config_epoch
             self._run_db_direct_sync(
                 force_refresh=(ttl == 0),
                 respect_circuit_breaker=respect_circuit_breaker,
             )
-            self._last_db_refresh_started_ns = refresh_start_ns
+            with self._lock:
+                if refresh_epoch == self._db_config_epoch:
+                    self._last_db_refresh_started_ns = refresh_start_ns
 
     def _include_inactive_docs(self) -> bool:
         return bool(self.source_mode in ('db_schedule', 'db_direct') and self.db_source.include_inactive)
@@ -5159,7 +5269,7 @@ class EsFuzzyService:
             'score': score,
         }
         if es_score is not None:
-            item['es_score'] = float(es_score) if entity_type == 'bond' else round(float(es_score), 6)
+            item['es_score'] = float(es_score) if entity_type in ('bond', 'product', 'plan') else round(float(es_score), 6)
         return item
 
     def _search_local_index(self, spans: list[dict], requested_types: list[str]) -> list[dict]:
@@ -5351,12 +5461,13 @@ class EsFuzzyService:
         *,
         warnings: list[dict] | None = None,
     ) -> dict | None:
-        """针对语料已提取出的单个实体槽位（如本方产品户、对手资管户、质押债券代码/简称、对手机构），在 ES 中定位最优标准实体。"""
+        """只在指定类型内定位最优标准实体。本方产品与工作流共用 ES 原始分。"""
         mention = (raw_mention or '').strip()
         if not mention or len(mention) < 2 or is_generic_boilerplate_span(mention):
             return None
-        # 保留调用方允许的全部实体类型及优先顺序，不在精确首轮前按启发式硬裁剪，防止跨类精确主数据漏查。
-        eff_types = tuple(dict.fromkeys(t for t in preferred_types if t in ENABLED_ENTITY_TYPES)) or ENABLED_ENTITY_TYPES
+        eff_types = tuple(dict.fromkeys(t for t in preferred_types if t in ENABLED_ENTITY_TYPES or t == 'org'))
+        if not eff_types:
+            return None
         try:
             res = self.fuzzy_match_cached(
                 {'text': mention, 'entity_types': list(eff_types), 'size': 20},
@@ -5375,12 +5486,18 @@ class EsFuzzyService:
             return None
         except Exception:
             return None
-        matches = res.get('matches') or []
+        prio = {ENTITY_TYPE_ALIASES[t]: idx for idx, t in enumerate(eff_types)}
+        matches = [m for m in res.get('matches') or [] if isinstance(m, dict)
+                   and ENTITY_TYPE_ALIASES.get(m.get('entity_type')) in prio]
         if not matches:
             return None
-        prio = {t: idx for idx, t in enumerate(eff_types)}
 
         def _rank(m: dict) -> tuple:
+            if eff_types == ('plan',):
+                score = m.get('es_score', m.get('_score', m.get('score')))
+                if type(score) not in (int, float) or not 0 <= score < float('inf'):
+                    score = -1
+                return (score,)
             return (
                 1 if m.get('match_stage') == 'exact' else 0,
                 m.get('score', 0.0),
@@ -5390,6 +5507,8 @@ class EsFuzzyService:
 
         best = max(matches, key=_rank)
         best_key = _rank(best)[:3]
+        if eff_types == ('plan',) and best_key[0] < 0:
+            return None
         tied: dict[tuple, dict] = {}
         for m in matches:
             if _rank(m)[:3] == best_key:
@@ -5400,6 +5519,8 @@ class EsFuzzyService:
                     normalize_entity_name(str(m.get('full_name') or '')),
                 )
                 dedup_key = sig if (sig[1] or sig[2]) else ('id', m['entity_id'])
+                if eff_types == ('plan',):
+                    dedup_key = ('plan', m.get('primary_key') or m['entity_id'])
                 tied.setdefault(dedup_key, m)
         if len(tied) > 1:
             match_status = 'ambiguous'
@@ -5430,6 +5551,8 @@ class EsFuzzyService:
             'code': '' if is_ambig else best['code'],
             'score': best['score'],
         }
+        if 'es_score' in best:
+            out['es_score'] = best['es_score']
         if len(tied) > 1:
             out['ambiguous_candidates'] = [
                 {
@@ -5793,9 +5916,10 @@ class EsFuzzyService:
                 if not isinstance(item, dict):
                     continue
                 raw_text = str(item.get('raw_text') or '').strip()
-                raw_types = item.get('entity_types') or list(ENABLED_ENTITY_TYPES)
-                etypes = tuple(dict.fromkeys(t for t in raw_types if t in ENABLED_ENTITY_TYPES)) or ENABLED_ENTITY_TYPES
-                if etypes == ('bond',) or item.get('role') in ('quote_bond', 'inquiry_bond', 'deal_bond', 'collateral_bond', 'mentioned_bond'):
+                etypes = _business_request_types(item)
+                if not etypes:
+                    continue
+                if etypes == ('bond',):
                     code = str(item.get('code') or '').strip()
                     market = str(item.get('market') or '').strip()
                     name = str(item.get('name') or '').strip()
@@ -5819,8 +5943,10 @@ class EsFuzzyService:
                 continue
             ref = str(item.get('ref') or f'req-{idx}').strip()
             raw_text = str(item.get('raw_text') or '').strip()
-            raw_types = item.get('entity_types') or list(ENABLED_ENTITY_TYPES)
-            etypes = tuple(t for t in raw_types if t in ENABLED_ENTITY_TYPES) or ENABLED_ENTITY_TYPES
+            etypes = _business_request_types(item)
+            if not etypes:
+                results[ref] = None
+                continue
 
             if deadline is not None and time.monotonic() >= deadline:
                 warnings.append({
@@ -5833,7 +5959,7 @@ class EsFuzzyService:
                 results[ref] = None
                 continue
 
-            if etypes == ('bond',) or item.get('role') in ('quote_bond', 'inquiry_bond', 'deal_bond', 'collateral_bond', 'mentioned_bond'):
+            if etypes == ('bond',):
                 code = str(item.get('code') or '').strip()
                 market = str(item.get('market') or '').strip()
                 name = str(item.get('name') or '').strip()
@@ -5858,7 +5984,7 @@ class EsFuzzyService:
                 if not raw_text or broker_label_id(raw_text):
                     results[ref] = None
                     continue
-                eff_types = tuple(dict.fromkeys(t for t in etypes if t in ENABLED_ENTITY_TYPES)) or ENABLED_ENTITY_TYPES
+                eff_types = etypes
                 skey = (raw_text, eff_types)
                 if skey in slot_cache:
                     cache_hits += 1
@@ -5868,7 +5994,9 @@ class EsFuzzyService:
                         slot_cache[skey] = self.lookup_best_entity(raw_text, eff_types, warnings=warnings)
                     else:
                         slot_cache[skey] = self.lookup_best_entity(raw_text, eff_types)
-                results[ref] = slot_cache[skey]
+                hit = slot_cache[skey]
+                results[ref] = (hit if hit and ENTITY_TYPE_ALIASES.get(hit.get('entity_type')) == ENTITY_TYPE_ALIASES[eff_types[0]]
+                                else None)
 
         return {
             'results': results,
@@ -5890,7 +6018,7 @@ class EsFuzzyService:
         bond_cache: dict[tuple[str, str, str], tuple[dict | None, dict | None]] | None = None,
         turn_budget_s: float | None = None,
     ) -> dict:
-        """在语料解析（特别是资金语料与现券语料）完成后，自动联动 ES 识别对应的【产品（理财产品）、资管计划、债券、机构】及全称/简称/代码。"""
+        """对已提取的标的、本方产品和对手机构分别核验。对手产品保留原文。"""
         t0 = time.perf_counter()
         recognitions: list[dict] = []
         seen_keys: set[tuple[str, str]] = set()
@@ -5942,6 +6070,8 @@ class EsFuzzyService:
         def _is_unambiguous(rec_obj: dict | None) -> bool:
             return bool(isinstance(rec_obj, dict) and rec_obj.get('match_status') != 'ambiguous' and rec_obj.get('entity_id'))
 
+        bond_recognitions: dict[str, dict] = {}
+
         def _register(role_code: str, role_label: str, hit: dict | None, raw_override: str = '') -> dict | None:
             if not hit:
                 return None
@@ -5952,6 +6082,15 @@ class EsFuzzyService:
                 'raw_mention': raw_override or hit.get('raw_mention') or hit.get('matched_value') or '',
             }
             dedup_id = rec['entity_id'] or f"AMBIG:{rec['entity_type']}:{rec['raw_mention']}"
+            # 同一张定向报价也会生成一笔询价。主数据展示一次，冲突仍逐业务引用记录。
+            if domain == 'spot_bond' and rec['entity_type'] == 'bond' and _is_unambiguous(rec):
+                existing = bond_recognitions.setdefault(dedup_id, rec)
+                if existing is not rec:
+                    if existing['role_code'] != role_code:
+                        roles = existing.setdefault('role_codes', [existing['role_code']])
+                        if role_code not in roles:
+                            roles.append(role_code)
+                    return rec
             dedup_key = (role_code, dedup_id)
             if dedup_key not in seen_keys:
                 seen_keys.add(dedup_key)
@@ -5962,145 +6101,51 @@ class EsFuzzyService:
 
         ambiguous_keys: set[str] = set()
         primary_keys: set[str] = set()
-        bond_mentions: set[str] = set()
         registered_bond_keys: set[tuple[str, str, str]] = set()
         registered_bond_codes: set[tuple[str, str]] = set()
         if bond_cache is None:
             bond_cache = {}
         slot_cache: dict[tuple[str, tuple[str, ...]], dict | None] = {}
-        # 跟踪 (role, raw_text/norm_text) 与按 mention/norm_text 缓存的超集查询结果，彻底消除 Step 1 与 Step 2.5 双重 ES 查
-        resolved_by_mention: dict[str, list[tuple[tuple[str, ...], dict | None]]] = defaultdict(list)
-        resolved_by_role: dict[tuple[str, str], tuple[tuple[str, ...], dict | None]] = {}
         risk_flags: list[dict] = []
+        # 仅处理业务角色，旧图中的对手账户、全文扫描或提示词建议均不能触发补查。
+        requests = entity_lookup_requests if entity_lookup_requests is not None else engine_out.get('entity_lookup_requests')
+        explicit_reqs = []
+        for item in requests if isinstance(requests, list) else ():
+            if not isinstance(item, dict):
+                continue
+            role = str(item.get('role') or '').strip()
+            if slot_entity_type(role):
+                explicit_reqs.append(item)
+            elif domain == 'money_market' and role == 'llm_hint' and item.get('entity_types') == ['bond']:
+                # 旧资金图会给押券附带纯债券提示。它只能作为提及券，不能抢正式询价或赋予交易角色。
+                explicit_reqs.append({**item, 'role': 'mentioned_bond'})
 
-        # 提前解析 entity_lookup_requests 的显式裁剪类型，使 Step 1 优先使用定向窄类型且每个唯一词条最多查 1 次
-        explicit_reqs = entity_lookup_requests if entity_lookup_requests is not None else engine_out.get('entity_lookup_requests')
-        if domain == 'spot_bond' and isinstance(explicit_reqs, list):
-            # 旧工作流和兼容旁路可能把模型建议与正式请求放在同一列表。
-            # 在预取前分开，防止建议占用正式实体的角色、焦点券或去重位置。
-            explicit_reqs = [
-                req for req in explicit_reqs
-                if isinstance(req, dict) and str(req.get('role') or '').strip() != 'llm_hint'
-            ]
-        explicit_types_by_role: dict[tuple[str, str], tuple[str, ...]] = {}
-        if isinstance(explicit_reqs, list) and explicit_reqs:
-            for req_item in explicit_reqs:
-                if not isinstance(req_item, dict):
-                    continue
-                r_role = str(req_item.get('role') or 'text_mention').strip()
-                r_types = tuple(dict.fromkeys(t for t in (req_item.get('entity_types') or ()) if t in ENABLED_ENTITY_TYPES))
-                if not r_types or r_types == ('bond',) or r_role.endswith('_bond'):
-                    continue
-                r_txt = str(req_item.get('raw_text') or '').strip()
-                if not r_txt or broker_label_id(r_txt):
-                    continue
-                explicit_types_by_role.setdefault((r_role, r_txt), r_types)
-                r_norm = normalize_entity_name(r_txt)
-                if r_norm:
-                    explicit_types_by_role.setdefault((r_role, r_norm), r_types)
-
-        def _effective_slot_types(mention: str, preferred_types: tuple[str, ...], role: str = '') -> tuple[str, ...]:
-            eff_types = tuple(dict.fromkeys(t for t in preferred_types if t in ENABLED_ENTITY_TYPES)) or ENABLED_ENTITY_TYPES
-            if role:
-                norm_m = normalize_entity_name(mention)
-                narrow = explicit_types_by_role.get((role, mention)) or (
-                    explicit_types_by_role.get((role, norm_m)) if norm_m else None
-                )
-                if narrow and set(narrow) <= set(eff_types):
-                    return narrow
-            return eff_types
-
-        def _filter_hit_to_types(hit: dict | None, allowed: set[str]) -> tuple[bool, dict | None]:
-            if hit is None:
-                return True, None
-            if hit.get('match_status') == 'ambiguous' and isinstance(hit.get('ambiguous_candidates'), list):
-                cands = [c for c in hit['ambiguous_candidates'] if c.get('entity_type') in allowed]
-                if not cands:
-                    return True, None
-                if len(cands) == len(hit['ambiguous_candidates']):
-                    return True, hit
-                if len(cands) == 1:
-                    c0 = cands[0]
-                    return True, {
-                        **hit,
-                        'entity_id': c0.get('entity_id', ''),
-                        'primary_key': c0.get('primary_key', c0.get('code') or c0.get('entity_id', '')),
-                        'entity_type': c0.get('entity_type', hit.get('entity_type', '')),
-                        'entity_type_label': ENTITY_TYPE_LABELS.get(c0.get('entity_type', ''), hit.get('entity_type_label', '')),
-                        'code': c0.get('code', ''),
-                        'full_name': c0.get('full_name', ''),
-                        'match_status': 'matched' if hit.get('match_stage') == 'exact' else 'review_required',
-                        'review_required': hit.get('match_stage') != 'exact',
-                    }
-                return True, {**hit, 'ambiguous_candidates': cands}
-            if hit.get('entity_type') in allowed:
-                return True, hit
-            return False, None
-
-        def _cached_slot_lookup(mention: str, preferred_types: tuple[str, ...], *, role: str = '') -> dict | None:
-            m = (mention or '').strip()
-            if not m:
+        def _cached_slot_lookup(mention: str, role: str, *, cached_only=False) -> dict | None:
+            m = str(mention or '').strip()
+            kind = slot_entity_type(role)
+            if not kind or not m or broker_label_id(m):
                 return None
-            eff_types = _effective_slot_types(m, preferred_types, role=role)
-            eff_set = set(eff_types)
-            norm_m = normalize_entity_name(m)
-            skey = (m, eff_types)
-            if skey in slot_cache:
-                hit = slot_cache[skey]
-                if role:
-                    resolved_by_role.setdefault((role, m), (eff_types, hit))
-                    if norm_m:
-                        resolved_by_role.setdefault((role, norm_m), (eff_types, hit))
-                return hit
+            types = (kind,)
+            key = (normalize_entity_name(m) or m, types)
+            if key not in slot_cache and not cached_only:
+                if _budget_exceeded(m, source='es_corpus', ref=role):
+                    return None
+                if isinstance(self, EsFuzzyService):
+                    hit = self.lookup_best_entity(m, types, warnings=es_warnings)
+                else:
+                    hit = self.lookup_best_entity(m, types)
+                slot_cache[key] = hit if slot_entity_matches(role, hit) else None
+            return slot_cache.get(key)
 
-            # 若 Step 1 已对同一 (role, mention/norm) 以相同或超集 entity_types 查过，直接复用，绝不重复打 ES
-            if role:
-                prev_role = resolved_by_role.get((role, m)) or (
-                    resolved_by_role.get((role, norm_m)) if norm_m else None
-                )
-                if prev_role is not None and eff_set <= set(prev_role[0]):
-                    ok_reuse, filtered = _filter_hit_to_types(prev_role[1], eff_set)
-                    chosen = filtered if ok_reuse else prev_role[1]
-                    slot_cache[skey] = chosen
-                    return chosen
+        directed_risks = {}
 
-            # 跨角色复用：同一词条（或规范化串）之前用超集 entity_types 查过且返回 None 或命中的类型在当前子集内
-            for mkey in (m, norm_m) if norm_m and norm_m != m else (m,):
-                for prev_types, prev_hit in resolved_by_mention.get(mkey, ()):
-                    if eff_set <= set(prev_types):
-                        ok_reuse, filtered = _filter_hit_to_types(prev_hit, eff_set)
-                        if ok_reuse:
-                            slot_cache[skey] = filtered
-                            if role:
-                                resolved_by_role.setdefault((role, m), (eff_types, filtered))
-                                if norm_m:
-                                    resolved_by_role.setdefault((role, norm_m), (eff_types, filtered))
-                            return filtered
-
-            if _budget_exceeded(m, source='es_corpus', ref=role):
-                return None
-
-            if isinstance(self, EsFuzzyService):
-                hit = self.lookup_best_entity(m, eff_types, warnings=es_warnings)
-            else:
-                hit = self.lookup_best_entity(m, eff_types)
-            slot_cache[skey] = hit
-            resolved_by_mention[m].append((eff_types, hit))
-            if norm_m and norm_m != m:
-                resolved_by_mention[norm_m].append((eff_types, hit))
-            if role:
-                resolved_by_role[(role, m)] = (eff_types, hit)
-                if norm_m:
-                    resolved_by_role[(role, norm_m)] = (eff_types, hit)
-            return hit
-
-        def _register_bond(fields: dict, role: str, label: str, ref: str, *, allow_existing_entity: bool = False) -> None:
+        def _register_bond(fields: dict, role: str, label: str, ref: str, *,
+                           allow_existing_entity: bool = False, represented_quote=None) -> None:
             code = str(fields.get('bond_code') or '').strip()
             market = str(fields.get('market') or '').strip()
             name = str(fields.get('bond_name_raw') or fields.get('bond_name') or '').strip()
             digits, suffix = bond_code_parts(code, market)
             combined = bond_code_display(code, market)
-            bond_mentions.update(bond_name_key(k) for k in (combined, code, name) if k)
             key = code, market, name
             canon_key = digits, suffix, name
             registered_bond_keys.add(key)
@@ -6110,7 +6155,8 @@ class EsFuzzyService:
             if key not in bond_cache:
                 if canon_key in bond_cache:
                     bond_cache[key] = bond_cache[canon_key]
-                elif allow_existing_entity and isinstance(fields.get('es_entity'), dict) and fields['es_entity'].get('entity_id'):
+                elif (allow_existing_entity and slot_entity_matches(role, fields.get('es_entity'))
+                      and fields['es_entity'].get('entity_id')):
                     bond_cache[key] = (fields['es_entity'], None)
                     bond_cache[canon_key] = bond_cache[key]
                 elif _budget_exceeded(combined or name, source='es_corpus_bond', ref=ref):
@@ -6120,8 +6166,18 @@ class EsFuzzyService:
                     bond_cache[key] = res_pair
                     bond_cache[canon_key] = res_pair
             hit, risk = bond_cache[key]
+            if hit and not slot_entity_matches(role, hit):
+                hit = None
             if risk and ref:
-                risk_flags.append({**risk, 'target_ref': ref})
+                existing = directed_risks.get((ref, canon_key)) if role == 'quote_bond' else None
+                if existing is not None and all(existing.get(k) == v for k, v in risk.items()):
+                    # 同轮同档只计一次，同时保留报价卡与询价行各自的风险定位。
+                    existing['related_quote_id'] = ref
+                else:
+                    entry = {**risk, 'target_ref': ref}
+                    risk_flags.append(entry)
+                    if represented_quote:
+                        directed_risks[represented_quote, canon_key] = entry
             rec = _register(role, label, hit, combined or name)
             if _is_unambiguous(rec) and domain == 'spot_bond' and slots['focus_bond'] is None:
                 slots['focus_bond'] = rec
@@ -6178,11 +6234,12 @@ class EsFuzzyService:
                 if q:
                     prefetch_items.append((q, ('bond',), 100))
 
-            def _queue_slot(val: str, default_types: tuple[str, ...], role: str) -> None:
+            def _queue_slot(val: str, role: str) -> None:
                 s = str(val or '').strip()
                 if not s or len(s) < 2 or broker_label_id(s) or is_generic_boilerplate_span(s):
                     return
-                prefetch_items.append((s, _effective_slot_types(s, default_types, role=role), 20))
+                if kind := slot_entity_type(role):
+                    prefetch_items.append((s, (kind,), 20))
 
             if domain == 'money_market':
                 cur_inqs_pre = engine_out.get('current_results') or []
@@ -6196,16 +6253,14 @@ class EsFuzzyService:
                     if not isinstance(inq, dict) or inq.get('status') == 'cancelled':
                         continue
                     inf = inq.get('fields') or {}
-                    _queue_slot(inf.get('our_account_raw'), ('product', 'plan', 'institution'), 'our_account')
-                    _queue_slot(inf.get('counterparty_account_raw'), ('plan', 'product', 'institution'), 'counterparty_account')
-                    _queue_slot(inf.get('counterparty_institution_raw'), ('institution', 'plan', 'product'), 'counterparty_institution')
+                    _queue_slot(inf.get('our_account_raw'), 'our_account')
+                    _queue_slot(counterparty_org_text(inf), 'counterparty_institution')
                 for inq in reversed(hist_inqs_pre):
                     if inq.get('status') in ('confirmed', 'done', 'closed', 'rejected') and cur_inqs_pre:
                         continue
                     inf = inq.get('fields') or {}
-                    _queue_slot(inf.get('our_account_raw'), ('product', 'plan', 'institution'), 'our_account')
-                    _queue_slot(inf.get('counterparty_account_raw'), ('plan', 'product', 'institution'), 'counterparty_account')
-                    _queue_slot(inf.get('counterparty_institution_raw'), ('institution', 'plan', 'product'), 'counterparty_institution')
+                    _queue_slot(inf.get('our_account_raw'), 'our_account')
+                    _queue_slot(counterparty_org_text(inf), 'counterparty_institution')
                 cols_pre = [
                     *(engine_out.get('collateral_results') or []),
                     *[x for x in (engine_out.get('message_items') or []) if isinstance(x, dict) and x.get('bond_items')],
@@ -6213,8 +6268,7 @@ class EsFuzzyService:
                 for col in cols_pre:
                     if not isinstance(col, dict):
                         continue
-                    _queue_slot(col.get('borrower_account_raw'), ('product', 'plan', 'institution'), 'our_account')
-                    _queue_slot(col.get('lender_account_raw'), ('plan', 'product', 'institution'), 'counterparty_account')
+                    _queue_slot(collateral_own_account(col, [*cur_inqs_pre, *hist_inqs_pre]), 'our_account')
                     for b in col.get('bond_items') or []:
                         _queue_bond(b)
             elif identity_only or conflicting_party:
@@ -6225,15 +6279,16 @@ class EsFuzzyService:
                 for d in engine_out.get('deal_results') or []:
                     df = d.get('fields') or {}
                     _queue_bond(df)
-                    _queue_slot(df.get('counterparty_name'), ('institution', 'product', 'plan'), 'counterparty_institution')
-                    _queue_slot(df.get('our_party_name'), ('institution', 'product', 'plan'), 'our_account')
+                    _queue_slot(counterparty_org_text(df), 'counterparty_institution')
+                    _queue_slot(df.get('our_account_raw'), 'our_account')
                 inqs_pre = list(engine_out.get('current_results') or [])
                 cur_ids_sp = {it.get('inquiry_id') for it in inqs_pre}
                 inqs_pre.extend(it for it in (engine_out.get('final_results') or []) if it.get('inquiry_id') not in cur_ids_sp)
                 for inq in inqs_pre:
                     inf = inq.get('fields') or inq
                     _queue_bond(inf)
-                    _queue_slot(inf.get('our_account_raw'), ('product', 'plan', 'institution'), 'our_account')
+                    _queue_slot(inf.get('our_account_raw'), 'our_account')
+                    _queue_slot(counterparty_org_text(inf), 'counterparty_institution')
                 for q in engine_out.get('quote_results') or []:
                     _queue_bond(q.get('fields') or {})
 
@@ -6242,15 +6297,14 @@ class EsFuzzyService:
                     if not isinstance(req_item, dict):
                         continue
                     rc = str(req_item.get('role') or 'text_mention').strip()
-                    rt = tuple(dict.fromkeys(t for t in (req_item.get('entity_types') or ()) if t in ENABLED_ENTITY_TYPES))
-                    if rt == ('bond',) or rc.endswith('_bond'):
+                    if slot_entity_type(rc) == 'bond':
                         _queue_bond({
                             'bond_code': req_item.get('code') or '',
                             'market': req_item.get('market') or '',
                             'bond_name': req_item.get('name') or ('' if req_item.get('code') else req_item.get('raw_text') or ''),
                         })
                     else:
-                        _queue_slot(req_item.get('raw_text'), rt or ENABLED_ENTITY_TYPES, rc)
+                        _queue_slot(req_item.get('raw_text'), rc)
 
             if len(prefetch_items) >= 2:
                 self._prefetch_mentions_msearch(prefetch_items, deadline=deadline)
@@ -6272,22 +6326,16 @@ class EsFuzzyService:
                     return
                 is_terminal_hist = is_historical and status in ('confirmed', 'done', 'closed', 'rejected')
                 inf = inq.get('fields') or {}
-                for raw_fld, role_code, role_lbl, pref_types in (
-                    ('our_account_raw', 'our_account', '本方产品/账户', ('product', 'plan', 'institution')),
-                    ('counterparty_account_raw', 'counterparty_account', '对手资管/产品户', ('plan', 'product', 'institution')),
-                    ('counterparty_institution_raw', 'counterparty_institution', '对手机构', ('institution', 'plan', 'product')),
+                for raw_val, role_code, role_lbl in (
+                    (inf.get('our_account_raw'), 'our_account', '本方产品/账户'),
+                    (counterparty_org_text(inf), 'counterparty_institution', '对手机构'),
                 ):
-                    raw_val = str(inf.get(raw_fld) or '').strip()
-                    if not raw_val:
+                    raw_val = str(raw_val or '').strip()
+                    # 本轮已经有交易对象时，旧终态不能在本轮未命中时复活旧名或主键。
+                    if is_terminal_hist and cur_inqs and raw_val not in raw_text:
                         continue
-                    if role_code == 'counterparty_institution' and broker_label_id(raw_val):
-                        continue
-                    if is_terminal_hist and slots[role_code] is not None and raw_val not in raw_text:
-                        # 终态历史询价且本轮目标槽位已填充、当前原文未再提及：仅当本轮已缓存命中时复用，不再新发 ES 查询
-                        norm_v = normalize_entity_name(raw_val)
-                        if raw_val not in resolved_by_mention and (not norm_v or norm_v not in resolved_by_mention):
-                            continue
-                    hit = _cached_slot_lookup(raw_val, pref_types, role=role_code)
+                    cached_only = is_terminal_hist and slots[role_code] is not None and raw_val not in raw_text
+                    hit = _cached_slot_lookup(raw_val, role_code, cached_only=cached_only)
                     rec = _register(role_code, role_lbl, hit, raw_val)
                     if _is_unambiguous(rec) and slots[role_code] is None:
                         slots[role_code] = rec
@@ -6300,16 +6348,11 @@ class EsFuzzyService:
             # 2. 识别验券 / 对券与质押债券清单中的每一只债券（即使仅输入纯数字代码如 1105001 或简称如 11工行01 也能自动补齐 ES 全称/简称/代码.市场）
             columns = [*collaterals, *[x for x in msg_items if isinstance(x, dict) and x.get('bond_items')]]
             for index, col in enumerate(columns, 1):
-                b_acct = str(col.get('borrower_account_raw') or '').strip()
-                if b_acct and slots['our_account'] is None:
-                    rec = _register('our_account', '融入方产品/账户', _cached_slot_lookup(b_acct, ('product', 'plan', 'institution'), role='our_account'), b_acct)
+                account = collateral_own_account(col, [*cur_inqs, *hist_inqs])
+                if account and slots['our_account'] is None:
+                    rec = _register('our_account', '本方产品/账户', _cached_slot_lookup(account, 'our_account'), account)
                     if _is_unambiguous(rec):
                         slots['our_account'] = rec
-                l_acct = str(col.get('lender_account_raw') or '').strip()
-                if l_acct and slots['counterparty_account'] is None:
-                    rec = _register('counterparty_account', '融出方资管/产品户', _cached_slot_lookup(l_acct, ('plan', 'product', 'institution'), role='counterparty_account'), l_acct)
-                    if _is_unambiguous(rec):
-                        slots['counterparty_account'] = rec
 
                 mid = message.get('message_id')
                 current = not col.get('source_message_id') or mid == col.get('source_message_id') or mid in (col.get('source_message_ids') or [])
@@ -6338,23 +6381,31 @@ class EsFuzzyService:
                 _register_bond(df, 'deal_bond', '成交现券', d.get('deal_id') or f'deal-{index}')
                 _register_broker(d)
                 for cp_fld, r_code, r_lbl in (
-                    (df.get('counterparty_name'), 'counterparty_institution', '成交对手方'),
-                    (df.get('our_party_name'), 'our_account', '成交本方机构/产品'),
+                    (counterparty_org_text(df), 'counterparty_institution', '成交对手机构'),
+                    (df.get('our_account_raw'), 'our_account', '本方产品/账户'),
                 ):
                     s_val = str(cp_fld or '').strip()
                     if s_val and not broker_label_id(s_val):
-                        _register(r_code, r_lbl, _cached_slot_lookup(s_val, ('institution', 'product', 'plan'), role=r_code), s_val)
+                        rec = _register(r_code, r_lbl, _cached_slot_lookup(s_val, r_code), s_val)
+                        if _is_unambiguous(rec) and slots[r_code] is None:
+                            slots[r_code] = rec
 
             inquiries = list(engine_out.get('current_results') or [])
             current_ids = {it.get('inquiry_id') for it in inquiries}
             inquiries.extend(it for it in engine_out.get('final_results') or [] if it.get('inquiry_id') not in current_ids)
+            directed_targets = set(analysis.get('target_inquiry_ids') or ()) if analysis.get('quote_scope') == 'directed' else set()
             for index, inq in enumerate(reversed(inquiries), 1):
                 inf = inq.get('fields') or inq
-                _register_bond(inf, 'inquiry_bond', '询价现券', inq.get('inquiry_id') or f'inquiry-{index}')
+                qid = inf.get('counter_market_quote_id')
+                linked = (len(directed_targets) == 1 and inq.get('inquiry_id') in directed_targets
+                          and qid in (inq.get('related_quote_ids') or ())
+                          and inf.get('counter_market_source_message_id') == message.get('message_id'))
+                _register_bond(inf, 'inquiry_bond', '询价现券', inq.get('inquiry_id') or f'inquiry-{index}',
+                               represented_quote=qid if linked else None)
                 _register_broker(inq)
                 our_acct = str(inf.get('our_account_raw') or '').strip()
                 if our_acct:
-                    rec = _register('our_account', '本方产品/账户', _cached_slot_lookup(our_acct, ('product', 'plan', 'institution'), role='our_account'), our_acct)
+                    rec = _register('our_account', '本方产品/账户', _cached_slot_lookup(our_acct, 'our_account'), our_acct)
                     if _is_unambiguous(rec) and slots['our_account'] is None:
                         slots['our_account'] = rec
 
@@ -6366,7 +6417,6 @@ class EsFuzzyService:
         if isinstance(explicit_reqs, list) and explicit_reqs:
             role_labels = {
                 'our_account': '本方产品/账户',
-                'counterparty_account': '对手资管/产品户',
                 'counterparty_institution': '对手机构',
                 'quote_bond': '报价现券',
                 'inquiry_bond': '询价现券',
@@ -6378,8 +6428,7 @@ class EsFuzzyService:
                 if not isinstance(req_item, dict):
                     continue
                 role_c = str(req_item.get('role') or 'text_mention').strip()
-                req_types = tuple(t for t in (req_item.get('entity_types') or ()) if t in ENABLED_ENTITY_TYPES)
-                if req_types == ('bond',) or role_c.endswith('_bond'):
+                if slot_entity_type(role_c) == 'bond':
                     r_code = str(req_item.get('code') or '').strip()
                     r_mkt = str(req_item.get('market') or '').strip()
                     r_name = str(req_item.get('name') or '').strip()
@@ -6411,133 +6460,12 @@ class EsFuzzyService:
                 else:
                     r_txt = str(req_item.get('raw_text') or '').strip()
                     if r_txt and not broker_label_id(r_txt):
-                        hit = _cached_slot_lookup(r_txt, req_types or ENABLED_ENTITY_TYPES, role=role_c)
+                        hit = _cached_slot_lookup(r_txt, role_c)
                         rec = _register(role_c, role_labels.get(role_c, '主数据实体'), hit, r_txt)
                         if _is_unambiguous(rec) and role_c in slots and slots[role_c] is None:
                             slots[role_c] = rec
 
-        # 3. 对当前消息原文补充一次受控全文分词扫描（跳过纯应答/通用停用词，以及现券纯行情/询价无额外非债券实体的重复全量扫）
-        scan_text = '' if identity_only or conflicting_party else mask_broker_mentions(raw_text)
-        if scan_text and is_generic_boilerplate_span(scan_text):
-            scan_text = ''
-        # 纯补量与本轮价量是业务字段。保留独立查询、券码和明确标出的产品/账户。
-        sizes = set()
-        if domain == 'spot_bond' and scan_text:
-            targets = set(analysis.get('target_inquiry_ids') or [])
-            records = [r for r in engine_out.get('current_results') or [] if r.get('inquiry_id') in targets]
-            records.extend(engine_out.get('quote_results') or [])
-            for record in records:
-                fields = record.get('fields') or {}
-                for key in ('volume_wan', 'counter_volume_wan', 'bid_volume_wan', 'ofr_volume_wan'):
-                    value = fields.get(key)
-                    if isinstance(value, (int, float)) and math.isfinite(value) and value > 0:
-                        sizes.add(str(int(value)) if int(value) == value else str(value))
-            if scan_text.strip().rstrip('万') in sizes:
-                scan_text = ''
-            # 现券纯行情/询价且不含成交或账户/对手线索时，若正文词片均为已查债券或通用报价词，跳过 4 类全扫。
-            if (
-                scan_text
-                and precomputed_fuzzy is None
-                and not (engine_out.get('deal_results') or [])
-                and (engine_out.get('quote_results') or analysis.get('primary_intent') in ('MARKET_QUOTE', 'INQUIRY', 'QUOTE'))
-                and bond_mentions
-            ):
-                probe_spans, _ = segment_query_spans(scan_text)
-                has_extra_non_bond = False
-                for psp in probe_spans:
-                    if psp.get('source') not in ('composite_code', 'code_token', 'space_phrase', 'segment', 'clause'):
-                        continue
-                    ptxt = psp['text']
-                    if is_generic_boilerplate_span(ptxt) or ptxt.strip() in sizes:
-                        continue
-                    if bond_name_key(ptxt) in bond_mentions:
-                        continue
-                    p_intent, p_strong = classify_span_entity_routing(ptxt)
-                    if p_intent == 'bond' and p_strong:
-                        continue
-                    if psp.get('code_token') and (
-                        bond_name_key(ptxt) in bond_mentions
-                        or ptxt.upper().endswith('.IB')
-                        or any(ptxt.upper() in bm for bm in bond_mentions)
-                    ):
-                        continue
-                    has_extra_non_bond = True
-                    break
-                if not has_extra_non_bond:
-                    scan_text = ''
-        if scan_text.strip() and len(scan_text) <= 600:
-            if not isinstance(precomputed_fuzzy, dict) and _budget_exceeded(scan_text[:80], source='es_fulltext_scan'):
-                scan_text = ''
-        if scan_text.strip() and len(scan_text) <= 600:
-            try:
-                raw_scan = (
-                    precomputed_fuzzy
-                    if isinstance(precomputed_fuzzy, dict)
-                    else (
-                        self.fuzzy_match_cached({'text': scan_text}, respect_circuit_breaker=True)
-                        if (isinstance(self, EsFuzzyService) or callable(getattr(type(self), 'fuzzy_match_cached', None)))
-                        else self.fuzzy_match({'text': scan_text})
-                    )
-                )
-                scan_matches = raw_scan.get('matches') or []
-                already_ids = {r['entity_id'] for r in recognitions}
-                for m in scan_matches:
-                    if sizes and str(m.get('text') or '').strip() in sizes and m.get('entity_type') != 'bond':
-                        continue
-                    if m.get('entity_type') == 'bond' and (
-                        bond_name_key(m.get('text')) in bond_mentions or not bond_span_matches(m)
-                    ):
-                        continue
-                    if m['entity_id'] in already_ids:
-                        continue
-                    already_ids.add(m['entity_id'])
-                    if m.get('match_stage') == 'exact':
-                        same_span_exact = {
-                            x['entity_id']
-                            for x in scan_matches
-                            if x.get('match_stage') == 'exact'
-                            and x.get('start') == m.get('start')
-                            and x.get('end') == m.get('end')
-                            and x.get('score') == m.get('score')
-                        }
-                        m_status = 'matched' if len(same_span_exact) == 1 else 'ambiguous'
-                        m_review = m_status != 'matched'
-                    else:
-                        m_status = 'review_required'
-                        m_review = True
-                    _register(
-                        'text_mention',
-                        f"原文识别({m['entity_type_label']})",
-                        {
-                            'raw_mention': m['text'],
-                            'entity_id': '' if m_status == 'ambiguous' else m['entity_id'],
-                            'primary_key': '' if m_status == 'ambiguous' else m.get('primary_key', m.get('code') or m['entity_id']),
-                            'entity_type': m['entity_type'],
-                            'entity_type_label': m['entity_type_label'],
-                            'matched_on': m['matched_on'],
-                            'matched_field_label': m['matched_field_label'],
-                            'matched_value': m['matched_value'],
-                            'match_stage': m['match_stage'],
-                            'match_stage_label': m['match_stage_label'],
-                            'match_status': m_status,
-                            'review_required': m_review,
-                            'full_name': '' if m_status == 'ambiguous' else m['full_name'],
-                            'short_name': '' if m_status == 'ambiguous' else m['short_name'],
-                            'code': '' if m_status == 'ambiguous' else m['code'],
-                            'score': m['score'],
-                        },
-                        m['text'],
-                    )
-            except (MatchDeadline, EsResponseError, MasterRefreshError) as exc:
-                reason = getattr(exc, 'reason', None) or type(exc).__name__
-                es_warnings.append({
-                    'source': 'es_fulltext_scan',
-                    'code': str(reason),
-                    'reason': f'原文主数据扫描失败（{reason}），保留原文未核实',
-                })
-            except Exception:
-                pass
-
+        # 业务路径仅展示上面已按槽位查询的实体。全文搜索由独立的手工模糊匹配入口提供。
         by_category_counts = {t: 0 for t in ENABLED_ENTITY_TYPES}
         seen_unique_entities: set[str] = set()
         for r in recognitions:

@@ -107,7 +107,7 @@ def test_p0_3_authoritative_money_post_ocr_enriches_es_and_mq(monkeypatch):
         hub._dify_clients['money_market'] = _FakeDifyClient(parsed, proof)
 
         fake_ent = {
-            'entity_type': 'product',
+            'entity_type': 'plan',
             'entity_type_label': '理财产品',
             'entity_id': 'prod-hy2',
             'code': 'HY002',
@@ -524,12 +524,22 @@ def test_16_4_workflow_candidates_control_chars_chunking_and_ack_skip():
         assert workflow_candidates(svc, 'money_market', {'raw_text': ack}, []) is None
 
     # Non-ack short messages MUST still call ES
-    for substantive in ('11', '1105001', '好的，汇盈2号', '25城投01', '业务投影'):
+    for expected_type, substantive in (
+        ('bond', '11'),
+        ('bond', '1105001'),
+        (None, '好的，汇盈2号'),
+        ('bond', '25城投01'),
+        ('bond', '业务投影'),
+    ):
         m_svc = Mock()
         m_svc.fuzzy_match_cached.return_value = {'matches': [{'entity_type': 'bond', 'code': '1105001.IB', 'name': '测试'}]}
         res = workflow_candidates(m_svc, 'spot_bond', {'raw_text': substantive}, [])
-        assert m_svc.fuzzy_match_cached.call_count == 1
-        assert res and res['records']
+        if expected_type is None:
+            # 没有发言方向的账号片段不可当作债券发给检索服务。
+            assert m_svc.fuzzy_match_cached.call_count == 0 and res is None
+        else:
+            assert m_svc.fuzzy_match_cached.call_count == 1
+            assert res and res['records']
 
     # 2) Control chars stripped before ES query (keeps \n, \r, \t)
     real_es = EsFuzzyService()
@@ -542,11 +552,15 @@ def test_16_4_workflow_candidates_control_chars_chunking_and_ack_skip():
         patch('huaxia.workflow_candidates.scan_prompt_input', return_value={'verdict': 'allow'}),
         patch.object(real_es, 'fuzzy_match_cached', wraps=real_es.fuzzy_match_cached) as spy,
     ):
-        res = workflow_candidates(real_es, 'money_market', {'raw_text': '汇盈2号\x00\x07\x1f\x7f\t借7D\n5000万'}, [])
+        res = workflow_candidates(real_es, 'money_market', {'raw_text': '汇盈2号\x00\x07\x1f\x7f\t借7D\n5000万', 'message_direction': 'sent'}, [])
         assert spy.call_count == 1
         sent_text = spy.call_args.args[0]['text']
         assert '\x00' not in sent_text and '\x07' not in sent_text and '\x1f' not in sent_text and '\x7f' not in sent_text
-        assert '\t' in sent_text and '\n' in sent_text
+        from huaxia.workflow_candidates import _sanitize_query_text
+        cleaned = _sanitize_query_text('汇盈2号\x00\x07\x1f\x7f\t借7D\n5000万')
+        assert '\t' in cleaned and '\n' in cleaned
+        assert spy.call_args.args[0]['entity_types'] == ['plan']
+        assert '\t' in sent_text and '\n' not in sent_text
         assert not (res or {}).get('es_warnings')
 
     # 3) Long message (> 4000 chars): line-aligned AND continuous chunking, offset adjustment, dedup, no cache mutation
@@ -581,14 +595,21 @@ def test_16_4_workflow_candidates_control_chars_chunking_and_ack_skip():
         overlap_chunks.append(t)
         pos = t.find('TARGET')
         if pos >= 0:
-            return {'matches': [{'entity_type': 'product', 'entity_id': 'p-tgt', 'text': 'TARGET', 'start': pos, 'end': pos + 6, 'score': 0.9}]}
+            return {'matches': [{'entity_type': 'plan', 'entity_id': 'p-tgt', 'text': 'TARGET', 'start': pos, 'end': pos + 6, 'score': 0.9}]}
         return {'matches': []}
 
     ov_svc = SimpleNamespace(fuzzy_match_cached=overlap_lookup)
-    ov_res = workflow_candidates(ov_svc, 'money_market', {'raw_text': continuous}, [])
+    unrelated = workflow_candidates(ov_svc, 'money_market', {'raw_text': continuous}, [])
+    assert unrelated['fuzzy_matches'] == [] and len(overlap_chunks) == 2
+    overlap_chunks.clear()
+    owner_prefix = '我方账户：'
+
+    ov_res = workflow_candidates(ov_svc, 'money_market', {'raw_text': owner_prefix + continuous, 'message_direction': 'sent'}, [])
     assert len(overlap_chunks) == 2
     assert len(ov_res['fuzzy_matches']) == 1
-    assert ov_res['fuzzy_matches'][0]['start'] == 3750 and ov_res['fuzzy_matches'][0]['end'] == 3756
+    assert ov_res['fuzzy_matches'][0]['entity_type'] == 'plan'
+
+    assert ov_res['fuzzy_matches'][0]['start'] == 3750 + len(owner_prefix) and ov_res['fuzzy_matches'][0]['end'] == 3756 + len(owner_prefix)
 
 
 # ---------------------------------------------------------------------------

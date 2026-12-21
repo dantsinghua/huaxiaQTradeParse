@@ -202,13 +202,19 @@ class ReviewBatch1SecurityAndDslTests(unittest.TestCase):
                 out = prepare_spot_context(json.dumps(msg, ensure_ascii=False), images_present=False)
                 self.assertEqual(out["fast"], "yes")
                 self.assertEqual(out["image_mode"], "no")
-                self.assertEqual(out["processing_status"], "needs_clarification")
                 res = json.loads(out["result_json"])
                 self.assertNotIn("CHAT", res["message_intents"])
-                self.assertIn(
-                    {"message_id": f"img-miss-{kind}", "code": "IMAGE_ORIGINAL_MISSING"},
-                    res["issues"],
-                )
+                if kind in ('text', 'mixed'):
+                    # 混合消息没有原件，正文和占位符均不进入解析。
+                    self.assertEqual(out['processing_status'], 'ok')
+                    self.assertEqual(res['message_analysis']['ignored_reason'], 'MEDIA_CAPTION')
+                    self.assertFalse(res['issues'])
+                    self.assertFalse(any(res.get(k) for k in ('business_rows', 'quote_results', 'deal_results', 'current_results')))
+                    with_file = prepare_spot_context(json.dumps(msg), images_present=True)
+                    self.assertEqual((with_file['fast'], with_file['image_mode']), ('no', 'yes'))
+                else:
+                    self.assertEqual(out["processing_status"], "needs_clarification")
+                    self.assertIn({"message_id": f"img-miss-{kind}", "code": "IMAGE_ORIGINAL_MISSING"}, res['issues'])
 
         # 图像支路空 / 乱码 / 缺 transcription 的 OCR：不是提示词注入，不得标成 security_blocked；
         # 坏转录绝不送模型（payload 为空），纯图片短路直出 needs_clarification 并记 OCR_FAILED，且不崩溃

@@ -57,7 +57,26 @@ class RuleLayerGateTests(_EvalMixin, unittest.TestCase):
         self.assertEqual(g['sent_false_inquiry_samples'], 0, g)
         self.assertEqual(g['s15_valuation_as_quote_roles'], 0, g)
         self.assertTrue(g['s14_counter_extracted'], g)
-        self.assertEqual(g['received_quote_count_ok'], g['samples'], g)
+        from scripts.eval_spot_badcase import load_formatted_samples
+        from tests.spot_market_receipt_checks import is_unsolicited_terminal_block
+
+        # 不修改原报告。历史表只统计报价条数，另核完整终端行情明确不建单的接收结果。
+        samples = load_formatted_samples()
+        terminal = {s['id']: s for s in samples if is_unsolicited_terminal_block(s['text'])}
+        self.assertEqual(len(terminal), 1)
+        incoming = [row for row in rep['formatted']['rows'] if row['role'] == 'received']
+        self.assertEqual(len(incoming), g['samples'])
+        self.assertEqual({row['id'] for row in incoming if not row['ok']}, set(terminal))
+        self.assertEqual(g['received_quote_count_ok'], g['samples'] - len(terminal), g)
+        for row in incoming:
+            if row['id'] in terminal:
+                self.assertEqual(row['expected_quotes'], terminal[row['id']]['expected_quotes'])
+                self.assertEqual(row['violations'], ['QUOTE_COUNT_MISMATCH'])
+                self.assertEqual(row['intents'], ['IGNORE_NON_SPOT'])
+                self.assertEqual((row['quotes'], row['inquiries']), (0, 0))
+            else:
+                self.assertEqual(row['quotes'], row['expected_quotes'])
+                self.assertTrue(row['ok'])
         self.assertEqual(g['sent_quote_count_ok'], g['samples'], g)
         self.assertEqual(g["sent_bond_identity_ok"], g["samples"], g)
         self.assertEqual(g["sent_bond_only_ok"], g["samples"], g)

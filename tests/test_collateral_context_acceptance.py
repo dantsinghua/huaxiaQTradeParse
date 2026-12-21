@@ -185,6 +185,21 @@ class CollateralPublicAcceptance(unittest.TestCase):
                 self.assert_metadata(records, known_ids)
                 expectation = step['expected']
                 source = step['input']
+                # 仅 CC05、CC08 这两个既有无原件样本沿用新裁决，其他金标及数据集保持原样。
+                if case['case_id'] in ('CC05', 'CC08'):
+                    self.assertEqual(len(case['steps']), 1)
+                    self.assertRegex(source['raw_text'], r'(?i)\[(?:/?pic|图片|image)|\.(?:png|jpe?g)')
+                    self.assertEqual(source['content_type'], {'CC05': 'mixed', 'CC08': 'image'}[case['case_id']])
+                    self.assertFalse(step.get('images_present') or step.get('ocr_output') or source.get('transcription'))
+                    self.assertEqual(public['message_analysis']['ignored_reason'], 'MEDIA_CAPTION')
+                    self.assertEqual(public['processing_status'], 'ok')
+                    self.assertFalse(public['issues'])
+                    self.assertFalse(any(public.get(k) for k in (
+                        'business_rows', 'inquiries', 'current_results', 'final_results',
+                        'quote_results', 'deal_results', 'collateral_results', 'message_items',
+                    )))
+                    self.assertIn(source['message_id'], json.loads(state)['seen_message_ids'])
+                    expectation = {**expectation, 'collateral_results': [], 'review_required': False}
                 targets = expectation['collateral_results']
                 same_side_report = (
                     prior_input is not None
@@ -234,6 +249,74 @@ class CollateralPublicAcceptance(unittest.TestCase):
                                     ('needs_review', 'needs_clarification', 'blocked'))
                 previous = copy.deepcopy(records)
                 prior_input = source
+
+
+    def test_original_image_uses_ocr_bonds_and_ignores_attachment_caption(self):
+        from huaxia.context_workflow import prepare_prompt
+
+        for kind in ('mixed', 'image'):
+            with self.subTest(content_type=kind):
+                message = {
+                    'message_id': 'cc-tr-1', 'conversation_id': 'cc-private',
+                    'message_direction': 'received', 'source_account_id': 'cc-local',
+                    'sender_id': 'cc-remote', 'message_time': '2026-12-21T11:10:00+08:00',
+                    'raw_text': '[/pic/verify.png]' + (' 请验券 269035.IB' if kind == 'mixed' else ''),
+                    'content_type': kind, 'llm_enabled': True,
+                }
+                pre = prepare_context(json.dumps(message), images_present=True)
+                self.assertEqual((pre['fast'], pre['image_mode']), ('no', 'yes'))
+                original_ocr = '请验券\n260017.IB 26华海01 4500万'
+                prompt = prepare_prompt(
+                    pre['message_json'], pre['state_json'],
+                    ocr_output=json.dumps({'transcription': original_ocr}),
+                    security_base_state_json=pre['security_base_state_json'],
+                )
+                self.assertEqual(prompt['security_blocked'], 'no')
+                # 附件路径不参与业务解析。若有正文，先保留正文，再拼接一次独立转录。
+                marker, end, caption = message['raw_text'].partition(']')
+                self.assertEqual(end, ']')
+                caption = caption.strip()
+                caption_token = '269035.IB'
+                parsed_message = json.loads(prompt['message_json'])
+                submitted = parsed_message['raw_text']
+                self.assertEqual(submitted, (caption + '\n' + original_ocr).strip())
+                self.assertNotIn(marker, submitted)
+                self.assertEqual(submitted.count(original_ocr), 1)
+                self.assertEqual(submitted.count(caption_token), int(bool(caption)))
+                self.assertEqual(parsed_message['source_raw_text'], message['raw_text'])
+                self.assertEqual(json.loads(prompt['payload_json'])['current_message']['raw_text'], submitted)
+                final = contextual_result(
+                    '{"events":[]}', prompt['message_json'], pre['state_json'],
+                    security_base_state_json=pre['security_base_state_json'],
+                )
+                result = json.loads(final['result_json'])
+                record, = result['collateral_results']
+                self.assertEqual(record['kind'], 'COLLATERAL_REQUEST')
+                verified_rows = record['bond_items']
+                self.assertEqual(len(verified_rows), 1 + int(bool(caption)))
+                if caption:
+                    self.assertEqual(verified_rows[0]['bond_code'], caption_token.split('.')[0])
+                    self.assertEqual(verified_rows[0]['market'], caption_token.split('.')[1])
+                    self.assertIn(caption_token, verified_rows[0]['evidence_text'])
+                bond = verified_rows[-1]
+                self.assertEqual((bond['bond_code'], bond['face_amount_wan']), ('260017', 4500))
+                self.assertFalse(result.get('deal_results'))
+                self.assertFalse(result.get('current_results'))
+                self.assertIn(bond['bond_code'], bond['evidence_text'])
+                self.assertEqual(
+                    [row['bond_code'].split('.')[0] for row in result['money_rows']],
+                    [row['bond_code'] for row in verified_rows],
+                )
+                self.assertFalse(result.get('quote_results') or result.get('amendment_results'))
+                self.assertFalse(result.get('issues') or result.get('changes'))
+                # 同样的原消息在缺少附件时整条忽略，不能仅靠正文生成验券或交易。
+                without_image = prepare_context(json.dumps(message), images_present=False)
+                self.assertEqual(without_image['fast'], 'yes')
+                ignored = json.loads(without_image['result_json'])
+                self.assertTrue(ignored['message_analysis'].get('ignored_reason'))
+                for field in ('money_rows', 'business_rows', 'quote_results', 'deal_results', 'current_results',
+                              'collateral_results', 'amendment_results', 'issues'):
+                    self.assertFalse(ignored.get(field), field)
 
     def test_unique_request_reply_cannot_cross_scope_or_group_sender(self):
         source = CASES[12]

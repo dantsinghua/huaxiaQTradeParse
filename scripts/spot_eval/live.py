@@ -20,11 +20,12 @@ from pathlib import Path
 from urllib.parse import urlparse
 
 from huaxia.context_client import _model_output_invalid
-from huaxia.spot_reference import add_reference_risk, prepare_reference
+from huaxia.es_sync_fuzzy import business_es_override
+from huaxia.terminal_messages import previous_private_by_id
+from huaxia.workflow_candidates import workflow_candidates
 from huaxia.workflow_wire import loads_workflow_object, validate_workflow_identity, workflow_state_input
 
 from . import report_failure
-from .continuation import standard_references
 from .project import local_fuzzy_service
 
 
@@ -38,6 +39,8 @@ def compact_id(v):
 
 def category(error):
     s = str(error).lower()
+    # 请求号、运行号和错误堆栈中的长数字不代表 HTTP 响应状态。
+    statuses = set(re.findall(r'(?<![a-z0-9])(401|403|429|502|503|504)(?![a-z0-9])', s))
     if any(
         k in s
         for k in (
@@ -60,13 +63,13 @@ def category(error):
         )
     ):
         return 'quota'
-    if any(
-        k in s for k in ('429', 'rate limit', 'rate_limit', 'rate-limit', 'throttling', '限流', 'too many requests')
+    if '429' in statuses or any(
+        k in s for k in ('rate limit', 'rate_limit', 'rate-limit', 'throttling', '限流', 'too many requests')
     ):
         return 'throttle'
     if 'shim_busy' in s:
         return 'busy'
-    if any(k in s for k in ('401', '403', 'invalid api', 'unauthorized', 'forbidden')):
+    if statuses.intersection({'401', '403'}) or any(k in s for k in ('invalid api', 'unauthorized', 'forbidden')):
         return 'auth'
     if any(
         k in s
@@ -82,12 +85,9 @@ def category(error):
         )
     ):
         return 'size'
-    if any(
+    if statuses.intersection({'502', '503', '504'}) or any(
         k in s
         for k in (
-            '502',
-            '503',
-            '504',
             'bad gateway',
             'retry',
             'timeout',
@@ -222,11 +222,16 @@ def run(args):
         seen.add(row['message_id'])
         groups[row['session_id']].append(row)
         ordered.append(row)
-    references = standard_references(ordered)
-    securities = local_fuzzy_service()
+    references = previous_private_by_id(ordered)
+    reader = business_es_override(os.environ, tester=True)
+    securities = reader if reader is not None else local_fuzzy_service()
     key = args.key_file.read_text(encoding='utf-8').strip()
-    with RunStore(args.output, hashlib.sha256(raw).hexdigest()) as store:
-        return _run_with_store(args, store, groups, seen, references, securities, key)
+    try:
+        with RunStore(args.output, hashlib.sha256(raw).hexdigest()) as store:
+            return _run_with_store(args, store, groups, seen, references, securities, key)
+    finally:
+        if reader is not None:
+            reader.close()
 
 
 def _run_with_store(args, store, groups, seen, references, securities, key):
@@ -244,14 +249,17 @@ def _run_with_store(args, store, groups, seen, references, securities, key):
                 return
             msg = ms[seq]
             mid = msg['message_id']
-            before, risk = prepare_reference(
-                msg, state, securities, ms[max(0, seq - 16) : seq], prior_ticket=references.get(mid)
-            )
+            request_msg = dict(msg)
+            if mid in references:
+                request_msg['preceding_private_messages'] = references[mid]
+            history = ms[max(0, seq - 16) : seq]
+            master = workflow_candidates(securities, 'spot_bond', request_msg, history)
             payload = {
                 'inputs': {
-                    'message_json': encode(msg),
-                    'state_json': workflow_state_input(before),
-                    'history_json': encode(ms[max(0, seq - 16) : seq]),
+                    'message_json': encode(request_msg),
+                    'state_json': workflow_state_input(state),
+                    'history_json': encode(history),
+                    'master_data_json': encode(master or []),
                     'images': [],
                 },
                 'response_mode': 'blocking',
@@ -285,7 +293,6 @@ def _run_with_store(args, store, groups, seen, references, securities, key):
                         why = category(info)
                     else:
                         result = loads_workflow_object(data['outputs']['result_json'], 'result')
-                        add_reference_risk(result, risk)
                         if result.get('message_id') != mid or not re.fullmatch(r'[a-z0-9-]{36}', rid):
                             why = 'identity'
                         elif attempt == 0 and _model_output_invalid(data['outputs']):

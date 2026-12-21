@@ -113,6 +113,8 @@ class PublicScoringAcceptance(unittest.TestCase):
     def test_multiscope_view_and_yesterday_routing_do_not_use_id_or_gold(self):
         msgs = [message('old', 13), message('today'), message('other-account', account='b'),
                 message('other-chat', conversation='d'), message('correction', text='更正昨天金额')]
+        # 原输入及预期完整保留。只有指向原消息，才可将改量路由回该私聊的旧日账本。
+        msgs[-1]['reply_to_message_id'] = msgs[0]['message_id']
         responses = [response(m, 'needs_clarification', day='2026-11-13' if i in (0, 4) else None,
                               amount=8000 if i == 4 else 5000) for i, m in enumerate(msgs)]
         expected = [[record('needs_clarification')] * n for n in (1, 2, 3, 4)]
@@ -131,6 +133,160 @@ class PublicScoringAcceptance(unittest.TestCase):
         self.assertEqual(len(snapshots[4]['other_scope_actual']), 3)
         self.assertTrue(all(r['status'] == 'needs_clarification' for r in snapshots[4]['other_scope_actual']))
         self.assertEqual(snapshots[4]['request'], calls[4])
+        self.assertEqual(calls[4]['message']['reply_to_message_id'], calls[0]['message']['message_id'])
+
+        # 无引用的旧归档仍可查阅，不能按新口径判为合格或拿去做绿色并发样本。
+        archived = deepcopy(legacy)
+        archived['messages'][4]['request']['message'].pop('reply_to_message_id')
+        before = deepcopy(archived)
+        rescored = runner.rescore_case_views(archived)
+        self.assertEqual(archived, before)
+        self.assertFalse(rescored['messages'][4]['comparison']['full_match'])
+        self.assertFalse(rescored['final']['full_match'])
+        with self.assertRaisesRegex(ValueError, 'SOURCE_RETURNED_VIEW_NOT_GREEN'):
+            load.load_snapshots(self.source(case, archived, 'unsupported-archive'))
+
+    @staticmethod
+    def reference_notice(msg, previous=None):
+        state = deepcopy(previous['state']) if previous else {
+            'source_account_id': msg['source_account_id'], 'conversation_id': msg['conversation_id'],
+            'business_date': runner.scope(msg)[2], 'inquiries': [],
+        }
+        return dict(message_id=msg['message_id'], state=state, processing_status='needs_clarification',
+                    issues=[dict(code='HISTORICAL_REFERENCE_REQUIRED', message_id=msg['message_id'])],
+                    message_analysis=dict(observation_only=True, fact_kind='HISTORICAL_REFERENCE_REQUIRED'),
+                    current_results=deepcopy(previous['current_results']) if previous else [])
+
+    def test_unreferenced_correction_uses_today_without_touching_either_day(self):
+        yesterday = message('prior-day', day=15)
+        today = message('new-day', day=16)
+        correction = message('revision', day=16, text='昨天那笔量改为九千万')
+        first = response(yesterday, 'needs_clarification', amount=1100)
+        second = response(today, 'needs_clarification', amount=3200)
+        held = self.reference_notice(correction, second)
+        seen = [first['current_results'][0], second['current_results'][0]]
+        case, result, calls = self.run_case(
+            [yesterday, today, correction], [first, second, held], [seen[:1], seen, seen],
+        )
+        self.assertTrue(result['final']['full_match'])
+        self.assertEqual(runner.scope(correction), runner.scope(today))
+        self.assertNotEqual(runner.scope(correction), runner.scope(yesterday))
+        self.assertEqual(calls[2]['state'], second['state'])
+        self.assertEqual(calls[2]['history'], [today])
+        self.assertEqual(result['messages'][2]['actual'], seen)
+        snapshots, _, _ = load.load_snapshots(self.source(case, result))
+        self.assertEqual(snapshots[2]['other_scope_actual'], seen[:1])
+        self.assertTrue(self.make_load_row(snapshots[2], held)['comparison']['full_match'])
+        for key in ('inquiries', 'quotes', 'deals'):
+            with self.subTest(key=key):
+                altered = deepcopy(held)
+                altered['state'][key] = [{'fields': {'amount_wan': 9000}}]
+                self.assertEqual(self.make_load_row(snapshots[2], altered)['execution'], 'failed')
+
+    def test_unreferenced_correction_without_today_state_still_requests_reference(self):
+        correction = message('standalone', day=16, text='昨日那笔请修改金额')
+        notice = self.reference_notice(correction)
+        case, result, calls = self.run_case([correction], [notice], [[]])
+        self.assertEqual(len(calls), 1)
+        self.assertEqual((calls[0]['state'], calls[0]['history']), ({}, []))
+        self.assertEqual(result['messages'][0]['execution'], 'succeeded')
+        self.assertTrue(result['final']['full_match'])
+        bad = deepcopy(notice)
+        bad.pop('issues')
+        bad.pop('message_analysis')
+        self.assertEqual(self.make_load_row(load.load_snapshots(self.source(case, result))[0][0], bad)['execution'], 'failed')
+
+    def test_nested_reference_uses_confirmed_prior_message_even_beyond_yesterday(self):
+        previous = message('proof-original', day=12)
+        other = message('unrelated', day=15)
+        update = message('proof-change', day=16, text='更正金额为两千三百万')
+        reference = {k: previous[k] for k in ('message_id', 'source_account_id', 'conversation_id')}
+        update['reply_reference'] = dict(reference, status='resolved', expected='must never reach candidate input')
+        first = response(previous, 'needs_clarification', amount=1000)
+        second = response(other, 'needs_clarification', amount=4900)
+        revised = response(update, 'needs_clarification', amount=2300, day=first['state']['business_date'])
+        old, current, changed = [d['current_results'][0] for d in (first, second, revised)]
+        case, result, calls = self.run_case(
+            [previous, other, update], [first, second, revised], [[old], [old, current], [changed, current]],
+        )
+        self.assertEqual(len(calls), 3)
+        self.assertEqual(calls[2]['message']['reply_reference'], dict(reference, status='resolved'))
+        self.assertEqual(calls[2]['state'], first['state'])
+        self.assertEqual(calls[2]['history'], [previous])
+        self.assertTrue(result['final']['full_match'])
+        snapshots, _, _ = load.load_snapshots(self.source(case, result))
+        self.assertEqual(snapshots[2]['request'], calls[2])
+        self.assertEqual(snapshots[2]['other_scope_actual'], [current])
+        self.assertTrue(self.make_load_row(snapshots[2], revised)['comparison']['full_match'])
+        poisoned = deepcopy(result)
+        poisoned['messages'][2]['request']['state'] = {}
+        self.assertFalse(runner.rescore_case_views(poisoned)['final']['full_match'])
+        foreign = deepcopy(result)
+        foreign['messages'][2]['request']['history'][0]['conversation_id'] = 'foreign'
+        self.assertFalse(runner.rescore_case_views(foreign)['final']['full_match'])
+        not_bound = deepcopy(snapshots[2])
+        not_bound.pop('reference_scopes')
+        self.assertEqual(self.make_load_row(not_bound, revised)['execution'], 'failed')
+
+    def test_cross_scope_unknown_and_conflicting_replies_cannot_route_by_date(self):
+        previous = message('known', day=12)
+        today = message('active', day=16)
+        first = response(previous, 'needs_clarification', amount=1400)
+        second = response(today, 'needs_clarification', amount=2800)
+        old, current = [d['current_results'][0] for d in (first, second)]
+        invalid = (
+            dict(reply_to_message_id='missing'),
+            dict(reply_reference={}),
+            dict(reply_reference={'message_id': 'missing'}),
+            dict(reply_reference={'unknown_key': 'unknown'}),
+            dict(reply_reference={'message_id': 'change'}),
+            dict(reply_to_message_id='known', reply_reference={'source_account_id': 'wrong'}),
+            dict(reply_to_message_id='known', reference_conversation_id='wrong'),
+            dict(reply_to_message_id='known', conversation_id='another-private-room'),
+            dict(reply_to_message_id='known', source_account_id='another-account'),
+            dict(reply_reference={'message_id': 'known', 'conversation_id': 'elsewhere'}),
+            dict(reply_to_message_id='known', reference_source_account_id='elsewhere'),
+            dict(reply_to_message_id='known', reply_reference={'message_id': 'active'}),
+            dict(reply_reference={'message_id': 'known', 'status': 'unresolved'}),
+        )
+        for index, overrides in enumerate(invalid):
+            with self.subTest(index=index):
+                update = dict(message('change', day=16, text='昨天的单改量'), **overrides)
+                _, result, calls = self.run_case(
+                    [previous, today, update], [first, second], [[old], [old, current], [old, current]],
+                    'bad-ref-' + str(index),
+                )
+                self.assertEqual(len(calls), 2)
+                last = result['messages'][-1]
+                self.assertEqual(last['execution'], 'failed')
+                self.assertEqual(last['actual'], [old, current])
+                self.assertFalse(last['comparison']['full_match'])
+                self.assertFalse(result['final']['full_match'])
+
+    def test_negated_old_amendment_and_fresh_funding_are_today_only(self):
+        old = message('negated-origin', day=11)
+        fresh = message('new-request', day=12, text='昨日那笔不用改，今天新借三天两千万')
+        first = response(old, 'needs_clarification', amount=1100)
+        second = response(fresh, 'needs_clarification', amount=2000)
+        expected = [first['current_results'][0], second['current_results'][0]]
+        _, result, calls = self.run_case([old, fresh], [first, second], [expected[:1], expected])
+        self.assertFalse(runner.historical_correction(fresh))
+        self.assertEqual(calls[1]['state'], {})
+        self.assertEqual(calls[1]['history'], [])
+        self.assertTrue(result['final']['full_match'])
+        self.assertEqual(runner.returned_view(fresh, second), second['current_results'])
+
+    def test_read_only_scoring_does_not_infer_prior_day_from_text(self):
+        same_day = message('actual', day=16)
+        current = response(same_day, 'needs_clarification', amount=2800)
+        message_only = message('later', day=16, text='昨日的数量改为两千万元')
+        actual = self.reference_notice(message_only, current)
+        self.assertEqual(runner.scope(message_only), runner.scope(same_day))
+        self.assertEqual(runner.returned_view(message_only, actual), actual['current_results'])
+        old_response = deepcopy(actual)
+        old_response['state']['business_date'] = runner.scope(message('earlier', day=15))[2]
+        with self.assertRaisesRegex(ValueError, 'RESPONSE_SCOPE_MISMATCH'):
+            runner.returned_view(message_only, old_response)
 
     def test_missing_public_view_is_execution_failure_not_empty_success(self):
         msg = message('missing')

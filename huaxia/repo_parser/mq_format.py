@@ -38,6 +38,7 @@ from huaxia.repo_parser.collateral_binding import (
     is_collateral_action, mark_inquiry_review,
 )
 from huaxia.repo_parser.fuzzy_enrichment import _lookup_persisted_bond, account_binding
+from huaxia.identity import counterparty_org_text, slot_entity_matches
 from huaxia.repo_parser.targets import _reference_ids, money_effect_blocked, pending_amendment, source_quote_id
 
 REPO_TOPIC_DEAL_DEFAULT = 'huaxia.repo.deal'
@@ -239,7 +240,7 @@ def _persisted_account_entity(state: dict[str, Any], role: str, raw_name: str) -
     if not isinstance(accounts, dict):
         return None
     ent = accounts.get(f'{role}|{raw_clean}')
-    if isinstance(ent, dict) and ent.get('match_status') != 'ambiguous':
+    if slot_entity_matches(role, ent) and ent.get('match_status') != 'ambiguous':
         return ent
     return None
 
@@ -327,14 +328,17 @@ def _resolve_entity_alignment(
 ) -> tuple[str, str, str]:
     """返回 `(对齐后标准名称, 业务库主键 primary_key, 标准代码 code)`。"""
     raw_clean = str(raw_name or '').strip()
-    ent = slot_entity if (isinstance(slot_entity, dict) and slot_entity.get('match_status') != 'ambiguous') else None
+    if preferred_types not in (('plan',), ('org',), ('institution',)):
+        return raw_clean, '', ''
+    role = 'our_account' if preferred_types == ('plan',) else 'counterparty_institution'
+    ent = slot_entity if slot_entity_matches(role, slot_entity) and slot_entity.get('match_status') != 'ambiguous' else None
     cache_key = (raw_clean, tuple(preferred_types))
     if ent is None and align_cache is not None and cache_key in align_cache:
         return align_cache[cache_key]
     if ent is None and raw_clean and fuzzy_service is not None and hasattr(fuzzy_service, 'lookup_best_entity'):
         try:
             cand = fuzzy_service.lookup_best_entity(raw_clean, preferred_types)
-            if isinstance(cand, dict) and cand.get('match_status') != 'ambiguous' and float(cand.get('score') or 0.0) >= 0.80:
+            if slot_entity_matches(role, cand) and cand.get('match_status') != 'ambiguous' and float(cand.get('score') or 0.0) >= 0.80:
                 ent = cand
         except Exception:  # noqa: BLE001
             ent = None
@@ -609,7 +613,8 @@ def build_repo_mq_messages(
     并将跨轮持久化的业务编号账本写入 `enriched_result['state']['_repo_mq_ledger']`。
     """
     del business_rows
-    if money_effect_blocked(enriched_result):
+    ack_res = (enriched_result.get('message_analysis') or {}).get('ack_resolution') or {}
+    if money_effect_blocked(enriched_result) or ack_res.get('effect') in ('proposer_self_ack', 'target_held'):
         return []
 
     topics = {**get_configured_repo_topics(), **(topics_override or {})}
@@ -675,7 +680,7 @@ def build_repo_mq_messages(
         else:
             inst_slot = account_binding(es_info, 'counterparty_institution', raw_inst, allow_fuzzy=True) if msg_dir == 'received' else None
             inst_std, inst_pk, _ = _resolve_entity_alignment(
-                raw_inst, inst_slot or None, fuzzy_service, ('institution',), align_cache=align_cache
+                raw_inst, inst_slot or None, fuzzy_service, ('org',), align_cache=align_cache
             )
 
         # QT 编号不随期限变化。只从最新快照查当前档位，旧账的期限键不参与匹配。
@@ -925,31 +930,20 @@ def build_repo_mq_messages(
             our_prod_raw,
             our_slot or None,
             fuzzy_service,
-            ('product', 'plan', 'institution'),
+            ('plan',),
             align_cache=align_cache,
         )
         our_prod_std, our_prod_pk = _carry_forward_aligned_entity(
             our_prod_raw, our_prod_std, our_prod_pk, prev_snap,
             str(prev_raw_names.get('ourProduct') or ''), 'ourProduct', 'ourProductId',
-            cleared=('our_account_raw' in inq_turn_cleared),
+            cleared=('our_account_raw' in inq_turn_cleared or prev_raw_names.get('ourProductType') != 'plan'),
         )
 
         cp_prod_raw = str(inf.get('counterparty_account_raw') or '').strip()
-        cp_slot = account_binding(es_info, 'counterparty_account', cp_prod_raw, allow_fuzzy=True) or _persisted_account_entity(state, 'counterparty_account', cp_prod_raw)
-        cp_prod_std, cp_prod_pk, _ = _resolve_entity_alignment(
-            cp_prod_raw,
-            cp_slot or None,
-            fuzzy_service,
-            ('plan', 'product', 'institution'),
-            align_cache=align_cache,
-        )
-        cp_prod_std, cp_prod_pk = _carry_forward_aligned_entity(
-            cp_prod_raw, cp_prod_std, cp_prod_pk, prev_snap,
-            str(prev_raw_names.get('counterpartyProduct') or ''), 'counterpartyProduct', 'counterpartyProductId',
-            cleared=('counterparty_account_raw' in inq_turn_cleared),
-        )
+        # 对手产品没有可核主数据。保留原始户名，不能复活前一版缓存的本方计划主键。
+        cp_prod_std, cp_prod_pk = cp_prod_raw, ''
 
-        cp_inst_raw = str(inf.get('counterparty_institution_raw') or cp_inst_default).strip()
+        cp_inst_raw = counterparty_org_text(inf) or (cp_inst_default if cp_inst_default != cp_prod_raw else '')
         if broker_label_id(cp_inst_raw):
             cp_inst_raw = ''
         cp_inst_slot = account_binding(es_info, 'counterparty_institution', cp_inst_raw, allow_fuzzy=True) or _persisted_account_entity(state, 'counterparty_institution', cp_inst_raw)
@@ -957,7 +951,7 @@ def build_repo_mq_messages(
             cp_inst_raw,
             cp_inst_slot or None,
             fuzzy_service,
-            ('institution',),
+            ('org',),
             align_cache=align_cache,
         )
         cp_inst_std, cp_inst_pk = _carry_forward_aligned_entity(
@@ -1022,6 +1016,7 @@ def build_repo_mq_messages(
         rec_entry['last_snapshot'] = copy.deepcopy(d_payload)
         rec_entry['last_raw_names'] = {
             'ourProduct': our_prod_raw,
+            'ourProductType': 'plan' if our_prod_pk else '',
             'counterpartyProduct': cp_prod_raw,
             'counterpartyInstitution': cp_inst_raw,
         }

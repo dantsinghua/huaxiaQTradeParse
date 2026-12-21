@@ -241,7 +241,7 @@ class TestP03MultiTurnEntityPersistenceAndPostOcrEs:
         master1 = {
             'records': [],
             'fuzzy_matches': [
-                _hit(raw1, '华夏合盈46号', entity_type='product', entity_id='prod-hx46',
+                _hit(raw1, '华夏合盈46号', entity_type='plan', entity_id='prod-hx46',
                      code='HXHY46', primary_key='PK_HX46', short_name='华夏合盈46号', full_name='华夏理财合盈46号'),
                 _hit(raw1, '西藏信托128号', entity_type='plan', entity_id='plan-xz128',
                      code='XZXT128', primary_key='PK_XZ128', short_name='西藏信托128号', full_name='西藏信托128号资管计划'),
@@ -250,7 +250,7 @@ class TestP03MultiTurnEntityPersistenceAndPostOcrEs:
         r1, st1 = _workflow_turn(m1, master_data=master1)
         assert st1.get('resolved_entities', {}).get('accounts')
         assert r1['business_rows'][0]['our_account_code'] == 'HXHY46'
-        assert r1['business_rows'][0]['counterparty_code'] == 'XZXT128'
+        assert r1['business_rows'][0]['counterparty_code'] == ''
 
         mq1 = build_repo_mq_messages(
             r1, message=m1, session_id='p03-oral', es_resolved=r1['es_entity_recognitions'],
@@ -259,7 +259,7 @@ class TestP03MultiTurnEntityPersistenceAndPostOcrEs:
         assert len(mq1) == 1
         assert mq1[0]['payload']['eventType'] == 'inquiry.created'
         assert mq1[0]['payload']['data']['ourProductId'] == 'PK_HX46'
-        assert mq1[0]['payload']['data']['counterpartyProductId'] == 'PK_XZ128'
+        assert mq1[0]['payload']['data']['counterpartyProductId'] == ''
         ledger_after_1 = copy.deepcopy(r1['state']['_repo_mq_ledger'])
 
         # Turn 2: "成交" — 自身无任何实体词，fuzzy_matches 为空
@@ -268,7 +268,7 @@ class TestP03MultiTurnEntityPersistenceAndPostOcrEs:
         assert len(r2['deal_results']) == 1
         assert r2['business_rows'][0]['intent_category'] == '成交'
         assert r2['business_rows'][0]['our_account_code'] == 'HXHY46'
-        assert r2['business_rows'][0]['counterparty_code'] == 'XZXT128'
+        assert r2['business_rows'][0]['counterparty_code'] == ''
 
         r2['state']['_repo_mq_ledger'] = ledger_after_1
         mq2 = build_repo_mq_messages(
@@ -278,7 +278,7 @@ class TestP03MultiTurnEntityPersistenceAndPostOcrEs:
         assert len(mq2) == 1
         assert mq2[0]['payload']['eventType'] == 'deal.created'
         assert mq2[0]['payload']['data']['ourProductId'] == 'PK_HX46'
-        assert mq2[0]['payload']['data']['counterpartyProductId'] == 'PK_XZ128'
+        assert mq2[0]['payload']['data']['counterpartyProductId'] == ''
         assert st2.get('resolved_entities', {}).get('accounts')
 
     def test_multiturn_deal_turn2_never_emits_spurious_deal_updated_wiping_pks(self):
@@ -287,7 +287,7 @@ class TestP03MultiTurnEntityPersistenceAndPostOcrEs:
         master1 = {
             'records': [],
             'fuzzy_matches': [
-                _hit(raw1, '华夏合盈46号', entity_type='product', entity_id='prod-hx46',
+                _hit(raw1, '华夏合盈46号', entity_type='plan', entity_id='prod-hx46',
                      code='HXHY46', primary_key='PK_HX46', short_name='华夏合盈46号'),
                 _hit(raw1, '西藏信托128号', entity_type='plan', entity_id='plan-xz128',
                      code='XZXT128', primary_key='PK_XZ128', short_name='西藏信托128号'),
@@ -302,7 +302,7 @@ class TestP03MultiTurnEntityPersistenceAndPostOcrEs:
         assert mq1[0]['payload']['eventType'] == 'deal.created'
         assert mq1[0]['payload']['data']['version'] == 1
         assert mq1[0]['payload']['data']['ourProductId'] == 'PK_HX46'
-        assert mq1[0]['payload']['data']['counterpartyProductId'] == 'PK_XZ128'
+        assert mq1[0]['payload']['data']['counterpartyProductId'] == ''
         ledger_after_1 = copy.deepcopy(r1['state']['_repo_mq_ledger'])
 
         # Turn 2: "成交"（即便传入空 es_resolved={} 且无 resolved_entities，mq_format 的 prev_snap 守卫仍不得清空主键）

@@ -48,7 +48,7 @@ def _mm_msg(mid: str, raw_text: str, direction: str = 'sent', time_s: str = '10:
 
 class ReviewBatch2EnginesTests(unittest.TestCase):
     def test_00_pic_placeholder_ocr_gate_in_spot_and_context_workflows(self):
-        # 1) 现券工作流：content_type='text' 但包含 [/pic/...] 且带原图进入 prompt 节点时，空 ocr_output 必须阻断
+        # 含占位符的图文需先转录，坏转录不可只解析剩余正文。
         spot_msg = {
             'message_id': 'ocr-pic-spot-1',
             'conversation_id': 'conv-ocr-pic-spot',
@@ -59,23 +59,68 @@ class ReviewBatch2EnginesTests(unittest.TestCase):
         pre_spot = prepare_spot_context(json.dumps(spot_msg, ensure_ascii=False), images_present=True)
         self.assertEqual((pre_spot['fast'], pre_spot['image_mode']), ('no', 'yes'))
 
+        def check_caption(original, pre, prepare, prompt):
+            missing = prepare(json.dumps(original), images_present=False)
+            self.assertEqual((missing['fast'], missing['image_mode']), ('yes', 'no'))
+            for bad in (None, '', '   ', '{', '{}'):
+                with self.subTest(domain=prompt.__name__, missing=bad is None):
+                    out = missing if bad is None else prompt(
+                        pre['message_json'], pre['state_json'], ocr_output=bad,
+                        security_base_state_json=pre['security_base_state_json'],
+                    )
+                    if bad is not None:
+                        self.assertEqual(out['security_blocked'], 'yes')
+                        self.assertFalse(out['payload_json'])
+                    self.assertEqual(out['processing_status'], 'ok')
+                    result = json.loads(out['result_json'])
+                    self.assertEqual(result['message_analysis']['ignored_reason'], 'MEDIA_CAPTION')
+                    self.assertFalse(any(result.get(k) for k in (
+                        'issues', 'business_rows', 'deal_results', 'quote_results',
+                        'amendment_results', 'entity_lookup_requests', 'collateral_results',
+                    )))
+                    state = json.loads(out['state_json'])
+                    self.assertIn(original['message_id'], state['seen_message_ids'])
+                    self.assertFalse(any(state.get(k) for k in ('inquiries', 'quotes', 'deals')))
+
+        def assert_combined(original, pre, out):
+            caption = json.loads(pre['message_json'])['raw_text']
+            parsed = json.loads(out['message_json'])
+            self.assertTrue(caption)
+            self.assertNotIn('[/pic/', caption.lower())
+            self.assertEqual(parsed['source_raw_text'], original['raw_text'])
+            self.assertEqual(parsed['ocr_status'], 'ok')
+            self.assertTrue(parsed['ocr_text_normalized'])
+            self.assertEqual(parsed['raw_text'], caption + '\n' + parsed['ocr_text_normalized'])
+
+        check_caption(spot_msg, pre_spot, prepare_spot_context, prepare_spot_prompt)
+        # 占位符之外没有文字的原图，转录失败仍须展示诊断。
+        pure_spot = dict(spot_msg, raw_text='[/pic/ocr-only.png]')
+        pre_pure_spot = prepare_spot_context(json.dumps(pure_spot), images_present=True)
         for empty_ocr in ('', '   '):
             # 有文字的图文消息：空转录不阻断、不当成注入，只用原文字继续解析；坏转录不进 payload，并记 OCR_FAILED
             failed_spot = prepare_spot_prompt(
-                pre_spot['message_json'],
-                pre_spot['state_json'],
+                pre_pure_spot['message_json'],
+                pre_pure_spot['state_json'],
                 ocr_output=empty_ocr,
-                security_base_state_json=pre_spot['security_base_state_json'],
+                security_base_state_json=pre_pure_spot['security_base_state_json'],
             )
-            self.assertEqual(failed_spot['security_blocked'], 'no')
-            fail_payload = json.loads(failed_spot['payload_json'])
-            self.assertEqual(fail_payload['message']['raw_text'], spot_msg['raw_text'])
-            self.assertEqual(fail_payload['message']['ocr_status'], 'failed')
+            # 纯图没有可用转录，保留诊断及原文。
+            self.assertEqual(failed_spot['security_blocked'], 'yes')
+            self.assertEqual(failed_spot['payload_json'], '')
+            self.assertEqual(failed_spot['processing_status'], 'needs_clarification')
+            failed = json.loads(failed_spot['result_json'])
+            self.assertIn({'message_id': 'ocr-pic-spot-1', 'code': 'OCR_FAILED'}, failed['issues'])
+            self.assertFalse(any(failed.get(k) for k in ('business_rows', 'current_results', 'quote_results', 'deal_results')))
+            cleared = json.loads(failed_spot['message_json'])
+            self.assertEqual(cleared['ocr_status'], 'failed')
+            self.assertEqual(cleared['raw_text'], '')
+            self.assertEqual(cleared['source_raw_text'], pure_spot['raw_text'])
+            # 强制进入复核分支也应保持原缺失提示，不能由模型补造交易。
             fin_failed = finalize_spot_context(
                 '{"events":[]}',
                 failed_spot['message_json'],
-                pre_spot['state_json'],
-                security_base_state_json=pre_spot['security_base_state_json'],
+                pre_pure_spot['state_json'],
+                security_base_state_json=pre_pure_spot['security_base_state_json'],
             )
             self.assertEqual(fin_failed['processing_status'], 'needs_clarification')
             self.assertIn(
@@ -91,23 +136,38 @@ class ReviewBatch2EnginesTests(unittest.TestCase):
         )
         self.assertEqual(ok_spot['security_blocked'], 'no')
         self.assertIn('25农行永续债01BC', json.loads(ok_spot['payload_json'])['message']['raw_text'])
+        self.assertEqual(json.loads(ok_spot['message_json'])['ocr_status'], 'ok')
+        self.assertNotIn(spot_msg['raw_text'], json.loads(ok_spot['payload_json'])['message']['raw_text'])
+        assert_combined(spot_msg, pre_spot, ok_spot)
 
-        # 2) 资金上下文工作流：content_type='text' 含 [/pic/...] 时，空 ocr_output 同样返回 OCR_TRANSCRIPTION_MISSING
+        # 资金也区分图文消息和纯图。纯图缺少转录响应时保留原诊断。
         mm_pic = _mm_msg('ocr-pic-mm-1', '麻烦看下截图报价 [/pic/mm_quote.jpg]', direction='received')
         pre_mm = prepare_context(json.dumps(mm_pic, ensure_ascii=False), images_present=True)
         self.assertEqual((pre_mm['fast'], pre_mm['image_mode']), ('no', 'yes'))
 
+        check_caption(mm_pic, pre_mm, prepare_context, prepare_prompt)
+        pure_mm = dict(mm_pic, raw_text='[/pic/ocr-only.png]')
+        pre_pure_mm = prepare_context(json.dumps(pure_mm), images_present=True)
         for empty_ocr in ('', '   '):
             blocked_mm = prepare_prompt(
-                pre_mm['message_json'],
-                pre_mm['state_json'],
+                pre_pure_mm['message_json'],
+                pre_pure_mm['state_json'],
                 ocr_output=empty_ocr,
-                security_base_state_json=pre_mm['security_base_state_json'],
+                security_base_state_json=pre_pure_mm['security_base_state_json'],
             )
             self.assertEqual(blocked_mm['security_blocked'], 'yes')
             self.assertEqual(blocked_mm['processing_status'], 'security_blocked')
             res_mm = json.loads(blocked_mm['result_json'])
             self.assertEqual(res_mm['security']['rule_ids'], ['OCR_TRANSCRIPTION_MISSING'])
+
+        # 纯图有转录响应但内容损坏时，资金保留 OCR_FAILED 诊断。
+        bad_mm = prepare_prompt(
+            pre_pure_mm['message_json'], pre_pure_mm['state_json'], ocr_output='{',
+            security_base_state_json=pre_pure_mm['security_base_state_json'],
+        )
+        self.assertEqual(bad_mm['processing_status'], 'needs_clarification')
+        self.assertIn({'message_id': mm_pic['message_id'], 'code': 'OCR_FAILED'},
+                      json.loads(bad_mm['result_json'])['issues'])
 
         ok_mm = prepare_prompt(
             pre_mm['message_json'],
@@ -116,6 +176,7 @@ class ReviewBatch2EnginesTests(unittest.TestCase):
             security_base_state_json=pre_mm['security_base_state_json'],
         )
         self.assertEqual(ok_mm['security_blocked'], 'no')
+        assert_combined(mm_pic, pre_mm, ok_mm)
 
     def test_p0_8_collateral_not_mutated_on_apply_events_rollback_and_context_store_commits(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -648,7 +709,7 @@ class ReviewBatch2EnginesTests(unittest.TestCase):
                 self.assertIn({'message_id': f'amb-2-{bare_cancel}', 'code': 'AMBIGUOUS_CANCEL_TARGET'}, r_amb['issues'])
                 self.assertTrue(all(q['status'] == 'active' for q in r_amb['state']['quotes']))
 
-        # [withdraw msg] 撤回非成交单行情与询价
+        # 系统撤回副本仅留忽略原因。明确业务撤单仍走上方验证。
         r_wq1 = process_spot_message({
             'message_id': 'wq-1',
             'conversation_id': 'conv-wq',
@@ -661,8 +722,9 @@ class ReviewBatch2EnginesTests(unittest.TestCase):
             'message_direction': 'received',
             'raw_text': '[withdraw msg]1.12Y(休2) 24蚌高01 253638.SH 私募债 1.99* -- / 1.97* 2000 AA 【国利】',
         }, r_wq1['state'])
-        self.assertEqual(r_wq2['message_intents'], ['CANCEL'])
-        self.assertEqual(r_wq2['state']['quotes'][0]['status'], 'cancelled')
+        self.assertEqual(r_wq2['message_analysis']['ignored_reason'], 'WITHDRAWN_COPY')
+        self.assertEqual(r_wq2['state']['quotes'], r_wq1['state']['quotes'])
+        self.assertFalse(any(r_wq2.get(k) for k in ('quote_results', 'amendment_results', 'deal_results', 'withdrawn_results')))
 
         r_wi1 = process_spot_message({
             'message_id': 'wi-1',
@@ -676,7 +738,9 @@ class ReviewBatch2EnginesTests(unittest.TestCase):
             'message_direction': 'sent',
             'raw_text': '[withdraw msg]242580017.IB 25农行永续债01BC 2.23 bid 5000',
         }, r_wi1['state'])
-        self.assertEqual(r_wi2['state']['inquiries'][0]['status'], 'cancelled')
+        self.assertEqual(r_wi2['message_analysis']['ignored_reason'], 'WITHDRAWN_COPY')
+        self.assertEqual(r_wi2['state']['inquiries'], r_wi1['state']['inquiries'])
+        self.assertFalse(any(r_wi2.get(k) for k in ('quote_results', 'amendment_results', 'deal_results', 'withdrawn_results')))
 
     def test_p1_9_entity_resolution_field_type_scoping_and_bare_bond_code_match(self):
         snapshot = {

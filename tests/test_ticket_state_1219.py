@@ -46,7 +46,8 @@ class TicketStateTest(unittest.TestCase):
         self.assertEqual(len(state['inquiries']), 1)
         self.assertEqual(len(state['quotes']), 1)
         f = state['inquiries'][0]['fields']
-        self.assertIsNone(f.get('our_direction'))
+        self.assertEqual(f.get('our_direction'), 'bid')
+        self.assertEqual(f.get('our_direction_source'), 'default_bid')
         self.assertIsNone(f.get('counter_yield_pct'))
         self.assertIsNone(f.get('counter_volume_wan'))
         return state
@@ -78,12 +79,21 @@ class TicketStateTest(unittest.TestCase):
 
     def test_focus_alone_cannot_supply_a_book_size(self):
         before = self._open_bilateral_inquiry('4200/3000')
-        for text in ('2.18', '2.25出', '2.19出', '2.18收', '2.18出吗？', '如果能出2.18', '2.18出 先挂'):
+        # 明确的对手 BID 取反向，其他分支保持买入。方向明确也不能借用未匹配的盘口量。
+        for text, expected_side in (
+            ('2.18', 'bid'),
+            ('2.25出', 'bid'),
+            ('2.19出', 'bid'),
+            ('2.18收', 'ofr'),
+            ('2.18出吗？', 'bid'),
+            ('如果能出2.18', 'bid'),
+            ('2.18出 先挂', 'bid'),
+        ):
             with self.subTest():
                 result, _ = _turn(before, text, sender_id='peer')
                 f = result['state']['inquiries'][0]['fields']
                 self.assertIsNone(f.get('counter_volume_wan'))
-                self.assertIsNone(f.get('our_direction'))
+                self.assertEqual(f.get('our_direction'), expected_side)
 
     def test_book_quantity_requires_a_unique_live_quote_from_the_same_party(self):
         for scenario in ('unlinked', 'superseded', 'sender', 'market', 'other_bond', 'ambiguous', 'stale'):
@@ -294,7 +304,7 @@ class TicketStateTest(unittest.TestCase):
                 self.assertFalse(unchanged['amendment_results'])
                 self.assertFalse(_wire(unchanged, message))
 
-    def test_cross_day_amendment_requires_a_reference_or_previous_trade_instruction(self):
+    def test_cross_day_amendment_requires_reference_to_original_message(self):
         day_one, _ = _turn({}, TICKET)
         tomorrow = '2026-06-12 09:15:00'
         for instruction in ('产品名改为' + NEW_NAME, '量改为2600万', '963128.IB 改量2600万'):
@@ -305,7 +315,11 @@ class TicketStateTest(unittest.TestCase):
         replied, _ = _turn(day_one['state'], '产品名：' + NEW_NAME, message_time=tomorrow, reply_to_message_id='m-1')
         self.assertEqual(replied['state']['deals'][0]['fields']['buyer_raw'], NEW_NAME)
         prior, _ = _turn(day_one['state'], '更正上一笔买入方产品为' + NEW_NAME, message_time=tomorrow)
-        self.assertEqual(prior['state']['deals'][0]['fields']['buyer_raw'], NEW_NAME)
+        # 跨日“上一笔”没有消息级引用，不授权修改昨日成交。
+        self.assertEqual(prior['state']['deals'], day_one['state']['deals'])
+        self.assertFalse(prior['amendment_results'])
+        self.assertEqual(replied['state']['deals'][0]['deal_id'], day_one['state']['deals'][0]['deal_id'])
+        self.assertEqual(replied['state']['deals'][0]['version'], day_one['state']['deals'][0]['version'] + 1)
 
     def test_short_correction_never_creates_or_duplicates_deals(self):
         correction = '26青云01 2kw 26青云02 4kw，更正这两笔交易'

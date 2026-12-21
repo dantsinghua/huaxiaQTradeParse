@@ -18,8 +18,8 @@ import zipfile
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
 from huaxia.context_client import DifyContextClient
-from scripts.test_context_dify import (MESSAGE_FIELDS, FIELDS, compare, fields,
-                                       attempt_summary, publication, digest, scope, write_json,
+from scripts.test_context_dify import (FIELDS, accept_response, core_message, compare, fields,
+                                       attempt_summary, publication, digest, reference_id, request_scope, write_json,
                                        returned_view, rescore_case_views)
 from scripts.export_excel_results import Workbook, NS, scalar
 
@@ -38,17 +38,20 @@ def publication_identity(record):
     return record.get('app_id'), record.get('dsl_sha256')
 
 
-def captured_other_views(case):
+def captured_other_views(case, *, references=None):
     """Scope identity, not inquiry IDs, defines the unsubmitted saved views."""
-    views, before = {}, {}
+    views, before, accepted = {}, {}, {}
     for row in case['messages']:
         message = row['request']['message']
-        key = scope(message)
-        before[row['message_id']] = deepcopy([r for other, current in views.items()
-                                              if other != key for r in current])
-        if row['execution'] != 'succeeded':
+        if row['execution'] != 'succeeded' or row['message_id'] != message['message_id']:
             raise ValueError('SOURCE_REQUEST_UNAVAILABLE')
-        views[key] = returned_view(message, row.get('result', {}))
+        key, current = accept_response(row['request'], row.get('result', {}), accepted)
+        ref = reference_id(message)
+        if references is not None:
+            references[row['message_id']] = {ref: accepted[ref]} if ref else {}
+        before[row['message_id']] = deepcopy([r for other, records in views.items()
+                                              if other != key for r in records])
+        views[key] = current
     return before
 
 
@@ -64,14 +67,15 @@ def load_snapshots(source):
         if corrected['final']['full_match'] is not True or any(
                 row['comparison']['full_match'] is not True for row in corrected['messages']):
             raise ValueError('SOURCE_RETURNED_VIEW_NOT_GREEN: ' + case['case_id'])
-        other_views = captured_other_views(case)
+        references = {}
+        other_views = captured_other_views(case, references=references)
         for row in case['messages']:
             request = deepcopy(row['request'])
             if set(request) != {'message', 'state', 'history'}:
                 raise ValueError('REQUEST_KEYS_NOT_ALLOWED')
-            if set(request['message']) != set(MESSAGE_FIELDS):
+            if request['message'] != core_message(request['message']):
                 raise ValueError('MESSAGE_KEYS_NOT_ALLOWED')
-            if any(set(message) != set(MESSAGE_FIELDS) for message in request['history']):
+            if any(message != core_message(message) for message in request['history']):
                 raise ValueError('HISTORY_KEYS_NOT_ALLOWED')
             if row['execution'] != 'succeeded' or row['expected'] is None:
                 raise ValueError('SOURCE_REQUEST_OR_EXPECTATION_UNAVAILABLE')
@@ -79,6 +83,7 @@ def load_snapshots(source):
             # Other scopes come only from the preceding REAL result, never from gold.
             snapshots.append({'case_id': case['case_id'], 'index': row['index'],
                               'message_id': row['message_id'], 'request': request,
+                              'reference_scopes': references[row['message_id']],
                               'other_scope_actual': other_scopes, 'expected': deepcopy(row['expected']),
                               'source_run_id': row['workflow_run_id'], 'source_file': str(path),
                               'source_workflow_id': row['workflow_id']})
@@ -109,6 +114,8 @@ def call_snapshot(snapshot, client, scheduled, origin, wall_origin, metadata, ac
                attempts=[], attempt_evidence_complete=False, execution='failed')
     try:
         row['publication_before'] = publication(metadata)
+        accepted = snapshot.get('reference_scopes') or {}
+        request_scope(snapshot['request'], accepted)
         result, evidence = client.parse(**deepcopy(snapshot['request']))
         row.update(result=result, evidence=evidence, attempts=evidence.get('attempts', []),
                    attempt_evidence_complete='attempts' in evidence,
@@ -116,7 +123,8 @@ def call_snapshot(snapshot, client, scheduled, origin, wall_origin, metadata, ac
         if evidence['workflow_id'] != snapshot['source_workflow_id']:
             row['error_code'] = 'WORKFLOW_ID_MISMATCH'
             raise ValueError(row['error_code'])
-        current = returned_view(snapshot['request']['message'], result)
+        current = returned_view(snapshot['request']['message'], result, accepted=accepted,
+                                prior=snapshot['request']['state'])
         row.update(execution='succeeded', actual=deepcopy(snapshot['other_scope_actual'])+current,
                    actual_basis='latest_returned_current_results_per_scope')
     except Exception as exc:
@@ -142,11 +150,16 @@ def export_book(rows, summary, output):
     for row in rows:
         path = row['source_file']
         if path not in sources:
-            sources[path] = captured_other_views(read_json(Path(path)))
-        row['other_scope_actual'] = sources[path][row['message_id']]
+            references = {}
+            sources[path] = captured_other_views(read_json(Path(path)), references=references), references
+        views, references = sources[path]
+        row['other_scope_actual'] = views[row['message_id']]
         row['actual'] = deepcopy(row['other_scope_actual'])
         if row['execution'] == 'succeeded':
-            row['actual'] += returned_view(row['request']['message'], row.get('result', {}))
+            accepted = references[row['message_id']]
+            request_scope(row['request'], accepted)
+            row['actual'] += returned_view(row['request']['message'], row.get('result', {}),
+                                           accepted=accepted, prior=row['request']['state'])
         row['comparison'] = compare(row['expected'], row['actual'])
         if row['execution'] != 'succeeded':
             row['comparison'].update(full_match=False, reason='EXECUTION_FAILED')

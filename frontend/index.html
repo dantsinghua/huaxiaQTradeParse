@@ -120,17 +120,6 @@
         <div id="spot-inspector-group" class="domain-inspector-group">
           <div class="mono turn-workflow" id="spot-workflow"></div>
           <div class="turn-notices" id="spot-notices" role="status"></div>
-          <div class="inspector-card glass-panel" id="spot-active-bonds-card" style="display:none;">
-            <div class="rb-filter-bar">
-              <div class="card-title">
-                <span class="spark"></span>
-                <span>当前在询 / 在聊债券列表（点击切换在聊债券）</span>
-                <span class="mini-badge mono" id="spot-active-bonds-count">0 只</span>
-              </div>
-              <button class="rb-reset-pill active" id="btn-focus-all-bonds" onclick="window.hxApp.selectFocusedBond('')">全部在聊</button>
-            </div>
-            <div class="rb-grid" id="spot-active-bonds-grid"></div>
-          </div>
 
           <div class="inspector-card glass-panel">
             <div class="card-header">
@@ -220,7 +209,7 @@
 
           <div class="inspector-card glass-panel" id="batch-quotes-card" style="display:none;">
             <div class="card-header" style="margin-bottom:8px;">
-              <div class="card-title"><span class="spark"></span><span>多债券报价 / 格式化行情识别明细</span></div>
+              <div class="card-title"><span class="spark"></span><span>本轮现券报价明细</span></div>
               <span style="font-size:11.5px;color:var(--text-secondary);" id="batch-quotes-count"></span>
             </div>
             <div class="table-scroll">
@@ -229,6 +218,18 @@
                 <tbody id="batch-quotes-tbody"></tbody>
               </table>
             </div>
+          </div>
+
+          <div class="inspector-card glass-panel" id="spot-active-bonds-card" style="display:none;">
+            <div class="rb-filter-bar">
+              <div class="card-title">
+                <span class="spark"></span>
+                <span>本轮与同会话询价记录</span>
+                <span class="mini-badge mono" id="spot-active-bonds-count">0 笔</span>
+              </div>
+              <button class="rb-reset-pill active" id="btn-focus-all-bonds" onclick="window.hxApp.selectFocusedBond('')">返回本轮解析</button>
+            </div>
+            <div class="rb-grid" id="spot-active-bonds-grid"></div>
           </div>
 
           <div class="inspector-card glass-panel" id="spot-es-entities-card" style="display:none;">

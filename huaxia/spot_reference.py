@@ -6,11 +6,12 @@ import re
 
 if 'load_spot_state' not in globals():
     from huaxia.spot_bond_context import (
-        BANK_SHORT_ALIASES, GENERIC_BOND_STEMS, _build_bond_aliases, _field_anchor_key, _party_conflict,
-        _upsert_bond_anchor, load_spot_state,
+        BANK_SHORT_ALIASES, GENERIC_BOND_STEMS, _build_bond_aliases, _business_date, _field_anchor_key, _party_conflict,
+        _message_epoch_hours, _reply_deals, _upsert_bond_anchor, load_spot_state,
     )
-    from huaxia.bond_identity import _search, _select, bond_code_parts, bond_name_key
-    from huaxia.spot_bond_parser import norm_spot_text, parse_deal_tickets, strip_broker_decor
+    from huaxia.bond_identity import _search, _select, bond_code_parts, bond_name_conflict, bond_name_key
+    from huaxia.spot_bond_parser import norm_spot_text, parse_deal_tickets, parse_single_volume, strip_broker_decor
+    from huaxia.message_scope import message_scope
 
 
 # 识别报价动作前的发券人短称。完整代码、多券列表、普通应答仍交原规则。
@@ -59,7 +60,7 @@ def _stem(value):
 
 
 def _similarity(term, name):
-    if not name:
+    if not name or bond_name_conflict(term, name):
         return 0
     key, body = _stem(term), _stem(name)
     if key == body:
@@ -71,11 +72,20 @@ def _similarity(term, name):
     return 0
 
 
-def _history_fields(state):
-    yield from (state.get('bond_anchors') or {}).values()
+def _history_fields(state, day):
+    def dated(fields, source_id, trade_day=None):
+        source = (state.get('sources') or {}).get(source_id) or {}
+        stamp = trade_day or (_business_date(source) if source.get('message_time') else state.get('business_date'))
+        if stamp and day and stamp != day:
+            return {k: fields.get(k) for k in ('bond_code', 'market', 'bond_name', 'symbol', 'security_id')}
+        return fields
+
+    for anchor in (state.get('bond_anchors') or {}).values():
+        yield dated(anchor, anchor.get('updated_message_id'))
     for collection in ('deals', 'inquiries', 'quotes', 'market_quotes'):
         for rec in reversed(state.get(collection) or []):
-            yield rec.get('fields') or rec
+            yield dated(rec.get('fields') or rec, rec.get('source_message_id') or rec.get('created_message_id'),
+                        rec.get('trade_day'))
 
 
 def _local_matches(term, fields):
@@ -135,15 +145,67 @@ def ticket_reference(term, messages, *, consecutive=False):
     return rows[0] if len(rows) == 1 else None
 
 
+_RETREAT_OFFER = re.compile(
+    r'\s*[,，:：]?\s*退(?:到|至)?\s*(\d{2,4}|\d{1,2}\.\d+%?)\s*[,，:：]?\s*'
+    r'(?:再|继续)\s*出\s*(\d+(?:\.\d+)?\s*(?:kw?|ed?|w|千万|亿元?|万元?|元)?)\s*[。!~]*', re.I,
+)
+
+
+def _receipt_anchor(term, message, state, quoted):
+    """只从明确成交取本券参考收益率。跨段只看同日同一对私聊参与人紧邻的连续对方回单。"""
+    day = _business_date(message)
+    now = _message_epoch_hours(message.get('message_time'))
+    if now is None or day == '1970-01-01' or message.get('conversation_type') == 'group':
+        return None
+    rows = []
+    for deal in _reply_deals(state, message) if quoted else state.get('deals', ()):
+        source = (state.get('sources') or {}).get(deal.get('source_message_id')) or {}
+        when = _message_epoch_hours(deal.get('trade_time') or source.get('message_time'))
+        if (deal.get('status') in ('confirmed', 'matched') and when is not None and when <= now
+                and (deal.get('trade_day') or _business_date(source)) == day):
+            rows.append(deal['fields'])
+    if not quoted and not state.get('seen_message_ids') and not rows:
+        pair = ('our_trader_name', 'counterparty_name', 'counterparty_institution')
+        trader, peer, institution = (str(message.get(k) or '').strip() for k in pair)
+        if (trader == peer or message.get('sender_name') != trader
+                or any(name in ('', '本方', '我方', '对方', '对手', '对手方', '匿名', '我方交易员', '对手方经纪商')
+                       for name in (trader, peer))):
+            return None
+        previous = message.get('preceding_private_messages')
+        if not isinstance(previous, list):
+            return None
+        for prior in reversed(previous[-6:]):
+            if not isinstance(prior, dict) or prior.get('message_direction') != 'received' or prior.get('withdrawn'):
+                break
+            when = _message_epoch_hours(prior.get('message_time'))
+            if (when is None or when > now or _business_date(prior) != day or prior.get('sender_name') != peer
+                    or tuple(str(prior.get(k) or '').strip() for k in pair) != (trader, peer, institution)
+                    or not prior.get('message_id') or prior.get('message_id') == message.get('message_id')):
+                return None
+            scoped, reason = message_scope(prior, 'spot')
+            if reason:
+                break
+            tickets, tail = parse_deal_tickets(scoped.get('raw_text') or '', message_direction='received')
+            if not tickets or tail.strip():
+                break
+            rows.extend(tickets)
+            now = when
+    matches = {
+        (f.get('bond_code'), f.get('market'), f.get('bond_name'), f.get('yield_pct'))
+        for f in rows if _similarity(term, f.get('bond_name'))
+    }
+    if len(matches) != 1:
+        return None
+    code, market, name, rate = matches.pop()
+    if code and rate is not None:
+        return {'bond_code': code, 'market': market, 'bond_name': name, 'last_yield_pct': rate}
+    return None
+
+
 def prepare_reference(message, previous, service=None, history=(), *, prior_ticket=None):
     """在现券引擎启动前解析短称。前态及解析器收到的原文都保持不变。"""
     term = short_reference(message.get('raw_text') or '')
-    if (
-        not term
-        or message.get('target_quote_id')
-        or message.get('reply_to_message_id')
-        or message.get('reply_reference')
-    ):
+    if not term:
         return previous, None
     sid = message.get('conversation_id')
     state = previous or {}
@@ -151,10 +213,31 @@ def prepare_reference(message, previous, service=None, history=(), *, prior_tick
         'seen_message_ids', ()
     ):
         return previous, None
-    rows = _local_matches(term, _history_fields(state))
+    quoted = any(message.get(k) for k in ('target_quote_id', 'reply_to_message_id', 'reply_reference', 'reply_snapshot', 'reply_context'))
+    line = strip_broker_decor(norm_spot_text(message.get('raw_text'))).strip()
+    retreat = _RETREAT_OFFER.fullmatch(line[len(term):]) if message.get('message_direction') == 'sent' else None
+    if retreat:
+        result = load_spot_state(state, message)
+        ref = _receipt_anchor(term, message, result, quoted)
+        result['_retreat_offer'] = [message['message_id'], ref, parse_single_volume(retreat[2])]
+        if ref:
+            anchor = _upsert_bond_anchor(result, bond_code=ref['bond_code'], bond_name=ref['bond_name'], market=ref['market'])
+            if term not in anchor['aliases']:
+                anchor['aliases'].append(term)
+        return result, None
+    if quoted:
+        return previous, None
+    day = _business_date(message)
+    rows = _local_matches(term, _history_fields(state, day))
     if not rows and history:
         older = [m for m in history if m.get('conversation_id') == sid]
-        prior_ticket = ticket_reference(term, older) or prior_ticket
+        current = ticket_reference(term, [m for m in older if _business_date(m) == day])
+        if current:
+            prior_ticket = current
+        elif not prior_ticket:
+            prior_ticket = ticket_reference(term, older)
+            if prior_ticket:
+                prior_ticket.pop('last_yield_pct', None)
     if not rows and prior_ticket and _similarity(term, prior_ticket.get('bond_name')):
         rows = [prior_ticket]
     risk = None

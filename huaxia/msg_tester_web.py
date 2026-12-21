@@ -69,7 +69,7 @@ from huaxia.tester_batch_export import export_batch
 from huaxia.tester_batch_io import MAX_BYTES as BATCH_MAX_BYTES
 from huaxia.tester_batch_io import _MAX_RECORD_TEXT_CHARS as BATCH_MAX_RECORD_TEXT_CHARS
 from huaxia.tester_batch_io import import_workbook, template_bytes
-from huaxia.terminal_messages import terminal_session_id
+from huaxia.terminal_messages import cap_session_id, terminal_session_id
 from huaxia.ws_hub import (
     SimpleWebSocketClient,
     compute_ws_accept,
@@ -292,7 +292,8 @@ _OVERLOAD_503_BODY = (
 class TesterWebHTTPServer(socketserver.ThreadingMixIn, http.server.HTTPServer):
     daemon_threads = True
     allow_reuse_address = True
-    request_timeout = 900
+    # 这里只约束浏览器连接空闲读写。长工作流的出站等待由 ReceiverGatewayClient 另行配置。
+    request_timeout = 60
     overload_timeout = 0.15
     max_concurrent = 64
     max_ws = 32
@@ -392,6 +393,22 @@ class TesterWebHTTPServer(socketserver.ThreadingMixIn, http.server.HTTPServer):
         super().finish_request(request, client_address)
 
 
+def _session_history_path(path: str) -> str | None:
+    """只转发会话明细、按游标翻页两个既有路由。"""
+    try:
+        parts = [urllib.parse.unquote(p, errors='strict') for p in path[len('/api/sessions/'):].split('/')]
+    except UnicodeError:
+        return None
+    if len(parts) not in (2, 5) or parts[0] not in ('spot_bond', 'money_market'):
+        return None
+    if not parts[1] or parts[1] in ('.', '..') or re.search(r'[/\\%?#\x00-\x1f\x7f]', parts[1]):
+        return None
+    if len(parts) == 5 and (parts[2] != 'before' or not re.fullmatch(r'[1-9][0-9]{0,14}', parts[3])
+                            or not re.fullmatch(r'[A-Za-z0-9_-]{1,64}', parts[4])):
+        return None
+    return '/v1/sessions/' + '/'.join(urllib.parse.quote(p, safe='') for p in parts)
+
+
 def make_tester_handler(
     gateway: ReceiverGatewayClient,
     mock_ds: MockDownstreamStore,
@@ -436,8 +453,20 @@ def make_tester_handler(
             return None
         try:
             if 'timeout' in inspect.signature(gateway.call).parameters:
-                timeout = min(3.0, float(getattr(gateway, 'timeout', 3.0) or 3.0))
-                code, data = gateway.call('GET', '/v1/identity/config', timeout=timeout)
+                budget = min(6.0, float(getattr(gateway, 'timeout', 3.0) or 3.0))
+                timeout = min(3.0, budget)
+                deadline = time.monotonic() + budget
+                try:
+                    code, data = gateway.call('GET', '/v1/identity/config', timeout=timeout)
+                except (TimeoutError, ConnectionResetError, urllib.error.URLError) as exc:
+                    # 此时尚未创建批次。仅私有测试端一次短暂断连可重读身份，不能重传文件或使用旧身份。
+                    cause = exc.reason if isinstance(exc, urllib.error.URLError) else exc
+                    remaining = deadline - time.monotonic()
+                    if (not private or budget <= timeout or remaining <= 0
+                            or not isinstance(cause, (TimeoutError, ConnectionResetError))):
+                        raise
+                    _LOG.warning('[TESTER] retrying identity read after %s', type(cause).__name__)
+                    code, data = gateway.call('GET', '/v1/identity/config', timeout=min(timeout, remaining))
             else:
                 code, data = gateway.call('GET', '/v1/identity/config')
         except Exception as exc:
@@ -615,7 +644,9 @@ def make_tester_handler(
                     layout = param('layout', 'legacy')
                     if layout not in ('terminal', 'legacy'):
                         raise BatchError(400, '未知的模板版本。')
-                    return workbook(template_bytes(mode, domain=domain, layout=layout), prefix + '-' + mode)
+                    # 显式下载旧五列时与存量表头一致。未声明布局的旧接口保持原有列名。
+                    options = {'legacy_time_header': '发送时间'} if mode == 'raw' and param('layout') == 'legacy' else {}
+                    return workbook(template_bytes(mode, domain=domain, layout=layout, **options), prefix + '-' + mode)
                 if not is_get and (path == '/api/batch/import' or path.endswith('/labels')):
                     if self.headers.get_content_type() != 'application/octet-stream':
                         raise BatchError(400, '请一次上传一个 Excel 文件。')
@@ -865,9 +896,11 @@ def make_tester_handler(
                     code, res = 503, {'error': 'RECEIVER_UNAVAILABLE'}
                 return self._send_json(code, res, {'Cache-Control': 'no-store'})
             if path.startswith('/api/sessions/'):
-                suffix = path[len('/api'):]
+                destination = _session_history_path(path)
+                if destination is None:
+                    return self._send_json(422, {'error': 'INVALID_SESSION_PATH'})
                 try:
-                    code, res = gateway.call('GET', '/v1' + suffix)
+                    code, res = gateway.call('GET', destination)
                 except (OSError, ValueError, http.client.HTTPException):
                     code, res = 503, {'error': 'RECEIVER_UNAVAILABLE'}
                 if code == 404 and res.get('error') == 'SESSION_NOT_FOUND':
@@ -888,12 +921,13 @@ def make_tester_handler(
             raw = self._read_bytes()
             if path in ('/api/live/mode', '/api/live/resolve'):
                 return self._live(path, qs, raw)
-            if self.client_address[0] not in control_ips and path in (
+            retry_mq = path.startswith('/api/mq/messages/') and path.endswith('/retry')
+            if self.client_address[0] not in control_ips and (retry_mq or path in (
                 '/api/workflows/config', '/api/workflows/probe', '/api/router/config',
                 '/api/identity/config', '/api/config/own-identity',
                 '/api/es/sync', '/api/es/sync-upload', '/api/es/config', '/api/es/db-probe',
-                '/api/entities/db-probe',
-            ):
+                '/api/entities/db-probe', '/api/sessions/reset', '/api/collectors/messages', '/api/mq/drain',
+            )):
                 return self._send_json(403, {'error': 'TESTER_CONFIG_FORBIDDEN'})
 
             if path not in ('/api/es/sync-upload', '/api/parse-import-file', '/api/import-file'):
@@ -914,6 +948,8 @@ def make_tester_handler(
 
             try:
                 if path == '/api/terminal/session-id':
+                    if isinstance(body.get('session_id'), str) and body['session_id'].strip():
+                        return self._send_json(200, {'session_id': cap_session_id(body['session_id'])})
                     parts = body.get('parties')
                     if (not isinstance(parts, list) or len(parts) != 4
                             or not all(isinstance(v, str) for v in parts)
@@ -982,7 +1018,7 @@ def make_tester_handler(
                     code, res = gateway.call('POST', '/v1/mq/drain', body)
                     return self._send_json(code, res)
 
-                if path.startswith('/api/mq/messages/') and path.endswith('/retry'):
+                if retry_mq:
                     mq_id = urllib.parse.quote(path[len('/api/mq/messages/'):-len('/retry')].strip('/'), safe='')
                     code, res = gateway.call('POST', f'/v1/mq/messages/{mq_id}/retry', {})
                     return self._send_json(code, res)

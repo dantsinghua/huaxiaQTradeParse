@@ -457,8 +457,10 @@ class BatchApiTest(unittest.TestCase):
             'href="/api/template.csv"',
         ):
             self.assertTrue(part in home, part)
-        for mode in ("raw", "gold"):
-            self.assertTrue(f'href="{API}template.xlsx?mode={mode}"' in batch, mode)
+        for mode in ('raw', 'gold'):
+            self.assertIn(f'href="{API}template.xlsx?mode={mode}&amp;layout=terminal"', batch)
+        self.assertIn(f'href="{API}template.xlsx?mode=raw&amp;layout=legacy"', batch)
+        self.assertIn(f'href="{API}template.xlsx?mode=gold"', batch)
 
         modes = ["本地测试", "联网测试"]
         domains = ["现券解析", "资金解析", "模糊匹配"]
@@ -555,6 +557,19 @@ class BatchApiTest(unittest.TestCase):
         self.metrics(after, matched=1, unparsed=0, unlabeled=1, graded=1, passed=1)
         self.assertEqual([r["receiver"] for r in after["rows"]], ["验收甲", "我方"])
 
+    def _preview_workbook(self, mode, rows, *, sender='对方', receiver='本方交易员'):
+        if mode == 'gold':
+            return workbook(rows, template=self.template(mode))
+        raw = self.request(API + 'template.xlsx?mode=raw&layout=legacy', binary=True)
+        book = load_workbook(BytesIO(raw))
+        self.assertEqual(tuple(cell.value for cell in book.active[1][:5]),
+                         ('发送方', '接收方', '序号', '发送时间', '消息内容'))
+        for row in rows:
+            book.active.append((sender, receiver, *row[1:]))
+        output = BytesIO()
+        book.save(output)
+        return output.getvalue()
+
     def test_i03_xlsx_preview_does_not_start(self):
         for mode in ("raw", "gold"):
             with self.subTest(mode=mode):
@@ -564,7 +579,7 @@ class BatchApiTest(unittest.TestCase):
                     else [label(msg(i), bid=i) for i in (1, 2)]
                 )
                 self.check_preview(
-                    mode, workbook(rows, template=self.template(mode)), "xlsx"
+                    mode, self._preview_workbook(mode, rows), "xlsx"
                 )
 
     def test_i03_xls_preview_does_not_start(self):
@@ -575,9 +590,24 @@ class BatchApiTest(unittest.TestCase):
                     if mode == "raw"
                     else [label(msg(i), bid=i) for i in (1, 2)]
                 )
-                filled = workbook(rows, template=self.template(mode))
+                filled = self._preview_workbook(mode, rows)
                 data = legacy_xls(load_workbook(BytesIO(filled)).active.values)
                 self.check_preview(mode, data, "xls")
+
+    def test_i03_plain_five_rejects_unknown_parties_without_starting(self):
+        unknown = self._preview_workbook('raw', [msg(1)], sender='未登记甲', receiver='未登记乙')
+        for ext, data in (
+            ('xlsx', unknown),
+            ('xls', legacy_xls(load_workbook(BytesIO(unknown)).active.values)),
+        ):
+            with self.subTest(ext=ext):
+                err = self.request(
+                    API + 'import?' + urlencode({'filename': 'unidentified.' + ext, 'mode': 'raw'}),
+                    data, rejected=True,
+                )
+                self.assertIn('无法识别本方', err['error'])
+                self.assertNotIn('id', err)
+                self.assertFalse(self.calls)
 
     def test_i04_filename_and_trader_decoded_once(self):
         trader = "甲 + & %2B"

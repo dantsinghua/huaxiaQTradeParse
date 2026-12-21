@@ -146,12 +146,12 @@ class EsDeduplicationAndResilienceTests(unittest.TestCase):
             {'ref': 'a1', 'role': 'counterparty_account', 'raw_text': '西藏信托128号', 'entity_types': ['plan', 'product', 'institution']},
             {'ref': 'a2', 'role': 'counterparty_account', 'raw_text': '西藏信托128号', 'entity_types': ['plan', 'product', 'institution']},
         ])
-        self.assertEqual(out['es_calls'], 2)
-        self.assertEqual(out['cache_hits'], 2)
+        self.assertEqual(out['es_calls'], 1)
+        self.assertEqual(out['cache_hits'], 1)
         self.assertEqual(out['results']['b1']['code'], '256250.SH')
         self.assertEqual(out['results']['b2']['code'], '256250.SH')
-        self.assertEqual(out['results']['a1']['code'], 'XZXT128')
-        self.assertEqual(out['results']['a2']['code'], 'XZXT128')
+        self.assertIsNone(out['results']['a1'])
+        self.assertIsNone(out['results']['a2'])
 
     def test_bond_identity_aborts_after_first_timeout_without_cascade(self) -> None:
         srv = fuzzy.EsFuzzyService(es_base_url='http://127.0.0.1:1', use_env_credentials=False)

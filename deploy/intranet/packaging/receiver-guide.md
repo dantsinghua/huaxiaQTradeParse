@@ -42,6 +42,10 @@ cp -n receiver.env.example receiver.env
 
 启用行内 Elasticsearch 检索时，在 `receiver.env` 增加 `ES_BASE_URL` 和 `ES_INDEX`，执行 `./receiver check-es`。现场 ES 请求无需鉴权头。定时主数据作业另配 `entity-sync.env`；部署与水位文件位置见 `entity-sync-guide.md`。
 
+资金工作流需要独立使用只读检索时，在同一配置文件设置 `BUSINESS_ES_MODE=remote`、`BUSINESS_ES_BASE_URL`、`BUSINESS_ES_INDEX`。按现场要求配置只读 `BUSINESS_ES_API_KEY` 和 `BUSINESS_ES_CA_FILE`。`check-es` 只验证原检索服务，业务查询还需用隔离消息核实候选与返回主键。单条查询按角色限定债券 `bond`、本方户 `plan` 和对手机构 `org`。对手户保留原文。工作流给出图文转录后才对其补查实体，不再重新判断成交。
+
+`raw` 模式跳过检索和静态快照。选择 `remote` 但缺地址、缺索引、超时或查无结果时保留原词，不会转读静态快照。未选择业务来源且没有独立地址，或显式选择 `configured` 时才沿用该进程的 `MASTER_DATA_FILE`。配置变更在下次加载进程时生效，按现场变更程序执行。
+
 ## 联调与运行
 
 在 MySQL 查看 hx_receiver_status 的来源、观测时间与 status_json；hx_received_batches 是已接收批次，hx_messages 是消息及解析状态，hx_runs 保存成功执行，hx_result_outbox 保存投递尝试、错误及回执。检查心跳时结合接收和采样时间，长期无心跳表示状态未知。采集端入站和 Dify、下游出站使用不同的密钥。

@@ -34,7 +34,7 @@ class MissingImageState(unittest.TestCase):
                     conversation_id='missing-image', sender_id='local', message_direction='sent',
                     message_time='2026-11-14T09:00:00+08:00')
 
-    def test_placeholder_or_image_without_original_stays_blocked_after_ack(self):
+    def test_missing_image_stays_blocked_but_placeholder_only_interrupts_ack(self):
         for kind, text in [('image', ''), ('text', '户和价格见图：[/pic/missing.png]')]:
             with self.subTest(kind=kind):
                 s = apply_events(
@@ -42,11 +42,47 @@ class MissingImageState(unittest.TestCase):
                     [{'event_type': 'open', 'fields': {'our_account_raw': '甲产品', 'funding_direction': '借', 'tenor': '7D', 'amount_wan': 3000}}]
                 )['state']
                 out = prepare_context(json.dumps(self._msg('image', text, kind)), json.dumps(s))
-                self.assertEqual(json.loads(out['result_json'])['current_results'][0]['status'], 'needs_clarification')
-                self.assertEqual(json.loads(out['state_json'])['inquiries'][0]['status'], 'needs_clarification')
+                # 缺少原图的纯图仍待核。带占位的文案只隔断应答，不冻结既有询价。
+                result = json.loads(out['result_json'])
+                state = json.loads(out['state_json'])
+                if kind == 'image':
+                    expected_status = 'needs_clarification'
+                else:
+                    expected_status = s['inquiries'][0]['status']
+                    self.assertEqual(result['message_analysis']['ignored_reason'], 'MEDIA_CAPTION')
+                    self.assertFalse(result['message_analysis'].get('needs_llm_fallback'))
+                    self.assertEqual(state['inquiries'], s['inquiries'])
+                    self.assertFalse(state.get('blocked_inquiries'))
+                    self.assertFalse(result.get('business_rows'))
+                    self.assertFalse(result.get('collateral_results'))
+                self.assertEqual(result['current_results'][0]['status'], expected_status)
+                self.assertEqual(state['inquiries'][0]['status'], expected_status)
+                with_original = prepare_context(json.dumps(self._msg('image', text, kind)), json.dumps(s), images_present=True)
+                self.assertEqual((with_original['fast'], with_original['image_mode']), ('no', 'yes'))
                 ack = prepare_context(json.dumps(self._msg('ack', '收到')), out['state_json'])
-                self.assertEqual(json.loads(ack['result_json'])['current_results'][0]['status'], 'needs_clarification')
+                self.assertEqual(json.loads(ack['result_json'])['current_results'][0]['status'], expected_status)
                 self.assertEqual(json.loads(ack['result_json'])['final_results'], [])
+
+    def test_explicit_cancel_still_works_after_platform_recall_copy(self):
+        original = {
+            'message_id': 'fund-1', 'conversation_id': 'fund-cancel-check',
+            'source_account_id': 'own', 'sender_id': 'own', 'message_direction': 'sent',
+            'raw_text': '本方借7D 1亿', 'message_time': '2026-12-21T10:00:00+08:00',
+        }
+        initial = apply_events(original, None, [{
+            'event_type': 'open', 'fields': {'funding_direction': '借', 'tenor': '7D', 'amount_wan': 10000},
+        }])['state']
+        recall = dict(original, message_id='fund-2', message_time='2026-12-21T10:00:01+08:00',
+                      raw_text='[withdraw msg] ' + original['raw_text'])
+        kept = prepare_context(json.dumps(recall), json.dumps(initial))
+        self.assertEqual(json.loads(kept['result_json'])['message_analysis']['ignored_reason'], 'WITHDRAWN_COPY')
+        self.assertEqual(json.loads(kept['state_json'])['inquiries'], initial['inquiries'])
+        cancel = dict(original, message_id='fund-3', message_time='2026-12-21T10:00:02+08:00', raw_text='请撤单')
+        result = prepare_context(json.dumps(cancel), kept['state_json'])
+        self.assertEqual(json.loads(result['result_json'])['message_analysis']['intent'], 'CANCEL')
+        inquiry, = json.loads(result['state_json'])['inquiries']
+        self.assertEqual(inquiry['inquiry_id'], initial['inquiries'][0]['inquiry_id'])
+        self.assertEqual(inquiry['status'], 'cancelled')
 
 
 class PendingPriceResolution(unittest.TestCase):

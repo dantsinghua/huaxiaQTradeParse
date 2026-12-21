@@ -84,7 +84,8 @@ export class BackendApiClient {
     const route = path.split('?')[0].replace(/^(\/v1\/(?:inquiries|deliveries|sessions))\/.+$/, '$1/:id');
     const started = performance.now();
     const controller = new AbortController();
-    const timer = externalSignal ? null : setTimeout(() => controller.abort(), method === 'GET' ? 60000 : 600000);
+    const shortRequest = method === 'GET' || path === '/v1/messages/parse?async=1';
+    const timer = externalSignal ? null : setTimeout(() => controller.abort(), shortRequest ? 60000 : 600000);
     const signal = externalSignal || controller.signal;
     let status = 0;
     let requestId = null;
@@ -138,26 +139,46 @@ export class BackendApiClient {
     return this.requestJson('GET', `/v1/presets${q}`);
   }
 
-  async parseMessage(payload) {
+  async parseMessage(payload, shouldStop = () => false) {
     const { domain, session_id } = payload;
     const message_id = payload.message_id || 'static-' + Array.from(crypto.getRandomValues(new Uint8Array(16)),
       n => n.toString(16).padStart(2, '0')).join('');
     const ticket = { domain, session_id, message_id };
     const query = '/v1/messages/parse/status?' + new URLSearchParams(ticket);
-    let response = await this.requestJson('POST', '/v1/messages/parse', { ...payload, ...ticket });
-    // 写入成功但回执丢失时只查原任务，绝不自动重发。
-    for (let attempt = 0; ; attempt++) {
+    const matches = data => data.domain === domain && data.session_id === session_id && data.message_id === message_id;
+    const unconfirmed = (status, reason) => ({
+      ok: false, status, data: { ...ticket, error: reason + '，请核对会话，勿重复发送。消息号 ' + message_id },
+    });
+    const started = Date.now();
+    let misses = 0, first = true;
+    // 每条消息只写入一次。有效的排队和运行回执不占用网络故障的重查次数。
+    let response = await this.requestJson('POST', '/v1/messages/parse?async=1', { ...payload, ...ticket });
+    for (;;) {
       const { ok, status, data } = response;
-      const turn = data.turn || data;
-      if (ok && status === 200 && turn.domain === domain && turn.session_id === session_id &&
-          turn.message?.message_id === message_id && turn.ui_view) {
+      if (ok && status === 200) {
+        const turn = data.turn || data;
+        if ((data.turn && !matches(data)) || turn.domain !== domain || turn.session_id !== session_id ||
+            turn.message?.message_id !== message_id || !turn.ui_view) {
+          return unconfirmed(status, '回执与原消息不一致');
+        }
         return { ok: true, status, data: turn };
       }
-      if (data.status === 'failed' || (attempt === 0 && status >= 400 && status < 500)) return response;
-      if (attempt >= 5 || data.error === 'PARSE_OUTCOME_UNKNOWN') {
-        return { ok: false, status, data: { error: '结果未确认，请核对会话，勿重复发送。消息号 ' + message_id } };
+      if (data.status === 'failed' || (first && status >= 400 && status < 500)) {
+        if (data.status === 'failed' && !matches(data)) return unconfirmed(status, '回执与原消息不一致');
+        return { ok: false, status, data: { ...data, ...ticket } };
       }
-      if (attempt) await new Promise(resolve => setTimeout(resolve, attempt * 200));
+      if (status === 202) {
+        if (!ok || !matches(data) || !['queued', 'running'].includes(data.status)) {
+          return unconfirmed(status, '无法确认原消息的处理状态');
+        }
+        misses = 0;
+      } else if (data.error === 'PARSE_OUTCOME_UNKNOWN' || ++misses >= 8) {
+        return unconfirmed(status, '结果未确认');
+      }
+      if (shouldStop()) return unconfirmed(status, '已停止等待，后台任务可能仍在执行');
+      first = false;
+      await new Promise(resolve => setTimeout(resolve, Date.now() - started < 4000 ? 350 : 1500));
+      if (shouldStop()) return unconfirmed(status, '已停止等待，后台任务可能仍在执行');
       response = await this.requestJson('GET', query);
     }
   }

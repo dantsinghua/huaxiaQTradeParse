@@ -3,6 +3,7 @@ import copy
 import hashlib
 import math
 import re
+from datetime import date, timedelta
 from decimal import Decimal, InvalidOperation
 
 if 'has_explicit_own_institution_evidence' not in globals():
@@ -12,26 +13,12 @@ if 'has_explicit_own_institution_evidence' not in globals():
         has_explicit_own_institution_evidence,
     )
 
-_AM_DIR_VERB_RE = re.compile(
-    r'(?<!不)(?<!没)(?<!未)(?:借出|出借|融入|融出|正回购|逆回购|借(?!出|期)|'
-    r'(?<!发)(?<!借)出(?=$|\s|给|隔夜|O/N|ON(?![A-Za-z])|资金|宽松|整量|存单|信用|利率|上清|中债|在账|在库|国股|地方|二级|社保|货币|早还|CD|\d))|'
-    r'(?<![固增应净丰创])(?<!不)(?<!没)(?<!未)收(?=$|\s|资金|隔夜|O/N|ON(?![A-Za-z])|国股|信用|大?整量|\d(?!\d*号))',
-    re.I,
-)
+if '_fb_dir_subject' not in globals():
+    from huaxia.funding_blocks import _fb_dir_subject
 
 
 def _am_dir_subject(raw, message, state=None):
-    if message.get('message_direction') != 'received':
-        return 'sender'
-    seg = _am_guard('cg_strip_broker')(raw or '')
-    m = _AM_DIR_VERB_RE.search(seg)
-    if not m:
-        return 'sender'
-    lead = seg[:m.start()].strip()
-    if not lead:
-        return 'sender'
-    profile = extract_identity_profile(message, state)
-    return 'local' if has_explicit_own_institution_evidence(lead, profile) else 'sender'
+    return _fb_dir_subject(raw, message, state)
 
 AM_FIELDS = {'our_account_raw', 'counterparty_institution_raw', 'tenor', 'funding_direction', 'counterparty_trader_raw', 'amount_wan', 'rate_pct', 'collateral_conditions', 'our_trader_raw', 'counterparty_account_raw'}
 AM_NUM = r'\d+(?:\.\d+)?'
@@ -107,6 +94,20 @@ def am_reference(message):
     return mid,present,None
 
 
+def am_reference_links(message, state, ref):
+    """待确认提议没有新业务编号。只允许应答直接引用最近提议所指的询价。"""
+    ids = (state.get('message_quote_links') or {}).get(ref, [])
+    previous = state.get('last_content') or {}
+    if (ids or not ref or ref != previous.get('message_id')
+            or previous.get('kind') not in ('proposal', 'deal_intent') or not previous.get('inquiry_id')):
+        return ids
+    raw = message.get('raw_text') or ''
+    if not (_am_guard('cg_is_ack')(raw) or _am_guard('cg_is_ack_deal')(raw)):
+        return ids
+    return [qid for qid, r in (state.get('business_quotes') or {}).items()
+            if r.get('entity_type') == 'inquiry' and r.get('entity_id') == previous['inquiry_id']]
+
+
 def am_withdraw_quote(message, state, engine):
     """原发送方撤回某条报价时，按原消息定位整组，不从正文猜目标。"""
     ref, _, error = am_reference(message)
@@ -139,6 +140,8 @@ def am_withdraw_quote(message, state, engine):
 def am_intent(message):
     original=_am_guard('cg_strip_broker')(message['raw_text']).strip()
     if re.match(r'^(?:麻烦|辛苦|帮我)?\s*(?:提醒|通知|转告|催)',original):return 'REMINDER'
+    if '清空' in original and re.search(r'账户|帐户|产品|户名|户', original):
+        return 'MODIFY'
     if re.search(r'不是单独发|原先.*笔.*的|并到.*笔|加在.*笔',original):return 'MODIFY'
     raw=am_action_text(original)
     # M2/P3: a market move broadcast ("7d涨1.52") and a number-less announcement ("我加量 稍等") are not amendments.
@@ -215,7 +218,7 @@ def am_instruction_issue(message, state, e, *, ordinal_target=None):
     if error:
         return error
     explicit = message.get('target_quote_id')
-    linked = state.get('message_quote_links', {}).get(ref, []) if supplied else []
+    linked = am_reference_links(message, state, ref) if supplied else []
     if supplied and explicit and explicit not in linked:
         return 'REFERENCE_TARGET_CONFLICT'
     bound = {i['inquiry_id'] for i in live if i.get('business_quote_id') in ([explicit] if explicit else linked)}
@@ -251,7 +254,7 @@ def am_target(message, state, e, *, use_focus=False, preferred_quote_id=None):
             return (None, [], 'REFERENCE_NOT_PRIOR')
         if e['_instant'](source) > e['_instant'](message):
             return (None, [], 'REFERENCE_NOT_PRIOR')
-        ids = state.get('message_quote_links', {}).get(ref, [])
+        ids = am_reference_links(message, state, ref)
         if explicit and explicit not in ids:
             return (None, ids, 'REFERENCE_TARGET_CONFLICT')
         method = 'quoted_message'
@@ -416,49 +419,76 @@ def am_apply_candidate(state,record,fields,message):
         else:item['condition_evaluation_required']=True
 
 
+_AM_ACCOUNT_NOUN = r'(?:产品(?:账户|帐户|名称|户|名)?|账户|帐户|户名|户)'
+_AM_ACCOUNT_PARTIES = ('本方', '对方', '对手方', '对手', '我方', '我们', '我', '你方', '你们', '你',
+                       '借入方', '融资方', '出资方', '出借方')
+_AM_RECEIVER_ACCOUNT = re.compile(
+    r'(?:对方|对手方?|你方|你们?|贵方)(?:的)?\s*(?:专户|' + _AM_ACCOUNT_NOUN + r')')
+
+
+def am_account_label_pattern(profile=None):
+    """收发角色和维护的机构名使用同一个账户标签边界。"""
+    profile = profile or extract_identity_profile()
+    names = set(_AM_ACCOUNT_PARTIES)
+    names.update(name for name in (profile.get('org_aliases') or ()) if isinstance(name, str) and name)
+    return re.compile('(' + '|'.join(re.escape(k) for k in sorted(names, key=lambda x: (-len(x), x)))
+                      + r')(?:的)?\s*' + _AM_ACCOUNT_NOUN)
+
+
+def am_labeled_account_field(role, message, record=None, value=None):
+    """我方、对方以当前发言人为基准。明示机构或借贷方时使用其固定归属。"""
+    if role in ('借入方', '融资方', '出资方', '出借方'):
+        direction = ((record or {}).get('fields') or {}).get('funding_direction')
+        if direction not in ('借', '出'):
+            return None
+        local = (direction == '借') == (role in ('借入方', '融资方'))
+    elif role in _AM_ACCOUNT_PARTIES:
+        if message.get('message_direction') not in ('sent', 'received'):
+            return None
+        local = (message['message_direction'] == 'sent') == (role in ('本方', '我方', '我们', '我'))
+        if (not local and role == '本方' and value
+                and not _AM_RECEIVER_ACCOUNT.search(message.get('raw_text') or '')):
+            # 收到双侧标签时，收件方已有独立户名，不能再按品牌把发件方的户名翻到本方。
+            # 只转发单侧“本方户”时，才用该标签内的本方产品证据识别转发模板。
+            product = re.sub(r'^\s*(?:更正为|改为|改成|换成|换为|改用|应为|为|是|用)?\s*[:：]?\s*', '', str(value))
+            profile = extract_identity_profile(message)
+            local = (has_explicit_own_institution_evidence(product, profile)
+                     or classify_institution_tier(product, profile) >= 1)
+    elif role in (extract_identity_profile(message).get('org_aliases') or ()):
+        local = True
+    else:
+        return None
+    return 'our_account_raw' if local else 'counterparty_account_raw'
+
+
 def am_account_role_supported(field, value, message, record):
-    if field not in ("our_account_raw", "counterparty_account_raw"):
+    if field not in ('our_account_raw', 'counterparty_account_raw'):
         return True
     profile = extract_identity_profile(message)
-    text = message["raw_text"]
+    text = message['raw_text']
     roles = set()
-    labels = r"(华夏理财(?:有限责任公司)?|华理|本方|对方|对手方|对手|我方|我们|我|你方|你们|你|借入方|融资方|出资方|出借方)(?:的)?\s*(?:账户|帐户|户名|产品户|户)"
-    for clause in re.split(r"[，,；;。\n]", text):
+    labels = am_account_label_pattern(profile)
+    for clause in re.split(r'[，,；;。\n]', text):
         if str(value) not in clause:
             continue
         prefix = clause[:clause.find(str(value))]
-        matched_any = False
-        for match in re.finditer(labels, prefix):
-            matched_any = True
-            role = match[1]
-            if role in ("华夏理财", "华夏理财有限责任公司", "华理"):
-                local = True
-            elif role == "本方":
-                if message["message_direction"] == "sent":
-                    local = True
-                else:
-                    local = bool(
-                        has_explicit_own_institution_evidence(clause, profile)
-                        or classify_institution_tier(str(value), profile) >= 1
-                    )
-            elif role in ("对方", "对手方", "对手"):
-                local = False
-            elif role in ("我", "我方", "我们", "你", "你方", "你们"):
-                local = (message["message_direction"] == "sent") == (role in ("我", "我方", "我们"))
-            else:
-                direction = record["fields"].get("funding_direction")
-                if direction not in ("借", "出"):
-                    return False
-                local = (direction == "借") == (role in ("借入方", "融资方"))
-            roles.add("our_account_raw" if local else "counterparty_account_raw")
-        if not matched_any:
-            acct_mention = re.search(r"([^\s，,；;。\n]{2,32}?)(?:的)?\s*(?:账户|帐户|户名|产品户|户)", prefix)
+        if re.search(r'(?:双方|两边)(?:的)?\s*' + _AM_ACCOUNT_NOUN, prefix):
+            return False
+        matched = False
+        for match in labels.finditer(prefix):
+            matched = True
+            slot = am_labeled_account_field(match[1], message, record, value)
+            if not slot:
+                return False
+            roles.add(slot)
+        if not matched:
+            acct_mention = re.search(r'([^\s，,；;。\n]{2,32}?)(?:的)?\s*' + _AM_ACCOUNT_NOUN, prefix)
             if acct_mention and has_explicit_own_institution_evidence(acct_mention[1], profile):
-                roles.add("our_account_raw")
+                roles.add('our_account_raw')
     if roles:
         return roles == {field}
-    bound = [k for k in ("our_account_raw", "counterparty_account_raw") if record["fields"].get(k)]
-    mentioned = [k for k in bound if record["fields"][k] in text]
+    bound = [k for k in ('our_account_raw', 'counterparty_account_raw') if record['fields'].get(k)]
+    mentioned = [k for k in bound if record['fields'][k] in text]
     return (mentioned if mentioned else bound) == [field]
 
 
@@ -579,6 +609,8 @@ def am_explicit_account_op(op, message):
     """An account value written verbatim in an explicit correction ("更正本方户为XX")."""
     raw = str(message.get('raw_text') or '')
     value = op.get('new_value', op.get('value'))
+    if op.get('operation') == 'clear':
+        return op.get('field') in AM_ACCOUNT_DIRECT_FIELDS and value is None and '清空' in raw
     return bool(
         op.get('field') in AM_ACCOUNT_DIRECT_FIELDS and op.get('operation') == 'set'
         and isinstance(value, str) and value.strip() and value in raw
@@ -586,21 +618,51 @@ def am_explicit_account_op(op, message):
     )
 
 
-def am_account_assignment(message, record, state):
-    """单个明确角色和完整新户名可直接核对。多条并列指令仍由原有逐字段流程处理。"""
+def am_account_assignments(message, record, state):
+    """两个明确主体可在同一轮各改一次，按旧快照同时核对。"""
     raw = _am_guard('cg_strip_broker')(message['raw_text']).strip()
-    match = re.fullmatch(
-        r'(?:(?:这笔|那笔|本笔|上笔|上一笔)\s*[,，]?\s*)?'
-        r'(?:本方|我方|我们|我|你方|你们|你|对方|对手方|对手|融资方|借入方|出资方|出借方)(?:的)?\s*'
-        r'(?:账户|帐户|户名|产品户|户)\s*(?:更正为|改为|改成|换成|换为|改用|应为)\s*[:：]?\s*'
-        r'([\w（）()—－-]{2,60})\s*[。！!]*', raw)
-    if not match or not _am_guard('cg_account_shape_ok')(match[1], state):
-        return None
-    value = match[1]
-    roles = [field for field in AM_ACCOUNT_DIRECT_FIELDS if am_account_role_supported(field, value, message, record)]
-    if len(roles) != 1 or value in (record['fields'].get(k) for k in AM_ACCOUNT_DIRECT_FIELDS):
-        return None
-    return {'field': roles[0], 'operation': 'set', 'value': value, 'unit': '字段值', 'source_text': raw}
+    labels = am_account_label_pattern(extract_identity_profile(message, state))
+    if message.get('source_text_complete') is False or _am_guard('CG_NONASSERTIVE').search(raw):
+        return []
+    ops = {}
+    for clause in re.split(r'[，,；;。\n]', raw):
+        clause = clause.strip(' \t!！')
+        if not clause or re.fullmatch(r'(?:其[他它余]|剩余|别的)(?:的|都|要素|信息)?(?:不变|保持不变|照旧|同上|按原来|按之前|和之前一样)'
+                                      r'|谢谢|不好意思|抱歉|(?:之前|刚才|刚刚)?(?:写|填|发|说)错了?', clause):
+            continue
+        # “其余沿用原先的”只限定修改范围，不能带入新要素或第二个动作。
+        if (ops and re.fullmatch(r'(?:其[他它余]|剩余|别的)[\u4e00-\u9fff]{1,12}', clause)
+                and re.search(r'旧|原|之前|照|相同|前|保持|维持|仍|一样|沿用|统一', clause)
+                and not re.search(r'成交|撤|改|换|取消|户|量|额|利率|清算|结算|价|借|出|押|券|降|提|增|加|减|期|发|给|否|不|没|别', clause)
+                and not _am_guard('CG_ANY_INSTRUCTION').search(clause)):
+            continue
+        prefix = re.match(r'^(?:(?:这笔|那笔|本笔|上笔|上一笔|之前|刚才|刚刚|刚|同时|另外|更正|修改|纠正|一下|下|把|的)\s*){0,6}', clause)
+        correction = re.search('更正|修改|纠正', prefix[0])
+        part = clause[prefix.end():]
+        clear_first = part.startswith('清空')
+        if clear_first:
+            part = part[2:].lstrip()
+        label = labels.match(part)
+        if not label:
+            return []
+        tail = part[label.end():].strip()
+        if (clear_first and not tail) or tail == '清空':
+            value, operation = None, 'clear'
+        else:
+            verb = r'(?:为|是|用|改为|改成|换成|换为|改用|应为)' if correction else r'(?:更正为|改为|改成|换成|换为|改用|应为)'
+            match = re.fullmatch(verb + r'\s*[:：]?\s*([\w（）()—－-]{2,60})', tail)
+            if clear_first or not match or not _am_guard('cg_account_shape_ok')(match[1], state):
+                return []
+            value, operation = match[1], 'set'
+        field = am_labeled_account_field(label[1], message, record, value)
+        if not field or field in ops:
+            return []
+        ops[field] = {'field': field, 'operation': operation, 'value': value,
+                      'unit': '字段值', 'source_text': clause}
+    names = [ops[k]['value'] if k in ops else record['fields'].get(k) for k in AM_ACCOUNT_DIRECT_FIELDS]
+    if names[0] and names[0] == names[1]:
+        return []
+    return list(ops.values())
 
 
 def am_direct_apply(state, record, computed, message, e, *, proposal_id=None):
@@ -624,6 +686,8 @@ def am_direct_apply(state, record, computed, message, e, *, proposal_id=None):
         inquiry.setdefault('field_sources', {})[field] = {
             'message_ids': [proposal_id, message['message_id']] if proposal_id else [message['message_id']],
             'kind': 'ack_confirmed_proposal' if proposal_id else 'explicit_amendment', 'evidence_complete': complete}
+        if op.get('operation') == 'clear':
+            inquiry['field_sources'].pop(field, None)
         changed[field] = {'old': old, 'new': new}
     # 直接改量也要核对原行情起量。原条件仍有效时不主动切换到其他报价。
     proof = before.get('field_sources', {}).get('rate_pct', {})
@@ -666,6 +730,157 @@ def am_direct_apply(state, record, computed, message, e, *, proposal_id=None):
     return changes
 
 
+_AM_ALL_FIELD = (r'(?:金额|本金|量|利率|价格|期限|清算|结算|交收|'
+                 r'(?:本方|我方|对方|对手方|对手|你方|你们|借入方|出借方|融资方|出资方)?(?:的)?' + _AM_ACCOUNT_NOUN + r')')
+_AM_ALL = re.compile(
+    r'^(?:(?:这|上面|刚才)?([一二两三四五六七八九十\d]{1,3})笔)?\s*'
+    r'(' + _AM_ALL_FIELD + r')?\s*(?:全部都?|全都|都|全|所有都?|均|一起|all(?![a-z]))'
+    r'(?:的)?(?:询价单?|成交单|成交(?=清算|结算|交收|改|调))?(?:笔)?\s*(.*)$', re.I)
+_AM_ALL_SET = r'(?:更正为|改为|改成|改到|改用|改|调整为|调整到|换成|换为)'
+_AM_ALL_SETTLEMENT = re.compile(
+    r'(?:清算|结算|交收)?\s*(?:' + _AM_ALL_SET + r')?\s*((?:T\s*\+\s*[01])|(?:[今明][天日](?:\s*\+\s*[01])?))',
+    re.I)
+
+
+def _am_all_ops(body, message, records, state, e):
+    """批量修改只认一条完整且唯一的赋值指令，不能把合计额逐笔写入。"""
+    settle = _AM_ALL_SETTLEMENT.fullmatch(body)
+    if settle:
+        basis = date.fromisoformat(e['_date'](message)) + timedelta(days=int(settle[1].startswith('明')))
+        values = {'settlement_speed': 'T+1' if settle[1].endswith('1') else 'T+0', 'settlement_raw': settle[1],
+                  'settlement_base_date': basis.isoformat()}
+    else:
+        numeric = re.fullmatch(r'(?:(?:金额|量|本金|利率|价格|期限)\s*)?' + _AM_ALL_SET +
+                               r'\s*(?:隔夜|' + AM_NUM + r'\s*(?:' + AM_UNIT + r'|%|[DM天日月]|个月)?)',
+                               body, re.I)
+        if numeric:
+            ops = am_operations(dict(message, raw_text=body), e)
+            if len(ops) != 1 or ops[0]['operation'] != 'set' or ops[0]['field'] not in ('amount_wan', 'rate_pct', 'tenor'):
+                return []
+            field, value = ops[0]['field'], ops[0]['value']
+            if field != 'tenor' and not e['_exact_money_terms'](
+                    body, [value] if field == 'amount_wan' else [], [value] if field == 'rate_pct' else []):
+                return []
+            values = {field: value}
+        else:
+            account = re.fullmatch(
+                r'(?:(?:本方|我方|对方|对手方|对手|你方|你们|借入方|出借方|融资方|出资方)(?:的)?)?'
+                + _AM_ACCOUNT_NOUN + r'\s*' + _AM_ALL_SET + r'\s*[:：]?\s*([\w（）()—－-]{2,60})', body)
+            if not account or not _am_guard('cg_account_shape_ok')(account[1], state):
+                return []
+            value = account[1]
+            slots = [k for k in AM_ACCOUNT_DIRECT_FIELDS
+                     if all(am_account_role_supported(k, value, dict(message, raw_text=body), r) for r in records)]
+            if len(slots) != 1:
+                return []
+            other = next(k for k in AM_ACCOUNT_DIRECT_FIELDS if k != slots[0])
+            if any(r['fields'].get(other) == value for r in records):
+                return []
+            values = {slots[0]: value}
+    return [dict(field=key, operation='set', new_value=value, source_text=body) for key, value in values.items()]
+
+
+def _am_collective(message, state, e):
+    """只在当日私聊处理明确的整组动作。确认必须仍指向原提议的同一组同一版本。"""
+    raw = _am_guard('cg_strip_broker')(message['raw_text']).strip().rstrip('。!！~～ ')
+    prior = state.get('last_content') or {}
+    match = _AM_ALL.fullmatch(raw)
+    body = ((match[2] or '') + match[3]).strip() if match else ''
+    pending = prior.get('kind') == 'deal_intent' and prior.get('inquiry_ids')
+    accepting = pending and (_am_guard('cg_is_ack')(raw) or _am_guard('cg_is_ack_deal')(raw)
+                             or (match and (not body or _am_guard('cg_is_ack')(body))))
+    if not match and not accepting:
+        return None
+    report = bool(re.fullmatch(r'成交(?:了|哈)?|done|已成交|敲定', body, re.I))
+    offering = bool(body and not report and _am_guard('cg_deal_intent')(body))
+    changing = bool(_AM_ALL_SETTLEMENT.fullmatch(body) or re.match(
+        r'^(?:' + _AM_ALL_FIELD + r'\s*)?(?:改|更正|换|调整|T\s*\+|[今明][天日]\s*\+)', body, re.I))
+    if not (accepting or report or offering or changing):
+        if match and (not body or _am_guard('cg_is_ack')(body)):
+            return e['apply_events'](message, state, [{'event_type': 'noop'}])
+        return None
+    out = e['apply_events'](message, state, [{'event_type': 'noop'}])
+    if out.get('processing_status') != 'ok':
+        return out
+    analysis = {'intent': 'OTHER', 'target_resolution': 'explicit_all', 'target_quote_id': None,
+                'candidate_quote_ids': [], 'target_inquiry_ids': []}
+    out['message_analysis'] = analysis
+    out['amendment_results'] = []
+
+    def refuse(reason):
+        analysis['target_warning'] = '整组操作的目标或要素不能唯一确认'
+        out['processing_status'] = 'needs_clarification'
+        out['issues'].append({'message_id': message['message_id'], 'code': reason})
+        return out
+
+    ref, supplied, error = am_reference(message)
+    if (message.get('conversation_type') not in (None, 'private', 'single')
+            or state.get('business_date') != e['_date'](message) or message.get('source_text_complete') is False
+            or error or (supplied and not (accepting and ref == prior.get('message_id')))
+            or message.get('target_quote_id') or message.get('target_ordinal') is not None
+            or message.get('reply_snapshot') is not None):
+        return refuse('REFERENCE_TARGET_CONFLICT')
+    if (_am_guard('CG_NONASSERTIVE').search(raw) or _am_guard('CG_DEAL_NEGATION').search(raw)):
+        analysis['observation_only'] = True
+        return out
+    current = out['state']
+    registry = am_sync(current)
+    active = [i for i in current['inquiries'] if i.get('status') not in ('cancelled', 'withdrawn')]
+    if not active or (match and match[1] and _am_guard('cg_ordinal')(match[1], len(active)) != len(active)):
+        return refuse('TARGET_AMBIGUOUS')
+    ids = [i['inquiry_id'] for i in active]
+    records = [registry[i['business_quote_id']] for i in active]
+    if any(i.get('issues') or i['inquiry_id'] in current.get('blocked_inquiries', {})
+           or not r.get('active') or r.get('review_status') == 'needs_clarification'
+           or any(r.get(k) != current.get(k) for k in ('business_date', 'conversation_id', 'source_account_id'))
+           for i, r in zip(active, records)):
+        return refuse('TARGET_AMBIGUOUS')
+    analysis.update(target_inquiry_ids=ids, candidate_quote_ids=[r['quote_id'] for r in records])
+    if changing:
+        ops = _am_all_ops(body, message, records, current, e)
+        if not ops:
+            return refuse('UNSUPPORTED_MONEY_TERM')
+        changes = []
+        for record in records:
+            if any(record['fields'].get(op['field']) != op['new_value'] for op in ops):
+                changes.extend(am_direct_apply(current, record, ops, message, e))
+        analysis['intent'] = 'MODIFY'
+        if ops[0]['field'] == 'settlement_speed':
+            analysis['settlement_speed'] = ops[0]['new_value']
+        out.update(e['_state_output'](current, changes, message))
+        return out
+    if any(any(i['fields'].get(k) in (None, '') for k in ('funding_direction', 'tenor', 'amount_wan', 'rate_pct'))
+           for i in active):
+        return refuse('TARGET_AMBIGUOUS')
+    versions = [i['version'] for i in active]
+    if offering:
+        analysis['collective_proposal'] = dict(kind='deal_intent', message_id=message['message_id'],
+            inquiry_ids=ids, versions=versions, proposer_direction=message['message_direction'],
+            proposer_id=message['sender_id'])
+        return out
+    if pending and (ids != prior['inquiry_ids'] or versions != prior.get('versions')):
+        return refuse('TARGET_AMBIGUOUS')
+    source = (state.get('sources') or {}).get(prior.get('message_id')) or {}
+    if (not pending and prior.get('kind') in ('proposal', 'deal_intent')):
+        return refuse('TARGET_AMBIGUOUS')
+    same = (prior.get('proposer_direction', source.get('message_direction')) == message['message_direction']
+            or prior.get('proposer_id', source.get('sender_id')) == message['sender_id'])
+    if not source or source.get('source_text_complete') is False or e['_privacy_filtered'](source):
+        return refuse('TARGET_AMBIGUOUS')
+    if not pending:
+        # 普通应酬不是对侧提议。没有整组意向时，按每笔最近一次有效要素的发言方核对。
+        for item in active:
+            origin = state.get('sources', {}).get(item.get('updated_message_id') or item.get('created_message_id'))
+            if not origin or origin.get('source_text_complete') is False or e['_privacy_filtered'](origin):
+                return refuse('TARGET_AMBIGUOUS')
+            if (origin.get('message_direction') == message['message_direction']
+                    or origin.get('sender_id') == message['sender_id']):
+                same = True
+    analysis['ack_resolution'] = dict(kind='deal_intent', context_message_id=prior.get('message_id'),
+        inquiry_ids=ids, effect='proposer_self_ack' if same else 'deal_confirmed')
+    return out
+
+
 def am_special(message, state, e, model_events=None, *, ordinal_target=None):
     intent = am_intent(message)
     ref, present, ref_error = am_reference(message)
@@ -680,6 +895,10 @@ def am_special(message, state, e, model_events=None, *, ordinal_target=None):
                                            'target_resolution': issue, 'reply_to_message_id': ref}
                 out['amendment_results'] = []
             return out
+    if message['message_id'] not in state.get('seen_message_ids', []):
+        collective = _am_collective(message, state, e)
+        if collective is not None:
+            return collective
     if not intent and (not present):
         return None
     state = copy.deepcopy(state)
@@ -752,30 +971,6 @@ def am_special(message, state, e, model_events=None, *, ordinal_target=None):
         if dir_subj != 'sender':
             ev['direction_subject'] = dir_subj
         return e['apply_events'](message, state, [ev])
-    if (intent == 'MODIFY' and not present and not message.get('target_quote_id')
-            and re.fullmatch(r'\s*(?:全部|全都|都|所有|均|一起)(?:的)?(?:询价|成交)?(?:笔)?\s*(?:清算|结算|交收)?\s*(?:改[成为]?|调整为)\s*T\s*\+\s*[01][。！!\s]*',
-                             message['raw_text'], re.I)):
-        # 只有明确要求全部修改且字段唯一的清算指令可批量生效。
-        records = [r for r in state['business_quotes'].values() if r['entity_type'] == 'inquiry' and r.get('active')
-                   and (message.get('conversation_type') != 'group' or message['message_direction'] == 'sent'
-                        or r.get('counterparty_sender_id') == message['sender_id'])]
-        if len(records) > 1 and all(r.get('review_status') != 'needs_clarification'
-                                    and r['entity_id'] not in state.get('blocked_inquiries', {}) for r in records):
-            applied = e['apply_events'](message, state, [{'event_type': 'noop'}])
-            if applied['processing_status'] != 'ok':
-                return applied
-            state = applied['state']
-            changes = []
-            op = am_operations(message, e)[0]
-            for r in records:
-                record = state['business_quotes'][r['quote_id']]
-                changes.extend(am_direct_apply(state, record, [dict(op, new_value=op['value'])], message, e))
-            out = e['_state_output'](state, changes, message)
-            out['message_analysis'] = {'intent': 'MODIFY', 'target_quote_id': None, 'target_resolution': 'explicit_all',
-                                       'target_inquiry_ids': [r['entity_id'] for r in records],
-                                       'candidate_quote_ids': [r['quote_id'] for r in records], 'reply_to_message_id': None}
-            out['amendment_results'] = []
-            return out
     intent = intent or ('REMINDER' if re.search('提醒|催|通知|交易员|处理|看下|看一下', message['raw_text']) else 'OTHER')
     record, ids, resolution = am_target(message, state, e, use_focus=True, preferred_quote_id=preferred)
     if state.get('last_message_time') and e['_instant'](message) < e['_instant']({'message_time': state['last_message_time']}):
@@ -788,7 +983,7 @@ def am_special(message, state, e, model_events=None, *, ordinal_target=None):
     if intent == 'MODIFY':
         status = 'needs_clarification'
         ops = am_operations(message, e)
-        entity_change = bool(re.search('(?:户名|账户|帐户|产品户|交易员|机构).{0,12}(?:改|换|更正)|(?:改|换|更正).{0,8}(?:户名|账户|帐户|交易员|机构)', am_action_text(message['raw_text'])))
+        entity_change = bool(re.search('(?:户名|账户|帐户|产品|交易员|机构).{0,12}(?:改|换|更正)|(?:改|换|更正).{0,8}(?:户名|账户|帐户|产品|交易员|机构)', am_action_text(message['raw_text'])))
         pending_mid = None
         if record and not ops and not entity_change and record['entity_type'] == 'inquiry':
             # A modification held as TARGET_AMBIGUOUS is put onto the record this message names uniquely
@@ -800,10 +995,12 @@ def am_special(message, state, e, model_events=None, *, ordinal_target=None):
                 if held_ops:
                     ops = [dict(op, source_text=held_src.get('raw_text'), source_message_id=held_by) for op in held_ops]
                     pending_mid = held_by
-        assignment = (am_account_assignment(message, record, state)
-                      if record and record['entity_type'] == 'inquiry' and not ops else None)
+        assignment = (am_account_assignments(message, record, state)
+                      if record and record['entity_type'] == 'inquiry' and not ops else [])
         if assignment:
-            ops.append(assignment)
+            ops.extend(op for op in assignment if record['fields'].get(op['field']) != op['value'])
+            if not ops:
+                return e['apply_events'](message, state, [{'event_type': 'noop'}])
         if not assignment and record and model_events is None and (not ops or entity_change):
             return None
         errors = [] if record else [resolution]
@@ -900,6 +1097,10 @@ def am_special(message, state, e, model_events=None, *, ordinal_target=None):
                 errors.append('NUMERIC_VALUE_NOT_FINITE')
             op['new_value'] = value
             computed.append(op)
+            if op['operation'] == 'clear' and field in AM_ACCOUNT_DIRECT_FIELDS:
+                candidate[field] = None
+                valid_fields.add(field)
+                continue
             if value is not None:
                 if field == 'amount_wan' and value <= 0:
                     errors.append('NONPOSITIVE_AMOUNT')
@@ -1037,6 +1238,9 @@ def am_ack_resolution(out, message, state, registry, engine):
                      with an explicit deal word ("好的，成交"/"可以，done"), it also confirms the deal;
     other / none  -> no business effect.
     """
+    analysis = out.get('message_analysis') or {}
+    if analysis.get('target_resolution') == 'explicit_all' and analysis.get('ack_resolution'):
+        return analysis['ack_resolution']
     raw = message.get('raw_text') or ''
     if _am_guard('cg_is_single_term_ack')(raw):
         return None  # 单要素应答（利率OK/金额没问题）: never a confirmation, never a review release
@@ -1044,7 +1248,7 @@ def am_ack_resolution(out, message, state, registry, engine):
     if not _am_guard('cg_is_ack')(raw):
         # "好的，成交" / "可以，done" / "done" also accepts a pending proposal or modification.
         context = state.get('last_content') or {}
-        if not (context.get('kind') in ('proposal', 'modification') and _am_guard('cg_is_ack_deal')(raw)):
+        if not (context.get('kind') in ('proposal', 'modification', 'deal_intent') and _am_guard('cg_is_ack_deal')(raw)):
             return None
         ack_deal = True
         if context.get('kind') == 'proposal':
@@ -1096,16 +1300,23 @@ def am_ack_resolution(out, message, state, registry, engine):
                 source.get('message_direction') == message.get('message_direction')
                 or (source.get('sender_id') and source.get('sender_id') == message.get('sender_id'))
             ):
+                # 已直接生效的修改不再等待该方确认。独立报成交交给成交账本按唯一目标、
+                # 四项要素和配置核验，不把上次修改的目标直接授予本轮。
+                if (inquiry and inquiry.get('updated_message_id') == context.get('message_id')
+                        and record.get('review_status') == 'not_required'
+                        and inquiry['inquiry_id'] not in (state.get('blocked_inquiries') or {})
+                        and not inquiry.get('issues') and am_response_allowed(message, state, context, inquiry)
+                        and _am_guard('cg_standalone_oral_report')(raw)):
+                    return None
                 resolution['effect'] = 'proposer_self_ack'
         return resolution
-    if ack_deal:
-        source = (state.get('sources') or {}).get(context.get('message_id')) or {}
-        if source and (
-            source.get('message_direction') == message.get('message_direction')
-            or (source.get('sender_id') and source.get('sender_id') == message.get('sender_id'))
-        ):
-            resolution['effect'] = 'proposer_self_ack'
-            return resolution
+    source = (state.get('sources') or {}).get(context.get('message_id')) or {}
+    if source and (
+        source.get('message_direction') == message.get('message_direction')
+        or (source.get('sender_id') and source.get('sender_id') == message.get('sender_id'))
+    ):
+        resolution['effect'] = 'proposer_self_ack'
+        return resolution
     blocked = state.setdefault('blocked_inquiries', {})
     iid = record['entity_id']
     inq = next((i for i in state.get('inquiries', []) if i.get('inquiry_id') == iid), None)
@@ -1181,7 +1392,8 @@ def am_response_allowed(message, state, context, inquiry):
 def am_accept_proposal(out, message, state, registry, engine, context, resolution):
     """待应答提议: the other side's acknowledgement puts the proposed terms into effect (audit kept)."""
     resolution['proposal_message_id'] = context.get('message_id')
-    if message.get('message_direction') == context.get('proposer_direction') and message.get('sender_id') == context.get('proposer_id'):
+    if ((context.get('proposer_direction') and message.get('message_direction') == context['proposer_direction'])
+            or (context.get('proposer_id') and message.get('sender_id') == context['proposer_id'])):
         resolution['effect'] = 'proposer_self_ack'
         return resolution
     iid = context.get('inquiry_id')
@@ -1420,7 +1632,8 @@ def am_finalize(out,message):
     # 应答语口径: remember the most recent content message (acknowledgements and decoration never replace it).
     if not is_ack:
         # Only a message the state actually recorded may become the context (a rolled-back message leaves state untouched).
-        entry=_am_guard('cg_content_kind')(message,out,state) if state.get('last_message_id')==message.get('message_id') else None
+        entry=(out['message_analysis'].get('collective_proposal') or _am_guard('cg_content_kind')(message,out,state)
+               if state.get('last_message_id')==message.get('message_id') else None)
         if entry is not None:
             state['last_content']=entry
             if not entry.get('via_target_message_id'):

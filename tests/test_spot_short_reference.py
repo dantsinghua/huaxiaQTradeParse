@@ -69,13 +69,13 @@ class _ReferenceChecks:
         self.history.append(payload)
         return rows
 
-    def check_offer(self, rows, bond, price, quantity):
+    def check_offer(self, rows, bond, price, quantity, *, expected_side='ofr'):
         self.assertEqual(len(rows), 1)
         row = rows[0]
         self.assertEqual(
             tuple(row[k] for k in ('intent_category', 'bond_code', 'bond_name', 'our_direction',
                                    'our_price', 'our_volume_wan')),
-            ('询价', *bond, 'ofr', price, quantity),
+            ('询价', *bond, expected_side, price, quantity),
         )
         self.assertTrue(row['inquiry_id'])
         return row
@@ -94,7 +94,7 @@ class _ReferenceChecks:
     def check_reoffer(self, text):
         old = self.two_closed()
         self.lookup.candidates['星桥'] = [_hit(('102699877.IB', '26星桥机场MTN003'), 99)]
-        row = self.check_offer(self.send(text), FIRST, 2.135, 5000)
+        row = self.check_offer(self.send(text), FIRST, 2.135, 5000, expected_side='bid')
         self.assertNotIn('星桥', self.lookup.queries())
         self.assertEqual(self.state['deals'], old)
         self.assertEqual(len(self.state['inquiries']), 3)
@@ -115,8 +115,8 @@ class _ReferenceChecks:
         self.send(f'{" ".join(FIRST)} 2.1375 出3000')
         self.send('done', 'received')
         old = deepcopy(self.state['deals'])
-        first = self.check_offer(self.send('星桥退135再出5000'), FIRST, 2.135, 5000)
-        update = self.check_offer(self.send('星桥退132再出6000'), FIRST, 2.132, 6000)
+        first = self.check_offer(self.send('星桥退135再出5000'), FIRST, 2.135, 5000, expected_side='bid')
+        update = self.check_offer(self.send('星桥退132再出6000'), FIRST, 2.132, 6000, expected_side='bid')
         self.assertEqual(update['inquiry_id'], first['inquiry_id'])
         self.assertEqual(len(self.state['inquiries']), 2)
         self.assertEqual(self.state['deals'], old)
@@ -234,10 +234,20 @@ class PipelineReferenceTests(_ReferenceChecks, unittest.TestCase):
         # 独立检查已结询价和成交。短期锚点、对话文本和另一组记录均不可用。
         self.state = {k: self.state[k] for k in ('conversation_id', 'next_ids', records)}
         self.history.clear()
-        self.check_offer(self.send('星桥退135再出5000'), FIRST, 2.135, 5000)
+        previous = deepcopy(self.state[records])
+        rows = self.send('星桥退135再出5000')
+        if records == 'inquiries':
+            # 仅有已结询价，缺少成交来源和时间证据，不得据此恢复参考价格。
+            self.assertEqual(rows, [])
+            self.assertEqual(self.state['inquiries'], previous)
+            self.assertFalse(self.state.get('deals'))
+            self.assertTrue(any(i.get('code') == 'UNRESOLVED_DEAL_REFERENCE' for i in self.state['issues']))
+        else:
+            self.check_offer(rows, FIRST, 2.135, 5000, expected_side='bid')
+            self.assertEqual(self.state['deals'], previous)
         self.assertNotIn('星桥', self.lookup.queries())
 
-    def test_closed_inquiries_without_anchor_cache(self):
+    def test_closed_inquiries_without_deal_evidence_cannot_lend_a_price(self):
         self.check_partial_context('inquiries')
 
     def test_deals_without_anchor_cache(self):
@@ -340,11 +350,17 @@ class WorkbookContinuationTests(unittest.TestCase):
         self.assertEqual(len(previous['deals']), 2)
         self.assertTrue(any(not i.get('deal_locked') for i in previous['inquiries']))
         target = items[3]
-        records, _ = parser(_payload(target), prior_ticket=target['prior_ticket'])
+        # 沿用实际跑批入口，只传上一段已到达的原消息。不把解析后的参考答案传给工作流。
+        payload = _payload(target)
+        payload['preceding_private_messages'] = target['preceding_private_messages']
+        self.assertEqual(len(payload['preceding_private_messages']), 3)
+        for prior in payload['preceding_private_messages']:
+            self.assertFalse({'bond_code', 'yield_pct', 'our_direction', 'deal_id', 'prior_ticket'} & set(prior))
+        records, _ = parser(payload)
         record, = records
         self.assertEqual(
             tuple(record[k] for k in ('intent', 'code', 'name', 'side', 'own_price', 'own_qty')),
-            ('询价', *FIRST, 'ofr', 2.135, 5000),
+            ('询价', *FIRST, 'bid', 2.135, 5000),
         )
         current = parser.sessions[target['session']][0]
         self.assertEqual(current['deals'], [])

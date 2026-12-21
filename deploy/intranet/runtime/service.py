@@ -1,6 +1,8 @@
 """Run the intranet QiDian -> MySQL -> published Dify workflow consumer."""
 import argparse
+from contextlib import nullcontext
 import http.client
+import inspect
 import json
 import os
 import signal
@@ -22,6 +24,10 @@ from huaxia.context_client import (
     is_dify_quota_exhausted,
 )
 from huaxia.entity_resolution import prepare_master
+from huaxia.es_sync_fuzzy import BusinessEsReader, business_es_override
+from huaxia.integrations import PARSE_LEASE_SECONDS, maintain_parse_lease
+from huaxia.terminal_messages import history_message
+from huaxia.workflow_candidates import effective_ocr_message, workflow_candidates
 from runtime import feed
 from runtime.es_search import EsLookupError, load_es
 from runtime.feed import ContractError, endpoint, fetch_json, integer, make_opener, required
@@ -126,6 +132,10 @@ class BankClient(DifyContextClient):
 
 
 def load_master():
+    # 独立的业务检索优先于旧快照。远端未配全或无命中时也不混用其他来源。
+    reader = business_es_override(os.environ)
+    if reader is not None:
+        return reader
     path = os.environ.get('MASTER_DATA_FILE')
     if not path:
         return None
@@ -157,6 +167,41 @@ def original_images(message):
             return []
         originals.append(feed.decode_image(image))
     return originals
+
+
+def _parse_workflow(client, claim, master):
+    message = project(claim['message'])
+    state = claim['state']
+    images = original_images(claim['message'])
+    reader = master if isinstance(master, BusinessEsReader) else None
+    if reader is None:
+        history = [project(item) for item in claim['history']]
+        candidates = master
+    else:
+        # 与测试台传递相同的历史列。旧库可以没有会话类型、内容类型和完整性标记。
+        defaults = {'conversation_type': 'single', 'content_type': 'text', 'source_text_complete': True}
+        history = [history_message({**defaults, **item}) for item in claim['history'][-16:]]
+        candidates = workflow_candidates(reader, 'money_market', message, history)
+    result, proof = client.parse(message, state, history, images, master_data=candidates)
+    if reader is None or reader.business_disabled:
+        return result, proof
+    # 图片的正文在 Dify 内才可见。只补已发布流程需要的实体，不再判断是否成交。
+    effective = effective_ocr_message(message, result)
+    if effective is message:
+        return result, proof
+    from huaxia.repo_parser.fuzzy_enrichment import enrich_authoritative_ocr_result
+    from huaxia.repo_parser.ocr_projection import complete_ocr_rows
+    from huaxia.repo_parser.targets import money_effect_blocked
+
+    if money_effect_blocked(result):
+        return result, proof
+    previous_flags = result.get('review_flags') or []
+    result, resolved = enrich_authoritative_ocr_result(
+        result, message=effective, fuzzy_service=reader,
+        previous_collaterals=(state or {}).get('collateral_records'),
+    )
+    complete_ocr_rows(result, resolved, previous_flags=previous_flags)
+    return result, proof
 
 
 RESULT_ERRORS = {
@@ -244,9 +289,9 @@ class ScopeCoordinator:
     def claim_parse(self, store, lease_seconds):
         with self._parse_lock:
             excluded = tuple(self._active_parse)
-        try:
+        if excluded:
             claim = store.claim(lease_seconds=lease_seconds, exclude_scopes=excluded)
-        except TypeError:
+        else:
             claim = store.claim(lease_seconds=lease_seconds)
         if not claim:
             return None
@@ -261,7 +306,7 @@ class ScopeCoordinator:
                 self._active_parse[scope] = token
                 reserved = True
         if not reserved:
-            store.release(claim)
+            _release_claim(store, claim, reason='session_lock_busy')
             return None
         committed = False
         try:
@@ -274,7 +319,7 @@ class ScopeCoordinator:
                 with self._parse_lock:
                     if self._active_parse.get(scope) == token:
                         self._active_parse.pop(scope, None)
-                store.release(claim)
+                _release_claim(store, claim, reason='session_lock_busy')
 
     def finish_parse(self, scope_key):
         if not scope_key:
@@ -336,11 +381,38 @@ class ScopeCoordinator:
         self.deliver_wakeup.notify_all()
 
 
-def _release_claim(store, claim, backoff_seconds=0):
-    try:
-        store.release(claim, backoff_seconds=backoff_seconds)
-    except TypeError:
-        store.release(claim)
+def _release_claim(store, claim, backoff_seconds=0, *, reason=None):
+    # 老的单参数存储仍用于离线回放。先匹配签名，存储内部的 TypeError 不得重调。
+    params = inspect.signature(store.release).parameters
+    variadic = any(param.kind == inspect.Parameter.VAR_KEYWORD for param in params.values())
+    options = {}
+    if variadic or 'backoff_seconds' in params:
+        options['backoff_seconds'] = backoff_seconds
+    elif reason == 'quota_exhausted':
+        raise RuntimeError('QUOTA_BACKOFF_UNSUPPORTED')
+    if reason and (variadic or 'reason' in params):
+        options['reason'] = reason
+    if store.release(claim, **options) is False:
+        log_warn("PARSE", "parse_release_stale_lease", scope=short_id(claim.get('scope_key')))
+        return False
+    return True
+
+
+def _parse_heartbeat(store, claim, coordinator):
+    renew = getattr(store, 'renew_parse_lease', None)
+    if renew is None:
+        return nullcontext()
+
+    def heartbeat():
+        if not renew(claim, PARSE_LEASE_SECONDS):
+            return False
+        if coordinator is not None and coordinator.redis is not None:
+            coordinator.redis.renew_session_lock(
+                'parse', claim['scope_key'], claim['lease_id'], PARSE_LEASE_SECONDS,
+            )
+        return True
+
+    return maintain_parse_lease(heartbeat)
 
 
 def drain(store, client, master_data, limit, stopping, coordinator=None):
@@ -364,7 +436,7 @@ def drain(store, client, master_data, limit, stopping, coordinator=None):
             elapsed_ms=elapsed_ms,
         )
         # 供应商额度耗尽绝不永久死信消息，释放租约并附带长退避冷却，同时暂停当前消费批次。
-        _release_claim(store, claim_obj, backoff_seconds=quota_pause_s)
+        _release_claim(store, claim_obj, backoff_seconds=quota_pause_s, reason='quota_exhausted')
         if coordinator is not None:
             coordinator.pause_parse(quota_pause_s)
 
@@ -406,10 +478,8 @@ def drain(store, client, master_data, limit, stopping, coordinator=None):
             break
         if coordinator is not None and coordinator.parse_pause_remaining() > 0:
             break
-        # Allow up to 16 original uploads and the three workflow attempts used by the client.
-        lease_seconds = 20 * client.timeout + 60
-        claim = (coordinator.claim_parse(store, lease_seconds)
-                 if coordinator is not None else store.claim(lease_seconds=lease_seconds))
+        claim = (coordinator.claim_parse(store, PARSE_LEASE_SECONDS)
+                 if coordinator is not None else store.claim(lease_seconds=PARSE_LEASE_SECONDS))
         if not claim:
             break
         scope = claim.get('scope_key')
@@ -430,8 +500,8 @@ def drain(store, client, master_data, limit, stopping, coordinator=None):
         )
         try:
             try:
-                result, proof = client.parse(project(message), claim['state'], [project(x) for x in claim['history']],
-                                             original_images(message), master_data=master_data)
+                with _parse_heartbeat(store, claim, coordinator):
+                    result, proof = _parse_workflow(client, claim, master_data)
                 if not isinstance(result.get('state'), dict) or result.get('processing_status') not in (
                         'ok', 'duplicate', 'needs_clarification', 'security_blocked'):
                     raise ContractError('DIFY_RESULT_SHAPE_INVALID')
@@ -545,7 +615,7 @@ class Downstream:
         self.opener = opener
         self.url = endpoint('DOWNSTREAM_URL')
         self.token = feed.api_token('DOWNSTREAM_API_KEY')
-        self.timeout = integer('HTTP_TIMEOUT_SECONDS', 60, 1, 600)
+        self.timeout = integer('DOWNSTREAM_HTTP_TIMEOUT_SECONDS', 60, 1, 600)
 
     def send(self, row):
         delivery_id = row['delivery_id']
@@ -709,6 +779,7 @@ def main(argv=None):
     log_dir = setup_logging('receiver')
     from runtime import outbox
     from runtime.mysql_store import MySQLStore, mysql_options_from_env
+    master = None
     try:
         if action == 'check-redis':
             redis_client = load_redis(log_when_disabled=False)
@@ -766,7 +837,8 @@ def main(argv=None):
             es_url=redact_url(es.base) if es is not None else "disabled",
             es_index=es.index if es is not None else None,
             redis=redis_client.display_url if redis_client is not None else "disabled",
-            master_snapshot=bool(master),
+            master_snapshot=isinstance(master, dict),
+            business_es=isinstance(master, BusinessEsReader) and not master.business_disabled,
             parse_workers=parse_workers,
             deliver_workers=deliver_workers,
             poll_interval_s=interval,
@@ -909,6 +981,9 @@ def main(argv=None):
         log_error("LIFECYCLE", "receiver_fatal_error", action=action, reason=reason, error_type=type(error).__name__)
         emit('error', reason=reason)
         return 1
+    finally:
+        if isinstance(master, BusinessEsReader):
+            master.close()
 
 
 if __name__ == '__main__':

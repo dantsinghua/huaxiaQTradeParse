@@ -222,6 +222,13 @@ def cg_account_shape_ok(value, state):
     return any(marker in value for marker in CG_ACCOUNT_MARKERS)
 
 
+def cg_asset_class_only(value):
+    """押品类别及其口语尾词不能作为产品户。带产品名称、期号或户名的短语由账户规则处理。"""
+    label = _cg_re.sub(r'[\s~～。，,.!！]+', '', str(value or ''))
+    return bool(CG_ACCOUNT_NOT_NAME.fullmatch(label) and _cg_re.search(
+        r'债|券|信用|利率|存单|CD|城投|二级|永续|AAA|AA\+?', label, _cg_re.I))
+
+
 def _cg_move(fields, sources, old, new):
     fields[new] = fields.pop(old)
     if old in sources:
@@ -622,14 +629,23 @@ CG_NEW_REQUEST = _cg_re.compile(r'再来|再要|另来|另开|新开|另一笔|�
 CG_RATE_SHORTHAND = _cg_re.compile(r'^\s*(\d{2})\s*(?=[?？吗行要好可成]|$)')
 
 
+CG_REPO_ORAL = _cg_re.compile(r'成交(?:了|哈|吧)?|done|发前台|前台已发|已成交|这笔定了|敲定', _cg_re.I)
+
+
 def cg_is_ack_deal(raw):
-    """\"好的，成交\" / \"可以，成交\" / \"done\": acknowledgement words plus a deal word, no numbers, no negation."""
+    """明确成交词可带应答或装饰。点、拿等意向仍需等另一方确认。"""
     text = cg_strip_broker(raw)
-    if not text or CG_NUMERIC.search(text) or CG_DEAL_NEGATION.search(text):
+    match = CG_REPO_ORAL.search(text)
+    if not match or CG_DEAL_NEGATION.search(text):
         return False
-    core = _cg_re.sub(CG_ACK_WORD, '', text, flags=_cg_re.I)
-    core = _cg_re.sub(CG_DECOR + '+', '', core).replace('?', '').replace('？', '')
-    return bool(core) and bool(CG_DEAL_INTENT.fullmatch(core))
+    return all(CG_DECORATION_ONLY.fullmatch(part) or cg_is_ack(part)
+               for part in (text[:match.start()], text[match.end():]))
+
+
+def cg_standalone_oral_report(raw):
+    """只报成交事实，不含应答、建议或发单请求。"""
+    text = cg_strip_broker(raw).strip(' \t\r\n,，.。!！~～')
+    return bool(CG_REPO_ORAL.fullmatch(text)) and text not in ('成交吧', '发前台')
 
 
 def cg_question_offer_text(message, state, engine):

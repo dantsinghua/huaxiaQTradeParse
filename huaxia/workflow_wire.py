@@ -247,7 +247,8 @@ def _wire_truncate_list(items, limit, *, total_orig=None):
 
     min_candidate = _wire_json(_build(0))
     if len(min_candidate) > limit:
-        return None
+        note = _wire_json([{'_side_truncated': True, 'omitted_items': total}])
+        return note if len(note) <= limit else None
     lo, hi = 0, len(items) - 1
     while lo < hi:
         mid = (lo + hi + 1) // 2
@@ -387,13 +388,8 @@ def _wire_compact_generic_list(items, limit):
         candidate = _wire_json(slim)
         if len(candidate) <= limit:
             return candidate
-    truncated = _wire_truncate_list(last_slim, limit, total_orig=len(items))
-    if truncated is not None:
-        return truncated
-    try:
-        return pack_workflow_object({'value': items}, 'side', limit, field_only=True)
-    except ValueError:
-        return None
+    # 旁路与完整快照使用不同契约。返回的 JSON 类型必须保持 list。
+    return _wire_truncate_list(last_slim, limit, total_orig=len(items))
 
 
 def workflow_side_json(value, *, limit=74999):
@@ -445,7 +441,8 @@ def pack_workflow_object(value, kind, limit, *, keep_ids=(), keep_sources=(), ac
     if len(encoded) >= limit:
         raise ValueError(error)
     if field_only:
-        packed = _wire_json({_WIRE_ARCHIVE: encoded})
+        index = {k: value[k] for k in _WIRE_SCOPE if k in value}
+        packed = _wire_json({**index, _WIRE_ARCHIVE: encoded})
         if len(packed) > limit:
             raise ValueError(error)
         return packed

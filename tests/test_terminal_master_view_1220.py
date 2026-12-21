@@ -164,7 +164,12 @@ class TerminalMasterTests(unittest.TestCase):
                        dict(our_direction='ofr'), dict(net_price=98), dict(volume_wan=900),
                        dict(bond_code='800002'), dict(market='SH'), dict(confirmation_stage='robot_confirm')):
             with self.subTest(keys=list(change)):
-                self.assertIsNone(_confirm_chain_target(state, {**ticket, **change}))
+                if 'settlement_raw' in change:
+                    locked_price = prior['fields']['net_price']
+                    self.assertIs(_confirm_chain_target(state, {**ticket, **change}), prior)
+                    self.assertEqual(prior['fields']['net_price'], locked_price)
+                else:
+                    self.assertIsNone(_confirm_chain_target(state, {**ticket, **change}))
         second = {**prior, 'deal_id': 'b', 'fields': dict(base, our_account_raw='另一户12号')}
         self.assertIsNone(_confirm_chain_target({'deals': [prior, second]}, ticket))
         prior['confirmation_chain'] = [{'stage': 'oral_done'}, {'stage': 'broker_ticket'}]

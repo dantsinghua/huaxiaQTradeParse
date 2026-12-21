@@ -295,7 +295,10 @@ class FundingScopeTests(unittest.TestCase):
         prev = copy.deepcopy(self.state['inquiries'])
         self.assertEqual(self.advance('[/pic/demo.png]', sent=False), [])
         self.assertEqual(prev, self.state['inquiries'])
-        self.assertEqual(len(self.state['blocked_inquiries']), 2)
+        self.assertFalse(self.state.get('blocked_inquiries'))
+        self.assertEqual(self.result['message_analysis']['ignored_reason'], 'MEDIA_CAPTION')
+        self.assertFalse(self.result.get('collateral_results'))
+        self.assertFalse(self.result.get('deal_results'))
 
     def test_funding_allocation_no_made_up_deal(self):
         rows = self.advance('远航5号 借 7D 0.8亿\n发 明谷2号 0.3亿 1.65%\n发 云间7号 0.5亿 1.65%')
@@ -646,13 +649,22 @@ class FundingScopeTests(unittest.TestCase):
             self.advance('好', conversation_type='group')
             self.assertFalse(self.state.get('deals'))
 
-    def test_observation_does_not_release_a_hold_across_rows(self):
+    def test_ignored_caption_does_not_reopen_or_block_prior_confirmations(self):
         self.advance('清星1号 出7D 1.65% 3100万\n清星2号 出14D 1.71% 2000万')
+        before = copy.deepcopy(self.state['inquiries'])
+        original_deals = copy.deepcopy(self.state['deals'])
         self.advance('[/pic/example.png]', sent=False)
-        before = copy.deepcopy(self.state['blocked_inquiries'])
+        self.assertEqual(self.result['message_analysis']['ignored_reason'], 'MEDIA_CAPTION')
+        self.assertEqual(self.state['inquiries'], before)
+        self.assertFalse(self.state.get('blocked_inquiries'))
         self.advance('清星1号 出7D 1.71% 2000万\n清星2号 出14D 1.65% 3100万')
-        self.assertEqual(self.state['blocked_inquiries'], before)
-        self.assertFalse(self.result['final_results'])
+        self.assertFalse(self.state.get('blocked_inquiries'))
+        self.assertFalse(self.result.get('deal_results'))
+        self.assertEqual(self.state['inquiries'], before)
+        self.assertEqual(self.state['deals'], original_deals)
+        # 累计终态仍保留原有两笔确认，不得重复生成本轮成交。
+        self.assertEqual(len(self.result['final_results']), 2)
+        self.assertEqual([r['inquiry_id'] for r in self.result['final_results']], [i['inquiry_id'] for i in before])
         self.assertFalse(self.result.get('restatement_confirmed_inquiry_ids'))
 
     def test_per_tenor_purchase_threshold(self):
@@ -668,16 +680,25 @@ class FundingScopeTests(unittest.TestCase):
         self.assertEqual(before, self.state['deals'])
         self.assertFalse(self.result['deal_results'])
 
-    def test_quote_withdrawal_does_not_remove_another_partys_record(self):
+    def test_recall_copy_keeps_active_quote_available_to_explicit_reply(self):
         self.advance('出7D 1.55% 5000万起', sent=False)
+        original_quotes = copy.deepcopy(self.state['quotes'])
         self.advance('[withdraw msg]', reply_to_message_id='m1')
-        self.assertNotEqual(self.state['quotes'][0].get('status'), 'withdrawn')
+        self.assertEqual(self.result['message_analysis']['ignored_reason'], 'WITHDRAWN_COPY')
+        self.assertEqual(self.state['quotes'], original_quotes)
         self.advance('[withdraw msg]', sent=False, reply_to_message_id='m1')
-        self.assertFalse(self.state['business_quotes'][self.state['quotes'][0]['quote_id']]['active'])
-        self.assertEqual(self.state['quotes'][0].get('status'), 'withdrawn')
+        self.assertEqual(self.result['message_analysis']['ignored_reason'], 'WITHDRAWN_COPY')
+        self.assertEqual(self.state['quotes'], original_quotes)
+        self.assertTrue(self.state['business_quotes'][original_quotes[0]['quote_id']]['active'])
+        self.assertFalse(self.result.get('quote_results'))
+        self.assertFalse(self.result.get('withdrawn_results'))
         self.advance('来6000万', reply_to_message_id='m1')
         self.assertFalse(self.state.get('deals'))
-        self.assertFalse(any(r['fields'].get('rate_pct') is not None for r in self.state['inquiries']))
+        # 正常的明确引用仍可承接这笔有效报价，不能跨过被忽略消息自动成交。
+        inquiry, = self.state['inquiries']
+        self.assertEqual(inquiry['source_quote_id'], original_quotes[0]['quote_id'])
+        self.assertIsNotNone(inquiry['fields']['rate_pct'])
+        self.assertEqual(inquiry['fields']['rate_pct'], original_quotes[0]['fields']['rate_pct'])
 
     def test_declared_price_after_loss_of_volume_qualification(self):
         self.advance('出7D 1.55% 5000万起', sent=False)

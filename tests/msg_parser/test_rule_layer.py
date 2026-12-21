@@ -32,12 +32,16 @@ def _check_sent_bonds(tc, text, prev_state, resp, expect):
     tc.assertFalse(result.get("deal_results"))
 
     received = S.run_turns(tc.pipeline, [("received", text)], conv="opposite").responses[-1]
-    quotes = received["result"]["quote_results"]
-    tc.assertEqual(len(quotes), expect["quote_count"])
+    # 本方转发只核券的身份。向独立接收入口重放时，终端行情必须过滤。
+    if _is_terminal_market_row(text):
+        _assert_screen_ignored(tc, received['result'], received['state'])
+        comparison_fields, _ = parse_market_quotes(text)
+    else:
+        comparison_fields = [q['fields'] for q in received['result']['quote_results']]
+    tc.assertEqual(len(comparison_fields), expect["quote_count"])
     mentions = ma["bond_mentions"]
-    tc.assertEqual(len(mentions), len(quotes))
-    for i, (mention, quote) in enumerate(zip(mentions, quotes)):
-        fields = quote["fields"]
+    tc.assertEqual(len(mentions), len(comparison_fields))
+    for i, (mention, fields) in enumerate(zip(mentions, comparison_fields)):
         tc.assertEqual(set(mention), {"bond_name", "bond_code", "market"})
         tc.assertTrue(mention.get("bond_name") or mention.get("bond_code"))
         for key in mention:
@@ -147,14 +151,16 @@ def _check_undirected_inquiry(tc, case, expect, prev_state, resp):
     state = resp['state']
     current = S.find_inquiry(state, item['bond'])
     tc.assertIsNotNone(current)
-    # 压缩状态允许省略值为 None 的字段，空串或默认方向均不接受。
-    tc.assertIsNone(current['fields'].get('our_direction'))
-    updated = {**original, 'our_direction': None}
+    # 缺少明确方向的新私聊询价按默认买入展示，不借用双边盘口的任何一腿。
+    tc.assertEqual(current['fields'].get('our_direction'), 'bid')
+    tc.assertEqual(current['fields'].get('our_direction_source'), 'default_bid')
+    updated = {**original, 'our_direction': 'bid'}
     if kind == 'book':
         previous = S.find_inquiry(prev_state, item['bond'])
         tc.assertIsNotNone(previous)
         tc.assertEqual(current['inquiry_id'], previous['inquiry_id'])
-        tc.assertIsNone(previous['fields'].get('our_direction'))
+        tc.assertEqual(previous['fields'].get('our_direction'), 'bid')
+        tc.assertEqual(previous['fields'].get('our_direction_source'), 'default_bid')
         for key in ('yield_pct', 'volume_wan'):
             tc.assertEqual(previous['fields'].get(key), original[key])
             tc.assertEqual(current['fields'].get(key), original[key])
@@ -385,6 +391,39 @@ class FormattedQuoteGateTests(_PipelineMixin, unittest.TestCase):
         return S.run_turns(self.pipeline, [(role, text)], conv=f'fmt-{tag}-{role}').responses[-1]
 
 
+
+def _is_terminal_market_row(text):
+    """对照终端列独立判断，不依据样本编号或被测引擎返回的分类。"""
+    lines = [line.strip() for line in text.splitlines() if line.strip()]
+    if len(lines) != 1:
+        return False
+    line = lines[0]
+    if re.search(r'卖出方|买入方|约定号|询价|成交单|买方|卖方|改户|撤单|正式|给你|给我|老板|请示|问下|确认成交', line):
+        return False
+    columns = (
+        r'\d+(?:\.\d+)?[DMY]', r'(?<!\d)\d{6,9}\.(?:IB|SH|SZ|BJ)',
+        r'主[/／]债|(?<![a-z])A{2,3}(?:[+-]|\b)', r'\d{1,2}:\d{2}:\d{2}',
+        r'中债|中证|估值', r'(?:[─—–-]+|\d+\.\d+[%*]*)\s*[/／]\s*(?:[─—–-]+|\d+\.\d+)',
+    )
+    return all(re.search(column, line, re.I) for column in columns)
+
+
+def _assert_screen_ignored(tc, result, state):
+    """只用于独立接收的无上下文行情，普通询价、已在谈回复仍核原预期。"""
+    info = result['message_analysis']
+    tc.assertEqual(info['ignored_reason'], 'MARKET_SCREEN')
+    tc.assertTrue(info['observation_only'])
+    tc.assertFalse(info['needs_llm_fallback'])
+    tc.assertFalse(info['target_quote_ids'])
+    tc.assertFalse(info['target_inquiry_ids'])
+    for key in ('quote_results', 'current_results', 'deal_results', 'amendment_results',
+                'business_rows', 'entity_lookup_requests'):
+        tc.assertFalse(result.get(key), key)
+    for key in ('quotes', 'inquiries', 'deals'):
+        tc.assertFalse(state.get(key), key)
+    tc.assertIn(result['message_id'], state['seen_message_ids'])
+
+
 def _make_sample_test(sample: dict, role: str):
     exp = sample['as_sent'] if role == 'sent' else sample['as_received']
 
@@ -396,7 +435,10 @@ def _make_sample_test(sample: dict, role: str):
         if role == "sent":
             _check_sent_bonds(self, sample["raw_text"], {}, resp, exp)
         else:
-            self.assertEqual(len(result.get('quote_results') or []), exp['quote_count'], f'{label}: 行情切分条数')
+            if _is_terminal_market_row(sample['raw_text']):
+                _assert_screen_ignored(self, result, state)
+            else:
+                self.assertEqual(len(result.get('quote_results') or []), exp['quote_count'], f'{label}: 行情切分条数')
         if 'new_inquiry_count' in exp:
             self.assertEqual(len(S.inquiries(state)), exp['new_inquiry_count'], f'{label}: 纯行情不得建询价 {[i["fields"].get("bond_name") for i in S.inquiries(state)]}')
         if exp.get('quote_yields_all_null'):
@@ -422,7 +464,10 @@ def _make_batch_test(item: dict):
         if item['kind'] == 'pledge_quote':
             # 质押折扣清单：不得当现券报价建询价；切分条数按基准集口径
             self.assertEqual(len(S.inquiries(state)), 0, f'{item["id"]}: 质押清单不得建询价')
-        self.assertEqual(n, item['expected_quote_count'], f'{item["id"]}: 批量切分条数 {n} != {item["expected_quote_count"]}')
+        if _is_terminal_market_row(item['raw_text']):
+            _assert_screen_ignored(self, result, state)
+        else:
+            self.assertEqual(n, item['expected_quote_count'], f'{item["id"]}: 批量切分条数 {n} != {item["expected_quote_count"]}')
         has_trailing_standoff = any(
             s['raw_text'] == item['raw_text'] and (s.get('as_received') or {}).get('trailing_standoff')
             for s in FMT_DATA['samples']

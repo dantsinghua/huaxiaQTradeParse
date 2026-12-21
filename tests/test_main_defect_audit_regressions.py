@@ -100,20 +100,23 @@ class MainDefectAuditRegressionsTest(unittest.TestCase):
         self.assertEqual(r2.state['deals'][0]['deal_id'], did1)
         self.assertEqual(r2.state['deals'][0]['status'], 'confirmed')
 
-        # 指向原成交消息的撤回 -> 仅撤回原单一次，绝不同轮或跨轮重签 rd-0002
+        # 系统撤回副本没有业务撤单效力，不论由哪方回传。
         m3 = _repo_msg('w-3', '[withdraw msg] 青禾稳健19号借7D 5000万 1.58%', 'sent', time_idx=3)
         r3 = pipe.parse({'message': m3, 'state': r2.state, 'history': [m1, m2]})
-        self.assertEqual(len(r3.result['deal_results']), 1)
-        self.assertEqual(r3.result['deal_results'][0]['deal_id'], did1)
-        self.assertEqual(r3.result['deal_results'][0]['status'], 'withdrawn')
+        self.assertEqual(r3.result['message_analysis']['ignored_reason'], 'WITHDRAWN_COPY')
+        self.assertEqual(r3.result['deal_results'], [])
+        self.assertFalse(r3.result.get('withdrawn_results'))
+        self.assertEqual(r3.business_rows, [])
+        self.assertEqual(r3.state['deals'], r2.state['deals'])
         self.assertEqual(len(r3.state['deals']), 1)
 
-        # 下一轮发无关行情/寒暄，已撤成交绝不死灰复燃
+        # 重复副本也不能再次改变成交状态。
         m4 = _repo_msg('w-4', '收到', 'received', time_idx=4)
         r4 = pipe.parse({'message': m4, 'state': r3.state, 'history': [m1, m2, m3]})
         self.assertEqual(r4.result['deal_results'], [])
         self.assertEqual(len(r4.state['deals']), 1)
-        self.assertEqual(r4.state['deals'][0]['status'], 'withdrawn')
+        self.assertEqual(r4.state['deals'], r3.state['deals'])
+        self.assertEqual(r4.state['deals'][0]['status'], 'confirmed')
 
     def test_02_withdraw_deal_missing_target_never_kills_other_active_deal(self) -> None:
         pipe = RepoPipeline(llm_enabled=False)

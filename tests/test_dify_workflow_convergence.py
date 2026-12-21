@@ -101,7 +101,8 @@ class SpotWorkflowConvergenceTests(unittest.TestCase):
         self.assertEqual(inq2.get('counter_volume_wan'), 3000.0)
         self.assertIsNone(inq2.get('volume_wan'))
         lookup_reqs = json.loads(out2['entity_lookup_requests_json'])
-        self.assertTrue(any(r.get('raw_text') == '西藏信托128号' and r.get('entity_types') == ['plan', 'product'] for r in lookup_reqs))
+        self.assertFalse(any(r.get('raw_text') == '西藏信托128号' for r in lookup_reqs))
+        self.assertTrue(any(r['role'] == 'inquiry_bond' and r['entity_types'] == ['bond'] for r in lookup_reqs))
 
     def test_spot_canonical_quebee_fields_and_p_volume_inside_dify_sandbox(self) -> None:
         doc = yaml.safe_load((ROOT / 'dify/huaxia-spot-bond-context.yml').read_text(encoding='utf-8'))
@@ -243,7 +244,8 @@ class MoneyWorkflowConvergenceTests(unittest.TestCase):
         self.assertTrue(res_fin.get('targets_reconciled'))
         self.assertTrue(res_fin.get('deals_synced'))
         reqs = json.loads(out_fin['entity_lookup_requests_json'])
-        self.assertTrue(any(r['raw_text'] == '西藏信托128号' and set(r['entity_types']) == {'plan', 'product'} for r in reqs))
+        self.assertFalse(any(r['raw_text'] == '西藏信托128号' for r in reqs))
+        self.assertTrue(any(r['role'] == 'our_account' and r['entity_types'] == ['plan'] for r in reqs))
 
         # 第二轮口头确认成交（经 pre -> textmerge） -> 在沙箱内直接产出 rd- 独立成交单
         inq_id = res_fin['current_results'][0]['inquiry_id']

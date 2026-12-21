@@ -320,14 +320,24 @@ class FuzzyEnrichmentAndPipelineTests(unittest.TestCase):
 
         # 借入户 / 借出户 分别按借入方与出借方绑定
         raw_b = '借入户：甲产品1号'
-        mb = {'start': raw_b.index('甲产品1号'), 'end': len(raw_b), 'entity_type': 'product'}
+        mb = {'start': raw_b.index('甲产品1号'), 'end': len(raw_b), 'entity_type': 'plan'}
         self.assertEqual(_classify_repo_entity_role(raw_b, mb, message_direction='received', funding_direction='借'), 'our_account')
         self.assertEqual(_classify_repo_entity_role(raw_b, mb, message_direction='sent', funding_direction='出'), 'counterparty_account')
+        # 完全相同的文本和位置，错类 product 不能取得本方或对手账户角色。
+        wrong_class = dict(mb, entity_type='product')
+        self.assertEqual(_classify_repo_entity_role(raw_b, wrong_class, message_direction='received', funding_direction='借'), 'mentioned')
+        self.assertEqual(_classify_repo_entity_role(raw_b, wrong_class, message_direction='sent', funding_direction='出'), 'mentioned')
+
 
         raw_l = '借出户：乙产品2号'
-        ml = {'start': raw_l.index('乙产品2号'), 'end': len(raw_l), 'entity_type': 'product'}
+        ml = {'start': raw_l.index('乙产品2号'), 'end': len(raw_l), 'entity_type': 'plan'}
         self.assertEqual(_classify_repo_entity_role(raw_l, ml, message_direction='received', funding_direction='出'), 'our_account')
         self.assertEqual(_classify_repo_entity_role(raw_l, ml, message_direction='sent', funding_direction='借'), 'counterparty_account')
+        # 完全相同的文本和位置，错类 product 不能取得本方或对手账户角色。
+        wrong_class = dict(ml, entity_type='product')
+        self.assertEqual(_classify_repo_entity_role(raw_l, wrong_class, message_direction='received', funding_direction='出'), 'mentioned')
+        self.assertEqual(_classify_repo_entity_role(raw_l, wrong_class, message_direction='sent', funding_direction='借'), 'mentioned')
+
 
     def test_supports_bond_cache_without_inspect_signature(self):
         class WithCache:

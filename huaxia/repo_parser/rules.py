@@ -10,7 +10,7 @@ from typing import Any
 if 'SETTLEMENT_TERM' not in globals():
     from huaxia.context_engine import SETTLEMENT_TERM, _amounts, _rates, _source_tenors
 if 'CG_NONASSERTIVE' not in globals() or 'CG_CONDITIONAL' not in globals():
-    from huaxia.context_guards import CG_CONDITIONAL, CG_NONASSERTIVE, cg_action_clauses, cg_nonassertive_instruction, cg_strip_broker
+    from huaxia.context_guards import CG_CONDITIONAL, CG_NONASSERTIVE, CG_REPO_ORAL, cg_action_clauses, cg_nonassertive_instruction, cg_strip_broker
 if 'prepare_context' not in globals():
     # 内联进 Dify 沙箱时（注入 _DIFY_SANDBOX 或无 __file__）不得尝试任何 huaxia.* 导入；prepare_context 由后续内联代码定义。
     if globals().get('_DIFY_SANDBOX') or '__file__' not in globals():
@@ -61,7 +61,7 @@ def _eval_repo_deal_condition(
     return bool(inq.get('status') == 'confirmed' or active_deal is not None)
 
 _ORAL_REPO_DEAL_RE = re.compile(
-    r'(?:^|[,，。\s])(?:好[的滴嘞]?[,，\s]*)?(?:全部|都|全都|均|一起)?(?:成交(?:了|哈|吧)?|done|发前台|前台已发|已成交|这笔定了|敲定)(?:[!！~～。\s]|$)',
+    r'(?:^|[,，。\s])(?:好[的滴嘞]?[,，\s]*)?(?:全部|都|全都|均|一起)?(?:' + CG_REPO_ORAL.pattern + r')(?:[!！~～。\s]|$)',
     re.I,
 )
 _REPO_DEAL_NEG_GUARD_RE = re.compile(CG_NONASSERTIVE.pattern + r'|撤回|撤销|取消|作废', re.I)
@@ -82,6 +82,8 @@ _DEAL_COMPARE_KEYS: tuple[str, ...] = (
     'our_account_raw',
     'counterparty_account_raw',
     'settlement_speed',
+    'settlement_base_date',
+    'settlement_raw',
     'collateral_summary',
 )
 
@@ -320,7 +322,9 @@ def sync_repo_deals(
     withdrawn_map: dict[str, int] = state.setdefault('withdrawn_deal_inquiries', {})
 
     analysis = result.get('message_analysis') or {}
-    if money_effect_blocked(result) or analysis.get('collateral_only') or analysis.get('quote_withdrawal'):
+    ack_res = analysis.get('ack_resolution') or {}
+    if (money_effect_blocked(result) or analysis.get('collateral_only') or analysis.get('quote_withdrawal')
+            or ack_res.get('effect') in ('proposer_self_ack', 'target_held')):
         result['deal_results'] = []
         return []
 
@@ -403,6 +407,15 @@ def sync_repo_deals(
         for ch in changes
         if ch.get('event_type') not in ('cancel', 'noop', 'ack', '') and ch.get('inquiry_id')
     }
+    # 清空必填户后询价会退回草稿。仅同步本轮有明确改户或改清算操作的既有成交。
+    direct_term_iids = {
+        str(ch['inquiry_id'])
+        for ch in changes
+        if ch.get('inquiry_id') and ch.get('amendment_direct') and ch.get('event_type') == 'update'
+        and isinstance(ch.get('revision'), dict) and ch['revision'].get('message_id') == mid
+        and any(k in (ch['revision'].get('changed_fields') or {}) for k in (
+            'our_account_raw', 'counterparty_account_raw', 'settlement_speed', 'settlement_base_date', 'settlement_raw'))
+    }
     for inq in inquiries:
         if not isinstance(inq, dict) or inq.get('status') == 'cancelled':
             continue
@@ -428,9 +441,11 @@ def sync_repo_deals(
     )
     is_oral_deal = allow_oral and bool(_ORAL_REPO_DEAL_RE.search(raw_text))
     # 应答语通用口径：纯应答语确认最近上文的成交意向时，等同口头成交确认（只作用于该询价）。
-    ack_res = (result.get('message_analysis') or {}).get('ack_resolution') or {}
     ack_deal_iid = str(ack_res.get('inquiry_id') or '') if allow_oral and ack_res.get('effect') == 'deal_confirmed' else ''
-    if ack_deal_iid:
+    collective_ack = (analysis.get('target_resolution') == 'explicit_all'
+                      and ack_res.get('effect') == 'deal_confirmed' and ack_res.get('inquiry_ids')
+                      and ack_res['inquiry_ids'] == analysis.get('target_inquiry_ids'))
+    if ack_deal_iid or (collective_ack and allow_oral):
         is_oral_deal = True
     oral_iid = ack_deal_iid
     if analysis.get('target_resolution') == 'anchored':
@@ -453,7 +468,7 @@ def sync_repo_deals(
         if oral_iid:
             targets = {oral_iid}
         is_oral_deal = bool(targets)
-    explicit_speed = None if non_assertive else _extract_explicit_settlement_speed(raw_text)
+    explicit_speed = None if non_assertive else (analysis.get('settlement_speed') or _extract_explicit_settlement_speed(raw_text))
 
     # 1. 显式「撤销成交」指令：严格限定目标，找不到对应活跃成交时绝不回退误撤另一笔无关活跃成交！
     if is_explicit_withdraw:
@@ -582,7 +597,8 @@ def sync_repo_deals(
             continue
 
         # 口头成交可暂缺账户。其后唯一确定的改量/改价仍须同步该成交。
-        is_amended_existing_deal = bool(existing_deal and existing_deal.get('confirmation_stage') == 'oral_done'
+        is_amended_existing_deal = bool(existing_deal
+                                        and (existing_deal.get('confirmation_stage') == 'oral_done' or iid in direct_term_iids)
                                         and not inq.get('issues')
                                         and all(inf.get(k) not in (None, '') for k in ('funding_direction', 'tenor', 'rate_pct', 'amount_wan')))
 
@@ -612,6 +628,7 @@ def sync_repo_deals(
                 'our_trader_raw': inf.get('our_trader_raw') or old_f.get('our_trader_raw') or message.get('our_trader_name'),
                 'counterparty_trader_raw': inf.get('counterparty_trader_raw') or old_f.get('counterparty_trader_raw'),
                 'settlement_speed': eff_speed,
+                **{k: inf.get(k, old_f.get(k)) for k in ('settlement_raw', 'settlement_base_date') if k in inf or k in old_f},
                 'collateral_summary': col_sum,
             }
             changed = any(not _num_same(old_f.get(k), new_fields.get(k)) for k in _DEAL_COMPARE_KEYS)
@@ -661,6 +678,7 @@ def sync_repo_deals(
                     'our_trader_raw': inf.get('our_trader_raw') or message.get('our_trader_name'),
                     'counterparty_trader_raw': inf.get('counterparty_trader_raw'),
                     'settlement_speed': str(inf.get('settlement_speed') or 'T+0'),
+                    **{k: inf[k] for k in ('settlement_raw', 'settlement_base_date') if k in inf},
                     'collateral_summary': col_sum,
                 }
                 did = _alloc_repo_deal_id(state, conv_id)
@@ -809,6 +827,7 @@ class RepoRuleEngine:
             msg,
             prev_deals=prev_deals,
             prev_deal_seq=prev_deal_seq,
+            deal_condition_rule=msg.get('deal_condition_rule'),
         )
         res['state'] = st_after
 

@@ -24,6 +24,7 @@ from contextlib import ExitStack
 import copy
 from itertools import islice
 import json
+import os
 from pathlib import Path
 import re
 import sys
@@ -44,6 +45,7 @@ from huaxia.repo_parser.mq_format import (  # noqa: E402
     build_repo_raw_message_mq_item,
 )
 from huaxia.repo_parser.contracts import parse_repo_request  # noqa: E402
+from huaxia.workflow_candidates import effective_ocr_message  # noqa: E402
 from scripts.batch_checkpoint import ReportRows, publish_workbook  # noqa: E402
 from scripts.export_excel_results import Workbook, validate_file  # noqa: E402
 
@@ -234,9 +236,21 @@ def normalize_message(msg: dict) -> dict:
         return copy.deepcopy(msg)
 
 
+def retain_batch_bond_lookup(result: dict, resolved: dict | None) -> None:
+    """公开结果通常省略逐券映射。资金跑批须留存本次实际绑定，包括明确的零命中。"""
+    if not result.get('collateral_results') or not isinstance(resolved, dict):
+        return
+    lookup = resolved.get('bond_lookup')
+    if isinstance(lookup, dict):
+        result['es_entity_recognitions'] = {
+            **(result.get('es_entity_recognitions') or {}), 'bond_lookup': copy.deepcopy(lookup),
+        }
+
+
 def _rebuild_turn_messages(turn: dict, sess: dict, fuzzy_service: Any | None = None) -> list[dict]:
     """按会话顺序重放：账本放在伪 state 里跨轮传递；state.inquiries / state.deals 用此前各轮公开结果累积。"""
     res = turn.get('result') or {}
+    authoritative = (turn.get('evidence') or {}).get('workflow_authoritative') is True
     state = sess['state']
     state['inquiries'] = copy.deepcopy(list(sess['inqs'].values()))
     state['deals'] = copy.deepcopy(list(sess['deals'].values()))
@@ -248,14 +262,19 @@ def _rebuild_turn_messages(turn: dict, sess: dict, fuzzy_service: Any | None = N
         'collateral_results': copy.deepcopy(res.get('collateral_results') or []),
         'state': state,
     }
-    msg = normalize_message(turn.get('message') or {})
+    if authoritative:
+        enriched['message_analysis'] = copy.deepcopy(res.get('message_analysis') or {})
+        enriched['privacy_filtered'] = res.get('privacy_filtered')
+    msg = normalize_message(effective_ocr_message(turn.get('message') or {}, res))
     es_info = res.get('es_entity_recognitions') if isinstance(res.get('es_entity_recognitions'), dict) else None
     items = build_repo_mq_messages(
         enriched,
         message=msg,
         session_id=str(msg.get('conversation_id') or ''),
         es_resolved=es_info,
-        fuzzy_service=fuzzy_service,
+        # 有本轮主数据快照时尊重原始未命中、歧义及来源，不能改用重建机器的主数据。
+        fuzzy_service=None if authoritative or es_info is not None else fuzzy_service,
+        workflow_authoritative=authoritative,
     )
     for inq in res.get('current_results') or []:
         if isinstance(inq, dict) and inq.get('inquiry_id'):
@@ -268,8 +287,17 @@ def _rebuild_turn_messages(turn: dict, sess: dict, fuzzy_service: Any | None = N
     return [copy.deepcopy(it['payload']) for it in items]
 
 
-def build_local_fuzzy_service() -> Any | None:
-    """与 repo_parser 默认一致的本地主数据模糊匹配（datasets/es_sync_samples，不连 ES）。不可用时返回 None。"""
+def build_local_fuzzy_service(*, offline: bool = False) -> Any | None:
+    """仅使用显式配置的来源。历史归档离线重建只允许显式选定的本地同步目录。"""
+    sync_dir = (os.environ.get('ES_SYNC_DIR') or os.environ.get('SYNC_DATA_DIR') or '').strip()
+    es_url = (os.environ.get('ES_BASE_URL') or '').strip()
+    source_mode = (os.environ.get('MASTER_DATA_SOURCE_MODE') or 'file_schedule').strip().lower()
+    if offline:
+        mode = (os.environ.get('BUSINESS_ES_MODE') or '').strip().lower()
+        if mode != 'configured' or not sync_dir or es_url or source_mode != 'file_schedule':
+            return None
+    elif not sync_dir and not es_url and source_mode != 'db_direct':
+        return None
     try:
         from huaxia.repo_parser.pipeline import _default_fuzzy_service
         return _default_fuzzy_service()
@@ -277,7 +305,8 @@ def build_local_fuzzy_service() -> Any | None:
         return None
 
 
-def attach_runtime_repo_mq(result: dict, message: dict, prev_state: dict | None, fuzzy_service: Any | None = None) -> int:
+def attach_runtime_repo_mq(result: dict, message: dict, prev_state: dict | None, fuzzy_service: Any | None = None,
+                           *, workflow_authoritative: bool = False) -> int:
     """跑批实时构造资金四路业务报文并写入 result['repo_mq_messages']（Dify / 本地 DSL 模式用；repo_parser 已自带则跳过）。
 
     账本 `_repo_mq_ledger` 放在 result['state'] 里跨轮传递；若引擎返回的 state 没带账本，沿用上一轮的。返回报文条数。
@@ -296,7 +325,8 @@ def attach_runtime_repo_mq(result: dict, message: dict, prev_state: dict | None,
         message=normalize_message(message),
         session_id=str((message or {}).get('conversation_id') or ''),
         es_resolved=es_info,
-        fuzzy_service=fuzzy_service,
+        fuzzy_service=None if workflow_authoritative else fuzzy_service,
+        workflow_authoritative=workflow_authoritative,
     )
     result['repo_mq_messages'] = [copy.deepcopy(it['payload']) for it in items]
     return len(items)
@@ -309,9 +339,20 @@ def collect_records(turns: list[dict], *, mq_source: str = 'auto', fuzzy: str = 
 
 def _collect_into(records, turns, mq_source, fuzzy, _compact):
     actual_source, source_note = decide_mq_source(turns, mq_source)
-    fuzzy_service = build_local_fuzzy_service() if (actual_source == 'rebuild' and fuzzy == 'local') else None
-    if actual_source == 'rebuild':
-        source_note += '；模糊匹配：' + ('本地主数据样本(datasets/es_sync_samples)' if fuzzy_service is not None else '未启用（主键类字段可能为空）')
+    with ExitStack() as resources:
+        fuzzy_service = None
+        if actual_source == 'rebuild':
+            if fuzzy == 'local':
+                fuzzy_service = build_local_fuzzy_service(offline=True)
+            if fuzzy_service is not None:
+                resources.callback(fuzzy_service.close)
+                source_note += '，只在缺少原匹配记录时使用已配置的本地主数据'
+            else:
+                source_note += '，仅使用原匹配记录，未匹配的主键留空'
+        return _collect_turns(records, turns, actual_source, source_note, fuzzy_service, _compact)
+
+
+def _collect_turns(records, turns, actual_source, source_note, fuzzy_service, _compact):
     sessions: dict[tuple[str, str, str], dict] = {}
     remaining = (Counter(_scope_key(t) for t in turns if t.get('execution') == 'succeeded')
                  if _compact and actual_source == 'rebuild' else None)
@@ -1264,7 +1305,7 @@ def main(argv: Iterable[str] | None = None) -> int:
     ap.add_argument('--mq-source', choices=('auto', 'stored', 'rebuild'), default='auto',
                     help='auto：已有当前格式报文则直接用，否则离线重建；stored：只用已有报文；rebuild：总是用当前 mq_format 重建')
     ap.add_argument('--fuzzy', choices=('local', 'none'), default='local',
-                    help='离线重建时的名称模糊匹配：local=与 repo_parser 默认一致的本地主数据样本；none=不匹配')
+                    help='离线重建沿用原匹配记录。local 允许缺失时查询显式配置的本地同步目录，none 不补查')
     ap.add_argument('--report-json', type=Path, help='可选：把对账结果写到该 JSON 文件')
     args = ap.parse_args(list(argv) if argv is not None else None)
 

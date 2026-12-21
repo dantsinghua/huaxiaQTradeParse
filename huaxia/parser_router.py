@@ -30,6 +30,8 @@ import re
 import threading
 from typing import Any, Callable
 
+from huaxia.integrations import verify_webhook_signature
+
 PARSER_TO_DOMAIN: dict[str, str] = {
     'bond_parser': 'spot_bond',
     'repo_parser': 'money_market',
@@ -429,30 +431,26 @@ class ParserMasterRouter:
             candidate_cids = [claimed] if (claimed and claimed in sec_map) else list(sec_map.keys())
             for cid in candidate_cids:
                 sec = sec_map[cid]
-                if sig:
+                if sig and sig.isascii():
                     exp_sha1 = 'sha1=' + hmac.new(sec.encode('utf-8'), raw_body, hashlib.sha1).hexdigest()
                     exp_sha256 = 'sha256=' + hmac.new(sec.encode('utf-8'), raw_body, hashlib.sha256).hexdigest()
                     if hmac.compare_digest(sig, exp_sha1) or hmac.compare_digest(sig, exp_sha256):
                         if claimed and claimed != cid:
                             return False, None, 'COLLECTOR_ID_MISMATCH'
                         return True, cid, None
-                if hx_ts and hx_sig:
-                    exp_hx = 'sha256=' + hmac.new(
-                        sec.encode('utf-8'),
-                        hx_ts.encode('ascii', errors='ignore') + b'.' + raw_body,
-                        hashlib.sha256,
-                    ).hexdigest()
-                    if hmac.compare_digest(hx_sig, exp_hx):
-                        if claimed and claimed != cid:
-                            return False, None, 'COLLECTOR_ID_MISMATCH'
-                        return True, cid, None
+                if hx_ts and hx_sig and verify_webhook_signature(sec, raw_body, hx_ts, hx_sig)[0]:
+                    if claimed and claimed != cid:
+                        return False, None, 'COLLECTOR_ID_MISMATCH'
+                    return True, cid, None
 
         # 3. 匹配全局 API Key
-        if global_api_token and auth and hmac.compare_digest(auth, f'Bearer {global_api_token}'):
+        if global_api_token and auth and hmac.compare_digest(
+            auth.encode('utf-8'), f'Bearer {global_api_token}'.encode('utf-8')
+        ):
             return True, claimed, None
 
         # 4. 匹配全局 go-cqhttp / HMAC POST Secret
-        if global_post_secret and sig:
+        if global_post_secret and sig and sig.isascii():
             exp_global = 'sha1=' + hmac.new(global_post_secret.encode('utf-8'), raw_body, hashlib.sha1).hexdigest()
             if hmac.compare_digest(sig, exp_global):
                 return True, claimed, None

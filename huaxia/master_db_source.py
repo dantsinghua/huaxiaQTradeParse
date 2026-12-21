@@ -364,6 +364,7 @@ class MasterDataDbSource:
         user: str = '',
         password: str = '',
         sqlite_path: str | Path = '',
+        sqlite_root: str | Path = '',
         include_inactive: bool = False,
         cache_ttl_seconds: int = 30,
         connect_timeout: int = 10,
@@ -384,6 +385,10 @@ class MasterDataDbSource:
         self.user = str(user or '').strip()
         self.password = str(password or '')
         self.sqlite_path = str(sqlite_path or '').strip()
+        # 文件授权只来自启动配置，管理请求只能在已授权范围内选文件。
+        self._allowed_sqlite_file = Path(self.sqlite_path).resolve() if self.sqlite_path else None
+        self._sqlite_root = Path(sqlite_root).resolve() if sqlite_root else None
+        self._config_epoch = 0
         self.include_inactive = bool(include_inactive)
         self.cache_ttl_seconds = max(0, int(cache_ttl_seconds))
         self.connect_timeout = max(2, int(connect_timeout))
@@ -411,7 +416,8 @@ class MasterDataDbSource:
             service_name=src.get('MASTER_DB_SERVICE_NAME') or '',
             sid=src.get('MASTER_DB_SID') or '',
             user=src.get('MASTER_DB_USER') or src.get('MYSQL_USER') or '',
-            password=src.get('MASTER_DB_PASSWORD') or src.get('MYSQL_PASSWORD') or '',
+            password=src.get('MASTER_DB_PASSWORD', src.get('MYSQL_PASSWORD') or ''),
+            sqlite_root=src.get('MASTER_DB_SQLITE_ROOT') or '',
             sqlite_path=src.get('MASTER_DB_SQLITE_PATH') or '',
             include_inactive=inc_inact,
             cache_ttl_seconds=ttl,
@@ -428,63 +434,111 @@ class MasterDataDbSource:
         return bool(self.host and self.user and self.database)
 
     def public_config_snapshot(self) -> dict[str, Any]:
-        return {
-            'dialect': self.dialect,
-            'configured': self.is_configured(),
-            'host': self.host,
-            'port': self.port,
-            'database': self.database,
-            'service_name': self.service_name,
-            'sid': self.sid,
-            'user': self.user,
-            'password_configured': bool(self.password),
-            'password_masked': (self.password[:2] + '***') if len(self.password) >= 2 else ('***' if self.password else ''),
-            'sqlite_path': self.sqlite_path,
-            'include_inactive': self.include_inactive,
-            'cache_ttl_seconds': self.cache_ttl_seconds,
-            'table_mappings': copy.deepcopy(self.table_mappings),
-        }
+        with self._lock:
+            return {
+                'dialect': self.dialect,
+                'configured': self.is_configured(),
+                'host': self.host,
+                'port': self.port,
+                'database': self.database,
+                'service_name': self.service_name,
+                'sid': self.sid,
+                'user': self.user,
+                'password_configured': bool(self.password),
+                'password_masked': '***' if self.password else '',
+                'sqlite_path': self.sqlite_path,
+                'include_inactive': self.include_inactive,
+                'cache_ttl_seconds': self.cache_ttl_seconds,
+                'table_mappings': copy.deepcopy(self.table_mappings),
+            }
+
+    @property
+    def config_epoch(self) -> int:
+        with self._lock:
+            return self._config_epoch
+
+    def _endpoint(self) -> tuple:
+        return self.dialect, self.host, self.port, self.database, self.service_name, self.sid, self.user, self.sqlite_path
+
+    def _sqlite_file(self) -> Path:
+        path = Path(self.sqlite_path).resolve()
+        if path != self._allowed_sqlite_file and (
+            self._sqlite_root is None or not path.is_relative_to(self._sqlite_root)
+        ):
+            raise ValueError('MASTER_DB_SQLITE_PATH_FORBIDDEN')
+        if not path.is_file():
+            raise ValueError('MASTER_DB_SQLITE_FILE_MISSING')
+        return path
+
+    def copy_for_probe(self, updates: dict[str, Any] | None = None) -> 'MasterDataDbSource':
+        """冻结连接与表映射。副本不继承缓存，也不扩大本机指定的文件范围。"""
+        with self._lock:
+            old_endpoint = self._endpoint()
+            draft = copy.copy(self)
+            draft.table_mappings = copy.deepcopy(self.table_mappings)
+            draft._lock = threading.RLock()
+            draft._cached_docs = None
+            draft._last_fetch_ts = 0.0
+        if updates:
+            draft._apply_settings(updates)
+            if draft._endpoint() != old_endpoint and (
+                updates.get('password') is None or str(updates['password']).endswith('***')
+            ):
+                draft.password = ''
+            if draft.sqlite_path:
+                draft._sqlite_file()
+        return draft
 
     def update_settings(self, updates: dict[str, Any]) -> None:
         with self._lock:
-            if 'dialect' in updates and updates['dialect'] is not None:
-                d = str(updates['dialect']).strip().lower()
-                if d not in VALID_DB_DIALECTS:
-                    raise ValueError(f'MASTER_DB_DIALECT_INVALID:{d}')
-                self.dialect = d
-            if 'host' in updates and updates['host'] is not None:
-                self.host = str(updates['host']).strip()
-            if 'port' in updates and updates['port'] not in (None, ''):
-                self.port = int(updates['port'])
-            if 'database' in updates and updates['database'] is not None:
-                self.database = str(updates['database']).strip()
-            if 'service_name' in updates and updates['service_name'] is not None:
-                self.service_name = str(updates['service_name']).strip()
-            if 'sid' in updates and updates['sid'] is not None:
-                self.sid = str(updates['sid']).strip()
-            if 'user' in updates and updates['user'] is not None:
-                self.user = str(updates['user']).strip()
-            if 'password' in updates and updates['password'] is not None:
-                pw = str(updates['password'])
-                if not pw.endswith('***'):
-                    self.password = pw
-            if 'sqlite_path' in updates and updates['sqlite_path'] is not None:
-                self.sqlite_path = str(updates['sqlite_path']).strip()
-            if 'include_inactive' in updates and updates['include_inactive'] is not None:
-                self.include_inactive = bool(updates['include_inactive'])
-            if 'cache_ttl_seconds' in updates and updates['cache_ttl_seconds'] is not None:
-                self.cache_ttl_seconds = max(0, int(updates['cache_ttl_seconds']))
-            if 'table_mappings' in updates and updates['table_mappings'] is not None:
-                merged_in = copy.deepcopy(self.table_mappings)
-                raw_tm = updates['table_mappings']
-                if isinstance(raw_tm, str) and raw_tm.strip():
-                    raw_tm = json.loads(raw_tm)
-                if isinstance(raw_tm, dict):
-                    for k, v in raw_tm.items():
-                        if k in merged_in and isinstance(v, dict):
-                            merged_in[k].update(v)
-                self.table_mappings = normalize_table_mappings(merged_in)
+            draft = self.copy_for_probe(updates)
+            self.__dict__.update({k: v for k, v in vars(draft).items() if not k.startswith('_')})
+            self._config_epoch += 1
             self.invalidate_cache()
+
+    def _apply_settings(self, updates: dict[str, Any]) -> None:
+        if 'dialect' in updates and updates['dialect'] is not None:
+            d = str(updates['dialect']).strip().lower()
+            if d not in VALID_DB_DIALECTS:
+                raise ValueError(f'MASTER_DB_DIALECT_INVALID:{d}')
+            self.dialect = d
+        if 'host' in updates and updates['host'] is not None:
+            self.host = str(updates['host']).strip()
+        if 'port' in updates and updates['port'] not in (None, ''):
+            self.port = int(updates['port'])
+        if 'database' in updates and updates['database'] is not None:
+            self.database = str(updates['database']).strip()
+        if 'service_name' in updates and updates['service_name'] is not None:
+            self.service_name = str(updates['service_name']).strip()
+        if 'sid' in updates and updates['sid'] is not None:
+            self.sid = str(updates['sid']).strip()
+        if 'user' in updates and updates['user'] is not None:
+            self.user = str(updates['user']).strip()
+        if 'password' in updates and updates['password'] is not None:
+            pw = str(updates['password'])
+            if not pw.endswith('***'):
+                self.password = pw
+        if 'sqlite_path' in updates and updates['sqlite_path'] is not None:
+            self.sqlite_path = str(updates['sqlite_path']).strip()
+        if 'include_inactive' in updates and updates['include_inactive'] is not None:
+            self.include_inactive = bool(updates['include_inactive'])
+        if 'cache_ttl_seconds' in updates and updates['cache_ttl_seconds'] is not None:
+            self.cache_ttl_seconds = max(0, int(updates['cache_ttl_seconds']))
+        if 'table_mappings' in updates and updates['table_mappings'] is not None:
+            merged_in = copy.deepcopy(self.table_mappings)
+            raw_tm = updates['table_mappings']
+            if isinstance(raw_tm, str) and raw_tm.strip():
+                raw_tm = json.loads(raw_tm)
+            if not isinstance(raw_tm, dict):
+                raise ValueError('MASTER_DB_TABLES_JSON_MUST_BE_OBJECT')
+            for k, v in raw_tm.items():
+                if k in merged_in:
+                    if not isinstance(v, dict):
+                        raise ValueError('MASTER_DB_TABLE_MAPPING_INVALID')
+                    merged_in[k].update(v)
+            self.table_mappings = normalize_table_mappings(merged_in)
+        if not 1 <= self.port <= 65535:
+            raise ValueError('MASTER_DB_PORT_INVALID')
 
     def invalidate_cache(self) -> None:
         with self._lock:
@@ -498,7 +552,9 @@ class MasterDataDbSource:
             raise RuntimeError(f'MASTER_DB_NOT_CONFIGURED:{self.dialect}')
 
         if self.dialect == 'sqlite':
-            conn = sqlite3.connect(self.sqlite_path, timeout=float(self.connect_timeout))
+            uri = self._sqlite_file().as_uri() + '?mode=ro'
+            conn = sqlite3.connect(uri, uri=True, timeout=float(self.connect_timeout))
+            conn.execute('PRAGMA query_only=ON')
             conn.row_factory = sqlite3.Row
             return conn
 
@@ -553,6 +609,9 @@ class MasterDataDbSource:
         return [{col_names[i]: r[i] for i in range(min(len(col_names), len(r)))} for r in rows]
 
     def probe_connection(self) -> dict[str, Any]:
+        return self.copy_for_probe()._probe_connection()
+
+    def _probe_connection(self) -> dict[str, Any]:
         """探测业务数据库连通性、服务端版本与四类主数据表的可读行数。"""
         t0 = time.perf_counter()
         conn = self._open_connection()
@@ -614,7 +673,16 @@ class MasterDataDbSource:
                 and (now - self._last_fetch_ts) < self.cache_ttl_seconds
             ):
                 return copy.deepcopy(self._cached_docs)
+            snapshot = self.copy_for_probe()
+        docs_by_type = snapshot._fetch_all_documents()
+        with self._lock:
+            if snapshot.config_epoch != self._config_epoch:
+                raise RuntimeError('MASTER_DB_CONFIG_CHANGED')
+            self._cached_docs = docs_by_type
+            self._last_fetch_ts = time.monotonic()
+        return copy.deepcopy(docs_by_type)
 
+    def _fetch_all_documents(self) -> dict[str, dict[str, dict[str, Any]]]:
         sync_date = datetime.now().strftime('%Y%m%d')
         docs_by_type: dict[str, dict[str, dict[str, Any]]] = {t: {} for t in ENABLED_MASTER_TYPES}
         conn = self._open_connection()
@@ -649,12 +717,16 @@ class MasterDataDbSource:
             except Exception:  # noqa: BLE001
                 pass
 
-        with self._lock:
-            self._cached_docs = docs_by_type
-            self._last_fetch_ts = time.monotonic()
-        return copy.deepcopy(docs_by_type)
+        return docs_by_type
 
     def lookup_by_primary_key(self, entity_type: str, primary_key: str) -> dict[str, Any] | None:
+        snapshot = self.copy_for_probe()
+        result = snapshot._lookup_by_primary_key(entity_type, primary_key)
+        if snapshot.config_epoch != self.config_epoch:
+            raise RuntimeError('MASTER_DB_CONFIG_CHANGED')
+        return result
+
+    def _lookup_by_primary_key(self, entity_type: str, primary_key: str) -> dict[str, Any] | None:
         """直查模式：按行方业务库主键（`pk_column`）精确直查单条实体。"""
         et = str(entity_type or '').strip().lower()
         pk = str(primary_key or '').strip()

@@ -13,12 +13,15 @@ from itertools import chain
 from zipfile import ZIP_DEFLATED, BadZipFile, ZipFile
 from zlib import error as ZlibError
 
-from huaxia.identity import classify_institution_tier, is_own_trader_name, is_own_trader_uin
+from huaxia.identity import (
+    classify_institution_tier, is_own_bot_name, is_own_bot_uin, is_own_trader_name, is_own_trader_uin,
+)
 from huaxia.money_fields import MONEY_AMOUNTS, MONEY_DOMAIN, MONEY_HEADERS, MONEY_KEYS, MONEY_RATES
 from huaxia.tester_xls import is_percent_format
 from huaxia.terminal_messages import (
+    DEAL_CHANGE_HEADERS, DEAL_CHANGE_SHEET, DEAL_RECEIPT_HEADERS, DEAL_RECEIPT_SHEET,
     TERMINAL_HEADERS, TERMINAL_KEYS, direction_for_role, is_terminal_header, legacy_playback_messages, order_terminal_items,
-    playback_message,
+    attach_previous_private_messages, order_plain_five_items, playback_message,
 )
 from scripts.export_excel_results import Workbook
 from scripts.spot_eval.bank_review import FEEDBACK_COLUMN, FEEDBACK_SHEET
@@ -35,14 +38,14 @@ _MAX_RECORD_TEXT_CHARS = 128 * 1024
 _MAX_RECORD_XML_BYTES = 1024 * 1024
 _LOCAL = timezone(timedelta(hours=8))
 
-_OPTIONAL = {'行方标注复核': 'reason', '会话': 'group', '本方身份': 'trader', '收发方向': 'direction',
+_OPTIONAL = {'发送时间': 'time', '行方标注复核': 'reason', '会话': 'group', '本方身份': 'trader', '收发方向': 'direction',
              '发送方机构': 'sender_org', '接收方机构': 'receiver_org'}
 _NAMES = {h.casefold(): k for h, k in zip(BATCH_FIELDS, BATCH_KEYS, strict=True)} | _OPTIONAL | {
     FEEDBACK_COLUMN: 'bank_feedback', '行方核对范围': 'bank_scope',
 }
 _GOLD = (*KEYS[4:], 'reason')
 _MONEY_NAMES = {h.casefold(): k for h, k in zip(MONEY_HEADERS, MONEY_KEYS, strict=True)} | {
-    '行方标注复核': 'reason', '会话': 'group', '折扣（百分比）': 'discount', '折扣(%)': 'discount',
+    '发送时间': 'time', '行方标注复核': 'reason', '会话': 'group', '折扣（百分比）': 'discount', '折扣(%)': 'discount',
     '引用序号': 'reply_seq', '引用档位': 'reply_slot',
     '发送方角色': 'sender_role', '接收方角色': 'receiver_role', '收发方向': 'direction',
     '发送方机构': 'sender_org', '接收方机构': 'receiver_org', '本方身份': 'trader',
@@ -69,13 +72,13 @@ def _location(tab, row, message):
     return _Invalid(f'第 {tab + 1} 个工作表第 {row} 行：{message}')
 
 
-def _money_hints(mode):
+def _money_hints(mode, time_header='消息时间'):
     # 填表提示与可选列表不占用示例行，不阻止粘贴已支持的别名。
     entries = [
-        ('A', '发送方', '可填角色或原始姓名。用姓名时同时填写接收方，并在表尾补收发方向。', '我方,对方'),
+        ('A', '发送方', '可填角色或原始姓名。使用姓名时请配置本方交易员并填写接收方，也可在表尾补收发方向。', '我方,对方'),
         ('B', '接收方', '与发送方角色相对。使用姓名时填原件中的接收人。', '对方,我方'),
         ('C', '序号', '留空自动递增。相同会话内序号重置时开启新案例。', ''),
-        ('D', '消息时间', '可填日期和时分秒。留空时沿用同一会话上一条时间。', ''),
+        ('D', time_header, '可填日期和时分秒。留空时沿用同一会话上一条时间。', ''),
         ('E', '消息内容', '保留原文。同一消息有多档时，紧随其后的明细行留空 A 至 E 列。', ''),
     ]
     if mode == 'gold':
@@ -112,7 +115,8 @@ def _terminal_hints():
     </dataValidations>"""
 
 
-def template_bytes(mode: str, *, domain: str = 'spot_bond', layout: str = 'legacy') -> bytes:
+def template_bytes(mode: str, *, domain: str = 'spot_bond', layout: str = 'legacy',
+                   legacy_time_header: str = '消息时间') -> bytes:
     if mode not in ('raw', 'gold'):
         raise ValueError('请选择原始或带标注模板')
     if domain == MONEY_DOMAIN:
@@ -134,11 +138,15 @@ def template_bytes(mode: str, *, domain: str = 'spot_bond', layout: str = 'legac
         headers = (*TERMINAL_HEADERS, *headers[len(MESSAGE_KEYS):])
         widths = (14, 18, 19, 22, 21, 29, 27, 64, *widths[len(MESSAGE_KEYS):])
         text_cols = (1, 2, 3, 4, 5, 6, 8, *(col + 3 for col in text_cols if col > len(MESSAGE_KEYS)))
+    elif mode == 'raw':
+        if legacy_time_header not in ('发送时间', '消息时间'):
+            raise ValueError('时间列须为发送时间或消息时间')
+        headers = (*headers[:3], legacy_time_header, *headers[4:])
     money = domain == MONEY_DOMAIN
     heading = ' s="4"' if money else ''
     text_style = 13 if money else 1
     height = ' ht="28" customHeight="1"' if money else ''
-    hints = _terminal_hints() if terminal else _money_hints(mode) if money else ''
+    hints = _terminal_hints() if terminal else _money_hints(mode, headers[3]) if money else ''
     cells = ''.join(
         f'<c r="{chr(65 + i)}1"{heading} t="inlineStr"><is><t>{header}</t></is></c>'
         for i, header in enumerate(headers)
@@ -500,6 +508,19 @@ def _input_sheets(sheets, rows):
     if len(sheets) < 2:
         return sheets
     tabs = [i for i, sheet in enumerate(sheets) if sheet[0] == FEEDBACK_SHEET]
+    if not tabs:
+        # 同名业务页不能吞掉，只有专用名称与完整表头都匹配时才跳过。
+        auxiliary = {DEAL_CHANGE_SHEET: DEAL_CHANGE_HEADERS, DEAL_RECEIPT_SHEET: DEAL_RECEIPT_HEADERS}
+        main = []
+        for index, sheet in enumerate(sheets):
+            if sheet[0] in auxiliary:
+                header = next(iter(rows(index, sheet)), None)
+                if header and tuple(_text(c).strip() for c in header[1]) == auxiliary[sheet[0]]:
+                    continue
+            main.append(sheet)
+        if not main:
+            raise _Invalid('缺少原始消息工作表')
+        return main
     if len(tabs) > 1:
         raise _Invalid('行方跑批输入页重复，请核对工作簿')
     if tabs:
@@ -618,7 +639,7 @@ def _header(values, mode, tab, row, *, money=False):
     names, keys, business = (_MONEY_NAMES, MONEY_KEYS, _MONEY_GOLD) if money else (_NAMES, BATCH_KEYS, _GOLD)
     columns = {}
     for i, value in enumerate(values):
-        key = names.get(value.strip().casefold())
+        key = names.get(value.strip().lstrip('\ufeff').casefold())
         if key:
             if key in columns:
                 raise _location(tab, row, '表头存在重复字段')
@@ -698,7 +719,30 @@ def _complete_spot_parties(items):
             item[role] = next(iter(candidates))
 
 
-def _money_parties(fields, context, tab, row):
+def _private_direction(sender, receiver, trader, identity_profile, tab, row):
+    """普通五列没有角色列。对称核对双方，不把未登记的发言人一律当作对方。"""
+    if not receiver or sender == receiver:
+        raise _location(tab, row, '请填写不同的发送方和接收方')
+    own = trader.strip()
+    if own and own not in (sender, receiver):
+        raise _location(tab, row, '本方身份必须与收发一方一致')
+    evidence = set()
+    for name, sent in ((sender, True), (receiver, False)):
+        if (name == own or re.fullmatch(r'(?:(?:我方|本方)(?:交易员)?|交易员)[A-Za-z0-9]*', name)
+                or is_own_trader_name(name, identity_profile) or is_own_trader_uin(name, identity_profile)
+                or is_own_bot_name(name, identity_profile) or is_own_bot_uin(name, identity_profile)
+                or name in ((identity_profile or {}).get('org_aliases') or ())):
+            evidence.add(sent)
+        if re.fullmatch(r'(?:对方|对手方?|对方交易员|中介|broker)[A-Za-z0-9]*', name, re.I):
+            evidence.add(not sent)
+    if not evidence:
+        raise _location(tab, row, '无法识别本方，请配置本方交易员姓名或 UIN，或明确收发方向')
+    if len(evidence) != 1:
+        raise _location(tab, row, '收发双方的本方身份冲突，请核对交易员配置')
+    return 'sent' if evidence.pop() else 'received'
+
+
+def _money_parties(fields, context, tab, row, *, trader='', identity_profile=None):
     """保留原始用户显示名，方向由角色、明确的收发字段或已校验批注确定。"""
     sender = fields['sender'].strip()
     receiver = fields.get('receiver', '').strip()
@@ -714,7 +758,7 @@ def _money_parties(fields, context, tab, row):
     explicit = _explicit_direction(fields.get('direction', ''), tab, row)
     if explicit:
         directions.add(explicit == 'sent')
-    our = fields.get('trader', '').strip()
+    our = fields.get('trader', '').strip() or trader.strip()
     if our:
         if our not in (sender, receiver):
             raise _location(tab, row, '本方身份必须与收发一方一致')
@@ -727,6 +771,8 @@ def _money_parties(fields, context, tab, row):
             directions.add(role == sent_if)
     if context:
         directions.add(context[1] == 'sent')
+    if not directions and identity_profile:
+        directions.add(_private_direction(sender, receiver, our, identity_profile, tab, row) == 'sent')
     if not directions:
         raise _location(tab, row, '资金使用姓名时，请补充收发方向、角色或有效的序号批注')
     if len(directions) != 1:
@@ -797,7 +843,7 @@ def terminal_text_messages(rows):
 
 def is_legacy_batch_header(values):
     """识别旧跑批表的专用列。错写时间或正文列仍由跑批校验，不能退回四列拼接。"""
-    names = [_NAMES.get(str(v or '').strip().casefold()) for v in values[:len(MESSAGE_KEYS)]]
+    names = [_NAMES.get(str(v or '').strip().lstrip('\ufeff').casefold()) for v in values[:len(MESSAGE_KEYS)]]
     return (names[:3] in (['sender', 'receiver', 'seq'], ['sender', 'seq', 'time'])
             or sum(a == b for a, b in zip(names, MESSAGE_KEYS)) >= 4)
 
@@ -916,8 +962,16 @@ def _read(filename, raw, mode, trader, *, money=False, identity_profile=None, te
                     if row in notes else None
                 )
                 # 手填会话与批注代码各自分组；只有校验通过且无手填会话时才跨序号重置。
-                if money:
-                    sender, receiver, direction = _money_parties(fields, context, tab, row)
+                plain_five = not context and mode == 'raw' and tuple(columns) == MESSAGE_KEYS
+                if plain_five and not (money and fields['sender'].strip() in _MONEY_ROLES):
+                    sender = fields['sender'].strip()
+                    receiver = fields['receiver'].strip()
+                    direction = _private_direction(sender, receiver, trader, identity_profile, tab, row)
+                    fields['sender'] = sender
+                    our, peer = (sender, receiver) if direction == 'sent' else (receiver, sender)
+                elif money:
+                    sender, receiver, direction = _money_parties(
+                        fields, context, tab, row, trader=trader, identity_profile=identity_profile)
                     fields['sender'] = sender
                     our, peer = (sender, receiver) if direction == 'sent' else (receiver, sender)
                 else:
@@ -976,6 +1030,10 @@ def _read(filename, raw, mode, trader, *, money=False, identity_profile=None, te
                 }
                 if group:
                     current['group'] = group
+                elif restored:
+                    current['restored_session'] = session
+                elif plain_five:
+                    current['_has_serial'] = bool(serial)
                 if 'bank_feedback' in detail:
                     # 整条消息没有标注时仍需计入行方分母，不能为此伪造业务档位。
                     current['bank_input'] = True
@@ -1037,8 +1095,14 @@ def _read(filename, raw, mode, trader, *, money=False, identity_profile=None, te
         except ValueError as exc:
             raise _Invalid(str(exc)) from None
         return mode, items
+    if all('_has_serial' in item for item in items):
+        order_plain_five_items(items)
+    else:
+        for item in items:
+            item.pop('_has_serial', None)
     if not money:
         _complete_spot_parties(items)
+        attach_previous_private_messages(items)
     if restored_sessions:
         references = reoffer_references(items, restored_sessions)
         for item in items:

@@ -49,8 +49,24 @@ class MoneyFallbackAndJobLifecycleTests(unittest.TestCase):
             'MSG_TESTER_MONEY_BATCH_WORKFLOW_ID': '',
         }
         with mock.patch.dict(os.environ, env):
+            for key in ('BUSINESS_ES_MODE', 'BUSINESS_ES_BASE_URL', 'MASTER_DATA_SOURCE_MODE'):
+                os.environ.pop(key, None)
+            with mock.patch.object(tester_batch, 'money_local_fuzzy_service') as local:
+                raw = tester_batch.configured_parser(domain='money_market')
+                local.assert_not_called()
+            self.assertTrue(raw.fuzzy_service.business_disabled)
+
+            os.environ['BUSINESS_ES_MODE'] = 'configured'
             parser = tester_batch.configured_parser(domain='money_market')
-        self.assertIs(parser.fuzzy_service, svc)
+            self.assertIs(parser.fuzzy_service, svc)
+            previews = svc.status_snapshot(preview_per_type=1)['previews']
+            for kind in ('institution', 'bond', 'plan', 'product'):
+                with self.subTest(entity_type=kind):
+                    first = previews[kind][0]
+                    query = {'text': first['full_name'], 'entity_types': [kind]}
+                    found = parser.fuzzy_service.fuzzy_match(query)['matches']
+                    self.assertIn(first['code'], [x['code'] for x in found if x['entity_type'] == kind])
+                    self.assertFalse(raw.fuzzy_service.fuzzy_match(query)['matches'])
         hits = svc.fuzzy_match({'text': '华夏理财', 'entity_types': ['institution'], 'size': 5})
         self.assertIsInstance(hits.get('matches'), list)
 

@@ -63,16 +63,29 @@ class MoneyExportTests(TestCase):
             self.assertFalse(sheet.findall('.//{*}f'))
 
     def test_failed_parse_does_not_carry_previous_match_warning(self):
+        from unittest.mock import Mock
+
         def fail(*args, **kwargs):
             raise TimeoutError
 
-        lookup = _MoneyLookup(SimpleNamespace(call=fail))
-        lookup.fuzzy_match({'text': '查券'})
+        gateway = Mock(side_effect=fail)
+        lookup = _MoneyLookup(SimpleNamespace(call=gateway))
+        query = {'text': '查券'}
+        self.assertEqual(lookup.fuzzy_match(query)['matches'], [])
+        gateway.assert_not_called()
+        self.assertFalse(lookup.unavailable)
+        self.assertFalse(lookup.match_warning)
+
+        lookup.fuzzy_match({**query, 'entity_types': ['bond']})
+        gateway.assert_called_once()
+        self.assertEqual(gateway.call_args.args[2]['entity_types'], ['bond'])
+        self.assertTrue(lookup.match_warning)
         self.assertTrue(lookup.unavailable)
         parser = MoneyWorkflowParser(SimpleNamespace(parse=fail), fuzzy_service=lookup)
         with self.assertRaises(TimeoutError):
             parser({'message_time': '', 'conversation_id': 'sim'})
         self.assertFalse(lookup.unavailable)
+        self.assertFalse(lookup.match_warning)
 
     def test_tenor_and_haircut_follow_repo_normalization(self):
         actual = {'discount': 90, 'tenor': '1M', 'eligible': '通过'}

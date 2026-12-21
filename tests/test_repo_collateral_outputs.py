@@ -767,7 +767,23 @@ def test_local_pipeline_cancelled_deal_then_referenced_check_never_reuses_its_nu
     listing, = [m['payload']['data'] for m in request.mq_messages if m['route'] == 'repo_collateral_match']
     assert listing['inquiryId'] and listing['matchId']
     assert deal['source_message_id'] == 't2'
-    turn(4, cancel, 'self' if reference == 't1' else 'colleague', reference)
+    # 系统复制的撤回提示只留痕，真实撤单仍按以下原有约束验证。
+    prior = json.loads(json.dumps(state))
+    notice = turn(4, cancel, 'self' if reference == 't1' else 'colleague', reference)
+    if cancel.lstrip().lower().startswith('[withdraw msg]'):
+        assert notice.result['message_analysis']['ignored_reason'] == 'WITHDRAWN_COPY'
+        assert not notice.business_rows and not notice.mq_messages
+        assert state['deals'] == prior['deals']
+        assert state['inquiries'] == prior['inquiries']
+        assert state['_repo_mq_ledger'] == prior['_repo_mq_ledger']
+        reply = turn(5, '910001.IB 可押', 'colleague', 't3')
+        verification, = reply.mq_messages
+        assert verification['route'] == 'repo_collateral_verify'
+        verify_data = verification['payload']['data']
+        assert verify_data['matchId'] == listing['matchId']
+        assert verify_data['inquiryId'] == listing['inquiryId']
+        assert state['deals'] == prior['deals']
+        return
     ledger = state['_repo_mq_ledger']
     assert ledger['inquiries'][deal['inquiry_id']]['last_snapshot']['status'] == 'cancelled'
     reply = turn(5, '910001.IB 可押', 'colleague', 't3')

@@ -21,7 +21,7 @@ import socket
 import struct
 import threading
 import time
-from typing import Any
+from typing import Any, Callable, TypeVar
 import zlib
 
 
@@ -359,13 +359,17 @@ class KafkaWireError(RuntimeError):
     """Kafka 二进制协议层异常。"""
 
 
+class _ProduceOutcomeUnknown(KafkaWireError):
+    """写入已开始，未收到明确回执。只允许由持久 Outbox 退避。"""
+
+
 def _parse_bootstrap_host_port(bootstrap_servers: str) -> tuple[str, int]:
     first = str(bootstrap_servers or '127.0.0.1:9092').split(',')[0].strip()
     if '://' in first:
         first = first.split('://', 1)[1]
     if ':' in first:
         h, p = first.rsplit(':', 1)
-        return h.strip() or '127.0.0.1', int(p)
+        return h.strip().strip('[]') or '127.0.0.1', int(p)
     return first or '127.0.0.1', 9092
 
 
@@ -517,6 +521,7 @@ class _KafkaTcpConn:
         with self._lock:
             last_exc: Exception | None = None
             for attempt in range(2):
+                producing = False
                 try:
                     sock = self._ensure_sock_unlocked()
                     self._corr = (self._corr + 1) & 0x7FFFFFFF
@@ -524,6 +529,7 @@ class _KafkaTcpConn:
                     hdr = struct.pack('>hhi', api_key, api_version, corr) + _pack_kstr(self.client_id)
                     payload = hdr + body
                     frame = struct.pack('>i', len(payload)) + payload
+                    producing = api_key == 0
                     sock.sendall(frame)
                     raw_len = self._recv_exact(sock, 4)
                     (resp_len,) = struct.unpack('>i', raw_len)
@@ -537,6 +543,10 @@ class _KafkaTcpConn:
                 except (OSError, ConnectionError, TimeoutError) as exc:
                     last_exc = exc
                     self._close_unlocked()
+                    if api_key == 0 and isinstance(exc, TimeoutError):
+                        raise
+                    if producing:
+                        raise _ProduceOutcomeUnknown(f'KAFKA_PRODUCE_UNKNOWN:{type(exc).__name__}') from exc
                     if attempt == 0:
                         time.sleep(0.05)
             assert last_exc is not None
@@ -584,12 +594,22 @@ class _KafkaTcpConn:
         return self._plan
 
 
-def _request_topic_metadata(conn: _KafkaTcpConn, topics: list[str], *, meta_version: int) -> dict[str, tuple[int, list[int]]]:
-    """同时支持 `Metadata v0` (Kafka 0.8 ~ 3.8 保守通用格式) 与 `Metadata v4` (Kafka 0.11 ~ 4.x)。
-    返回 `{topic_name: (topic_err_code, sorted_ready_partitions)}`。
-    """
+_Broker = tuple[str, int]
+_PartitionRoutes = dict[int, _Broker | None]
+_LEADER_ERRORS = (3, 5, 6, 8, 74, 75)
+_T = TypeVar('_T')
+
+
+class _LeaderChanged(KafkaWireError):
+    """当前分区需要重新查询 leader。"""
+
+
+def _request_topic_metadata(
+    conn: _KafkaTcpConn, topics: list[str], *, meta_version: int,
+) -> tuple[dict[int, _Broker], dict[str, _PartitionRoutes]]:
+    """解析 Metadata v0/v4。选主中的分区也占用其原哈希槽，不能把同一键改投到别的分区。"""
     if not topics:
-        return {}
+        return {}, {}
     body = bytearray(struct.pack('>i', len(topics)))
     for t in topics:
         body.extend(_pack_kstr(t))
@@ -600,10 +620,14 @@ def _request_topic_metadata(conn: _KafkaTcpConn, topics: list[str], *, meta_vers
     pos = 4 if meta_version >= 3 else 0  # throttle_time_ms added in Metadata v3
     (broker_cnt,) = struct.unpack_from('>i', resp, pos)
     pos += 4
+    brokers: dict[int, _Broker] = {}
     for _ in range(max(0, broker_cnt)):
-        pos += 4  # node_id
-        _, pos = _unpack_kstr(resp, pos)  # host
-        pos += 4  # port
+        (node_id,) = struct.unpack_from('>i', resp, pos)
+        host, pos = _unpack_kstr(resp, pos + 4)
+        (port,) = struct.unpack_from('>i', resp, pos)
+        pos += 4
+        if host and 0 < port <= 65535:
+            brokers[node_id] = (host, port)
         if meta_version >= 1:
             _, pos = _unpack_kstr(resp, pos)  # rack (v1+)
     if meta_version >= 2:
@@ -613,7 +637,7 @@ def _request_topic_metadata(conn: _KafkaTcpConn, topics: list[str], *, meta_vers
 
     (t_cnt,) = struct.unpack_from('>i', resp, pos)
     pos += 4
-    result: dict[str, tuple[int, list[int]]] = {}
+    result: dict[str, _PartitionRoutes] = {}
     for _ in range(max(0, t_cnt)):
         (t_err,) = struct.unpack_from('>h', resp, pos)
         pos += 2
@@ -622,7 +646,7 @@ def _request_topic_metadata(conn: _KafkaTcpConn, topics: list[str], *, meta_vers
             pos += 1  # is_internal (v1+)
         (p_cnt,) = struct.unpack_from('>i', resp, pos)
         pos += 4
-        parts_ready: list[int] = []
+        routes: _PartitionRoutes = {}
         for _p in range(max(0, p_cnt)):
             p_err, p_idx, leader_id, rep_cnt = struct.unpack_from('>hiii', resp, pos)
             pos += 14 + 4 * max(0, rep_cnt)
@@ -631,15 +655,73 @@ def _request_topic_metadata(conn: _KafkaTcpConn, topics: list[str], *, meta_vers
             if meta_version >= 5:
                 (off_cnt,) = struct.unpack_from('>i', resp, pos)
                 pos += 4 + 4 * max(0, off_cnt)
-            if p_err == 0 and leader_id >= 0:
-                parts_ready.append(p_idx)
-        if tname:
-            result[tname] = (int(t_err), sorted(parts_ready))
-    return result
+            # Metadata v0 在任一副本离线时可能返回 9 (REPLICA_NOT_AVAILABLE)。
+            # 若仍有明确可寻址的 leader，生产和消费可继续走该节点。
+            routes[p_idx] = brokers.get(leader_id) if p_err in (0, 9) and leader_id >= 0 else None
+        if tname and t_err == 0:
+            result[tname] = routes
+    return brokers, result
 
 
-class PureKafkaProducer:
-    """零依赖全版本兼容 Kafka Producer：按 `partition_key` 稳定哈希分区，并将消息 `sendTime` 写入 Kafka Record 时间戳。"""
+class _KafkaCluster:
+    """每个 Broker 独立协商协议和复用连接，元数据入口可在种子和已发现节点间切换。"""
+
+    def __init__(
+        self, bootstrap_servers: str, *, client_id: str, timeout_s: float, protocol_compat: str | None,
+    ) -> None:
+        seeds = [_parse_bootstrap_host_port(s) for s in str(bootstrap_servers or '').split(',') if s.strip()]
+        self._seeds = list(dict.fromkeys(seeds or [_parse_bootstrap_host_port('')]))
+        self.bootstrap_servers = ','.join(f'{host}:{port}' for host, port in self._seeds)
+        self._conn_options: dict[str, Any] = dict(
+            client_id=client_id, timeout_s=timeout_s, protocol_compat=protocol_compat,
+        )
+        self._brokers: list[_Broker] = []
+        self._connections: dict[_Broker, _KafkaTcpConn] = {}
+        self._meta_lock = threading.Lock()
+        self._conn = self._connection(self._seeds[0])
+
+    def _connection(self, address: _Broker) -> _KafkaTcpConn:
+        with self._meta_lock:
+            if address not in self._connections:
+                self._connections[address] = _KafkaTcpConn(*address, **self._conn_options)
+            return self._connections[address]
+
+    def close(self) -> None:
+        with self._meta_lock:
+            conns = list(self._connections.values())
+        for conn in conns:
+            conn.close()
+
+    def _on_available_broker(self, request: Callable[[_KafkaTcpConn], _T]) -> _T:
+        with self._meta_lock:
+            current = (self._conn.host, self._conn.port)
+            candidates = dict.fromkeys([current, *self._seeds, *self._brokers])
+        for address in candidates:
+            conn = self._connection(address)
+            try:
+                result = request(conn)
+            except OSError as exc:
+                last_error = exc
+                continue
+            with self._meta_lock:
+                self._conn = conn
+            return result
+        raise last_error
+
+    def negotiated_plan(self) -> KafkaNegotiatedPlan:
+        return self._on_available_broker(lambda conn: conn.get_plan())
+
+    def _metadata(self, topics: list[str]) -> dict[str, _PartitionRoutes]:
+        brokers, routes = self._on_available_broker(
+            lambda conn: _request_topic_metadata(conn, topics, meta_version=conn.get_plan().metadata_version)
+        )
+        with self._meta_lock:
+            self._brokers = list(brokers.values())
+        return routes
+
+
+class PureKafkaProducer(_KafkaCluster):
+    """按稳定哈希选分区，向该分区的 leader 写入原始报文和真实发送时间。"""
 
     def __init__(
         self,
@@ -649,27 +731,12 @@ class PureKafkaProducer:
         timeout_s: float = 8.0,
         protocol_compat: str | None = None,
     ) -> None:
-        host, port = _parse_bootstrap_host_port(bootstrap_servers)
-        self.bootstrap_servers = f'{host}:{port}'
-        self._conn = _KafkaTcpConn(
-            host,
-            port,
-            client_id=client_id,
-            timeout_s=timeout_s,
-            protocol_compat=protocol_compat,
-        )
-        self._topic_partitions: dict[str, list[int]] = {}
-        self._meta_lock = threading.Lock()
-
-    def close(self) -> None:
-        self._conn.close()
-
-    def negotiated_plan(self) -> KafkaNegotiatedPlan:
-        return self._conn.get_plan()
+        super().__init__(bootstrap_servers, client_id=client_id, timeout_s=timeout_s, protocol_compat=protocol_compat)
+        self._topic_routes: dict[str, tuple[float, _PartitionRoutes]] = {}
 
     def probe(self) -> dict[str, Any]:
         try:
-            err_code, ranges = self._conn.fetch_api_versions()
+            err_code, ranges = self._on_available_broker(lambda conn: conn.fetch_api_versions())
             if err_code == 0 and ranges:
                 plan = select_conservative_api_plan(ranges, compat_mode=self._conn.protocol_compat)
                 return {
@@ -687,7 +754,7 @@ class PureKafkaProducer:
                 }
             # 若超旧版 Kafka 0.8/0.9 不支持 ApiVersions，尝试保守 Metadata v0 空请求探测连通性
             self._conn.close()
-            resp = self._conn.rpc(3, 0, struct.pack('>i', 0))
+            resp = self._on_available_broker(lambda conn: conn.rpc(3, 0, struct.pack('>i', 0)))
             (broker_cnt,) = struct.unpack_from('>i', resp, 0)
             return {
                 'ok': broker_cnt >= 0,
@@ -700,21 +767,22 @@ class PureKafkaProducer:
             self._conn.close()
             return {'ok': False, 'bootstrap': self.bootstrap_servers, 'error': f'{type(exc).__name__}:{exc}'}
 
-    def ensure_topic_partitions(self, topic: str) -> list[int]:
+    def _routes_for_topic(self, topic: str) -> _PartitionRoutes:
         with self._meta_lock:
-            cached = self._topic_partitions.get(topic)
-            if cached:
-                return cached
-        plan = self._conn.get_plan()
+            cached = self._topic_routes.get(topic)
+            if cached and time.monotonic() < cached[0]:
+                return cached[1]
         for attempt in range(8):
-            meta = _request_topic_metadata(self._conn, [topic], meta_version=plan.metadata_version)
-            t_err, parts_ready = meta.get(topic, (-1, []))
-            if t_err == 0 and parts_ready:
+            routes = self._metadata([topic]).get(topic)
+            if routes and any(routes.values()):
                 with self._meta_lock:
-                    self._topic_partitions[topic] = parts_ready
-                return parts_ready
+                    self._topic_routes[topic] = (time.monotonic() + 60, routes)
+                return routes
             time.sleep(0.15 * (attempt + 1))
         raise KafkaWireError(f'KAFKA_TOPIC_NOT_READY:{topic}')
+
+    def ensure_topic_partitions(self, topic: str) -> list[int]:
+        return sorted(part for part, leader in self._routes_for_topic(topic).items() if leader is not None)
 
     @staticmethod
     def _build_produce_request(
@@ -773,23 +841,36 @@ class PureKafkaProducer:
         headers: list[tuple[str, bytes]] | None = None,
     ) -> dict[str, Any]:
         """发送不可变字节到指定 Topic，返回 `{topic, partition, offset, produce_version}`。"""
-        parts = self.ensure_topic_partitions(topic)
+        routes = self._routes_for_topic(topic)
+        parts = sorted(routes)
         key_b = partition_key.encode('utf-8') if partition_key else None
         part_idx = parts[0] if (len(parts) == 1 or not key_b) else parts[crc32c(key_b) % len(parts)]
-        plan = self._conn.get_plan()
 
         for attempt in range(4):
-            p_ver = plan.produce_version
-            req_body = self._build_produce_request(
-                produce_version=p_ver,
-                topic=topic,
-                part_idx=part_idx,
-                key_b=key_b,
-                raw_payload_bytes=raw_payload_bytes,
-                send_time_ms=send_time_ms,
-                headers=headers,
-            )
-            resp = self._conn.rpc(0, p_ver, req_body)
+            address = routes.get(part_idx)
+            try:
+                if address is None:
+                    raise _LeaderChanged(f'KAFKA_NO_LEADER:{topic}:{part_idx}')
+                conn = self._connection(address)
+                p_ver = conn.get_plan().produce_version
+                req_body = self._build_produce_request(
+                    produce_version=p_ver,
+                    topic=topic,
+                    part_idx=part_idx,
+                    key_b=key_b,
+                    raw_payload_bytes=raw_payload_bytes,
+                    send_time_ms=send_time_ms,
+                    headers=headers,
+                )
+                resp = conn.rpc(0, p_ver, req_body)
+            except (_ProduceOutcomeUnknown, _LeaderChanged, OSError) as exc:
+                with self._meta_lock:
+                    self._topic_routes.pop(topic, None)
+                if attempt == 3 or isinstance(exc, (TimeoutError, _ProduceOutcomeUnknown)):
+                    raise
+                time.sleep(0.2)
+                routes = self._routes_for_topic(topic)
+                continue
             pos = 0
             (t_cnt,) = struct.unpack_from('>i', resp, pos)
             pos += 4
@@ -805,24 +886,26 @@ class PureKafkaProducer:
             else:
                 r_part, err_code, base_offset = struct.unpack_from('>ihq', resp, pos)
 
+            if _tname != topic or r_part != part_idx:
+                raise KafkaWireError('KAFKA_PRODUCE_PARTITION_MISMATCH')
             if err_code == 0:
                 return {'topic': topic, 'partition': r_part, 'offset': base_offset, 'produce_version': p_ver}
             if err_code in (35, 43) and p_ver >= 3:
                 # UNSUPPORTED_VERSION (35) 或 UNSUPPORTED_FOR_MESSAGE_FORMAT (43)：自动降级为 Produce v2 (magic=1)
-                plan = self._conn.downgrade_produce_to_legacy()
+                conn.downgrade_produce_to_legacy()
                 continue
-            if err_code in (3, 5, 6) and attempt < 3:
+            if err_code in _LEADER_ERRORS:
                 with self._meta_lock:
-                    self._topic_partitions.pop(topic, None)
-                time.sleep(0.2)
-                parts = self.ensure_topic_partitions(topic)
-                part_idx = parts[0] if (len(parts) == 1 or not key_b) else parts[crc32c(key_b) % len(parts)]
-                continue
+                    self._topic_routes.pop(topic, None)
+                if attempt < 3:
+                    time.sleep(0.2)
+                    routes = self._routes_for_topic(topic)
+                    continue
             raise KafkaWireError(f'KAFKA_PRODUCE_ERROR:code={err_code},topic={topic},ver={p_ver}')
         raise KafkaWireError(f'KAFKA_PRODUCE_EXHAUSTED:{topic}')
 
 
-class PureKafkaConsumer:
+class PureKafkaConsumer(_KafkaCluster):
     """零依赖全版本兼容多 Topic Kafka 消费者（兼容 Kafka 0.9/0.10 ~ 3.8+/4.x）。"""
 
     def __init__(
@@ -835,150 +918,139 @@ class PureKafkaConsumer:
         timeout_s: float = 8.0,
         protocol_compat: str | None = None,
     ) -> None:
-        host, port = _parse_bootstrap_host_port(bootstrap_servers)
-        self.bootstrap_servers = f'{host}:{port}'
+        super().__init__(bootstrap_servers, client_id=client_id, timeout_s=timeout_s, protocol_compat=protocol_compat)
         self.topics = [t.strip() for t in topics if t and t.strip()]
         self.auto_offset_reset = auto_offset_reset
-        self._conn = _KafkaTcpConn(
-            host,
-            port,
-            client_id=client_id,
-            timeout_s=timeout_s,
-            protocol_compat=protocol_compat,
-        )
         self._offsets: dict[tuple[str, int], int] = {}
         self._lock = threading.Lock()
 
-    def close(self) -> None:
-        self._conn.close()
+    def _discover_partitions(self) -> dict[_Broker, dict[str, list[int]]]:
+        groups: dict[_Broker, dict[str, list[int]]] = {}
+        for topic, routes in self._metadata(self.topics).items():
+            for part, address in sorted(routes.items()):
+                if address is not None:
+                    groups.setdefault(address, {}).setdefault(topic, []).append(part)
+        return groups
 
-    def negotiated_plan(self) -> KafkaNegotiatedPlan:
-        return self._conn.get_plan()
+    @staticmethod
+    def _check_partition_error(err_code: int, api: str, topic: str, partition: int) -> None:
+        if err_code:
+            error = _LeaderChanged if err_code in _LEADER_ERRORS else KafkaWireError
+            raise error(f'KAFKA_{api}_ERROR:code={err_code},topic={topic},partition={partition}')
 
-    def _discover_partitions(self) -> dict[str, list[int]]:
-        if not self.topics:
-            return {}
-        plan = self._conn.get_plan()
-        meta = _request_topic_metadata(self._conn, self.topics, meta_version=plan.metadata_version)
-        return {t: parts for t, (err, parts) in meta.items() if err == 0 and parts}
-
-    def _query_initial_offset(self, topic: str, partition: int) -> int:
+    def _query_initial_offset(self, conn: _KafkaTcpConn, topic: str, partition: int) -> int:
         ts_code = -2 if self.auto_offset_reset == 'earliest' else -1
-        lo_ver = self._conn.get_plan().list_offsets_version
-
+        lo_ver = conn.get_plan().list_offsets_version
+        # v0 须传 max_num_offsets。v2 增加 isolation_level 和响应节流时间。
+        prefix = struct.pack('>ibi', -1, 0, 1) if lo_ver == 2 else struct.pack('>ii', -1, 1)
+        body = prefix + _pack_kstr(topic) + struct.pack('>iiq', 1, partition, ts_code)
         if lo_ver == 0:
-            # ListOffsets v0 (Kafka 0.8 / 0.9 / 0.10.0): max_num_offsets = 1
-            body = (
-                struct.pack('>ii', -1, 1)
-                + _pack_kstr(topic)
-                + struct.pack('>iiqi', 1, partition, ts_code, 1)
-            )
-            resp = self._conn.rpc(2, 0, body)
-            pos = 0
-            (t_cnt,) = struct.unpack_from('>i', resp, pos)
-            pos += 4
-            if t_cnt <= 0:
+            body += struct.pack('>i', 1)
+        resp = conn.rpc(2, lo_ver, body)
+        pos = 4 if lo_ver == 2 else 0
+        (t_cnt,) = struct.unpack_from('>i', resp, pos)
+        if t_cnt <= 0:
+            raise KafkaWireError('KAFKA_LIST_OFFSETS_EMPTY_RESPONSE')
+        name, pos = _unpack_kstr(resp, pos + 4)
+        (p_cnt,) = struct.unpack_from('>i', resp, pos)
+        if p_cnt <= 0:
+            raise KafkaWireError('KAFKA_LIST_OFFSETS_NO_PARTITION_RESPONSE')
+        p_idx, err_code = struct.unpack_from('>ih', resp, pos + 4)
+        if name != topic or p_idx != partition:
+            raise KafkaWireError('KAFKA_LIST_OFFSETS_PARTITION_MISMATCH')
+        self._check_partition_error(err_code, 'LIST_OFFSETS', topic, partition)
+        if lo_ver == 0:
+            (off_cnt,) = struct.unpack_from('>i', resp, pos + 10)
+            if off_cnt <= 0:
                 return 0
-            _, pos = _unpack_kstr(resp, pos)
-            (p_cnt,) = struct.unpack_from('>i', resp, pos)
-            pos += 4
-            if p_cnt <= 0:
-                return 0
-            _p_idx, err_code, off_cnt = struct.unpack_from('>ihi', resp, pos)
-            pos += 10
-            if err_code == 0 and off_cnt > 0:
-                (offset,) = struct.unpack_from('>q', resp, pos)
-                return max(0, offset)
-            return 0
-
-        if lo_ver == 1:
-            # ListOffsets v1 (Kafka 0.10.1 ~ 3.8+ 保守通用版)
-            body = (
-                struct.pack('>ii', -1, 1)
-                + _pack_kstr(topic)
-                + struct.pack('>iiq', 1, partition, ts_code)
-            )
-            resp = self._conn.rpc(2, 1, body)
-            pos = 0
+            (offset,) = struct.unpack_from('>q', resp, pos + 14)
         else:
-            # ListOffsets v2 (Kafka 0.11 ~ 4.x)
-            body = (
-                struct.pack('>ibi', -1, 0, 1)
-                + _pack_kstr(topic)
-                + struct.pack('>iiq', 1, partition, ts_code)
-            )
-            resp = self._conn.rpc(2, 2, body)
-            pos = 4  # throttle_time_ms
+            _ts, offset = struct.unpack_from('>qq', resp, pos + 10)
+        return max(0, offset)
 
+    def _fetch_group(
+        self, conn: _KafkaTcpConn, topic_parts: dict[str, list[int]],
+        offsets: dict[tuple[str, int], int], max_wait_ms: int,
+    ) -> list[KafkaFetchedRecord]:
+        f_ver = conn.get_plan().fetch_version
+        if f_ver >= 4:
+            # Fetch v4: replica_id=-1, max_wait_ms, min_bytes=1, max_bytes=4MiB, isolation_level=0
+            req = bytearray(struct.pack('>iiiib', -1, int(max_wait_ms), 1, 4 * 1024 * 1024, 0))
+        else:
+            # Fetch v0 / v2 (Kafka 0.8 ~ 0.10.x ~ 3.8): replica_id=-1, max_wait_ms, min_bytes=1
+            req = bytearray(struct.pack('>iii', -1, int(max_wait_ms), 1))
+
+        req.extend(struct.pack('>i', len(topic_parts)))
+        for t, parts in topic_parts.items():
+            req.extend(_pack_kstr(t))
+            req.extend(struct.pack('>i', len(parts)))
+            for p in parts:
+                req.extend(struct.pack('>iqi', p, offsets[(t, p)], 2 * 1024 * 1024))
+
+        resp = conn.rpc(1, f_ver, bytes(req))
+        pos = 4 if f_ver >= 1 else 0  # throttle_time_ms exists in FetchResponse v1+
         (t_cnt,) = struct.unpack_from('>i', resp, pos)
         pos += 4
-        if t_cnt <= 0:
-            return 0
-        _, pos = _unpack_kstr(resp, pos)
-        (p_cnt,) = struct.unpack_from('>i', resp, pos)
-        pos += 4
-        if p_cnt <= 0:
-            return 0
-        _p_idx, err_code, _ts, offset = struct.unpack_from('>ihqq', resp, pos)
-        return max(0, offset) if err_code == 0 else 0
+        records: list[KafkaFetchedRecord] = []
+        for _ in range(max(0, t_cnt)):
+            tname, pos = _unpack_kstr(resp, pos)
+            (p_cnt,) = struct.unpack_from('>i', resp, pos)
+            pos += 4
+            for _p in range(max(0, p_cnt)):
+                if f_ver >= 4:
+                    p_idx, err_code, _hw, _lso, aborted_cnt = struct.unpack_from('>ihqqi', resp, pos)
+                    pos += 26
+                    if aborted_cnt > 0:
+                        pos += 16 * aborted_cnt
+                else:
+                    p_idx, err_code, _hw = struct.unpack_from('>ihq', resp, pos)
+                    pos += 14
+                rec_bytes, pos = _unpack_kbytes(resp, pos)
+                if not tname or p_idx not in topic_parts.get(tname, ()):
+                    raise KafkaWireError('KAFKA_FETCH_PARTITION_MISMATCH')
+                if err_code == 1:  # OFFSET_OUT_OF_RANGE
+                    offsets[(tname, p_idx)] = self._query_initial_offset(conn, tname, p_idx)
+                    continue
+                self._check_partition_error(err_code, 'FETCH', tname, p_idx)
+                if rec_bytes:
+                    cur_off = offsets.get((tname, p_idx), 0)
+                    decoded = decode_record_batches(tname, p_idx, rec_bytes)
+                    for rec in decoded:
+                        if rec.offset >= cur_off:
+                            records.append(rec)
+                        if rec.offset + 1 > offsets.get((tname, p_idx), 0):
+                            offsets[(tname, p_idx)] = rec.offset + 1
+
+        return records
 
     def poll(self, *, max_wait_ms: int = 200) -> list[KafkaFetchedRecord]:
-        """单次轮询所有已订阅 Topic，返回按 `(timestamp_ms, offset)`（即消息真实 `sendTime` 升序）排列的记录列表。"""
+        """按 leader 分组拉取，整批可返回后才推进消费位点。"""
         with self._lock:
-            topic_parts = self._discover_partitions()
-            if not topic_parts:
-                return []
-            for t, parts in topic_parts.items():
-                for p in parts:
-                    if (t, p) not in self._offsets:
-                        self._offsets[(t, p)] = self._query_initial_offset(t, p)
-
-            f_ver = self._conn.get_plan().fetch_version
-            if f_ver >= 4:
-                # Fetch v4: replica_id=-1, max_wait_ms, min_bytes=1, max_bytes=4MiB, isolation_level=0
-                req = bytearray(struct.pack('>iiiib', -1, int(max_wait_ms), 1, 4 * 1024 * 1024, 0))
-            else:
-                # Fetch v0 / v2 (Kafka 0.8 ~ 0.10.x ~ 3.8): replica_id=-1, max_wait_ms, min_bytes=1
-                req = bytearray(struct.pack('>iii', -1, int(max_wait_ms), 1))
-
-            req.extend(struct.pack('>i', len(topic_parts)))
-            for t, parts in topic_parts.items():
-                req.extend(_pack_kstr(t))
-                req.extend(struct.pack('>i', len(parts)))
-                for p in parts:
-                    req.extend(struct.pack('>iqi', p, self._offsets[(t, p)], 2 * 1024 * 1024))
-
-            resp = self._conn.rpc(1, f_ver, bytes(req))
-            pos = 4 if f_ver >= 1 else 0  # throttle_time_ms exists in FetchResponse v1+
-            (t_cnt,) = struct.unpack_from('>i', resp, pos)
-            pos += 4
-            records: list[KafkaFetchedRecord] = []
-            for _ in range(max(0, t_cnt)):
-                tname, pos = _unpack_kstr(resp, pos)
-                (p_cnt,) = struct.unpack_from('>i', resp, pos)
-                pos += 4
-                for _p in range(max(0, p_cnt)):
-                    if f_ver >= 4:
-                        p_idx, err_code, _hw, _lso, aborted_cnt = struct.unpack_from('>ihqqi', resp, pos)
-                        pos += 26
-                        if aborted_cnt > 0:
-                            pos += 16 * aborted_cnt
-                    else:
-                        p_idx, err_code, _hw = struct.unpack_from('>ihq', resp, pos)
-                        pos += 14
-                    rec_bytes, pos = _unpack_kbytes(resp, pos)
-                    if err_code == 1:  # OFFSET_OUT_OF_RANGE
-                        if tname:
-                            self._offsets[(tname, p_idx)] = self._query_initial_offset(tname, p_idx)
-                        continue
-                    if err_code == 0 and rec_bytes and tname:
-                        cur_off = self._offsets.get((tname, p_idx), 0)
-                        decoded = decode_record_batches(tname, p_idx, rec_bytes)
-                        for rec in decoded:
-                            if rec.offset >= cur_off:
-                                records.append(rec)
-                            if rec.offset + 1 > self._offsets.get((tname, p_idx), 0):
-                                self._offsets[(tname, p_idx)] = rec.offset + 1
+            deadline = time.monotonic() + max_wait_ms / 1000
+            for attempt in range(3):
+                groups = self._discover_partitions()
+                records: list[KafkaFetchedRecord] = []
+                offsets = self._offsets.copy()
+                try:
+                    for i, (address, topic_parts) in enumerate(groups.items()):
+                        conn = self._connection(address)
+                        for topic, parts in topic_parts.items():
+                            for part in parts:
+                                key = (topic, part)
+                                if key not in offsets:
+                                    # 初始位点成功后即固定，重试 latest 时不能跳过期间新到达的数据。
+                                    initial = self._query_initial_offset(conn, topic, part)
+                                    self._offsets[key] = offsets[key] = initial
+                        remaining = max(0, int((deadline - time.monotonic()) * 1000))
+                        wait = 0 if records else remaining // (len(groups) - i)
+                        records.extend(self._fetch_group(conn, topic_parts, offsets, wait))
+                except (_LeaderChanged, OSError):
+                    if attempt == 2:
+                        raise
+                    time.sleep(0.05)
+                    continue
+                self._offsets = offsets
+                break
 
         # 严格按照消息发送时间 sendTime (timestamp_ms) 升序消费，同毫秒内按 offset 保序
         records.sort(key=lambda r: (r.timestamp_ms, r.offset, r.topic))

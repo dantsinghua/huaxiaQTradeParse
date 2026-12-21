@@ -138,6 +138,7 @@ CREATE TABLE IF NOT EXISTS hx_qidian_messages (
     dispatch_json LONGTEXT NULL,
     status VARCHAR(24) CHARACTER SET ascii COLLATE ascii_bin NOT NULL DEFAULT 'processed',
     attempts INT UNSIGNED NOT NULL DEFAULT 0,
+    quota_attempts INT UNSIGNED NOT NULL DEFAULT 0,
     available_at_ms BIGINT NOT NULL DEFAULT 0,
     lease_id VARCHAR(64) CHARACTER SET ascii COLLATE ascii_bin NULL,
     last_error VARCHAR(255) NULL,

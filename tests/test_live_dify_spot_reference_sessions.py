@@ -62,7 +62,8 @@ class LiveDifyImMessagesTests(unittest.TestCase):
         cls.api_key = cfg.get('DIFY_SPOT_BOND_API_KEY') or ''
         if not cls.base_url or not cls.api_key:
             raise unittest.SkipTest(f'{env_path} 未配置 DIFY_SPOT_BOND_BASE_URL / DIFY_SPOT_BOND_API_KEY')
-        info = LiveDify118Client(cls.base_url, cls.api_key, workflow_name='华夏现券多券上下文识别', timeout=30).probe_info()
+        cls.workflow_name = (cfg.get('DIFY_SPOT_BOND_WORKFLOW_NAME') or '').strip() or '华夏现券多券上下文识别'
+        info = LiveDify118Client(cls.base_url, cls.api_key, workflow_name=cls.workflow_name, timeout=30).probe_info()
         if not info['name_matched']:
             raise AssertionError(f'Dify 应用名不匹配：{info}')
         cls.run_tag = f'-live-{int(time.time())}'
@@ -78,6 +79,7 @@ class LiveDifyImMessagesTests(unittest.TestCase):
             spot_mode='dify',
             spot_dify_url=self.base_url,
             spot_dify_key=self.api_key,
+            spot_workflow_name=self.workflow_name,
             spot_timeout=180,
             money_mode='dsl',
             max_workers=4,

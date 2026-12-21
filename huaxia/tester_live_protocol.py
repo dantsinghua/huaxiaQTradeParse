@@ -12,9 +12,10 @@ from urllib.parse import quote
 
 from huaxia.im_protocol import (
     IGNORED_POST_TYPES, MAX_ATTACHMENTS, MAX_SEGMENTS, MEDIA_SEGMENT_TYPES, MESSAGE_POST_TYPES,
-    ImEventError, _ident, normalize_event,
+    ImEventError, _ident, _parse_seq, normalize_event,
 )
 from huaxia.media_store import FileUploadError, MediaStore, parse_upload
+from huaxia.terminal_messages import private_context_rows
 
 
 def verify_qtrade_webhook(headers, raw_body: bytes, app_secrets: dict[str, str],
@@ -329,6 +330,14 @@ def normalize_live_message(body: dict, *, collector_id: str, parse: bool = True,
                               ('counterparty_remark', 'peer_remark'))},
     }
     ev.update(party)
+    # 联网重放历史私聊时，原表序号可以在同一时刻重新从 1 起算。
+    # 排队只使用采集端 message_seq，交给工作流的源序号保持和模拟、跑批一致。
+    if ev['message_type'] == 'private' and 'source_sequence' in source:
+        ev['source_sequence'] = _parse_seq(source['source_sequence'])
+    if ev['message_type'] == 'private' and source.get('preceding_private_messages'):
+        context = private_context_rows(source['preceding_private_messages'])
+        if context:
+            ev['preceding_private_messages'] = context
     if identity_profile is not None:
         ev['identity_profile'] = identity_profile
     # 分开哈希各字段，避免消息号、群号包含分隔符时互相碰撞。
@@ -347,12 +356,14 @@ def normalize_live_message(body: dict, *, collector_id: str, parse: bool = True,
     reply = ev.get('reply')
     if reply:
         reply['internal_id'] = _hash(chat, reply['id'])
-    # 联测的序号只用于排序。重发补齐序号或更新投递时刻不改变原有业务内容。
+    # 重发时可补齐采集序号。显式提供的原表序号属于业务引用依据。
     digest = _hash(
         mid, ev['post_type'], ev['user_id'], ev['peer_id'], ev['raw_text'],
         ev['time_ms'] if qt or body.get('time') is not None else None,
         [(a['type'], a['file_id']) for a in ev['attachments']],
         reply['id'] if reply else None,
+        *([ev['preceding_private_messages']] if ev.get('preceding_private_messages') else []),
+        *([ev['source_sequence']] if 'source_sequence' in ev else []),
     )
     ev['immutable_sha256'] = digest
     return {
@@ -366,5 +377,6 @@ def normalize_live_message(body: dict, *, collector_id: str, parse: bool = True,
         'attachments': [{k: a[k] for k in ('type', 'file_id', 'name')} for a in ev['attachments']],
         'message_direction': ev['direction'], 'raw_text': ev['raw_text'],
         'occurred_at_ms': ev['time_ms'], 'sequence': ev['message_seq'],
+        **({'source_sequence_text': str(ev['source_sequence'])} if 'source_sequence' in ev else {}),
         'should_parse': parse, 'event': ev,
     }

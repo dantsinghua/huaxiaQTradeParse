@@ -344,10 +344,20 @@ class QuebeeKafkaWsAndRepoFuzzyTests(unittest.TestCase):
 
         fz1 = r1.get('fuzzy_entity_recognitions') or {}
         by_code1 = {it['code']: it for it in (fz1.get('matches') or [])}
-        self.assertIn('601211.SH', by_code1)   # 国泰海通证券股份有限公司 (机构)
-        self.assertIn('952001', by_code1)      # 国泰海通君得利短债A (资管计划)
-        self.assertIn('PROD800000', by_code1)  # 汇盈2号 (产品)
+        self.assertNotIn('601211.SH', by_code1)   # 国泰海通证券股份有限公司 (机构)
+        self.assertNotIn('952001', by_code1)      # 国泰海通君得利短债A (资管计划)
+        self.assertNotIn('PROD800000', by_code1)  # 汇盈2号 (产品)
         self.assertIn('1105001.IB', by_code1)  # 11工行01 (债券)
+        self.assertTrue(by_code1['1105001.IB'].get('primary_key'))
+        self.assertEqual({item['entity_type'] for item in by_code1.values()}, {'bond'})
+
+        # 通用全文检索仍逐项验证原索引，业务结果只采纳上面的有依据槽位。
+        full = rp._get_fuzzy_service().fuzzy_match({'text': m1['raw_text'], 'entity_types': ['institution', 'bond', 'plan', 'product'], 'size': 40})
+        by_code1 = {hit['code']: hit for hit in full['matches']}
+        self.assertIn('601211.SH', by_code1)
+        self.assertIn('952001', by_code1)
+        self.assertIn('PROD800000', by_code1)
+        self.assertIn('1105001.IB', by_code1)
         self.assertTrue(by_code1['PROD800000'].get('primary_key'))
 
         # 2.2 单句多指向与否定转向（“不给福临广盈了，出给海通证券的优得利短债”）
@@ -365,13 +375,27 @@ class QuebeeKafkaWsAndRepoFuzzyTests(unittest.TestCase):
         out2 = rp.parse({'message': m2, 'state': {}, 'history': []})
         r2 = out2.result
         by_code2 = {it['code']: it for it in ((r2.get('fuzzy_entity_recognitions') or {}).get('matches') or [])}
-        self.assertIn('ORG100008', by_code2)   # 招银理财有限责任公司
+        self.assertNotIn('ORG100008', by_code2)   # 招银理财有限责任公司
         self.assertIn('183902.SH', by_code2)   # 共建02优
-        self.assertIn('ZXFL_MAIN', by_code2)   # 中信证券-福临广盈集合资产计划
+        self.assertNotIn('ZXFL_MAIN', by_code2)   # 中信证券-福临广盈集合资产计划
         self.assertIn('600837.SH', by_code2)   # 海通证券股份有限公司
-        self.assertIn('HT_YDL_A', by_code2)    # 海通证券-优得利短债A
-        self.assertIn('PROD800019', by_code2)  # 青禾稳健19号
-        self.assertEqual(by_code2['ZXFL_MAIN']['repo_role'], 'excluded_target')
+        self.assertNotIn('HT_YDL_A', by_code2)    # 海通证券-优得利短债A
+        self.assertNotIn('PROD800019', by_code2)  # 青禾稳健19号
+        self.assertEqual(by_code2['183902.SH']['entity_type'], 'bond')
+        self.assertIn(by_code2['600837.SH']['entity_type'], ('org', 'institution'))
+        self.assertTrue(any(row.get('entity_type') == 'plan' for row in by_code2.values()))
+        self.assertTrue(all(row.get('entity_type') in ('bond', 'plan', 'institution', 'org') for row in by_code2.values()))
+        # 通用全文检索仍逐项验证原索引，业务结果只采纳上面的有依据槽位。
+        full = rp._get_fuzzy_service().fuzzy_match({'text': m2['raw_text'], 'entity_types': ['institution', 'bond', 'plan', 'product'], 'size': 40})
+        by_code2 = {hit['code']: hit for hit in full['matches']}
+        self.assertIn('ORG100008', by_code2)
+        self.assertIn('183902.SH', by_code2)
+        self.assertIn('ZXFL_MAIN', by_code2)
+        self.assertIn('600837.SH', by_code2)
+        self.assertIn('HT_YDL_A', by_code2)
+        self.assertIn('PROD800019', by_code2)
+        self.assertNotIn('repo_role', by_code2['ZXFL_MAIN'])
+
 
         # 2.3 严格检验《说明及计划》五路业务生命周期：
         #     (A) 对手先发资金行情 -> huaxia.repo.quote (QT-...) -> 改价复用同一 QT- -> 我方据此发起询价自动填入 sourceQuoteId
@@ -572,8 +596,8 @@ class QuebeeKafkaWsAndRepoFuzzyTests(unittest.TestCase):
             self.assertEqual(p_d4['eventType'], 'deal.updated')
             self.assertEqual(p_d4['data']['inquiryId'], inq_id_01)
             self.assertEqual(p_d4['data']['dealId'], deal_id_01)
-            self.assertEqual(p_d4['data']['ourProductId'], 'PROD800000')
-            self.assertEqual(p_d4['data']['counterpartyProductId'], 'HT_YDL_A')
+            self.assertEqual(p_d4['data']['ourProductId'], '')
+            self.assertEqual(p_d4['data']['counterpartyProductId'], '')
             self.assertEqual(p_d4['data']['amountWan'], 5000.0)
             self.assertEqual(p_d4['data']['ratePct'], 1.55)
 
@@ -732,8 +756,9 @@ class QuebeeKafkaWsAndRepoFuzzyTests(unittest.TestCase):
             mm_cols = r_b['ui_view']['money_collaterals']
             self.assertGreaterEqual(len(mm_cols), 1)
             self.assertEqual(mm_cols[0]['our_account_entity']['code'], 'ZXFL07')
-            self.assertEqual(mm_cols[0]['counterparty_account_entity']['code'], '952001')
-            self.assertEqual(mm_cols[0]['counterparty_institution_entity']['code'], '601211.SH')
+            self.assertIsNone(mm_cols[0]['counterparty_account_entity'])
+            self.assertIsNone(mm_cols[0]['counterparty_institution_entity'])
+            self.assertEqual(mm_cols[0]['counterparty_institution_raw'], '国泰海通')
 
             # 计算本轮预期产生的总 MQ 事件条数（2 条现券 + ORD_B_2000 的原始消息 huaxia.repo.message + 业务消息 deal/collateral.match）
             _, mq_expected_probe = _http_json(f'{base_url}/v1/mq/messages?limit=50')
@@ -1390,7 +1415,7 @@ class QuebeeKafkaWsAndRepoFuzzyTests(unittest.TestCase):
                 'product': {'table': 'bank_prod', 'pk_column': 'pr_pk', 'name_column': 'pr_full', 'short_name_column': 'pr_short', 'code_column': 'pr_code', 'status_column': 'is_valid'},
             }
 
-            es_srv = EsFuzzyService(sync_dir=ROOT / 'datasets' / 'es_sync_samples', auto_start_scheduler=False)
+            es_srv = EsFuzzyService(sync_dir=ROOT / 'datasets' / 'es_sync_samples', auto_start_scheduler=False, db_source=MasterDataDbSource(sqlite_path=mdm_db_path))
             hub = SessionEngineHub(engine_mode='dsl', es_service=es_srv, env_file_path=env_path, max_workers=2)
             srv = MsgReceiverHTTPServer(('127.0.0.1', 0), make_receiver_handler(hub))
             t = threading.Thread(target=srv.serve_forever, kwargs={'poll_interval': 0.05}, daemon=True)
@@ -1465,8 +1490,8 @@ class QuebeeKafkaWsAndRepoFuzzyTests(unittest.TestCase):
                 deal_mqs = [m for m in parsed_turn['mq_deliveries'] if m['route'] in ('repo_deal', 'repo_inquiry')]
                 self.assertEqual(len(deal_mqs), 1)
                 d_data = json.loads(deal_mqs[0]['payload_json'])['data']
-                self.assertEqual(d_data['ourProductId'], 'PK_PROD_LIVE_88')
-                self.assertEqual(d_data['counterpartyProductId'], 'PK_PLAN_301')
+                self.assertEqual(d_data['ourProductId'], '')
+                self.assertEqual(d_data['counterpartyProductId'], '')
                 self.assertEqual(d_data['counterpartyInstitutionId'], 'PK_ORG_201')
             finally:
                 srv.shutdown()

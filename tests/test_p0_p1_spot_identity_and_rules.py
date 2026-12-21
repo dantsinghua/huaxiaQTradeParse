@@ -260,11 +260,12 @@ class DirP02AndP03DirectionIdentityGroupAndQuotedTests(unittest.TestCase):
 
 
 class DirP04DirectionlessInquiryAndDetectDirectionTests(unittest.TestCase):
-    def test_directionless_inquiry_keeps_none_then_geiniba_sets_ofr_without_conflict(self) -> None:
+    def test_default_bid_can_be_replaced_by_explicit_offer_without_conflict(self) -> None:
         m1 = _msg('dl-1', '250205.IB 25国开05 2.05 3000', 'sent', conv='dirless-1')
         out1 = process_spot_message(m1)
         inq1 = out1['state']['inquiries'][0]
-        self.assertIsNone(inq1['fields']['our_direction'])
+        self.assertEqual(inq1['fields']['our_direction'], 'bid')
+        self.assertEqual(inq1['fields'].get('our_direction_source'), 'default_bid')
 
         m2 = _msg('dl-2', '给你吧', 'sent', conv='dirless-1', minute=1)
         out2 = process_spot_message(m2, out1['state'])

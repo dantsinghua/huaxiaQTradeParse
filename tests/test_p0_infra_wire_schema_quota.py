@@ -709,7 +709,9 @@ class MoneyBatchCandidatesTests(unittest.TestCase):
         self.addCleanup(fuzzy.close)
         fuzzy.sync_files_payload([
             {'filename': 'hx_yingmi_org_es_sync_20261221.txt', 'content': '兴业银行股份有限公司,兴业银行,ORG_CIB\n'},
-            {'filename': 'hx_yingmi_prod_es_sync_20261221.txt', 'content': '华夏理财固收纯债1号理财产品,华夏合盈46号,PROD_HY46\n'},
+            # 同名 product 即使可供手工检索，也不能成为本方计划候选。
+            {'filename': 'hx_yingmi_plan_es_sync_20261221.txt', 'content': '华夏理财固收纯债1号理财产品,华夏合盈46号,PROD_HY46\n'},
+            {'filename': 'hx_yingmi_prod_es_sync_20261221.txt', 'content': '华夏理财固收纯债1号理财产品,华夏合盈46号,HX_NEGATIVE_PRODUCT_TEST'},
         ], push_remote=False)
 
         with tempfile.TemporaryDirectory(prefix='hx-money-cand-') as tmp:
@@ -768,17 +770,37 @@ class MoneyBatchCandidatesTests(unittest.TestCase):
                 parse=fake_parse,
                 close=lambda: None,
             )
-            with patch.object(money_batch, 'MoneyMarketDifyClient', return_value=fake_client), \
-                    patch.object(money_batch, 'build_local_fuzzy_service', return_value=fuzzy):
-                summary = money_batch.run_batch(
-                    out_dir,
-                    max_workers=1,
-                    mode='dify',
-                    dify_base_url='http://127.0.0.1:9/v1',
-                    dify_api_key='unit-key',
-                    context_dataset=cases_file,
-                    skip_collateral=True,
-                )
+            # 干扰项确实存在于手工检索结果，自动候选仍必须排除它。
+            manual = fuzzy.fuzzy_match({'text': case['messages'][0]['raw_text'], 'entity_types': ['product']})
+            self.assertIn('HX_NEGATIVE_PRODUCT_TEST', {m['code'] for m in manual['matches']})
+
+            def run_with_source(output):
+                with patch.object(money_batch, 'MoneyMarketDifyClient', return_value=fake_client):
+                    summary = money_batch.run_batch(
+                        output,
+                        max_workers=1,
+                        mode='dify',
+                        dify_base_url='http://127.0.0.1:9/v1',
+                        dify_api_key='unit-key',
+                        context_dataset=cases_file,
+                        skip_collateral=True,
+                    )
+                return summary
+
+            # 缺少业务主数据源时，不得读取本机样本或把样本候选传给工作流。
+            with patch.dict(os.environ), patch.object(money_batch, 'build_local_fuzzy_service') as local:
+                for key in ('BUSINESS_ES_MODE', 'BUSINESS_ES_BASE_URL', 'MASTER_DATA_SOURCE_MODE'):
+                    os.environ.pop(key, None)
+                raw_summary = run_with_source(out_dir / 'raw')
+                self.assertEqual(raw_summary['succeeded_messages'], 1)
+                local.assert_not_called()
+                self.assertEqual(seen_master, [None])
+            seen_master.clear()
+
+            with patch.dict(os.environ, {'BUSINESS_ES_MODE': 'configured'}), \
+                    patch.object(money_batch, 'build_local_fuzzy_service', return_value=fuzzy) as local:
+                summary = run_with_source(out_dir / 'configured')
+                local.assert_called_once_with()
 
             self.assertEqual(summary['succeeded_messages'], 1)
             self.assertEqual(len(seen_master), 1)
@@ -788,6 +810,10 @@ class MoneyBatchCandidatesTests(unittest.TestCase):
             codes = {m.get('code') for m in master['fuzzy_matches']}
             self.assertIn('ORG_CIB', codes)
             self.assertIn('PROD_HY46', codes)
+            self.assertNotIn('HX_NEGATIVE_PRODUCT_TEST', codes)
+            types_by_code = {m['code']: m['entity_type'] for m in master['fuzzy_matches']}
+            self.assertEqual(types_by_code['ORG_CIB'], 'institution')
+            self.assertEqual(types_by_code['PROD_HY46'], 'plan')
 
 
 # =============================================================================

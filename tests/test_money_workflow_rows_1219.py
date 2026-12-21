@@ -76,7 +76,7 @@ def test_snapshot_cannot_bypass_evidence_or_deal_policy(reason):
     msg['deal_condition_rule'] = 'oral_required' if reason == 'oral_required' else 'confirmed_or_oral'
     initial, output = turn(msg, funding_direction='出', amount_wan=3210, rate_pct=1.431, tenor='7D')
     hit = {'start': len(prefix), 'end': len(msg['raw_text']), 'text': account, 'short_name': account,
-           'entity_type': 'product', 'entity_id': 'p1', 'score': 1}
+           'entity_type': 'plan', 'entity_id': 'p1', 'score': 1}
     candidates = [hit]
     if reason == 'different_span':
         hit['start'] = 0
@@ -202,7 +202,7 @@ def test_repo_pipeline_uses_only_workflow_verdict(dealt):
                   business_rows=[{'intent_category': '自定义'}], review_flags=[{'code': 'TEST_REVIEW'}],
                   es_entity_recognitions={'items': [], 'bond_lookup': {}})
     service = Mock()
-    service.fuzzy_match_cached.return_value = {'matches': [{'entity_id': 'test-id'}]}
+    service.fuzzy_match_cached.return_value = {'matches': [{'entity_id': 'test-id', 'entity_type': 'bond'}]}
     client = Mock()
     client.parse.return_value = (parsed, {'workflow_run_id': 'run-a', 'workflow_id': 'app-b', 'total_tokens': 0})
     pipe = RepoPipeline.from_env({'DIFY_MONEY_MODE': 'dify', 'REPO_DEAL_CONDITION_RULE': 'oral_required'},
@@ -220,7 +220,7 @@ def test_repo_pipeline_uses_only_workflow_verdict(dealt):
     assert response.parser_trace['workflow_id'] == 'app-b'
     assert client.parse.call_args.args[0]['deal_condition_rule'] == 'oral_required'
     assert 'deal_condition_rule' not in msg
-    assert client.parse.call_args.kwargs['master_data']['fuzzy_matches'] == [{'entity_id': 'test-id'}]
+    assert client.parse.call_args.kwargs['master_data']['fuzzy_matches'] == [{'entity_id': 'test-id', 'entity_type': 'bond'}]
     service.fuzzy_match_cached.assert_called_once()
     service.lookup_best_entity.assert_not_called()
     assert bool(response.state['_repo_mq_ledger']['inquiries']['i-1']['deal_id']) == dealt

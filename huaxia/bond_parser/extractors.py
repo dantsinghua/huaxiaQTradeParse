@@ -79,7 +79,8 @@ _SENT_TAKE_PHRASE_RE = re.compile(r'我要(?:了|这只|这个)?(?=$|[\s,，。!
 _SENT_GIVE_PHRASE_RE = re.compile(r'(?:出)?给你[吧了呀~～!]*(?=$|[\s,，。!！~～0-9])')
 
 _SPREAD_PRICE_RE = re.compile(
-    r'利差\s*[:：]?\s*([+\-]?\d+(?:\.\d+)?)\s*(?:bp|BP|%)?|([+\-]?\d+(?:\.\d+)?)\s*(?:bp|BP)?\s*利差',
+    r'利差\s*[:：]?\s*([+\-]?\d+(?:\.\d+)?)\s*(?:bp|BP|%)?'
+    r'|([+\-]?\d+(?:\.\d+)?)\s*(?:bp|BP)?\s*利差(?!\s*[:：]?\s*[+\-]?\d)',
 )
 
 
@@ -94,6 +95,8 @@ def format_quebee_number(val: Any) -> str:
         d = Decimal(s)
     except (InvalidOperation, ValueError):
         return s
+    if not d.is_finite():
+        return ''
     norm = d.normalize()
     text = format(norm, 'f')
     return text
@@ -107,7 +110,7 @@ def format_quebee_size(val: Any) -> str:
         d = Decimal(str(val).strip())
     except (InvalidOperation, ValueError):
         return ''
-    if d <= 0:
+    if not d.is_finite() or d <= 0:
         return ''
     norm = d.normalize()
     return format(norm, 'f')
@@ -115,18 +118,18 @@ def format_quebee_size(val: Any) -> str:
 
 def parse_message_datetime(message_time: str | int | float | None) -> datetime:
     """解析消息时间为带时区 datetime（默认东八区），供毫秒时间戳、tradeDate 与 transactTime 统一使用。"""
-    if isinstance(message_time, (int, float)) and not isinstance(message_time, bool):
-        ts = float(message_time)
-        if ts > 1e11:
-            ts /= 1000.0
-        return datetime.fromtimestamp(ts, tz=_CN_TZ)
     raw = str(message_time or '').strip()
-    if raw:
-        if raw.isdigit():
-            ts = float(raw)
-            if ts > 1e11:
-                ts /= 1000.0
+    if (isinstance(message_time, (int, float)) and not isinstance(message_time, bool)) or re.fullmatch(r'[+-]?\d+(?:\.\d+)?', raw):
+        try:
+            ts = float(message_time)
+            if abs(ts) >= 1e14:
+                ts /= 1e6
+            elif abs(ts) >= 1e11:
+                ts /= 1e3
             return datetime.fromtimestamp(ts, tz=_CN_TZ)
+        except (OverflowError, OSError, ValueError):
+            return datetime.now(_CN_TZ)
+    if raw:
         iso = raw.replace('Z', '+00:00')
         try:
             dt = datetime.fromisoformat(iso)
@@ -327,9 +330,10 @@ def extract_price_type_and_value(
     s = norm_spot_text(raw_text or '')
     pf = str(price_form or '').strip()
 
-    # 1. 原文显式利差
+    # 已有收益率时，附带的利差与现金价仅作补充，除非另有明确主价型。
     sp_m = _SPREAD_PRICE_RE.search(s)
-    if pf == '利差' or spread_val is not None or sp_m:
+    if pf == '利差' or (yield_pct is None and pf not in ('净价', '全价', 'NET_PRICE', 'FULL_PRICE')
+                       and (spread_val is not None or sp_m)):
         val = spread_val if spread_val is not None else (sp_m.group(1) or sp_m.group(2) if sp_m else None)
         p_str = format_quebee_number(val) if val is not None else ''
         y_str = format_quebee_number(yield_pct) if yield_pct is not None else ''
@@ -339,7 +343,8 @@ def extract_price_type_and_value(
     marked = {}
     for m in _SPOT_MARKED_CASH_RE.finditer(s):
         marked.setdefault(m['before'] or m['after'], m['num'] or m['val'])
-    if pf in ('全价', 'FULL_PRICE') or full_price is not None or ('全价' in marked and yield_pct is None):
+    if pf in ('全价', 'FULL_PRICE') or (yield_pct is None and pf not in ('净价', 'NET_PRICE')
+                                       and (full_price is not None or '全价' in marked)):
         val = full_price if full_price is not None else marked.get('全价')
         if val is not None:
             p_str = format_quebee_number(val)

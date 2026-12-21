@@ -1,4 +1,4 @@
-"""从同一对正式 Dify 流程生成可接文本模型的隔离测试版，原工作流保留。"""
+"""从同一对正式 Dify 流程生成本机和行内模型两套配置，复用格式校验与一次纠正。"""
 from __future__ import annotations
 
 import argparse
@@ -157,10 +157,12 @@ def _with_retry(graph, nodes, origin, domain, y):
         edges.append(_edge(*path, kinds))
 
 
-def build(domain):
+def build(domain, *, profile='shim'):
+    if profile not in ('shim', 'bank'):
+        raise ValueError('MODEL_PROFILE_INVALID')
     path = ROOT / 'dify' / FILES[domain]
     doc = yaml.safe_load(path.read_text(encoding='utf-8'))
-    doc['app']['name'] += ' · shim'
+    doc['app']['name'] += ' · shim' if profile == 'shim' else ' · 行内'
     graph = doc['workflow']['graph']
     nodes = {n['id']: n for n in graph['nodes']}
     events = [n for n in nodes.values() if n['data']['type'] == 'llm']
@@ -170,7 +172,8 @@ def build(domain):
         v = n['data']
         if v['model']['provider'] != 'langgenius/openai_api_compatible/openai_api_compatible':
             raise ValueError('UNSUPPORTED_PROVIDER')
-        v['model']['name'] = MODEL
+        if profile == 'shim':
+            v['model']['name'] = MODEL
         if n['id'] != 'ocr':
             y = 90 + 330 * int('collateral' in n['id']) + (680 if domain == 'money' else 380) * int(n['id'].startswith('image'))
             _with_retry(graph, nodes, n, domain, y)
@@ -182,8 +185,10 @@ def build(domain):
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument('--output-dir', type=Path, required=True)
+    parser.add_argument('--profile', choices=('shim', 'bank'), default='shim',
+                        help='bank 保留正式流程的模型名，两个配置均在工作流中校验事件')
     args = parser.parse_args()
-    docs = {k: build(k) for k in FILES}
+    docs = {k: build(k, profile=args.profile) for k in FILES}
     args.output_dir.mkdir(parents=True, exist_ok=True)
     paths = {k: args.output_dir / name for k, name in FILES.items()}
     if any(p.exists() for p in paths.values()):

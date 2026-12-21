@@ -18,7 +18,8 @@ from huaxia.bond_parser.quebee import (
     enrich_spot_result_with_quebee_fields,
 )
 from huaxia.context_client import DifyContextClient, workflow_used_model
-from huaxia.es_sync_fuzzy import EsFuzzyService
+from huaxia.es_sync_fuzzy import EsFuzzyService, business_es_override
+from huaxia.identity import extract_identity_profile
 from huaxia.master_db_source import MasterDataDbSource
 from huaxia.msg_parser.config import ParserConfig
 from huaxia.msg_parser.contracts import ParseRequest, ParserTrace
@@ -29,8 +30,9 @@ from huaxia.msg_parser.policy import LlmPolicy, PolicyStore
 from huaxia.msg_parser.review import ReviewQueue
 from huaxia.msg_parser.rules.engine import RuleEngine
 from huaxia.parser_images import decode_images
+from huaxia.spot_bond_context import _resolve_effective_message_direction
 from huaxia.spot_reference import add_reference_risk, prepare_reference
-from huaxia.workflow_candidates import workflow_candidates
+from huaxia.workflow_candidates import effective_ocr_message, workflow_candidates
 
 ROOT = Path(__file__).resolve().parents[2]
 BOND_PARSER_SCHEMA_VERSION = 'bond-parser-2.0-quebee'
@@ -110,9 +112,15 @@ def _normalize_payload_direction(item: Mapping[str, Any], *, label: str) -> str:
             )
     if has_role:
         rtok = str(raw_role).strip().lower()
+        our_name = str(item.get('our_party') or item.get('our_trader_name') or '').strip().lower()
+        peer_name = str(item.get('counterparty_name') or '').strip().lower()
         if rtok in _SENT_DIR_TOKENS:
             role_mapped = 'sent'
         elif rtok in _RECV_DIR_TOKENS:
+            role_mapped = 'received'
+        elif rtok == our_name and rtok != peer_name:
+            role_mapped = 'sent'
+        elif rtok == peer_name and rtok != our_name:
             role_mapped = 'received'
         else:
             raise _InvalidDirectionError(
@@ -124,7 +132,9 @@ def _normalize_payload_direction(item: Mapping[str, Any], *, label: str) -> str:
         return dir_mapped
     if role_mapped is not None:
         return role_mapped
-    return 'sent'
+    # 与规则引擎共用交易员、机构、机器人和未知发言方判定，不能先注入一个本方身份。
+    message = dict(item, message_direction=None)
+    return _resolve_effective_message_direction(message, extract_identity_profile(message))[0]
 
 
 def _overlay_es_onto_workflow_rows(
@@ -172,16 +182,22 @@ def _overlay_es_onto_workflow_rows(
         raw_name = str(row.get('bond_name') or '').strip()
         digits, mkt = bond_code_parts(raw_code, row.get('market'))
         ref = str(row.get('deal_id') or row.get('inquiry_id') or row.get('quote_id') or '')
+        # 同轮报价和询价合并，工作流会同时给出两个编号。只沿用这行的明确关联。
+        quote_ref = str(row.get('quote_id') or '') if row.get('inquiry_id') and not row.get('deal_id') else ''
 
         extra_flags: list[str] = []
         saved_risk = bond_risk_text([f for f in all_flags if isinstance(f, dict)], ref)
         if saved_risk:
             extra_flags.append(saved_risk)
+        if quote_ref and quote_ref != ref:
+            extra_flags.extend(str(f['reason']) for f in all_flags if isinstance(f, dict)
+                               and f.get('source') == 'bond_identity' and f.get('target_ref') == quote_ref
+                               and f.get('reason'))
         for rf in es_risks:
             if rf.get('source') != 'bond_identity':
                 continue
             tref = str(rf.get('target_ref') or '')
-            if (ref and tref == ref) or (not tref and (raw_name or raw_code)):
+            if (tref and tref in (ref, quote_ref)) or (not tref and (raw_name or raw_code)):
                 reason = str(rf.get('reason') or rf.get('code') or '').strip()
                 if reason and reason not in extra_flags:
                     extra_flags.append(reason)
@@ -293,6 +309,9 @@ class BondParseResponse:
 
 
 def _default_fuzzy_service() -> EsFuzzyService:
+    reader = business_es_override(os.environ)
+    if reader is not None:
+        return reader
     samples = ROOT / 'datasets' / 'es_sync_samples'
     schema_p = ROOT / 'deploy' / 'intranet' / 'runtime' / 'entity_index.json'
     es_url = (os.environ.get('ES_BASE_URL') or '').strip()
@@ -476,7 +495,7 @@ class BondPipeline(SpotPipeline):
         direction = _normalize_payload_direction(norm_msg, label='message')
         norm_msg['message_direction'] = direction
 
-        our_party = str(norm_msg.get('our_trader_name') or norm_msg.get('source_account_id') or '我方交易员').strip()
+        our_party = str(norm_msg.get('our_trader_name') or norm_msg.get('our_party') or norm_msg.get('source_account_id') or '我方交易员').strip()
         peer_party = str(norm_msg.get('counterparty_name') or '对手方经纪商').strip()
         conv_id = str(norm_msg.get('conversation_id') or opts.get('session_id') or f'{our_party}-{peer_party}').strip()
         norm_msg['conversation_id'] = conv_id
@@ -502,11 +521,11 @@ class BondPipeline(SpotPipeline):
             if not isinstance(h_item, Mapping):
                 raise BondParserError('INVALID_HISTORY_ITEM', f'history[{idx}] must be an object', status=422)
             hm = copy.deepcopy(dict(h_item))
-            hm['message_direction'] = _normalize_payload_direction(hm, label=f'history[{idx}]')
             hm.setdefault('message_id', f'hist-{idx + 1}')
             hm.setdefault('source_account_id', str(hm.get('our_trader_name') or our_party))
             hm.setdefault('our_trader_name', our_party)
             hm.setdefault('counterparty_name', str(hm.get('counterparty_name') or peer_party))
+            hm['message_direction'] = _normalize_payload_direction(hm, label=f'history[{idx}]')
             if not hm.get('conversation_id'):
                 hm['conversation_id'] = conv_id
             hm.setdefault('conversation_type', 'single')
@@ -626,38 +645,13 @@ class BondPipeline(SpotPipeline):
             add_reference_risk(raw_out, reference_risk)
         eng_ms = (time.perf_counter() - t_eng0) * 1000.0
 
-        # 若 Dify 视觉 OCR 已在工作流内完成转录，将归一化 OCR 文本回传给宿主消息副本，供后续 ES/Quebee/业务行识别
-        eff_msg = msg
-        ma_out = raw_out.get('message_analysis') if isinstance(raw_out.get('message_analysis'), dict) else {}
-        src_entry = (
-            ((raw_out.get('state') or {}).get('sources') or {}).get(str(msg.get('message_id') or ''))
-            if isinstance(raw_out.get('state'), dict)
-            else None
-        )
-        ocr_norm = str(
-            ma_out.get('ocr_text_normalized')
-            or ma_out.get('transcription')
-            or (src_entry.get('ocr_text_normalized') if isinstance(src_entry, dict) else '')
-            or (src_entry.get('transcription') if isinstance(src_entry, dict) else '')
-            or ''
-        ).strip()
-        if ocr_norm and ocr_norm not in str(msg.get('raw_text') or ''):
-            eff_msg = {
-                **msg,
-                'source_raw_text': (
-                    msg['source_raw_text']
-                    if ('source_raw_text' in msg and msg['source_raw_text'] is not None)
-                    else str(msg.get('raw_text') or '')
-                ),
-                'raw_text': (str(msg.get('raw_text') or '') + '\n' + ocr_norm).strip(),
-                'ocr_text_normalized': ocr_norm,
-                'transcription': ocr_norm,
-            }
+        eff_msg = effective_ocr_message(msg, raw_out)
 
         # 1. 先在 bond_parser 解析动作内完成一次去重 ES 主数据核验，再供 Quebee 与业务视图共享缓存结果（杜绝重复查询）
         t_qb0 = time.perf_counter()
         es_resolved: dict[str, Any] = {}
-        if eff_fuzzy is not None and raw_out.get('processing_status') != 'security_blocked':
+        if (eff_fuzzy is not None and raw_out.get('processing_status') != 'security_blocked'
+                and not (raw_out.get('message_analysis') or {}).get('ignored_reason')):
             es_resolved = eff_fuzzy.resolve_corpus_entities('spot_bond', eff_msg, raw_out)
 
         # 2. 在 bond_parser 解析动作内完成森浦 Quebee 全部字段补齐（直接复用 es_resolved，零重复 ES 查询）

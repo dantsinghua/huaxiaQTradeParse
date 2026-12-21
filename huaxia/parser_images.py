@@ -44,3 +44,13 @@ def decode_images(original_images: list[dict]) -> list[dict]:
             raise ValueError('IMAGE_BYTES_INVALID') from None
         images.append({'bytes': raw, 'sha256': _verify(item, raw)})
     return images
+
+
+def available_images(message: dict) -> list[dict] | None:
+    """只接受完整的已上传原图。任一缺件时不使用其余图片，也不读取聊天中的路径。"""
+    originals = message.get('original_images')
+    if not isinstance(originals, list) or not originals:
+        return None
+    if any(not isinstance(item, dict) or item.get('status') != 'available' for item in originals):
+        return None
+    return decode_images(originals)

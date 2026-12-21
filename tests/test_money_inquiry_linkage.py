@@ -84,7 +84,7 @@ class MoneyInquiryLinkageTest(unittest.TestCase):
             for iid, name in [("a", "本方产品一号"), ("b", "本方产品二号")]
         ]
         es = {
-            "slots": {"our_account": {"short_name": "本方产品二号", "code": "PP002", "entity_type": "product"}}
+            "slots": {"our_account": {"short_name": "本方产品二号", "code": "PP002", "entity_type": 'plan'}}
         }
         result = {
             "current_results": records,

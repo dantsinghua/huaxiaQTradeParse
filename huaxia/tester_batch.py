@@ -24,15 +24,16 @@ from huaxia.context_client import (
     DIFY_QUOTA_EXHAUSTED, DifyContextClient, DifyRunError, is_dify_quota_exhausted, workflow_used_model,
 )
 from huaxia.context_engine import _scope_date
-from huaxia.es_sync_fuzzy import EsFuzzyService, discover_sync_txt_files, validate_es_sync_dir
+from huaxia.es_sync_fuzzy import EsFuzzyService, business_es_override, discover_sync_txt_files, validate_es_sync_dir
 from huaxia.fuzzy_errors import fuzzy_error_response
 from huaxia.money_fields import MONEY_DOMAIN, MONEY_LABELS, money_detail
 from huaxia.money_scoring import money_compare
 from huaxia.repo_parser.fuzzy_enrichment import enrich_repo_result_with_fuzzy_entities
-from huaxia.repo_parser.money_rows import project_money_rows
+from huaxia.repo_parser.money_rows import project_money_rows, validate_money_workflow_rows
 from huaxia.repo_parser.rules import sync_repo_deals
 from huaxia.repo_parser.targets import reconcile_money_target
 from huaxia.spot_reference import add_reference_risk, prepare_reference
+from huaxia.workflow_candidates import workflow_candidates
 from huaxia.terminal_messages import SPOT_DEAL_FIELDS, legacy_playback_message, playback_message
 from huaxia.tester_batch_io import HEADERS, KEYS, associate, import_workbook
 from scripts.spot_eval.bank_review import adjudicate, is_bank_feedback
@@ -393,8 +394,14 @@ class WorkflowParser:
         # 同一会话严格串行，深拷贝放在全局锁外，避免跨会话并发互相阻塞
         state_copy = deepcopy(state)
         history_list = list(history)
-        before, risk = prepare_reference(payload, state_copy, self.fuzzy_service, history_list, prior_ticket=prior_ticket)
-        result, evidence = self.client.parse(payload, state=deepcopy(before), history=history_list)
+        if isinstance(DifyContextClient, type) and isinstance(self.client, DifyContextClient):
+            # 真实工作流自行选择标的、方向和短数锚点，宿主只提供原始上下文与主数据候选。
+            master = workflow_candidates(self.fuzzy_service, 'spot_bond', payload, history_list)
+            result, evidence = self.client.parse(payload, state=state_copy, history=history_list, master_data=master)
+            risk = None
+        else:
+            before, risk = prepare_reference(payload, state_copy, self.fuzzy_service, history_list, prior_ticket=prior_ticket)
+            result, evidence = self.client.parse(payload, state=deepcopy(before), history=history_list)
         ev = evidence if isinstance(evidence, dict) else {}
         if self.workflow_id and ev.get('workflow_id') != self.workflow_id:
             raise BatchError(409, '解析工作流版本已变化，本批已停止，请核对配置后重新导入。')
@@ -525,7 +532,7 @@ def _batch_mode(domain='spot_bond'):
 def _gateway_match(lookup, payload):
     """仅查询失败时保留本条首个故障。正常零命中仍可缓存，不影响解析状态。"""
     try:
-        status, result = lookup.gateway.call('POST', '/v1/entities/fuzzy-match', payload)
+        status, result = lookup.gateway.call('POST', '/v1/entities/fuzzy-match', {**payload, 'business_lookup': True})
     except Exception as exc:
         status, result = fuzzy_error_response(exc, gateway=True)
     if status == 200 and isinstance(result, dict) and isinstance(result.get('matches'), list):
@@ -587,6 +594,8 @@ class _MoneyLookup(EsFuzzyService):
 
     def fuzzy_match(self, payload):
         types_key = tuple(sorted(payload.get('entity_types') or ()))
+        if types_key not in (('bond',), ('plan',), ('org',), ('institution',)):
+            return {'matches': []}
         key = (payload['text'], types_key, payload.get('size'))
         # 历史券单会在每轮重新校验，不能让几百只同批证券与对话全文争用较小缓存位。
         # 命中数和键数分别设限，查询失败不缓存，缓存不跨批次。
@@ -674,7 +683,12 @@ class MoneyWorkflowParser:
         before_copy = deepcopy(before)
         history_copy = deepcopy(list(history))
         memory_copy = deepcopy(memory_ref)
-        result, evidence = self.client.parse(msg, state=before_copy, history=history_copy)
+        authoritative = isinstance(DifyContextClient, type) and isinstance(self.client, DifyContextClient)
+        if authoritative:
+            master = workflow_candidates(self.fuzzy_service, MONEY_DOMAIN, msg, history_copy)
+            result, evidence = self.client.parse(msg, state=before_copy, history=history_copy, master_data=master)
+        else:
+            result, evidence = self.client.parse(msg, state=before_copy, history=history_copy)
         ev = evidence if isinstance(evidence, dict) else {}
         if self.workflow_id and ev.get('workflow_id') != self.workflow_id:
             raise BatchError(409, '资金工作流版本已变化，本批已停止，请核对配置后重新导入。')
@@ -683,18 +697,23 @@ class MoneyWorkflowParser:
                 or result['state'].get('conversation_id', sid) != sid
                 or result.get('processing_status') == 'security_blocked'):
             raise ValueError('MONEY_WORKFLOW_RESULT_INVALID')
-        if not isinstance(self.client, _LocalDslClient) and not result.get('targets_reconciled'):
-            result = reconcile_money_target(msg, before_copy, result)
-        prior = dict(prev_deals=deepcopy(before_copy.get('deals') or []), prev_deal_seq=before_copy.get('deal_seq') or 0)
-        if not result.get('deals_synced'):
-            sync_repo_deals(result['state'], result, msg, **prior)
-        resolved = None
-        if self.fuzzy_service is not None:
-            result, resolved = enrich_repo_result_with_fuzzy_entities(
-                result, message=msg, fuzzy_service=self.fuzzy_service,
-                previous_collaterals=before_copy.get('collateral_records'), **prior)
-        rows = project_money_rows(msg, result, es_resolved=resolved, fuzzy_service=self.fuzzy_service,
-                                  price_memory=memory_copy)
+        if authoritative:
+            # 已签发的资金工作流自行完成归属、成交及投影，宿主不能再用本地数据重判。
+            validate_money_workflow_rows(result)
+            rows = result['money_rows']
+        else:
+            if not isinstance(self.client, _LocalDslClient) and not result.get('targets_reconciled'):
+                result = reconcile_money_target(msg, before_copy, result)
+            prior = dict(prev_deals=deepcopy(before_copy.get('deals') or []), prev_deal_seq=before_copy.get('deal_seq') or 0)
+            if not result.get('deals_synced'):
+                sync_repo_deals(result['state'], result, msg, **prior)
+            resolved = None
+            if self.fuzzy_service is not None:
+                result, resolved = enrich_repo_result_with_fuzzy_entities(
+                    result, message=msg, fuzzy_service=self.fuzzy_service,
+                    previous_collaterals=before_copy.get('collateral_records'), **prior)
+            rows = project_money_rows(msg, result, es_resolved=resolved, fuzzy_service=self.fuzzy_service,
+                                      price_memory=memory_copy)
         self.last_used_llm = ev.get('used_llm') if 'used_llm' in ev else workflow_used_model(result, ev)
         self.last_workflow_id = str(ev.get('workflow_id') or '')
         with self._state_lock:
@@ -749,20 +768,35 @@ class _TesterBondLookup:
 
     def fuzzy_match(self, request):
         text = request['text']
+        types = tuple(request.get('entity_types') or ['bond'])
+        if types not in (('bond',), ('plan',), ('org',)):
+            return {'matches': []}
+        key = (text, types, request.get('size', 100))
         with self._cache_lock:
-            if text in self.cache:
-                self.cache.move_to_end(text)
-                return deepcopy(self.cache[text])
-        answer = _gateway_match(self, {'text': text, 'entity_types': ['bond'], 'size': 100})
+            if key in self.cache:
+                self.cache.move_to_end(key)
+                return deepcopy(self.cache[key])
+        answer = _gateway_match(self, {'text': text, 'entity_types': list(types), 'size': key[2]})
         if answer is None:
             return {'matches': []}
         result = {'matches': answer.get('matches', [])}
         with self._cache_lock:
-            self.cache[text] = deepcopy(result)
-            self.cache.move_to_end(text)
+            self.cache[key] = deepcopy(result)
+            self.cache.move_to_end(key)
             if len(self.cache) > 2048:
                 self.cache.popitem(last=False)
         return result
+
+
+def _standalone_timeout(domain):
+    key = 'DIFY_MONEY_TIMEOUT_SECONDS' if domain == MONEY_DOMAIN else 'DIFY_SPOT_BOND_TIMEOUT_SECONDS'
+    try:
+        timeout = int(os.environ.get(key) or 300)
+    except ValueError:
+        timeout = 0
+    if timeout <= 0:
+        raise BatchError(503, f'{key} 必须为正整数。')
+    return timeout
 
 
 def configured_parser(*, tester_gateway=None, domain='spot_bond'):
@@ -780,21 +814,24 @@ def configured_parser(*, tester_gateway=None, domain='spot_bond'):
         workflow_id = os.environ.get('MSG_TESTER_MONEY_BATCH_WORKFLOW_ID', '').strip()
         if not url or (not api_key and (not key_file or not Path(key_file).is_file())):
             raise BatchError(503, '请配置资金跑批专用的 Dify 地址和密钥文件。')
+        timeout = _standalone_timeout(domain)
         try:
             client = (
-                DifyContextClient(url, api_key=api_key, timeout=900, require_run_id=True)
+                DifyContextClient(url, api_key=api_key, timeout=timeout, require_run_id=True)
                 if api_key
-                else DifyContextClient(url, key_file, timeout=900, require_run_id=True)
+                else DifyContextClient(url, key_file, timeout=timeout, require_run_id=True)
             )
         except (OSError, ValueError):
             raise BatchError(503, '资金跑批密钥文件不可读或为空。') from None
-        entities = _MoneyLookup(tester_gateway) if tester_gateway else money_local_fuzzy_service()
+        entities = _MoneyLookup(tester_gateway) if tester_gateway else (
+            business_es_override(os.environ, tester=True) or money_local_fuzzy_service())
         return MoneyWorkflowParser(client, workflow_id, entities)
     if domain != 'spot_bond':
         raise BatchError(400, '跑批类型无效。')
 
     def securities():
-        return _TesterBondLookup(tester_gateway) if tester_gateway else local_fuzzy_service()
+        return _TesterBondLookup(tester_gateway) if tester_gateway else (
+            business_es_override(os.environ, tester=True) or local_fuzzy_service())
 
     mode = _batch_mode()
     if mode != 'dify':
@@ -804,11 +841,12 @@ def configured_parser(*, tester_gateway=None, domain='spot_bond'):
     api_key = os.environ.get('MSG_TESTER_BATCH_API_KEY', '').strip()
     if not url or (not api_key and (not key_file or not Path(key_file).is_file())):
         raise BatchError(503, '未配置跑批专用的 Dify 地址和密钥文件，请检查测试服务配置。')
+    timeout = _standalone_timeout(domain)
     try:
         client = (
-            DifyContextClient(url, api_key=api_key, timeout=900, require_run_id=True)
+            DifyContextClient(url, api_key=api_key, timeout=timeout, require_run_id=True)
             if api_key
-            else DifyContextClient(url, key_file, timeout=900, require_run_id=True)
+            else DifyContextClient(url, key_file, timeout=timeout, require_run_id=True)
         )
     except (OSError, ValueError):
         raise BatchError(503, '现券跑批密钥文件不可读或为空。') from None
@@ -949,6 +987,7 @@ def _row(item, key, state='pending'):
         'receiver': item.get('receiver', ''),
         **{k: item[k] for k in (
             'group', 'reply_seq', 'reply_slot', 'sender_role', 'receiver_role', 'sender_org', 'receiver_org',
+            'restored_session',
         ) if k in item},
         **({k: item.get(k, '') for k in (
             'terminal', 'our', 'peer', 'peer_type', 'peer_remark', 'peer_org', 'message_role', 'session', 'direction',
@@ -981,6 +1020,8 @@ class BatchJob:
         self.rows = {item['mid']: _row(item, item['mid']) for item in items}
         self.details = {}
         self.turn_snapshots = OrderedDict()
+        self.deal_revisions = {}
+        self.receipt_confirmations = {}
         self._turn_snapshots_bytes = 0
         self._turn_snapshots_max_bytes = (
             max(1, int(max_snapshot_bytes))
@@ -1165,6 +1206,8 @@ class BatchJob:
                 workflow_id=self.workflow_id,
                 run_ids=dict(self.run_ids),
                 workflow_ids=dict(self.workflow_ids),
+                deal_revisions=dict(self.deal_revisions),
+                receipt_confirmations=dict(self.receipt_confirmations),
             )
 
     def detail(self, key):
@@ -1205,6 +1248,21 @@ class BatchJob:
                 self._turn_snapshots_bytes = max(0, self._turn_snapshots_bytes - ev_size)
             self.turn_snapshots[key] = packed
             self._turn_snapshots_bytes += size
+        if self.domain == 'spot_bond':
+            analysis = (turn.get('engine_result') or {}).get('message_analysis') or {}
+            changes = [v for v in analysis.get('deal_revisions') or []
+                       if isinstance(v, dict) and v.get('status') == 'modified']
+            if changes:
+                self.deal_revisions[key] = deepcopy(changes)
+            # 回执仅供核对，独立存放当前轮证据。快照淘汰后也不回查可能已改户的会话末态。
+            confirmations = [v for v in analysis.get('receipt_confirmations') or ()
+                             if isinstance(v, dict) and v.get('status') == 'confirmed'
+                             and v.get('counts_as_deal') is False and (v.get('original_deal_id') or v.get('deal_id'))]
+            if confirmations:
+                self.receipt_confirmations[key] = deepcopy(confirmations)
+            else:
+                self.receipt_confirmations.pop(key, None)
+            return
         if self.domain != MONEY_DOMAIN or turn.get('domain') != MONEY_DOMAIN:
             return
         view = turn.get('ui_view') or {}
@@ -1371,6 +1429,8 @@ class BatchJob:
                 self.id + '-' + key, self.id + '-' + sess_key, item['sender'], item['our'], item['peer'],
                 item['direction'], item['time'], item['text'], item['seq'],
             )
+        if self.domain == 'spot_bond' and item.get('preceding_private_messages'):
+            msg['preceding_private_messages'] = item['preceding_private_messages']
         if self.domain == MONEY_DOMAIN and 'reply_mid' in item:
             msg['reply_to_message_id'] = self.id + '-' + item['reply_mid']
             if 'reply_slot' in item:

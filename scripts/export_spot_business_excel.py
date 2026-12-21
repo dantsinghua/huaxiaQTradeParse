@@ -23,6 +23,7 @@ from __future__ import annotations
 
 import argparse
 from collections import Counter, defaultdict
+from contextlib import ExitStack
 from datetime import datetime, timedelta, timezone
 import json
 import os
@@ -36,6 +37,10 @@ if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
 from huaxia.workflow_wire import loads_workflow_object  # noqa: E402
+from huaxia.identity import build_identity_profile_from_env  # noqa: E402
+from huaxia.session_dispatcher import derive_session_key  # noqa: E402
+from huaxia.workflow_candidates import workflow_candidates  # noqa: E402
+from huaxia.bond_parser.pipeline import parse_spot_workflow  # noqa: E402
 from huaxia.bond_parser.business_sheets import (  # noqa: E402
     BATCH_CORPUS_SHEET_COLUMNS,
     COVERAGE_SHEET_COLUMNS,
@@ -90,42 +95,101 @@ def load_runs(runs_dir: Path) -> tuple[list[dict[str, Any]], dict[str, Any]]:
     return records, summary
 
 
-def load_messages(messages_file: Path | None) -> dict[str, dict[str, Any]]:
+def _message_session(msg: dict) -> str:
+    explicit = msg.get('session_id') or msg.get('session_key')
+    if explicit:
+        return str(explicit).strip()
+    try:
+        return derive_session_key(msg)
+    except ValueError:
+        return ''
+
+
+def load_messages(messages_file: Path | None) -> dict[tuple[str, str], dict[str, Any]]:
+    """同一消息号允许出现在不同私聊，重复的同会话键不能任取一条。"""
     if not messages_file or not messages_file.is_file():
         return {}
-    out: dict[str, dict[str, Any]] = {}
-    for ln in messages_file.read_text(encoding='utf-8').splitlines():
-        if ln.strip():
+    out = {}
+    duplicates = set()
+    with messages_file.open(encoding='utf-8') as fp:
+        for ln in fp:
+            if not ln.strip():
+                continue
             m = json.loads(ln)
-            if m.get('message_id'):
-                out[str(m['message_id'])] = m
+            key = (_message_session(m), str(m.get('message_id') or ''))
+            if not all(key) or key in duplicates:
+                continue
+            if key in out:
+                del out[key]
+                duplicates.add(key)
+                continue
+            out[key] = {k: v for k, v in m.items() if k not in ('original_images', 'verified_files')}
     return out
 
 
-def make_fuzzy_service(cache_dir: Path | None = None):
-    """与 run_spot_bond_batch 相同口径的 ES 模糊补全（离线样本 datasets/es_sync_samples）。"""
-    try:
-        from huaxia.es_sync_fuzzy import EsFuzzyService
-    except Exception:  # noqa: BLE001
+def make_fuzzy_service(cache_dir: Path | None = None, *, offline: bool = False, local_factory=None):
+    """默认仅用原文。显式 configured 才启用原有配置源，不复用其他批次的主数据缓存。"""
+    from huaxia.es_sync_fuzzy import EsFuzzyService, business_es_override
+
+    # 保留原调用方的 cache_dir 形参，但不读写可跨批次复用的缓存文件。
+    if offline and (os.environ.get('BUSINESS_ES_MODE') or '').strip().lower() in ('', 'raw', 'remote'):
         return None
-    cache_root = cache_dir or Path(tempfile.mkdtemp(prefix='spot_biz_es_'))
-    svc = EsFuzzyService(
-        sync_dir=ROOT / 'datasets/es_sync_samples',
-        storage_path=cache_root / '.batch_es_master_cache.json',
-        preserve_existing=True,
+    reader = business_es_override(os.environ, tester=True)
+    if reader is not None:
+        return reader
+    if (os.environ.get('ES_BASE_URL') or '').strip() or os.environ.get('MASTER_DATA_SOURCE_MODE') == 'db_direct':
+        if offline:
+            return None
+        from huaxia.bond_parser.pipeline import _default_fuzzy_service
+        return _default_fuzzy_service()
+    selected = (os.environ.get('ES_SYNC_DIR') or os.environ.get('SYNC_DATA_DIR') or '').strip()
+    directory = ROOT / (selected or 'datasets/es_sync_samples')
+    svc = (local_factory or EsFuzzyService)(
+        sync_dir=directory, preserve_existing=True, use_env_credentials=False,
     )
     try:
-        if (svc.status_snapshot().get('total_entities') or 0) == 0 and (ROOT / 'datasets/es_sync_samples').is_dir():
+        if (svc.status_snapshot().get('total_entities') or 0) == 0 and directory.is_dir():
             svc.sync_from_directory(replace_type=False, push_remote=False)
-    except Exception:  # noqa: BLE001
-        pass
+    except Exception:
+        svc.close()
+        raise
     return svc
+
+
+def batch_identity_profile():
+    """仅在命令配置了本方身份时提供缺省值，保留消息自己的身份快照。"""
+    if any(k.startswith('OWN_') and v.strip() for k, v in os.environ.items()):
+        return build_identity_profile_from_env(os.environ, production_default_masks=True)
+    return None
+
+
+def projection_service(service, result):
+    """业务行含空列表均是本轮工作流结论。不能在制表时另查远端或反向补交易。"""
+    if (isinstance(result.get('business_rows'), list) or isinstance(result.get('es_entity_recognitions'), dict)
+            or result.get('processing_status') == 'security_blocked' or hasattr(service, 'business_disabled')
+            or getattr(service, 'es_base_url', None) or getattr(service, 'source_mode', None) == 'db_direct'):
+        return None
+    return service
+
+
+class SpotBatchClient:
+    """供独立语料和附加会话复用与主批相同的逐轮候选和身份配置。"""
+
+    def __init__(self, client, service):
+        self.client = client
+        self.service = service
+        self.profile = batch_identity_profile()
+
+    def parse(self, message, state, history, image_paths=None, master_data=None):
+        if self.profile and message.get('identity_profile') is None:
+            message = dict(message, identity_profile=self.profile)
+        return parse_spot_workflow(self.client, self.service, message, state, history, image_paths or [])
 
 
 def rebuild_from_runs(
     records: list[dict[str, Any]],
     *,
-    messages_by_id: dict[str, dict[str, Any]] | None = None,
+    messages_by_id: dict[tuple[str, str] | str, dict[str, Any]] | None = None,
     execution_mode: str | None = None,
     fuzzy_service: Any | None = None,
 ) -> dict[str, Any]:
@@ -134,22 +198,37 @@ def rebuild_from_runs(
     直接沿用工作流保存的业务行（包括空列表）。旧记录缺业务行时，仍用每轮结果和会话行情近似还原状态。
     """
     messages_by_id = messages_by_id or {}
-    builder = SpotBusinessSheetBuilder(fuzzy_service=fuzzy_service)
+    legacy_counts = (Counter(str(r.get('message_id') or '') for r in records)
+                     if any(isinstance(k, str) for k in messages_by_id) else {})
+    builder = SpotBusinessSheetBuilder(fuzzy_service=None)
     session_quotes: dict[str, list[dict[str, Any]]] = defaultdict(list)
     session_inqs: dict[str, dict[str, dict[str, Any]]] = defaultdict(dict)
     seq_counter: dict[str, int] = defaultdict(int)
     for rec in records:
         mid = str(rec.get('message_id') or '')
-        base_msg = dict(messages_by_id.get(mid) or {})
+        skey = _message_session(rec)
+        base_msg = messages_by_id.get((skey, mid)) or {}
+        if not base_msg and skey and legacy_counts.get(mid) == 1:
+            legacy = messages_by_id.get(mid) or {}
+            # 早期回执把 conversation_id 直接作为会话键。源消息若无显式会话号，
+            # 不能让双方名称推导出的键遮住这一相同的会话标识。
+            direct = (not (legacy.get('session_id') or legacy.get('session_key'))
+                      and legacy.get('conversation_id') == skey)
+            if direct or _message_session(legacy) == skey:
+                base_msg = legacy
+        if any(rec.get(k) and base_msg.get(k) and str(rec[k]) != str(base_msg[k])
+               for k in ('message_id', 'conversation_id', 'source_account_id')):
+            base_msg = {}
+        skey = skey or 'default'
         msg = {
             **base_msg,
             'message_id': mid,
+            'message_time': rec.get('message_time') if rec.get('message_time') not in (None, '') else base_msg.get('message_time', ''),
             'raw_text': rec.get('raw_text') if rec.get('raw_text') is not None else base_msg.get('raw_text', ''),
             'message_direction': rec.get('message_direction') or base_msg.get('message_direction'),
             'source_sheet': rec.get('source_sheet') or base_msg.get('source_sheet'),
             'session_pair': rec.get('session_pair') or base_msg.get('session_pair'),
         }
-        skey = str(rec.get('session_id') or rec.get('session_key') or base_msg.get('session_id') or rec.get('conversation_id') or 'default')
         seq_counter[skey] += 1
         raw_result = rec.get('result') if isinstance(rec.get('result'), dict) else {}
         parser_meta = raw_result.get('_parser_meta') or {}
@@ -171,6 +250,7 @@ def rebuild_from_runs(
             carried.update(inq_map)
         session_quotes[skey].extend(q for q in (result.get('quote_results') or []) if isinstance(q, dict))
         pseudo_state = {'inquiries': list(carried.values()), 'market_quotes': list(session_quotes[skey])}
+        builder.fuzzy_service = projection_service(fuzzy_service, result)
         builder.add_message(
             msg,
             result,
@@ -294,31 +374,40 @@ def read_batch_corpus(xlsx_path: Path) -> list[tuple[int, str]]:
     return out
 
 
-def make_batch_step(engine: str, *, dsl_path: Path | None = None) -> tuple[Callable[[dict, str], tuple[dict, str]], str]:
+def make_batch_step(engine: str, *, dsl_path: Path | None = None, fuzzy_service=None) -> tuple[Callable[[dict, str], tuple[dict, str]], str]:
     from huaxia.session_dispatcher import make_spot_bond_step_handler
 
-    if engine == 'source':
-        from huaxia.spot_bond_workflow import prepare_spot_context
-
-        return make_spot_bond_step_handler(dsl_pre_fn=prepare_spot_context), 'source:huaxia.spot_bond_workflow'
     if engine == 'dify':
-        from scripts.run_spot_bond_batch import SpotBondDifyClient, _load_simple_env
-
-        if (ROOT / 'spot-bond.env').is_file() and not os.environ.get('DIFY_SPOT_BOND_API_KEY'):
-            _load_simple_env(ROOT / 'spot-bond.env')
+        from scripts.run_spot_bond_batch import SpotBondDifyClient
         url = (os.environ.get('DIFY_SPOT_BOND_BASE_URL') or '').strip()
         key = (os.environ.get('DIFY_SPOT_BOND_API_KEY') or '').strip()
         if not (url and key):
             raise ValueError('batch-engine=dify 需要 DIFY_SPOT_BOND_BASE_URL / DIFY_SPOT_BOND_API_KEY')
-        client = SpotBondDifyClient(url, key, timeout=int(os.environ.get('DIFY_SPOT_BOND_TIMEOUT_SECONDS') or '120'))
-        client.verify_app()
-        return make_spot_bond_step_handler(dify_client=client), f'dify:{url}'
-    from scripts.run_spot_bond_batch import _compile_dify_pre_node
+        client = SpotBondDifyClient(url, key, timeout=int(os.environ.get('DIFY_SPOT_BOND_TIMEOUT_SECONDS') or '300'))
+        try:
+            client.verify_app()
+            step = make_spot_bond_step_handler(dify_client=SpotBatchClient(client, fuzzy_service))
+        except Exception:
+            client.close()
+            raise
+        step.close = client.close
+        return step, f'dify:{url}'
+    if engine == 'source':
+        from huaxia.spot_bond_workflow import prepare_spot_context as pre_fn
+        label = 'source:huaxia.spot_bond_workflow'
+    else:
+        from scripts.run_spot_bond_batch import _compile_dify_pre_node
+        dsl = dsl_path or (ROOT / 'dify/huaxia-spot-bond-context.yml')
+        dsl = dsl if dsl.is_absolute() else ROOT / dsl
+        pre_fn, sha = _compile_dify_pre_node(dsl)
+        label = f'dsl:{dsl.name}@{sha[:12]}'
 
-    dsl = dsl_path or (ROOT / 'dify/huaxia-spot-bond-context.yml')
-    dsl = dsl if dsl.is_absolute() else ROOT / dsl
-    pre_fn, sha = _compile_dify_pre_node(dsl)
-    return make_spot_bond_step_handler(dsl_pre_fn=pre_fn), f'dsl:{dsl.name}@{sha[:12]}'
+    def with_candidates(message_json, state_json, history_json, images_present, master_json):
+        master = workflow_candidates(fuzzy_service, 'spot_bond', json.loads(message_json), json.loads(history_json))
+        return pre_fn(message_json, state_json, history_json, images_present,
+                      json.dumps(master, ensure_ascii=False) if master else master_json)
+
+    return make_spot_bond_step_handler(dsl_pre_fn=with_candidates), label
 
 
 def run_batch_corpus(
@@ -336,9 +425,9 @@ def run_batch_corpus(
     rows = row_factory()
     parsed = unparsed = failed = 0
     run_lines = row_factory() if runs_out is not None else None
+    profile = batch_identity_profile()
     for row_no, text in corpus:
         # 每行是独立会话。上一行的引用历史、询价和明细都不参与下一行。
-        builder = SpotBusinessSheetBuilder(fuzzy_service=fuzzy_service)
         mid = f'batch_corpus::r{row_no}'
         msg = {
             'message_id': mid,
@@ -354,6 +443,8 @@ def run_batch_corpus(
             'raw_text': text,
             'content_type': 'text',
         }
+        if profile:
+            msg['identity_profile'] = profile
         err = None
         try:
             result, state_json = step(msg, '{}')
@@ -361,6 +452,7 @@ def run_batch_corpus(
         except Exception as exc:  # noqa: BLE001
             result, state, err = {}, {}, type(exc).__name__
         clean = {k: v for k, v in (result or {}).items() if k not in ('_dify_proof', '_parser_meta')}
+        builder = SpotBusinessSheetBuilder(fuzzy_service=projection_service(fuzzy_service, clean))
         builder.add_message(msg, clean, state=state, session_key=mid, session_seq=1,
                             source_kind='批量语料解析原文', legacy_rows=clean.get('business_rows'))
         q_rows = builder.quote_rows
@@ -449,6 +541,7 @@ def write_spot_business_workbook(
 def main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser(description='现券业务可感知结果 Excel（批量报价/询价/成交三表）导出与离线重导')
     ap.add_argument('--runs-dir', type=Path, required=True, help='已有跑批输出目录（含 runs.jsonl，可选 summary.json）')
+    ap.add_argument('--env-file', type=Path, help='与现券跑批共用的环境文件，进程环境变量优先')
     ap.add_argument('--messages', type=Path, default=ROOT / 'datasets/spot_bond/messages.jsonl', help='结构化消息 JSONL（补消息时间等）')
     ap.add_argument('--output', type=Path, help='输出 xlsx 路径（默认 <runs-dir>/现券语料_业务可感知解析结果_三表.xlsx）')
     ap.add_argument('--batch-corpus', type=Path, default=DEFAULT_BATCH_CORPUS, help='行方“批量语料”页的“原始语料”列，或单独的 Sheet1 A 列')
@@ -462,15 +555,23 @@ def main(argv: list[str] | None = None) -> int:
     records, summary = load_runs(runs_dir)
     msgs = load_messages(args.messages if args.messages.is_absolute() else ROOT / args.messages)
     exec_mode = summary.get('execution_mode') or ('dify' if any(r.get('workflow_run_id') for r in records[:20]) else 'local')
-    with tempfile.TemporaryDirectory(prefix='spot_biz_es_') as tmp:
-        svc = make_fuzzy_service(Path(tmp))
+    corpus_path = args.batch_corpus if args.batch_corpus.is_absolute() else ROOT / args.batch_corpus
+    include_corpus = not args.skip_batch_corpus and corpus_path.is_file()
+    if args.env_file or (include_corpus and args.batch_engine == 'dify' and (ROOT / 'spot-bond.env').is_file()):
+        from scripts.run_spot_bond_batch import _load_simple_env
+        _load_simple_env(args.env_file or (ROOT / 'spot-bond.env'))
+    with ExitStack() as resources:
+        svc = make_fuzzy_service(offline=not include_corpus or args.batch_engine != 'dify')
+        if svc is not None:
+            resources.callback(svc.close)
         sheets = rebuild_from_runs(records, messages_by_id=msgs, execution_mode=exec_mode, fuzzy_service=svc)
         batch_rows = batch_stats = None
         out = args.output or (runs_dir / '现券语料_业务可感知解析结果_三表.xlsx')
         out = out if out.is_absolute() else ROOT / out
-        if not args.skip_batch_corpus and args.batch_corpus and (args.batch_corpus if args.batch_corpus.is_absolute() else ROOT / args.batch_corpus).is_file():
-            corpus_path = args.batch_corpus if args.batch_corpus.is_absolute() else ROOT / args.batch_corpus
-            step, label = make_batch_step(args.batch_engine, dsl_path=args.dsl_path)
+        if include_corpus:
+            step, label = make_batch_step(args.batch_engine, dsl_path=args.dsl_path, fuzzy_service=svc)
+            if hasattr(step, 'close'):
+                resources.callback(step.close)
             batch_rows, batch_stats = run_batch_corpus(
                 read_batch_corpus(corpus_path), step, engine_label=label, fuzzy_service=svc,
                 message_time=args.batch_message_time, runs_out=out.with_name(out.stem + '_批量语料runs.jsonl'),

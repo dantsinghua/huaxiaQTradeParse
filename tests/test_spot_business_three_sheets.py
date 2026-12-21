@@ -212,7 +212,7 @@ class InquirySheetCounterMarketTests(unittest.TestCase):
 # c / d 成交表：撤回、重复确认、修改成交
 # ---------------------------------------------------------------------------
 class DealSheetEventTests(unittest.TestCase):
-    def test_c_withdrawn_deal_row(self) -> None:
+    def test_recall_notice_does_not_add_a_deal_export_row(self) -> None:
         b = SpotBusinessSheetBuilder()
         feed(b, 'wd-a', [('sent', '102580580.IB 25滹沱新投MTN002B 2.71 bid 2000'), ('received', '给你'),
                          ('received', HT_TICKET), ('received', '[withdraw msg]' + HT_TICKET)])
@@ -222,30 +222,24 @@ class DealSheetEventTests(unittest.TestCase):
         wd = [r for r in rows if r['message_id'] == 'wd-a-m4']
         self.assertEqual(len(first), 1)
         self.assertEqual(first[0]['counted_in_deals'], '是')
-        self.assertEqual(len(wd), 1)
-        self.assertEqual(wd[0]['deal_id'], first[0]['deal_id'])
-        self.assertEqual(wd[0]['deal_event'], '撤回')
-        self.assertEqual(wd[0]['counted_in_deals'], '否')
-        self.assertIn('withdrawn', wd[0]['deal_status'])
-        self.assertEqual(wd[0]['withdrawn_message_id'], 'wd-a-m4')
+        self.assertEqual(wd, [])
+        self.assertEqual(rows, first)
+        self.assertNotIn('withdrawn', first[0]['deal_status'])
         st = sheets['stats']
         self.assertEqual(st['deal_count'], 1, '成交笔数不含撤回')
-        self.assertEqual(st['withdrawn_rows'], 1)
+        self.assertEqual(st['withdrawn_rows'], 0)
         summary = {r['metric']: r['count'] for r in build_three_sheet_summary_rows(st)}
-        self.assertEqual(summary['撤回(不计入成交笔数)'], 1)
+        self.assertEqual(summary['撤回(不计入成交笔数)'], 0)
         self.assertEqual(summary['成交(行) / 成交笔数(去重成交ID，不含撤回)'], 1)
 
-    def test_c_withdraw_ticket_never_dealt(self) -> None:
+    def test_recall_notice_without_prior_deal_generates_no_export_row(self) -> None:
         b = SpotBusinessSheetBuilder()
         feed(b, 'wd-b', [('received', '[withdraw msg]' + HT_TICKET)])
         sheets = b.finalize()
-        self.assertEqual(len(sheets['deal_rows']), 1)
-        row = sheets['deal_rows'][0]
-        self.assertTrue(row['deal_id'].startswith('wd-'))
-        self.assertEqual(row['deal_event'], '撤回')
-        self.assertEqual(row['counted_in_deals'], '否')
+        self.assertEqual(sheets['deal_rows'], [])
+        self.assertEqual(sheets['stats']['deal_rows'], 0)
         self.assertEqual(sheets['stats']['deal_count'], 0)
-        self.assertEqual(sheets['stats']['withdrawn_rows'], 1)
+        self.assertEqual(sheets['stats']['withdrawn_rows'], 0)
         self.assertEqual(sheets['stats']['mismatches'], 0)
 
     def test_d_repeat_report_same_deal_is_duplicate_confirm(self) -> None:
@@ -338,17 +332,23 @@ class DealAccountSupplementTests(unittest.TestCase):
         # 原始七腿中有两腿无约定号且四要素相同，独立分笔序号不产生第二个成交编号。
         before = out[-2][1]['state']
         result = out[-1][1]
-        self.assertEqual(len(before['deals']), 6)
-        self.assertFalse(any(d['fields'].get('agreement_no') for d in before['deals']))
-        self.assertIn('DEAL_ALLOCATION_VOLUME_CONFLICT', {q['code'] for q in result['issues']})
-        self.assertEqual(result['state']['deals'], before['deals'])
-        self.assertFalse(result.get('deal_results'))
-        rows = b.finalize()['deal_rows']
-        # 成交表保留历史版本，同一编号可有多行。拒绝分配不能抹掉原有账户。
-        self.assertEqual(len({row['deal_id'] for row in rows}), 6)
-        self.assertFalse(any(row.get('account_allocations_text') for row in rows))
-        alloc_mid = out[-1][0]['message_id']
-        self.assertFalse(any(alloc_mid in (row.get('account_source') or '') for row in rows))
+        from tests.spot_market_receipt_checks import assert_split_allocations
+
+        accounts = assert_split_allocations(before, result, out[-1][0]['raw_text'])
+        sheets = b.finalize()
+        rows = sheets['deal_rows']
+        self.assertEqual(sheets['stats']['deal_count'], 7)
+        self.assertEqual(sheets['stats']['deal_supplements'], 4)
+        self.assertEqual(sheets['stats']['withdrawn_rows'], 0)
+        self.assertEqual({row['deal_id'] for row in rows}, {d['deal_id'] for d in before['deals']})
+        self.assertEqual(sum(row['counted_in_deals'] == '是' for row in rows), 7)
+        self.assertEqual({row['deal_id'] for row in rows if row.get('account_allocations_text')}, set(accounts))
+        for row in rows:
+            did = row['deal_id']
+            self.assertEqual(result['message_id'] in (row.get('account_source') or ''), did in accounts)
+            if did in accounts:
+                self.assertEqual(row['our_account_raw'], accounts[did])
+                self.assertIn(accounts[did], row['account_allocations_text'])
 
     def test_e_r149_remainder_accounts_distinct_agreements(self) -> None:
         b = SpotBusinessSheetBuilder()

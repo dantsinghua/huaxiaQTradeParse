@@ -1,6 +1,7 @@
 """华夏理财上下游可靠接入编排模块（多席位独立鉴权、业务域自动路由、HMAC 报文签名/验签、异步消费与 Outbox 退避重试调度）。"""
 from __future__ import annotations
 
+from contextlib import contextmanager
 import hashlib
 import hmac
 import json
@@ -11,6 +12,32 @@ import time
 from typing import Callable
 
 VALID_DOMAINS = ('spot_bond', 'money_market')
+
+# 活跃消费在一个租期内有两次续约机会。进程退出后最多等待一个租期即可接管。
+PARSE_LEASE_SECONDS = 180
+
+
+@contextmanager
+def maintain_parse_lease(renew: Callable[[], bool]):
+    """长解析按持有者续租。回调失去所有权后停止，最终提交仍由存储层核对租约。"""
+    finished = threading.Event()
+
+    def heartbeat():
+        while not finished.wait(PARSE_LEASE_SECONDS / 3):
+            try:
+                if not renew():
+                    return
+            except Exception as exc:
+                logging.getLogger(__name__).warning('[ASYNC-PARSE] lease renewal failed: %s', type(exc).__name__)
+
+    thread = threading.Thread(target=heartbeat, name='hx-parse-lease', daemon=True)
+    thread.start()
+    try:
+        yield
+    finally:
+        finished.set()
+        # 行内连接只能串行使用，必须在结束续租后才允许主线程结算或归还连接。
+        thread.join()
 
 
 def sign_webhook_payload(secret: str, raw_body: bytes, timestamp: str | int | None = None) -> tuple[str, str]:
@@ -37,6 +64,10 @@ def verify_webhook_signature(
     sig_raw = (signature_hdr or '').strip()
     if not ts_raw or not sig_raw:
         return False, 'WEBHOOK_SIGNATURE_MISSING'
+    if not (ts_raw.isascii() and ts_raw.isdecimal()):
+        return False, 'WEBHOOK_TIMESTAMP_INVALID'
+    if not sig_raw.isascii():
+        return False, 'WEBHOOK_SIGNATURE_MISMATCH'
     try:
         ts_int = int(ts_raw)
     except ValueError:
@@ -176,6 +207,10 @@ class SourceAuthRegistry:
         with self._lock:
             return bool(self._token_sha_to_source)
 
+    def has_admin_key(self) -> bool:
+        with self._lock:
+            return bool(self._global_api_key)
+
     def authenticate_http_request(
         self,
         auth_header: str | None,
@@ -204,11 +239,11 @@ class SourceAuthRegistry:
 
             if global_key:
                 expected = f'Bearer {global_key}'
-                if hmac.compare_digest(auth, expected):
+                if hmac.compare_digest(auth.encode('utf-8'), expected.encode('utf-8')):
                     return True, gw_src
                 return False, None
 
-            if allow_source_token and has_source_keys:
+            if has_source_keys:
                 return False, None
 
             return True, gw_src

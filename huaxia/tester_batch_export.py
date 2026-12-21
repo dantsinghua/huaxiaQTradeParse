@@ -10,7 +10,10 @@ from zipfile import ZIP_DEFLATED, ZipFile
 
 from huaxia.money_fields import MONEY_DOMAIN, MONEY_HEADERS, MONEY_LABELS, MONEY_RATES
 from huaxia.tester_batch_io import template_bytes
-from huaxia.terminal_messages import SPOT_DEAL_FIELDS, TERMINAL_HEADERS, TERMINAL_KEYS
+from huaxia.terminal_messages import (
+    DEAL_CHANGE_HEADERS, DEAL_CHANGE_SHEET, DEAL_RECEIPT_FIELDS, DEAL_RECEIPT_HEADERS, DEAL_RECEIPT_SHEET,
+    SPOT_DEAL_FIELDS, TERMINAL_HEADERS, TERMINAL_KEYS,
+)
 from scripts.export_excel_results import NS, Workbook, colname
 from scripts.spot_eval.bank_review import FEEDBACK_COLUMN
 from scripts.spot_eval.fields import BATCH_FIELDS, MESSAGE_KEYS, make_context_note
@@ -133,6 +136,72 @@ def _write_notes(book, column, notes):
         shapes.write(b'</xml>')
 
 
+def _deal_revision_rows(job):
+    """仅导出本轮真正的修订，确认旧单不是第二次修改。"""
+    fields = {'our_account_raw': '本方产品', 'counterparty_account_raw': '对方产品',
+              'settlement_raw': '清算', 'clearing_time': '清算', 'exercise_flag': '行权类型',
+              'volume_wan': '成交量（万）', 'counterparty_name': '对手机构',
+              'buyer_raw': '买入方', 'seller_raw': '卖出方', 'net_price': '净价', 'full_price': '全价'}
+    sources = {'raw': '原文', 'es': 'ES', 'review': '待核'}
+    for key, row in _ordered_rows(job):
+        seen = set()
+        for change in job.deal_revisions.get(key, ()):
+            if change.get('status') != 'modified':
+                continue
+            for op in change.get('operations') or ():
+                field = op.get('field')
+                ident = (change.get('deal_id'), change.get('version'), field, change.get('source_message_id'))
+                if not field or ident in seen:
+                    continue
+                seen.add(ident)
+                yield (
+                    row['sheet'], row['row'], row['seq'], ident[0], change.get('base_version'),
+                    ident[1], fields.get(field, field), op.get('old_value'), op.get('new_value'),
+                    op.get('raw_token'), sources.get(op.get('match_source')), op.get('product_id'),
+                    op.get('score'), ident[3], job.workflow_ids.get(key), job.run_ids.get(key),
+                )
+
+
+def _deal_receipt_rows(job):
+    """逐笔展示工作流核对的原单快照，汇总回执可对应多笔已入账的成交。"""
+    for key, row in _ordered_rows(job):
+        for receipt in job.receipt_confirmations.get(key, ()):
+            fields = receipt.get('fields') or {}
+            yield (
+                row['sheet'], row['row'], row['seq'], receipt.get('original_deal_id') or receipt['deal_id'],
+                receipt.get('version'), receipt.get('leg_no'), receipt.get('inquiry_id'),
+                receipt.get('trade_day'), receipt.get('trade_time'),
+                *(fields.get(field) for field in DEAL_RECEIPT_FIELDS),
+                '已核对原成交，不新增成交，未重复核量', receipt.get('original_source_message_id'),
+                receipt.get('source_message_id'), job.workflow_ids.get(key), job.run_ids.get(key),
+            )
+
+
+def _write_deal_sheet(book, writer, sheet_id, headers, widths, rows):
+    with book.open(f'xl/worksheets/sheet{sheet_id}.xml', 'w') as sheet:
+        def write(text):
+            sheet.write(text.encode('utf-8'))
+
+        def write_row(number, cells):
+            write(f'<row r="{number}" ht="36" customHeight="1">')
+            style = 4 if number == 1 else 5 + number % 2
+            for col, value in enumerate(cells, 1):
+                write(writer._cell(f'{colname(col)}{number}', _safe_excel_cell(value), style))
+            write('</row>')
+
+        write(f'<worksheet xmlns="{NS}"><sheetViews><sheetView workbookViewId="0">'
+              '<pane xSplit="4" ySplit="1" topLeftCell="E2" activePane="bottomRight" state="frozen"/>'
+              '</sheetView></sheetViews><cols>')
+        for i, width in enumerate(widths, 1):
+            write(f'<col min="{i}" max="{i}" width="{width}" customWidth="1"/>')
+        write('</cols><sheetData>')
+        write_row(1, headers)
+        number = 1
+        for number, cells in enumerate(rows, 2):
+            write_row(number, cells)
+        write(f'</sheetData><autoFilter ref="A1:{colname(len(headers))}{number}"/></worksheet>')
+
+
 def export_batch(job, *, sink=None):
     """保留明细次序、重复次数和两侧未匹配行。按原始消息合并收发双方等元数据；传入 `sink` 时流式写入文件并返回 None。"""
     gold = job.mode == 'gold'
@@ -213,12 +282,34 @@ def export_batch(job, *, sink=None):
     note_column = len(BATCH_FIELDS) + 1 if gold and not money else 3
     notes = []
     styles, percent = _money_styles(writer._styles()) if money else (writer._styles(), {})
+    auxiliary = []
+    if not money and getattr(job, 'deal_revisions', None):
+        auxiliary.append((DEAL_CHANGE_SHEET, DEAL_CHANGE_HEADERS,
+                          (22, 12, 14, 27, 12, 13, 22, 36, 36, 30, 15, 26, 14, 42, 44, 44), _deal_revision_rows(job)))
+    if not money and getattr(job, 'receipt_confirmations', None):
+        receipt_widths = {'成交编号': 27, '询价编号': 27, '成交时间': 32, '清算时间': 30,
+                          '核对说明': 42, '原成交消息编号': 42, '回执消息编号': 42, '对手机构': 32}
+        auxiliary.append((DEAL_RECEIPT_SHEET, DEAL_RECEIPT_HEADERS,
+                          tuple(receipt_widths.get(h, widths.get(h, 19)) for h in DEAL_RECEIPT_HEADERS),
+                          _deal_receipt_rows(job)))
     with ZipFile(out_sink, 'w', compression=ZIP_DEFLATED) as book, ZipFile(BytesIO(template_bytes('gold', domain=domain))) as shell:
         for path in shell.namelist():
             if path == 'xl/styles.xml':
                 book.writestr(path, styles)
-            elif path == '[Content_Types].xml' and inputs:
-                book.writestr(path, shell.read(path).replace(b'</Types>', _COMMENT_TYPES.encode() + b'</Types>'))
+            elif path == '[Content_Types].xml':
+                additions = _COMMENT_TYPES if inputs else ''
+                for sheet_id, _ in enumerate(auxiliary, 2):
+                    additions += (f'<Override PartName="/xl/worksheets/sheet{sheet_id}.xml" '
+                                  'ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.worksheet+xml"/>')
+                book.writestr(path, shell.read(path).replace(b'</Types>', additions.encode() + b'</Types>'))
+            elif auxiliary and path == 'xl/workbook.xml':
+                addition = ''.join(f'<sheet name="{tab[0]}" sheetId="{i}" r:id="rId{i + 1}"/>'
+                                   for i, tab in enumerate(auxiliary, 2))
+                book.writestr(path, shell.read(path).replace(b'</sheets>', addition.encode() + b'</sheets>'))
+            elif auxiliary and path == 'xl/_rels/workbook.xml.rels':
+                addition = ''.join(f'<Relationship Id="rId{i + 1}" Type="{_REL}/worksheet" Target="worksheets/sheet{i}.xml"/>'
+                                   for i, _ in enumerate(auxiliary, 2))
+                book.writestr(path, shell.read(path).replace(b'</Relationships>', addition.encode() + b'</Relationships>'))
             elif path != 'xl/worksheets/sheet1.xml':
                 book.writestr(path, shell.read(path))
         with book.open('xl/worksheets/sheet1.xml', 'w') as sheet:
@@ -316,4 +407,6 @@ def export_batch(job, *, sink=None):
             output('</worksheet>')
         if notes:
             _write_notes(book, note_column, notes)
+        for sheet_id, (_, head, sizes, entries) in enumerate(auxiliary, 2):
+            _write_deal_sheet(book, writer, sheet_id, head, sizes, entries)
     return None if sink is not None else out_sink.getvalue()

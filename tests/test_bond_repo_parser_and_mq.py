@@ -153,8 +153,13 @@ class BondAndRepoParserSplitAndMqTests(unittest.TestCase):
             self.assertEqual(len(rows2), 1)
             self.assertEqual(rows2[0]['bond_code'], '240210.IB')
             self.assertEqual(rows2[0]['bond_name'], '24国开10')
-            self.assertEqual(rows2[0]['intent_category'], '行情')
-            self.assertIsNone(rows2[0]['counter_price'])
+            # 有明确单边全价和量的对手报价进入本券协商，仅保留真实对手侧报价。
+            self.assertEqual(rows2[0]['intent_category'], '询价')
+            self.assertEqual(rows2[0]['counter_price_form'], '全价')
+            self.assertEqual(rows2[0]['counter_price'], r2.engine_out['quote_results'][0]['fields']['full_price'])
+            self.assertIsNone(rows2[0]['our_price'])
+            self.assertEqual(r2.engine_out['message_analysis']['quote_scope'], 'directed')
+            self.assertEqual(r2.engine_out['message_analysis']['target_inquiry_ids'], [rows2[0]['inquiry_id']])
             self.assertEqual(r2.engine_out['quote_results'][0]['fields']['full_price'], 102.83)
 
             m2b = _msg('bf-2b', '24国开10 83全价bid 3000', 'sent')

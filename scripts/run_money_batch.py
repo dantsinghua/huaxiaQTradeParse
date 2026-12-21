@@ -5,8 +5,7 @@
 1. `--mode dify`（或配置了 `DIFY_MONEY_BASE_URL` + `DIFY_MONEY_API_KEY` 时的 `--mode auto`）：
    按“不同会话多线程并发、同一会话内部严格串行”调用已发布的 Dify 1.18 资金工作流接口（`/v1/workflows/run`），
    完整记录每条消息的真实 `workflow_run_id`、端到端耗时、逐消息检查点核对与终态核对结果。
-2. `--mode local`（完全断网无 Dify 服务时的离线自检模式）：
-   纯标准库直接编译执行 `dify/huaxia-context.yml` 内嵌 Python3 节点代码进行离线跑批验证。
+2. `--mode repo_parser` 使用显式指定的资金解析器。离线 DSL 不作为真实工作流跑批结果。
 
 评测范围：
 - 主集：`datasets/context/cases.jsonl`（27 组多轮回购询价上下文金标会话，共 222 条逐消息检查点）；
@@ -27,7 +26,7 @@ import argparse
 from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait as futures_wait
 import contextlib
 from copy import deepcopy
-from datetime import datetime, timedelta, timezone
+from datetime import datetime, timezone
 import hashlib
 import json
 import logging
@@ -55,16 +54,23 @@ from huaxia.context_client import (
     is_dify_quota_exhausted,
     workflow_used_model,
 )
+from huaxia.context_amendments import am_reference
+from huaxia.context_engine import _scope_date
+from huaxia.identity import build_identity_profile_from_env
 from huaxia.msg_receiver_service import get_or_compile_dsl_executor
+from huaxia.parser_images import available_images
 from huaxia.repo_parser import (
     REPO_BUSINESS_COLUMNS,
     build_repo_business_rows,
     build_repo_parser_driver,
 )
-from huaxia.repo_parser.fuzzy_enrichment import enrich_repo_result_with_fuzzy_entities
+from huaxia.repo_parser.fuzzy_enrichment import enrich_authoritative_ocr_result
+from huaxia.repo_parser.money_rows import validate_money_workflow_rows
+from huaxia.repo_parser.ocr_projection import complete_ocr_rows
 from huaxia.repo_parser.rules import sync_repo_deals
-from huaxia.repo_parser.targets import reconcile_money_target
-from huaxia.workflow_candidates import workflow_candidates
+from huaxia.repo_parser.targets import money_effect_blocked
+from huaxia.terminal_messages import history_message
+from huaxia.workflow_candidates import effective_ocr_message, workflow_candidates
 from huaxia.workflow_wire import validate_workflow_identity
 from scripts.batch_checkpoint import (
     BatchWorkflowVersion, ReportRows, append_row, bind_checkpoint_version, digest, exclusive_batch_output, iter_rows, parser_identity,
@@ -77,6 +83,7 @@ from scripts.export_money_kafka_excel import (
     attach_runtime_repo_mq,
     build_local_fuzzy_service,
     export_money_kafka_workbook,
+    retain_batch_bond_lookup,
 )
 
 CELL_CHAR_LIMIT = 30000
@@ -286,31 +293,47 @@ def _latency_stats(values_ms: list[float]) -> dict:
     }
 
 
-def _core_message(source: dict) -> dict:
+def _core_message(source: dict, *, profile=None, deal_rule='') -> dict:
     out = {k: source[k] for k in MESSAGE_FIELDS}
-    if 'content_type' in source:
-        out['content_type'] = source['content_type']
-    if 'source_text_complete' in source:
-        out['source_text_complete'] = source['source_text_complete']
-    if 'reply_to_message_id' in source and source['reply_to_message_id']:
-        out['reply_to_message_id'] = source['reply_to_message_id']
+    for key in ('content_type', 'source_text_complete', 'conversation_type', 'reply_reference',
+                'reply_to_message_id', 'reference_conversation_id', 'reference_source_account_id',
+                'counterparty_type', 'counterparty_name', 'counterparty_institution', 'counterparty_remark',
+                'our_institution', 'our_trader_name', 'sender_name', 'sender_party_role', 'identity_profile',
+                'source_sequence', 'deal_condition_rule'):
+        if source.get(key) not in (None, ''):
+            out[key] = source[key]
+    if profile:
+        out.setdefault('identity_profile', profile)
+    if deal_rule:
+        out.setdefault('deal_condition_rule', deal_rule)
+    if source.get('original_images') and out.get('content_type', 'text') == 'text':
+        out['content_type'] = 'mixed' if out['raw_text'].strip() else 'image'
+    # 支持接收器原消息的精确回放。路由仅作来源记录，绝不据此切换客户端。
+    if type(source.get('send_time_ms')) is int:
+        out['send_time_ms'] = source['send_time_ms']
+    route = source.get('route_decision')
+    if isinstance(route, dict) and route.get('domain') == 'money_market' and route.get('target_parser') == 'repo_parser':
+        out['route_decision'] = {k: route[k] for k in (
+            'target_parser', 'domain', 'matched_layer', 'reason', 'collector_id', 'confidence', 'signals'
+        ) if k in route}
     return out
 
 
-def _historical_correction(message: dict) -> bool:
-    text = message['raw_text']
-    return any(w in text for w in ('昨天', '昨日')) and any(w in text for w in ('更正', '修改', '写错', '改为', '改成'))
+def _scope(message: dict, days=None) -> tuple[str, str, str]:
+    party = (message['source_account_id'], message['conversation_id'])
+    ref, _, error = am_reference(message)
+    day = days.get((*party, ref)) if ref and not error and days else None
+    return (*party, day or _scope_date(message))
 
 
-def _scope(message: dict) -> tuple[str, str, str]:
-    stamp = datetime.fromisoformat(message['message_time'].replace('Z', '+00:00'))
-    zone = timezone(timedelta(hours=8))
-    if stamp.tzinfo is None:
-        stamp = stamp.replace(tzinfo=zone)
-    day = stamp.astimezone(zone).date()
-    if _historical_correction(message):
-        day -= timedelta(days=1)
-    return (message['source_account_id'], message['conversation_id'], day.isoformat())
+def _remember_message(message, scope, days, histories):
+    key = (*scope[:2], message['message_id'])
+    if days.setdefault(key, scope[2]) != scope[2]:
+        days[key] = None  # 重号不能作为跨日唯一引用。
+    defaults = {'conversation_type': 'single', 'content_type': 'text', 'source_text_complete': True}
+    history = histories.setdefault(scope, [])
+    history.append(history_message({**defaults, **message}))
+    del history[:-16]
 
 
 def _extract_fields(record: dict) -> dict:
@@ -865,7 +888,11 @@ def run_batch(
                 return {k: v for k, v in prev_state.items() if k != '_repo_mq_ledger'}
             return prev_state
 
-        mq_fuzzy_service = build_local_fuzzy_service() if effective_mode in ('dify', 'local') else None
+        from huaxia.es_sync_fuzzy import business_es_override
+        mq_fuzzy_service = None
+        if effective_mode in ('dify', 'local'):
+            reader = business_es_override(os.environ, tester=True)
+            mq_fuzzy_service = reader if reader is not None else build_local_fuzzy_service()
         if mq_fuzzy_service is not None:
             resources.callback(_close_quietly, mq_fuzzy_service)
         quota_exhausted_event = threading.Event()
@@ -889,41 +916,52 @@ def run_batch(
         def _attach_mq(result: dict, message: dict, prev_state: dict, ev: dict) -> None:
             # 每会话已由 session_locks 保证串行且 EsFuzzyService 线程安全，移除全局 mq_lock 释放跨会话并行度
             try:
-                ev['repo_mq_count'] = attach_runtime_repo_mq(result, message, prev_state, mq_fuzzy_service)
+                authoritative = ev.get('workflow_authoritative', False)
+                ev['repo_mq_count'] = attach_runtime_repo_mq(
+                    result, message, prev_state, None if authoritative else mq_fuzzy_service,
+                    workflow_authoritative=authoritative,
+                )
             except Exception as exc:  # noqa: BLE001
                 ev['repo_mq_error'] = f'{type(exc).__name__}: {str(exc)[:240]}'
                 logger.warning('repo_mq_build_failed | msg=%s err=%s', message.get('message_id'), ev['repo_mq_error'])
 
-        def _invoke_single(message: dict, prev_state: dict, history: list[dict]) -> tuple[dict, dict]:
+        def _invoke_single(message: dict, prev_state: dict, history: list[dict], source: dict) -> tuple[dict, dict]:
             t0 = time.perf_counter()
-            prev_deals = deepcopy((prev_state or {}).get('deals') or []) if isinstance(prev_state, dict) else []
-            prev_deal_seq = int((prev_state or {}).get('deal_seq') or 0) if isinstance(prev_state, dict) else 0
+            images = available_images(source)
+            image_args = {'image_paths': images} if images else {}
             if effective_mode == 'dify' and dify_client is not None:
                 hist_slice = history[-16:]
                 master = workflow_candidates(mq_fuzzy_service, 'money_market', message, hist_slice)
                 parse_kwargs = {'state': _state_for_engine(prev_state), 'history': hist_slice}
                 if master is not None:
                     parse_kwargs['master_data'] = master
-                result, proof = dify_client.parse(message, **parse_kwargs)
+                result, proof = dify_client.parse(message, **parse_kwargs, **image_args)
                 validate_workflow_identity(message, result, result.get('state') or {})
                 workflow_version.check(proof)
                 is_blocked = result.get('processing_status') == 'security_blocked'
+                effective = effective_ocr_message(message, result)
                 if is_blocked:
                     result.pop('state', None)
                 else:
-                    if not result.get('targets_reconciled'):
-                        result = reconcile_money_target(message, prev_state, result)
-                    if isinstance(result.get('state'), dict) and not result.get('deals_synced'):
-                        sync_repo_deals(result['state'], result, message, prev_deals=prev_deals, prev_deal_seq=prev_deal_seq)
-                    if mq_fuzzy_service is not None:
-                        result, _ = enrich_repo_result_with_fuzzy_entities(
-                            result,
-                            message=message,
-                            fuzzy_service=mq_fuzzy_service,
-                            previous_collaterals=(prev_state or {}).get('collateral_records') if isinstance(prev_state, dict) else None,
-                            prev_deals=prev_deals,
-                            prev_deal_seq=prev_deal_seq,
+                    # 老版接口可只返回询价快照，不据此补造业务行或成交。
+                    # 声明宽表时必须同时提供关联列，不能将缺列解释为明确空结果。
+                    if 'money_rows' in result or 'money_row_links' in result:
+                        validate_money_workflow_rows(result)
+                    elif (not isinstance(result.get('state'), dict)
+                          or not isinstance(result.get('current_results'), list)
+                          or not isinstance(result.get('business_rows', []), list)
+                          or not all(isinstance(row, dict) for row in result.get('business_rows', []))):
+                        raise ValueError('MONEY_WORKFLOW_RESULT_INVALID')
+                    if (effective is not message and mq_fuzzy_service is not None
+                            and not getattr(mq_fuzzy_service, 'business_disabled', False)
+                            and not money_effect_blocked(result)):
+                        flags = result.get('review_flags') or []
+                        result, resolved = enrich_authoritative_ocr_result(
+                            result, message=effective, fuzzy_service=mq_fuzzy_service,
+                            previous_collaterals=prev_state.get('collateral_records'),
                         )
+                        complete_ocr_rows(result, resolved, previous_flags=flags)
+                        retain_batch_bond_lookup(result, resolved)
                 elapsed_ms = round((time.perf_counter() - t0) * 1000.0, 3)
                 used_llm_flag = (
                     proof.get('used_llm')
@@ -940,14 +978,18 @@ def run_batch(
                     'elapsed_ms': elapsed_ms,
                     'attempts': proof.get('attempts', []),
                     'parser_trace': p_trace,
-                    'review_flags': [],
-                    'business_rows': [] if is_blocked else build_repo_business_rows(result, message=message, parser_trace=p_trace),
+                    'workflow_authoritative': True,
+                    'review_flags': list(result.get('review_flags') or []),
+                    'business_rows': [] if is_blocked else list(result.get('business_rows') or []),
                 }
+                if images:
+                    ev['images'] = [{k: item[k] for k in ('sha256', 'bytes', 'resized') if k in item}
+                                    for item in proof.get('images') or []]
                 if not is_blocked:
-                    _attach_mq(result, message, prev_state, ev)
+                    _attach_mq(result, effective, prev_state, ev)
                 return result, ev
             if effective_mode == 'repo_parser' and repo_driver is not None:
-                rp_resp = repo_driver.parse(message, prev_state, history[-16:])
+                rp_resp = repo_driver.parse(message, prev_state, history[-16:], **image_args)
                 elapsed_ms = round((time.perf_counter() - t0) * 1000.0, 3)
                 res = dict(rp_resp.result)
                 validate_workflow_identity(message, res, res.get('state') or {})
@@ -958,6 +1000,8 @@ def run_batch(
                     res.pop('state', None)
                 elif response_state is not None:
                     res['state'] = response_state
+                if not is_blocked:
+                    retain_batch_bond_lookup(res, getattr(rp_resp, 'es_resolved', None))
                 trace = dict(rp_resp.parser_trace or {'fast_path': True})
                 r_flags = [f if isinstance(f, dict) else f.to_dict() for f in (rp_resp.review_flags or [])]
                 ev = {
@@ -977,7 +1021,8 @@ def run_batch(
             if is_blocked:
                 res.pop('state', None)
             elif isinstance(res.get('state'), dict):
-                sync_repo_deals(res['state'], res, message, prev_deals=prev_deals, prev_deal_seq=prev_deal_seq)
+                sync_repo_deals(res['state'], res, message, prev_deals=prev_state.get('deals') or [],
+                                prev_deal_seq=prev_state.get('deal_seq') or 0)
             elapsed_ms = round((time.perf_counter() - t0) * 1000.0, 3)
             ev = {
                 'workflow_run_id': f'local-{hashlib.sha1(message["message_id"].encode()).hexdigest()[:16]}',
@@ -999,8 +1044,17 @@ def run_batch(
         configured_wf_id = (dify_workflow_id or os.environ.get('DIFY_MONEY_WORKFLOW_ID') or '').strip() or None
         app_wf_id = str(dify_app_info.get('workflow_id') or '').strip() or None
         workflow_version = BatchWorkflowVersion(configured_wf_id, app_wf_id)
+        profile = (build_identity_profile_from_env(os.environ, production_default_masks=True)
+                   if any(k.startswith('OWN_') and v.strip() for k, v in os.environ.items()) else None)
+        deal_rule = (os.environ.get('REPO_DEAL_CONDITION_RULE') or '').strip()
         options_digest = digest({
-            'schema_version': 2, 'mode': effective_mode, 'dsl': dsl_sha256, 'contract': contract,
+            'schema_version': 3, 'mode': effective_mode, 'dsl': dsl_sha256, 'contract': contract,
+            'profile': profile, 'deal_rule': deal_rule,
+            'business_source': digest({k: os.environ.get(k, '') for k in (
+                'BUSINESS_ES_MODE', 'BUSINESS_ES_BASE_URL', 'BUSINESS_ES_INDEX', 'BUSINESS_ES_API_KEY',
+                'BUSINESS_ES_TIMEOUT_SECONDS', 'BUSINESS_ES_CA_FILE', 'MASTER_DATA_SOURCE_MODE',
+                'ES_SYNC_DIR', 'SYNC_DATA_DIR', 'ES_BASE_URL', 'ES_INDEX', 'ES_API_KEY',
+            )}),
             'app_binding': resolved_key if effective_mode == 'dify' else None,
             'url': resolved_url if effective_mode == 'dify' else None,
             'driver': parser_identity(repo_driver), 'workflow_name': resolved_wf_name,
@@ -1035,7 +1089,7 @@ def run_batch(
                 if resume:
                     for turn, item in enumerate(case[field], 1):
                         msg = item if suite == 'repo_context' else item['input']
-                        input_digests[key, turn] = digest(_core_message(msg))
+                        input_digests[key, turn] = digest(_core_message(msg, profile=profile, deal_rule=deal_rule))
                 if suite == 'repo_context':
                     repo_finals.append(case.get('expected_final') if case.get('expectation_available') else None)
         repo_final_total = len(repo_finals)
@@ -1071,6 +1125,7 @@ def run_batch(
                         session_lock_refs[sk] = rem
 
         def _execute_repo_case(idx: int, case: dict) -> list:
+            days = {}
             sess_keys = sorted({f"repo::{case['case_id']}::{m['source_account_id']}-{m['conversation_id']}" for m in case['messages']})
             locks = _acquire_case_locks(sess_keys)
             states: dict[tuple[str, str, str], dict] = {}
@@ -1084,8 +1139,8 @@ def run_batch(
                 for turn_idx, src_msg in enumerate(case['messages'], 1):
                     if quota_exhausted_event.is_set():
                         raise _BatchQuotaExhausted(DIFY_QUOTA_EXHAUSTED)
-                    msg = _core_message(src_msg)
-                    sc = _scope(msg)
+                    msg = _core_message(src_msg, profile=profile, deal_rule=deal_rule)
+                    sc = _scope(msg, days)
                     sk = f"repo::{case['case_id']}::{msg['source_account_id']}-{msg['conversation_id']}"
                     _enter_turn(sk)
                     turn_public: dict = {}
@@ -1095,9 +1150,7 @@ def run_batch(
                             ev = {'workflow_run_id': None, 'workflow_id': None, 'elapsed_ms': 0.0, 'attempts': []}
                             err_detail = 'BLOCKED_AFTER_PREVIOUS_ERROR'
                         else:
-                            if _historical_correction(msg) and sc not in states:
-                                raise ValueError('HISTORICAL_STATE_NOT_FOUND')
-                            res, ev = _invoke_single(msg, states.get(sc, {}), histories.get(sc, []))
+                            res, ev = _invoke_single(msg, states.get(sc, {}), histories.get(sc, []), src_msg)
                             execution = 'succeeded'
                             err_detail = None
                             is_sec_blocked = res.get('processing_status') == 'security_blocked'
@@ -1110,10 +1163,7 @@ def run_batch(
                                 if isinstance(next_state, dict):
                                     states[sc] = next_state
                                 views[sc] = deepcopy(res.get('current_results', []))
-                                hist_arr = histories.setdefault(sc, [])
-                                hist_arr.append(msg)
-                                if len(hist_arr) > 16:
-                                    del hist_arr[:-16]
+                                _remember_message(msg, sc, days, histories)
                                 turn_public = res
                             del res, next_state
                     except Exception as exc:
@@ -1178,6 +1228,7 @@ def run_batch(
                 _release_case_locks(sess_keys, locks)
 
         def _execute_collateral_case(idx: int, case: dict) -> list:
+            days = {}
             sess_keys = sorted({f"collateral::{case['case_id']}::{s['input']['source_account_id']}-{s['input']['conversation_id']}" for s in case['steps']})
             locks = _acquire_case_locks(sess_keys)
             states: dict[tuple[str, str, str], dict] = {}
@@ -1191,8 +1242,8 @@ def run_batch(
                 for step_idx, step in enumerate(case['steps'], 1):
                     if quota_exhausted_event.is_set():
                         raise _BatchQuotaExhausted(DIFY_QUOTA_EXHAUSTED)
-                    msg = _core_message(step['input'])
-                    sc = _scope(msg)
+                    msg = _core_message(step['input'], profile=profile, deal_rule=deal_rule)
+                    sc = _scope(msg, days)
                     sk = f"collateral::{case['case_id']}::{msg['source_account_id']}-{msg['conversation_id']}"
                     known_ids.add(msg['message_id'])
                     _enter_turn(sk)
@@ -1205,7 +1256,7 @@ def run_batch(
                             passed = False
                             mismatches = ['BLOCKED_AFTER_PREVIOUS_ERROR']
                         else:
-                            res, ev = _invoke_single(msg, states.get(sc, {}), histories.get(sc, []))
+                            res, ev = _invoke_single(msg, states.get(sc, {}), histories.get(sc, []), step['input'])
                             execution = 'succeeded'
                             err_detail = None
                             is_sec_blocked = res.get('processing_status') == 'security_blocked'
@@ -1224,10 +1275,7 @@ def run_batch(
                             else:
                                 if isinstance(next_state, dict):
                                     states[sc] = next_state
-                                hist_arr = histories.setdefault(sc, [])
-                                hist_arr.append(msg)
-                                if len(hist_arr) > 16:
-                                    del hist_arr[:-16]
+                                _remember_message(msg, sc, days, histories)
                                 public = res
                                 passed, mismatches = _score_collateral_step(
                                     step,

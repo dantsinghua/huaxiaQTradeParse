@@ -7,6 +7,7 @@ from datetime import datetime, timedelta, timezone
 import hashlib
 import json
 from pathlib import Path
+import re
 import sys
 import threading
 import time
@@ -21,6 +22,8 @@ from scripts.export_excel_results import Workbook, scalar, NS
 
 MESSAGE_FIELDS = ('message_id', 'conversation_id', 'source_account_id', 'sender_id',
                   'message_direction', 'message_time', 'raw_text')
+REFERENCE_FIELDS = ('reply_to_message_id', 'reference_source_account_id', 'reference_conversation_id')
+REPLY_FIELDS = ('message_id', 'source_account_id', 'conversation_id', 'status')
 BUSINESS_FIELDS = ('our_account_raw', 'funding_direction', 'huaxia_repo_direction',
                    'tenor', 'amount_wan', 'rate_pct', 'counterparty_account_raw',
                    'counterparty_institution_raw', 'our_trader_raw', 'counterparty_trader_raw')
@@ -49,25 +52,109 @@ def core_message(message):
     result = {key: message[key] for key in MESSAGE_FIELDS}
     if any(not isinstance(value, str) for value in result.values()):
         raise ValueError('CORE_MESSAGE_FIELDS_MUST_BE_STRINGS')
+    # 仅转发实际被引消息的定位信息，其他标注、快照正文和预期字段不进请求。
+    for key in REFERENCE_FIELDS:
+        if message.get(key) is not None:
+            if not isinstance(message[key], str):
+                raise ValueError('REFERENCE_INVALID')
+            result[key] = message[key]
+    if message.get('reply_reference') is not None:
+        ref = message['reply_reference']
+        if not isinstance(ref, dict) or any(not isinstance(ref[k], str) for k in REPLY_FIELDS if k in ref):
+            raise ValueError('REFERENCE_INVALID')
+        result['reply_reference'] = {k: ref[k] for k in REPLY_FIELDS if k in ref}
     return result
 
 
 def historical_correction(message):
-    """Independent replay contract; do not import product routing helpers."""
+    """日期词只用于验收未引用的历史修改请求，不决定选取哪一天。"""
     text = message['raw_text']
-    return (any(word in text for word in ('昨天', '昨日'))
-            and any(word in text for word in ('更正', '修改', '写错', '改为', '改成')))
+    if not re.search(r'昨天|昨日(?!中债)|前天|前日|上(?:一)?个?交易日', text):
+        return False
+    # 明确表示不改旧单时，新一笔当日需求照常验收。
+    action = r'(?:修改|更改|改|更正|写错|调整|调到|调为|换户|换成|换为|撤|取消|作废|确认成交|成交了|\bdone\b)'
+    negative = r'(?:不需要|不用|不必|无需|不要|没有|未曾|没|不|未|别)(?:再|另行)?\s*'
+    return bool(re.search(action, re.sub(negative + action, '', text, flags=re.I), re.I))
 
 
-def scope(message):
+def local_scope(message):
     stamp = datetime.fromisoformat(message['message_time'].replace('Z', '+00:00'))
     zone = timezone(timedelta(hours=8))
     if stamp.tzinfo is None:
         stamp = stamp.replace(tzinfo=zone)
     day = stamp.astimezone(zone).date()
-    if historical_correction(message):
-        day -= timedelta(days=1)
-    return (message['source_account_id'], message['conversation_id'], day.isoformat())
+    return message['source_account_id'], message['conversation_id'], day.isoformat()
+
+
+def reference_id(message):
+    ref = message.get('reply_reference', {})
+    if not isinstance(ref, dict):
+        raise ValueError('REFERENCE_INVALID')
+    direct, nested = message.get('reply_to_message_id'), ref.get('message_id')
+    for value in (direct, nested):
+        if value is not None and (not isinstance(value, str) or not value.strip()):
+            raise ValueError('REFERENCE_INVALID')
+    if direct and nested and direct != nested:
+        raise ValueError('REFERENCE_ID_CONFLICT')
+    for field in ('source_account_id', 'conversation_id'):
+        for owner in (message.get('reference_' + field), ref.get(field)):
+            if owner is not None and owner != message[field]:
+                raise ValueError('REFERENCE_SCOPE_MISMATCH')
+    if ref.get('status') in ('unresolved', 'ambiguous', 'unsupported'):
+        raise ValueError('REFERENCE_UNRESOLVED')
+    target = direct or nested
+    if not target and (message.get('reply_reference') is not None
+                       or any(message.get(k) is not None for k in REFERENCE_FIELDS)):
+        raise ValueError('REFERENCE_UNRESOLVED')
+    return target
+
+
+def scope(message, accepted=None):
+    """只认本次回放中已核验成功的同账户、同会话消息。"""
+    today = local_scope(message)
+    ref = reference_id(message)
+    if not ref:
+        return today
+    key = (accepted or {}).get(ref)
+    if not key or ref == message['message_id']:
+        raise ValueError('REFERENCE_UNRESOLVED')
+    if len(key) != 3 or tuple(key[:2]) != today[:2] or key[2] > today[2]:
+        raise ValueError('REFERENCE_SCOPE_MISMATCH')
+    return tuple(key)
+
+
+def request_scope(request, accepted):
+    message = request['message']
+    key = scope(message, accepted)
+    state = request['state']
+    if not isinstance(state, dict) or (not state and reference_id(message)):
+        raise ValueError('REFERENCE_STATE_UNAVAILABLE')
+    if state and (state.get('source_account_id'), state.get('conversation_id'), state.get('business_date')) != key:
+        raise ValueError('REQUEST_SCOPE_MISMATCH')
+    for previous in request.get('history', ()):
+        if ((previous.get('source_account_id'), previous.get('conversation_id')) != key[:2]
+                or (accepted or {}).get(previous.get('message_id')) not in (None, key)):
+            raise ValueError('REQUEST_HISTORY_SCOPE_MISMATCH')
+    return key
+
+
+def check_reference_notice(message, result, prior, key):
+    if not historical_correction(message) or key != local_scope(message):
+        return
+    analysis = result.get('message_analysis') or {}
+    warned = (analysis.get('fact_kind') == 'HISTORICAL_REFERENCE_REQUIRED'
+              or any(isinstance(item, dict) and item.get('code') == 'HISTORICAL_REFERENCE_REQUIRED'
+                     for item in result.get('issues') or []))
+    if result.get('processing_status') != 'needs_clarification' or not warned:
+        raise ValueError('HISTORICAL_REFERENCE_NOTICE_MISSING')
+    if any(result.get(k) for k in ('amendment_results', 'quote_results', 'deal_results', 'collateral_results')):
+        raise ValueError('UNREFERENCED_HISTORICAL_ACTION')
+    # 仅有单条 API 返回的只读评分调用没有前态。顺序回放和快照始终传入真实请求前态。
+    if prior is None:
+        return
+    for field in ('inquiries', 'quotes', 'deals', 'collateral_records'):
+        if result['state'].get(field, []) != prior.get(field, []):
+            raise ValueError('UNREFERENCED_HISTORICAL_CHANGE')
 
 
 def fields(record):
@@ -76,13 +163,14 @@ def fields(record):
     return {key: values[key] for key in FIELDS if key in values}
 
 
-def returned_view(message, result):
+def returned_view(message, result, *, accepted=None, prior=None):
     """Validate the response, but never score its persistent inquiry state."""
     if result.get('message_id') != message['message_id']:
         raise ValueError('RESPONSE_MESSAGE_MISMATCH')
     state = result['state']
+    key = scope(message, accepted)
     if (state.get('source_account_id'), state.get('conversation_id'),
-            state.get('business_date')) != scope(message):
+            state.get('business_date')) != key:
         raise ValueError('RESPONSE_SCOPE_MISMATCH')
     if not isinstance(state.get('inquiries'), list):
         raise ValueError('RESPONSE_INQUIRIES_INVALID')
@@ -91,21 +179,35 @@ def returned_view(message, result):
             or not isinstance(r.get('fields'), dict) or not isinstance(r.get('status'), str)
             for r in current):
         raise ValueError('RESPONSE_CURRENT_RESULTS_INVALID')
+    check_reference_notice(message, result, prior, key)
     return deepcopy(current)
+
+
+def accept_response(request, result, accepted):
+    """先验请求与返回的作用域，再把成功消息加入后续可引用索引。"""
+    message = request['message']
+    mid = message['message_id']
+    if mid in accepted:
+        raise ValueError('DUPLICATE_MESSAGE_IN_REPLAY')
+    key = request_scope(request, accepted)
+    current = returned_view(message, result, accepted=accepted, prior=request['state'])
+    accepted[mid] = key
+    return key, current
 
 
 def rescore_case_views(case):
     """Reconstruct saved API views for export, including legacy raw-state actuals."""
     case = deepcopy(case)
-    views, invalid = {}, set()
+    views, accepted = {}, {}
+    invalid = False
     for row in case['messages']:
-        key = scope(row['request']['message'])
         if row['execution'] == 'succeeded':
             try:
-                views[key] = returned_view(row['request']['message'], row.get('result', {}))
-                invalid.discard(key)
+                key, current = accept_response(row['request'], row.get('result', {}), accepted)
+                views[key] = current
             except (ValueError, KeyError, TypeError, AttributeError):
-                invalid.add(key)
+                # 旧档保持原始请求和回执。缺少显式引用的跨日旧账不得混入新回放。
+                invalid = True
         row['actual'] = deepcopy([r for current in views.values() for r in current])
         row['comparison'] = compare(row['expected'], row['actual'])
         if row['execution'] != 'succeeded' or invalid:
@@ -202,15 +304,13 @@ def attempt_summary(rows):
 
 def run_case(case, config, metadata_path, output, timeout):
     client = DifyContextClient(config['base_url'], config['key_file'], timeout=timeout)
-    states, views, histories, rows = {}, {}, {}, []
+    states, views, histories, rows, accepted = {}, {}, {}, [], {}
     checkpoints = {cp['after_message_id']: cp['expected'] for cp in case['checkpoints']}
     blocked = False
     for index, source in enumerate(case['messages'], 1):
         message = core_message(source)
-        key = scope(message)
         before = publication(metadata_path)
-        request = {'message': message, 'state': states.get(key, {}),
-                   'history': histories.get(key, [])[-16:]}
+        request = {'message': message, 'state': {}, 'history': []}
         row = {'case_id': case['case_id'], 'index': index, 'message_id': message['message_id'],
                'raw_text': message['raw_text'], 'request': request,
                'started_at': datetime.now(timezone.utc).isoformat(),
@@ -224,15 +324,17 @@ def run_case(case, config, metadata_path, output, timeout):
             if blocked:
                 row['execution'] = 'blocked_after_failed_message'
             else:
-                if historical_correction(message) and key not in states:
-                    row['error_code'] = 'HISTORICAL_STATE_NOT_FOUND'
-                    raise ValueError(row['error_code'])
+                key = scope(message, accepted)
+                if message['message_id'] in accepted:
+                    raise ValueError('DUPLICATE_MESSAGE_IN_REPLAY')
+                request.update(state=deepcopy(states.get(key, {})), history=deepcopy(histories.get(key, [])[-16:]))
+                request_scope(request, accepted)
                 row['attempt_evidence_complete'] = False
                 result, proof = client.parse(**request)
                 row.update(result=result, evidence=proof, execution='succeeded',
                            workflow_run_id=proof['workflow_run_id'], workflow_id=proof['workflow_id'],
                            attempts=proof.get('attempts', []), attempt_evidence_complete='attempts' in proof)
-                current = returned_view(message, result)
+                key, current = accept_response(request, result, accepted)
                 state = result['state']
                 states[key] = state
                 views[key] = current
@@ -414,7 +516,8 @@ def main(argv=None):
     manifest = {'started_at': datetime.now(timezone.utc).isoformat(), 'files_before': before,
                 'dataset_snapshot_sha256': hashlib.sha256(dataset_bytes).hexdigest(),
                 'case_ids': [case['case_id'] for case in cases], 'workers': args.workers,
-                'message_allowlist': MESSAGE_FIELDS, 'publication': publication(metadata_path),
+                'message_allowlist': MESSAGE_FIELDS + REFERENCE_FIELDS + ('reply_reference',),
+                'reply_allowlist': REPLY_FIELDS, 'publication': publication(metadata_path),
                 'scope_policy': 'account/conversation/Shanghai day; explicit yesterday correction reuses existing prior-day state',
                 'note': NOTE}
     write_json(args.output / 'manifest.json', manifest)

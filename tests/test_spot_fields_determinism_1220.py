@@ -35,9 +35,15 @@ def _turn(state, text, *, direction='sent', suggestion=None, target=None, master
         if target is not None:
             event['target_inquiry_id'] = target
         events.append(event)
+    merge_input = prepared['message_json']
+    merge_base = prepared['security_base_state_json']
+    # 已忽略消息在预处理就会短路，这里仍用完整输入验证强制复核不能恢复已过滤正文。
+    if merge_input == '{}' and json.loads(prepared['message_analysis_json']).get('ignored_reason') == 'WITHDRAWN_COPY':
+        merge_input = json.dumps(message, ensure_ascii=False)
+        merge_base = json.dumps(state or {}, ensure_ascii=False)
     output = finalize_spot_context(
-        json.dumps({'events': events}, ensure_ascii=False), prepared['message_json'], prepared['state_json'],
-        master_data_json=prepared['master_data_json'], security_base_state_json=prepared['security_base_state_json'],
+        json.dumps({'events': events}, ensure_ascii=False), merge_input, prepared['state_json'],
+        master_data_json=prepared['master_data_json'], security_base_state_json=merge_base,
     )
     result = loads_workflow_object(output['result_json'], 'result')
     result['state'] = loads_workflow_object(output['state_json'], 'state')
@@ -165,7 +171,8 @@ class SpotFieldDeterminismTests(unittest.TestCase):
         state = _turn(None, f'{_BOND}({_CODE})')['state']
         original, = state['inquiries']
         self.assertFalse(original['fields'].get('market'))
-        self.assertFalse(original['fields'].get('our_direction'))
+        self.assertEqual(original['fields'].get('our_direction'), 'bid')
+        self.assertEqual(original['fields'].get('our_direction_source'), 'default_bid')
         for side in ('bid', 'ofr'):
             text = f'{_BOND}（{_CODE}）\n{_OTHER}.SZ 25松桐04 2.77 {side} 1900'
             for suggestion in (None, {'market': 'SZ'}, {'our_direction': side},
@@ -175,7 +182,8 @@ class SpotFieldDeterminismTests(unittest.TestCase):
                     fields = _record(out['state']['inquiries'], original['inquiry_id'])['fields']
                     self.assertEqual((fields['bond_name'], fields['bond_code']), (_BOND, _CODE))
                     self.assertFalse(fields.get('market'))
-                    self.assertFalse(fields.get('our_direction'))
+                    self.assertEqual(fields.get('our_direction'), 'bid')
+                    self.assertEqual(fields.get('our_direction_source'), 'default_bid')
                     self.assertIsNone(fields.get('yield_pct'))
                     self.assertIsNone(fields.get('volume_wan'))
                     self.assertFalse(out['state']['deals'])
@@ -314,13 +322,16 @@ class SpotYieldEvidenceTests(unittest.TestCase):
                     self.assertFalse(result['state']['deals'])
                     self.assertEqual(_record(result['state']['inquiries'], iid)['fields'][key], 2.46)
 
-    def test_withdrawal_keeps_the_original_terms_and_cannot_be_repriced(self):
+    def test_recall_copy_cannot_cancel_or_reprice_original_terms(self):
         original, = self.priced['inquiries']
         iid = original['inquiry_id']
         result = _turn(self.priced, '[withdraw msg]' + self._OFFER, withdrawn_message_id='p1',
                        target=iid, suggestion={'our_direction': 'ofr', 'yield_pct': 2.26})
         order, = result['state']['inquiries']
-        self.assertEqual((order['inquiry_id'], order['status']), (iid, 'cancelled'))
+        self.assertEqual(result['message_analysis']['ignored_reason'], 'WITHDRAWN_COPY')
+        self.assertFalse(result.get('withdrawn_results'))
+        self.assertFalse(result.get('amendment_results'))
+        self.assertEqual(order, original)
         for key in ('our_direction', 'volume_wan', 'yield_pct', 'bond_code'):
             self.assertEqual(order['fields'][key], original['fields'][key])
         self.assertFalse(result['state']['deals'])

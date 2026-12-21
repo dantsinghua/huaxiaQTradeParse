@@ -118,12 +118,16 @@ class MoneyBatchAcceptance(unittest.TestCase):
         (samples / 'hx_yingmi_bond_es_sync_20261215.txt').write_text(
             '合成甲债券\t21青云示范01\t2120072\tIB\n'
             '合成乙债券\t25海舟示范03\t359918\tSH\n', encoding='utf-8')
-        (tester / 'tester.env').write_text(f'ES_SYNC_DIR={samples.as_posix()}\nLLM_ENABLED=0\n', encoding='utf-8')
+        (tester / 'tester.env').write_text(
+            "BUSINESS_ES_MODE=configured\n"
+            f'ES_SYNC_DIR={samples.as_posix()}\nLLM_ENABLED=0\n',
+            encoding='utf-8')
         cls.databases = (root / 'normal/huaxia_parse.sqlite3', tester / 'local/huaxia_parse.sqlite3')
         from huaxia.msg_receiver_service import get_or_compile_dsl_executor
 
         money_exec = get_or_compile_dsl_executor((ROOT / 'dify' / 'huaxia-context.yml').resolve(), domain='money_market')
         spot_exec = get_or_compile_dsl_executor((ROOT / 'dify' / 'huaxia-spot-bond-context.yml').resolve(), domain='spot_bond')
+        cls._capture_collateral_inputs = None
         dify_lock = threading.Lock()
         dify_seq = [0]
 
@@ -145,8 +149,14 @@ class MoneyBatchAcceptance(unittest.TestCase):
                     res, _ = (
                         spot_exec.execute_spot_bond(msg, st, hist)
                         if is_spot
-                        else money_exec.execute_money_market(msg, st, hist)
+                        else money_exec.execute_money_market(
+                            msg, st, hist, master_data_json=inputs.get("master_data_json") or "[]",
+                        )
                     )
+                if cls._capture_collateral_inputs is not None:
+                    cls._capture_collateral_inputs.append((
+                        money_exec, msg, st, hist, inputs.get("master_data_json"),
+                    ))
                 after = res.pop('state', {})
                 raw = json.dumps({
                     'workflow_run_id': rid,
@@ -383,9 +393,37 @@ class MoneyBatchAcceptance(unittest.TestCase):
         self.assertEqual(rows[2][by_name['核对状态']], '一致')
 
     def test_private_fuzzy_index_completes_codes_and_short_names_per_bond(self):
+        # 只记录本次送券与验券到达工作流的入参，核验候选来源并复用同一工作流作空主数据对照。
+        type(self)._capture_collateral_inputs = []
+        self.addCleanup(setattr, type(self), "_capture_collateral_inputs", None)
         code_only = ('我方', 1, TIME, '对券 2120072\n359918')
         name_only = ('对方', 1, TIME, '验券 21青云示范01 合格 95折\n25海舟示范03 不合格')
         done = self.finish(self.load([RAW, code_only, name_only]))
+        self.assertEqual(len(self._capture_collateral_inputs), 2)
+        # 两个会话可并发到达。按原消息校验，不借用 HTTP 到达顺序。
+        missing_by_message = {code_only[-1]: (True, False), name_only[-1]: (False, True)}
+        for master_call in self._capture_collateral_inputs:
+            executor, original_message, prior_state, prior_history, identity_snapshot = master_call
+            self.assertTrue(original_message["raw_text"] in missing_by_message)
+            expected_bond_fields = missing_by_message.pop(original_message["raw_text"])
+            master_hits = json.loads(identity_snapshot)["fuzzy_matches"]
+            self.assertEqual(len(master_hits), 2)
+            self.assertEqual({hit["entity_type"] for hit in master_hits}, {"bond"})
+            self.assertEqual(len({hit["primary_key"] for hit in master_hits if hit.get("primary_key")}), 2)
+            for hit in master_hits:
+                self.assertTrue(hit["text"] and hit["code"] and hit["short_name"])
+                self.assertEqual(hit["text"], original_message["raw_text"][hit["start"]:hit["end"]])
+            without_master, _ = executor.execute_money_market(
+                original_message, prior_state, prior_history, master_data_json="[]",
+            )
+            bare_rows = without_master["money_rows"]
+            self.assertEqual(len(bare_rows), 2)
+            # 未提供候选时，裸码不能凭空补简称，裸简称也不能猜出券码。
+            self.assertEqual(
+                [(bool(row["bond_code"]), bool(row["bond_name"])) for row in bare_rows],
+                [expected_bond_fields] * 2,
+            )
+        self.assertFalse(missing_by_message)
         for index, intent in enumerate(('对券', '验券')):
             with self.subTest(intent=intent):
                 actual = [x['actual'] for x in self.details(done, index)]
@@ -502,6 +540,13 @@ class MoneyBatchAcceptance(unittest.TestCase):
 
     def test_money_workflow_wire_never_receives_labels_and_failed_row_does_not_advance(self):
         # 替身仅代替外部 Dify，导入、调度、HTTP 客户端、评分、导出均走正式服务。
+        from huaxia.repo_parser.money_rows import validate_money_workflow_rows
+
+        # 权威回执缺少投影或行与来源不对齐时必须拒绝，不得在宿主猜测重建。
+        with self.assertRaisesRegex(RuntimeError, 'MONEY_WORKFLOW_ROWS_INVALID'):
+            validate_money_workflow_rows({'quote_results': [], 'business_rows': []})
+        with self.assertRaisesRegex(RuntimeError, 'MONEY_ROW_LINKS_MISMATCH'):
+            validate_money_workflow_rows({'business_rows': [], 'money_rows': [{'intent': '询价'}], 'money_row_links': []})
         calls, token = [], secrets.token_hex(24)
         slot, release = threading.Event(), threading.Event()
         marker = 'QA_ONLY_' + secrets.token_hex(10)
@@ -533,6 +578,12 @@ class MoneyBatchAcceptance(unittest.TestCase):
                     'message_id': payload['message_id'], 'processing_status': 'ok',
                     'quote_results': [{'fields': {'tenor': '7D', 'rate_pct': 1.64, 'amount_wan': 3100}}],
                 }
+                # 权威资金回执必须自带投影，宿主不再依据 quote_results 推造业务行。
+                terms = result['quote_results'][0]['fields']
+                side = 'our' if payload['message_direction'] == 'sent' else 'counter'
+                row = {'intent': '询价', 'tenor': terms['tenor'],
+                       side + '_rate': terms['rate_pct'], side + '_amount': terms['amount_wan']}
+                result.update(business_rows=[], money_rows=[row], money_row_links=[{}])
                 state = {'conversation_id': payload['conversation_id'], 'probe': step}
                 response = {'workflow_run_id': 'run-' + step, 'data': {
                     'status': 'succeeded', 'workflow_id': 'money-qa',

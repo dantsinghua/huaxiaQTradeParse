@@ -66,11 +66,8 @@ def _instant(message):
 
 
 def _scope_date(message):
-    day=_date(message)
-    raw=message.get('raw_text','')
-    if re.search(r'昨天|昨日',raw) and re.search(r'更正|修改|写错|改为|改成',raw):
-        return (datetime.fromisoformat(day)-timedelta(days=1)).date().isoformat()
-    return day
+    # 历史交易日由接收端按本私聊已保存的引用消息定位，不能从聊天中的日期词倒推。
+    return _date(message)
 
 
 def validate_message(message):
@@ -180,6 +177,8 @@ def _tenor(raw):
 
 def _source_tenors(text):
     text=SETTLEMENT_SPAN.sub(' ',text)
+    # 日期中的月、日不是期限。金额/利率掩码还会移除合法期限，因此这里只屏蔽日期。
+    text=re.sub(r'(?<!\d)(?:\d{4}\s*年\s*)?\d{1,2}\s*月\s*\d{1,2}\s*[日号]|\d{4}[-/.]\d{1,2}[-/.]\d{1,2}日?', ' ', text)
     return {_tenor(t) for t in re.findall(r'隔夜|O/N|(?<![A-Za-z])ON(?![A-Za-z])|[1-9]\d*\s*(?:个月|[dDmM天日月])',text,re.I)}
 
 
@@ -396,8 +395,7 @@ def _check_field(key,value,sources,state,inquiry,event):
         return value.strip()
     if key=='tenor':
         value=_tenor(value)
-        tokens=re.findall(r'隔夜|O/N|(?<![A-Za-z])ON(?![A-Za-z])|[1-9]\d*\s*(?:个月|[dDmM天日月])',text,re.I)
-        if value not in [_tenor(t) for t in tokens]:raise ContextError('TENOR_NOT_IN_SOURCE')
+        if value not in _source_tenors(text):raise ContextError('TENOR_NOT_IN_SOURCE')
         return value
     if key=='funding_direction':
         if value not in ('借','出'):raise ContextError('DIRECTION_INVALID')
@@ -702,6 +700,10 @@ def _restated_tenor(message, prior, fields, event):
     return None
 
 
+def _explicit_amount_conflict(text):
+    return bool(re.search(r'待核|哪个正确|金额.*不确定', text) and len(set(_amounts(text))) > 1)
+
+
 def _patch(state,inquiry,fields,sources,event,message):
     if not isinstance(fields,dict) or set(fields)-set(CONTEXT_FIELDS):raise ContextError('UNKNOWN_INQUIRY_FIELDS')
     sources=sources or {}
@@ -737,9 +739,11 @@ def _patch(state,inquiry,fields,sources,event,message):
     if inquiry.get('price_under_negotiation') and not _rates(message['raw_text']) and not re.search(r'^\s*\d{2}\s*(?:给你|给吧|给|就按)',message['raw_text']) and not event.get('resolve_issues'):
         # A later explanation does not turn an unaccepted shorthand into a price.
         fields.pop('rate_pct',None)
-    if len(set(_amounts(message['raw_text'])))>1 and re.search(r'待核|哪个正确|金额.*不确定',message['raw_text']):
+    if _explicit_amount_conflict(message['raw_text']):
         fields={k:v for k,v in fields.items() if k!='amount_wan'}
-        inquiry.setdefault('issues',[]).append('CONFLICTING_AMOUNT_REQUIRES_CLARIFICATION')
+        if 'CONFLICTING_AMOUNT_REQUIRES_CLARIFICATION' not in inquiry.setdefault('issues', []):
+            inquiry['issues'].append('CONFLICTING_AMOUNT_REQUIRES_CLARIFICATION')
+            changed['issues'] = list(inquiry['issues'])
     old_amount=inquiry['fields'].get('amount_wan')
     amount_base_complete=_proof_complete(inquiry.get('field_sources',{}).get('amount_wan',{}),state)
     delta=event.get('amount_delta_wan')
@@ -890,6 +894,20 @@ def _patch(state,inquiry,fields,sources,event,message):
                     continue
                 rate_quote=max(eligible,key=_instant)
         value=computed_total if key=='amount_wan' and computed_total is not None else value if direction_from_quote else _check_field(key,value,evidence,state,inquiry,event)
+        # 当轮只问期限和金额，方向来自被承接的报价。先核验全部输入，再去掉不含方向的当轮编号。
+        if (key == 'funding_direction' and event.get('event_type') == 'open'
+                and len(ids) == 2 and message['message_id'] in ids
+                and split.get('message_id') != message['message_id']
+                and not _direction_from_source(row_source, 'sender')
+                and all(s.get('source_text_complete') is not False for s in evidence)):
+            prior_id = next((mid for mid in ids if mid != message['message_id']), None)
+            tenor = fields.get('tenor') or inquiry['fields'].get('tenor')
+            if (prior_id in quote_sources and tenor and _source_tenors(row_source['raw_text']) == {_tenor(tenor)}
+                    and any(q.get('source_message_id') == prior_id and q['fields'].get('tenor') == _tenor(tenor)
+                            and q['fields'].get('funding_direction') == value
+                            and (q.get('field_sources', {}).get(key) or {}).get('message_ids') == [prior_id]
+                            for q in state.get('quotes') or [])):
+                ids = [prior_id]
         # 拆单沿用主单已核实的方向。先验证模型引用的每项证据，不能用简化来源绕过归属检查。
         if (key == 'funding_direction' and split.get('message_id') == message['message_id']
                 and value == split['fields'].get(key) and message['message_id'] not in ids
@@ -1013,6 +1031,14 @@ def apply_events(message,state,events):
             event['event_type']='quote'
             event['fields']={k:v for k,v in values.items() if k not in ('our_account_raw','counterparty_account_raw','our_trader_raw','counterparty_trader_raw')}
     active=[i for i in state['inquiries'] if i['status']!='cancelled']
+    # 模型可以先列出待核原因再列新单。仅当原文已证实金额冲突、且没有其他目标，
+    # 才先建立唯一询价。历史目标和其他原因仍须按原事件逐一核对。
+    if (not active and len(events) > 1 and _explicit_amount_conflict(message['raw_text'])
+            and all(isinstance(ev, dict) and (ev.get('event_type') == 'open' or (
+                ev.get('event_type') == 'ambiguous' and not ev.get('target_id')
+                and ev.get('reason') == 'CONFLICTING_AMOUNT_REQUIRES_CLARIFICATION')) for ev in events)
+            and sum(ev['event_type'] == 'open' for ev in events) == 1):
+        events.sort(key=lambda ev: ev['event_type'] != 'open')
     follow_on=re.fullmatch(r'\s*(?:再来|再要|另来)\s*'+NUM+r'\s*(?:kw|k|w|e|亿元|万元|亿|万)\s*(?:可以不|可以吗|行吗|吧)?[?？!！。~～]?\s*',message['raw_text'],re.I)
     if follow_on and len(active)==1 and len(_amounts(message['raw_text']))==1 and (message.get('conversation_type')!='group' or active[0].get('counterparty_sender_id')==message['sender_id']):
         parent=active[0]
@@ -1231,7 +1257,12 @@ def apply_events(message,state,events):
                 if not re.search(r'不借|不出|不要|不加|取消|撤单|撤了|作废|不用了|算了|撤回|withdraw',message['raw_text'],re.I):raise ContextError('CANCEL_WITHOUT_EVIDENCE')
                 inquiry['status']='cancelled';changed={'status':{'old':before['status'],'new':'cancelled'}}
             elif kind=='ambiguous':
-                inquiry['issues']=[event.get('reason') or 'REFERENCE_AMBIGUOUS'];changed={'issues':inquiry['issues']}
+                reason = event.get('reason') or 'REFERENCE_AMBIGUOUS'
+                existing = inquiry.get('issues', []) if inquiry.get('updated_message_id') == message['message_id'] else []
+                if reason in existing:
+                    # 本轮已有的同一原因不再升版。明确的新原因单独记录，前一个原因保留在原修订历史。
+                    continue
+                inquiry['issues']=[reason];changed={'issues':inquiry['issues']}
             else:
                 raw=message['raw_text'];ordinal=state['inquiries'].index(inquiry)+1
                 ordinal_word={1:'一',2:'二',3:'三',4:'四',5:'五',6:'六',7:'七',8:'八',9:'九'}.get(ordinal,str(ordinal))

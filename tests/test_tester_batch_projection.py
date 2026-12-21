@@ -169,6 +169,7 @@ class BatchProjectionTest(unittest.TestCase):
                 os,
                 "environ",
                 {
+                    'BUSINESS_ES_MODE': 'configured',
                     "MSG_TESTER_BATCH_DIFY_URL": "http://127.0.0.1:1",
                     "MSG_TESTER_BATCH_KEY_FILE": str(self.root / "dummy.txt"),
                     "MSG_TESTER_BATCH_WORKFLOW_ID": "synthetic",
@@ -217,7 +218,7 @@ class BatchProjectionTest(unittest.TestCase):
             LOCAL, encoding="utf-8"
         )
 
-    def replay(self, *, hit, changed=False):
+    def replay(self, *, hit, changed=False, projection_root=None):
         items = dataset(changed)
         wanted = expected_values(hit)
         checks = expected_checks(hit, changed)
@@ -250,7 +251,7 @@ class BatchProjectionTest(unittest.TestCase):
             for row, group in zip(task["rows"], groups, strict=True)
             for d in group
         ]
-        frozen = project.project(items, self.db, root=self.root)
+        frozen = project.project(items, self.db, root=projection_root or self.root)
         self.assertEqual([len(frozen[m["mid"]]["records"]) for m in items], [1, 1, 2])
         offline_rows = [
             normalized(
@@ -307,6 +308,14 @@ class BatchProjectionTest(unittest.TestCase):
     def test_x17_local_hit_miss_existing_code_and_multiple_quotes(self):
         self.seed()
         self.replay(hit=True)
+
+    def test_x17_no_source_does_not_load_present_local_index(self):
+        self.seed()
+        with patch.dict(os.environ):
+            os.environ.pop('BUSINESS_ES_MODE')
+            # 在线侧仍可访问已有样本目录，未指定来源不得读入。离线对照使用无索引目录。
+            self.replay(hit=False, projection_root=self.root / 'without-index')
+            tester_batch.local_fuzzy_service.assert_not_called()
 
     def test_x17_only_bond_file_is_loaded_without_environment_credentials(self):
         self.seed()

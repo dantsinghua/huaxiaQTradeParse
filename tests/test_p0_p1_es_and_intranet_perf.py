@@ -185,7 +185,7 @@ class EsCorpusAndBondIdentityPerfTests(unittest.TestCase):
                 'content': '兴业银行股份有限公司,兴业银行,ORG_CIB\n',
             },
             {
-                'filename': 'hx_yingmi_prod_es_sync_20261219.txt',
+                'filename': 'hx_yingmi_plan_es_sync_20261219.txt',
                 'content': '华夏理财固收纯债1号理财产品,华夏理财1号,PROD01\n',
             },
             {
@@ -242,8 +242,8 @@ class EsCorpusAndBondIdentityPerfTests(unittest.TestCase):
             res = srv.resolve_corpus_entities('money_market', msg, engine_out)
 
         self.assertEqual(slot_calls, [
-            ('华夏理财1号', ('product', 'plan')),
-            ('兴业银行', ('institution',)),
+            ('华夏理财1号', ('plan',)),
+            ('兴业银行', ('org',)),
         ], f'Each unique slot mention must be queried at most once, got {slot_calls}')
         self.assertEqual(bond_calls, 1, 'Step 2.5 must not re-query bond already resolved in Step 1')
         self.assertEqual(res['slots']['our_account']['code'], 'PROD01')
@@ -392,7 +392,7 @@ class EsCorpusAndBondIdentityPerfTests(unittest.TestCase):
     def test_perf_p0_4_money_market_skips_stale_terminal_historical_inquiries(self) -> None:
         srv = fz.EsFuzzyService(use_env_credentials=False)
         srv.sync_files_payload([
-            {'filename': 'hx_yingmi_prod_es_sync_20261219.txt', 'content': '华夏理财当前产品,华夏当前户,P_CUR\n华夏理财历史产品,华夏历史户,P_OLD\n'},
+            {'filename': 'hx_yingmi_plan_es_sync_20261219.txt', 'content': '华夏理财当前产品,华夏当前户,P_CUR\n华夏理财历史产品,华夏历史户,P_OLD\n'},
             {'filename': 'hx_yingmi_org_es_sync_20261219.txt', 'content': '兴业银行股份有限公司,兴业银行,ORG1\n招商银行股份有限公司,招商银行,ORG2\n'},
         ], push_remote=False)
 

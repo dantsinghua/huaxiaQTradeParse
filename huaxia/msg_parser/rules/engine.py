@@ -145,8 +145,12 @@ class RuleEngine:
             RULE_HINTS.reset(tok_hints)
             SEGMENT_SINK.reset(tok_sink)
 
-        enriched = _enrich_with_master_data(raw_out, master_data_json)
-        enriched = _apply_spot_canonical_enrichment(enriched, msg)
+        if (raw_out.get('message_analysis') or {}).get('ignored_reason'):
+            # 与工作流短路出口一致。已忽略的消息不能把历史询价再次投影成新业务字段。
+            enriched = raw_out
+        else:
+            enriched = _enrich_with_master_data(raw_out, master_data_json)
+            enriched = _apply_spot_canonical_enrichment(enriched, msg)
         packed = _spot_output_pack(enriched)
         res = loads_workflow_object(packed['result_json'], 'result')
         if 'entity_lookup_requests' not in res and packed.get('entity_lookup_requests_json'):

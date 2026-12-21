@@ -21,7 +21,7 @@ class SyntheticEntities:
     def lookup_best_entity(self, name, *args):
         key = {'合成甲一号': 'A', '合成乙二号': 'B'}.get(name)
         if key:
-            return {'entity_type': 'product', 'entity_id': key, 'primary_key': key, 'code': key,
+            return {'entity_type': 'plan', 'entity_id': key, 'primary_key': key, 'code': key,
                     'short_name': name, 'match_status': 'matched', 'score': 1.0}
 
     def fuzzy_match(self, *args, **kwargs):

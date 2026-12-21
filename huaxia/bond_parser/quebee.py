@@ -12,6 +12,7 @@ import os
 import re
 from typing import Any
 
+from huaxia.identity import counterparty_org_text, slot_entity_matches
 from huaxia.bond_identity import bond_code_display, bond_code_parts, bound_bond_entity
 from huaxia.bond_parser.business_view import complete_bond_identity
 from huaxia.bond_parser.extractors import (
@@ -34,7 +35,7 @@ from huaxia.bond_parser.extractors import (
 )
 from huaxia.money_brokers import broker_id as broker_for_row, broker_label_id
 from huaxia.spot_bond_parser import parse_volume_expr
-from huaxia.spot_bond_workflow import _resolve_our_direction_for_quote
+from huaxia.spot_bond_workflow import _resolve_our_direction_for_quote, _spot_deal_trade_time
 
 QUEBEE_TOPIC_INQUIRY_DEFAULT = 'quebee.inquiry'
 QUEBEE_TOPIC_QUOTE_DEFAULT = 'quebee.quote_new'
@@ -134,13 +135,13 @@ def _resolve_sender_receiver_names(message: dict[str, Any]) -> dict[str, str]:
     }
 
 
-def _lookup_exact_institution_code(name: str | None, fuzzy_service: Any | None) -> str:
+def _lookup_exact_party_code(name: str | None, role: str, fuzzy_service: Any | None) -> str:
     s = str(name or '').strip()
     if not s or broker_label_id(s) or fuzzy_service is None or not hasattr(fuzzy_service, 'lookup_best_entity'):
         return ''
     try:
-        hit = fuzzy_service.lookup_best_entity(s, ('institution',))
-        if isinstance(hit, dict) and hit.get('match_status') == 'matched' and float(hit.get('score') or 0.0) >= 0.95:
+        hit = fuzzy_service.lookup_best_entity(s, ('plan',) if role == 'our_account' else ('org',))
+        if slot_entity_matches(role, hit) and hit.get('match_status') == 'matched' and float(hit.get('score') or 0.0) >= 0.95:
             return str(hit.get('code') or '').strip()
     except Exception:  # noqa: BLE001
         return ''
@@ -186,7 +187,7 @@ def enrich_spot_result_with_quebee_fields(
     bond_lookup = (es_resolved or {}).get('bond_lookup') if isinstance(es_resolved, dict) else None
     es_items = (es_resolved or {}).get('items') if isinstance(es_resolved, dict) else None
     bond_id_cache: dict[tuple[str, str, str], tuple[str | None, str | None]] = {}
-    inst_code_cache: dict[str, str] = {}
+    party_codes: dict[tuple[str, str], str] = {}
 
     def _complete_bond_cached(b_code: Any, b_name: Any, b_market: Any) -> tuple[str | None, str | None]:
         c_str = str(b_code or '').strip()
@@ -229,26 +230,27 @@ def enrich_spot_result_with_quebee_fields(
             es_resolved.setdefault('_bond_id_cache', {})[shared_ckey] = [ans[0], ans[1], True, list(risk_list)]
         return ans
 
-    def _lookup_inst_cached(name: str | None) -> str:
+    def _lookup_party_code(name: str | None, role: str) -> str:
         s = str(name or '').strip()
         if not s or broker_label_id(s):
             return ''
-        if s in inst_code_cache:
-            return inst_code_cache[s]
+        key = (role, s)
+        if key in party_codes:
+            return party_codes[key]
         if isinstance(es_items, list):
             for it in es_items:
                 if (
-                    isinstance(it, dict)
-                    and it.get('entity_type') == 'institution'
+                    slot_entity_matches(role, it)
+                    and it.get('role_code') in (None, '', role)
                     and it.get('match_status') == 'matched'
                     and float(it.get('score') or 0.0) >= 0.95
                     and s in (it.get('raw_mention'), it.get('short_name'), it.get('full_name'), it.get('matched_value'))
                 ):
                     code = str(it.get('code') or '').strip()
-                    inst_code_cache[s] = code
+                    party_codes[key] = code
                     return code
-        code = _lookup_exact_institution_code(s, fuzzy_service)
-        inst_code_cache[s] = code
+        code = _lookup_exact_party_code(s, role, fuzzy_service)
+        party_codes[key] = code
         return code
 
     # 当 Dify 工作流已产出规范 Quebee 语义字段（quebee_fields_canonical=True）时，宿主仅做 ES 主数据代码/简称回填与只读透传，绝不再跑冲突正则。
@@ -400,7 +402,7 @@ def enrich_spot_result_with_quebee_fields(
                 inf['security_type'] = extract_security_type(sec_id or inf.get('bond_code'), sym or inf.get('bond_name'))
             return
         src_text = raw_text if is_touched else ''
-        if is_touched and inf.get('volume_wan') is None:
+        if is_touched and msg_dir == 'sent' and inf.get('volume_wan') is None:
             _, _, p_inq_vol = _extract_p_divided_volumes(
                 src_text,
                 bond_code=inf.get('bond_code'),
@@ -411,7 +413,7 @@ def enrich_spot_result_with_quebee_fields(
                 if inf.get('orig_volume_wan') is None:
                     inf['orig_volume_wan'] = p_inq_vol
         p_type, p_str, _ = extract_price_type_and_value(
-            src_text,
+            src_text if msg_dir == 'sent' else '',
             yield_pct=inf.get('yield_pct'),
             net_price=inf.get('net_price'),
             full_price=inf.get('full_price'),
@@ -521,16 +523,18 @@ def enrich_spot_result_with_quebee_fields(
             df.get('bond_name'),
             df.get('market'),
         )
+        # 产品、机构和联系人不能交叉补码。对手产品只有原文，没有机构码或产品主键。
+        df['party_id'] = _lookup_party_code(df.get('our_account_raw'), 'our_account')
+        df['counter_party_id'] = (
+            '' if df.get('counterparty_account_raw') else
+            _lookup_party_code(counterparty_org_text(df), 'counterparty_institution')
+        )
         if is_canonical:
             if 'party_name' not in df and 'counter_party_name' not in df:
                 # 兼容旧版工作流仅有买卖方、没有已归属名称的结果。新版空值保持不动。
                 df['party_name'], df['counter_party_name'] = _resolve_our_and_counter_party_on_deal(df, message)
-            party_name = df.get('party_name') or ''
-            counter_name = df.get('counter_party_name') or ''
             df['security_id'] = sec_id or ''
             df['symbol'] = sym or str(df.get('bond_name') or '')
-            df['party_id'] = _lookup_inst_cached(party_name)
-            df['counter_party_id'] = _lookup_inst_cached(counter_name)
             continue
         p_type, p_str, y_str = extract_price_type_and_value(
             ev_text,
@@ -539,8 +543,11 @@ def enrich_spot_result_with_quebee_fields(
             full_price=df.get('full_price'),
             price_form=df.get('price_form'),
         )
-        y_type = extract_yield_type(ev_text, price_type=p_type)
+        y_type = {'行权': 'EXERCISE', '到期': 'MATURITY'}.get(df.get('exercise_flag'))
+        if not y_type:
+            y_type = extract_yield_type(ev_text, price_type=p_type)
         settl = extract_settlement_quebee(df.get('settlement_raw') or df.get('clearing_time'), ev_text, msg_time)
+        trade_time = _spot_deal_trade_time(d, state, settl, msg_time)
         side_code = extract_quebee_side(
             df.get('our_direction'),
             ev_text,
@@ -559,11 +566,9 @@ def enrich_spot_result_with_quebee_fields(
         df['trade_date'] = settl['trade_date']
         df['settl_type'] = settl['settl_type']
         df['settl_date'] = settl['settl_date']
-        df['transact_time'] = format_transact_time_ms(msg_time)
+        df['transact_time'] = format_transact_time_ms(trade_time)
         df['party_name'] = party_name
         df['counter_party_name'] = counter_name
-        df['party_id'] = _lookup_inst_cached(party_name)
-        df['counter_party_id'] = _lookup_inst_cached(counter_name)
         df['bargain_flag'] = extract_bargain_flag(ev_text)
         df['quote_divided_flag'] = extract_quote_divided_flag(ev_text)
         df['oco_flag'] = extract_oco_flag(ev_text)
@@ -620,7 +625,7 @@ def build_quebee_mq_messages(
     if enriched_result.get('processing_status') in ('security_blocked', 'ignored_non_spot'):
         return []
     intents = list(enriched_result.get('message_intents') or [])
-    if intents == ['DUPLICATE_IGNORED']:
+    if intents in (['DUPLICATE_IGNORED'], ['BOND_NAME_COMPLETED']):
         return []
 
     t_inq = (topic_inquiry or os.environ.get('MQ_TOPIC_BOND_INQUIRY') or QUEBEE_TOPIC_INQUIRY_DEFAULT).strip()
@@ -652,8 +657,11 @@ def build_quebee_mq_messages(
     # =========================================================================
     analysis = enriched_result.get('message_analysis') if isinstance(enriched_result.get('message_analysis'), dict) else {}
     t_inqs = list(dict.fromkeys(analysis.get('target_inquiry_ids') or []))
+    represented_quotes = set()
     inquiry_intents = {'NEW_INQUIRY', 'COUNTER_QUOTE', 'MODIFY', 'SUPPLEMENT', 'MATCH_CONFIRM', 'CANCEL'}
-    if t_inqs and (set(intents) & inquiry_intents) and 'DEAL_REPORT' not in intents:
+    if t_inqs and (set(intents) & inquiry_intents):
+        settled = {d.get('inquiry_id') for d in (enriched_result.get('deal_results') or [])
+                   if isinstance(d, dict) and d.get('inquiry_id')} if 'DEAL_REPORT' in intents else set()
         all_inqs: dict[str, dict[str, Any]] = {}
         for src_list in (state.get('inquiries') or [], enriched_result.get('current_results') or [], enriched_result.get('final_results') or []):
             for x in src_list:
@@ -661,6 +669,8 @@ def build_quebee_mq_messages(
                     all_inqs[str(x['inquiry_id'])] = x
 
         for idx, iid in enumerate(t_inqs):
+            if iid in settled:
+                continue
             inq_obj = all_inqs.get(str(iid))
             if not isinstance(inq_obj, dict):
                 continue
@@ -743,6 +753,13 @@ def build_quebee_mq_messages(
                 send_time_ms=send_time_ms,
                 payload=inq_payload,
             ))
+            # 本方无报价时不会生成询价报文，不能提前丢掉真实的对手报盘。
+            qid = inf.get('counter_market_quote_id')
+            if (analysis.get('quote_scope') == 'directed' and not is_cancel and qid
+                    and inq_obj.get('created_message_id') == msg_id
+                    and qid in (inq_obj.get('related_quote_ids') or ())
+                    and inf.get('counter_market_source_message_id') == msg_id):
+                represented_quotes.add((qid, sec_id, inf.get('counter_market_quote_side')))
 
     # =========================================================================
     # 二、批量行情（图 2：eventType=quote_new，多券/双边拆分为多条 msgId = msgID + (10+n)）
@@ -800,7 +817,7 @@ def build_quebee_mq_messages(
                     (
                         qid,
                         format_quebee_number(leg['value']),
-                        format_quebee_size(qf.get(sd + '_volume_wan')),
+                        size_for_side(sd),
                         str(qf.get(sd + '_bargain_flag') or '0'),
                         str(qf.get(sd + '_quote_divided_flag') or 'N'),
                     )
@@ -849,6 +866,9 @@ def build_quebee_mq_messages(
                 ))
 
         ev_type = str(q.get('quebee_event_type') or 'quote_new')
+        if (ev_type == 'quote_new' and len(legs) == 1 and qf.get('quote_side') in ('bid', 'ofr')
+                and (base_qid, sec_id, qf['quote_side']) in represented_quotes):
+            continue
         hide_names = ev_type in ('quote_ref', 'quote_ref_confirmed')
         q_status = str(q.get('quebee_status') or (status_cancelled if q.get('status') == 'cancelled' else status_active))
 

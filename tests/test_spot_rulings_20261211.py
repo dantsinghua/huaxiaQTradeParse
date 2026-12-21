@@ -387,13 +387,9 @@ class S7PostDealAccountAllocationTests(unittest.TestCase):
         # 原始七腿中有两腿无约定号且四要素相同，独立分笔序号不产生第二个成交编号。
         before = pairs[-2][1]['state']
         result = pairs[-1][1]
-        self.assertEqual(len(before['deals']), 6)
-        self.assertFalse(any(d['fields'].get('agreement_no') for d in before['deals']))
-        self.assertIn('DEAL_ALLOCATION_VOLUME_CONFLICT', {q['code'] for q in result['issues']})
-        self.assertEqual(result['state']['deals'], before['deals'])
-        self.assertFalse(result.get('deal_results'))
-        self.assertEqual(result['state']['inquiries'], before['inquiries'])
-        self.assertFalse(result.get('amendment_results'))
+        from tests.spot_market_receipt_checks import assert_split_allocations
+
+        assert_split_allocations(before, result, pairs[-1][0]['raw_text'])
 
     def test_r149_liaoneng_each_5k_rest_to_huixin29_distinct_agreements(self) -> None:
         pairs, _ = replay_case('全流程3.0case::case3.0_case3', stop_suffix='m037_r149', distinct_agreements=True)
@@ -507,23 +503,23 @@ class S7PostDealAccountAllocationTests(unittest.TestCase):
 # S8 撤回行
 # ---------------------------------------------------------------------------
 class S8WithdrawLineTests(unittest.TestCase):
-    def test_withdraw_existing_deal(self) -> None:
+    def test_recall_copy_keeps_existing_deal_confirmed(self) -> None:
         outs, st = run('s8a', [('sent', '102580580.IB 25滹沱新投MTN002B 2.71 bid 2000'), ('received', '给你'), ('received', HT_TICKET),
                                ('received', '[withdraw msg]' + HT_TICKET)])
         born = outs[2]['deal_results'][0]
         r = outs[-1]
-        self.assertEqual(len(r['deal_results']), 1)
-        d = r['deal_results'][0]
-        self.assertEqual(d['deal_id'], born['deal_id'])
-        self.assertEqual(d['status'], 'withdrawn')
-        self.assertIs(d.get('counts_as_deal'), False)
-        self.assertEqual(d.get('withdrawn_message_id'), 's8a-3')
-        self.assertEqual([w['deal_id'] for w in r.get('withdrawn_results') or []], [born['deal_id']])
+        self.assertEqual(r['message_analysis']['ignored_reason'], 'WITHDRAWN_COPY')
+        self.assertEqual(r['deal_results'], [])
+        self.assertFalse(r.get('withdrawn_results'))
         self.assertEqual(r['message_analysis']['deal_count_in_message'], 0)
-        self.assertEqual(r['message_analysis'].get('withdrawn_count_in_message'), 1)
-        self.assertIn('withdraw_deal', [c['event_type'] for c in r['changes']])
+        self.assertEqual(r['message_analysis'].get('withdrawn_count_in_message', 0), 0)
+        self.assertFalse(r['changes'])
+        self.assertEqual(st['deals'], outs[2]['state']['deals'])
+        self.assertEqual(st['deals'][0]['deal_id'], born['deal_id'])
+        self.assertEqual(st['deals'][0]['status'], 'confirmed')
+        self.assertEqual(st['inquiries'], outs[2]['state']['inquiries'])
 
-    def test_withdraw_ticket_never_dealt_uses_wd_id_and_keeps_bd_sequence(self) -> None:
+    def test_unknown_recall_copy_has_no_withdrawal_and_keeps_deal_sequence(self) -> None:
         outs, st = run('s8b', [
             ('sent', '102483880.IB 24上饶国资MTN001 2.56 bid 2000'), ('received', '给你'),
             ('received', '【国利】 3.74Y 102483880.IB 24上饶国资MTN001  2.56  2000  12.04+0  东莞证券  出给  中国'),
@@ -534,14 +530,13 @@ class S8WithdrawLineTests(unittest.TestCase):
         first = outs[2]['deal_results'][0]['deal_id']
         wd = outs[3]
         self.assertEqual(wd.get('deal_results') or [], [], '从未生成成交的撤回单不进 deal_results')
-        self.assertEqual(len(wd.get('withdrawn_results') or []), 1)
-        w = wd['withdrawn_results'][0]
-        self.assertTrue(w['deal_id'].startswith('wd-'), w['deal_id'])
-        self.assertEqual(w['status'], 'withdrawn')
-        self.assertIs(w.get('counts_as_deal'), False)
+        self.assertEqual(wd['message_analysis']['ignored_reason'], 'WITHDRAWN_COPY')
+        self.assertFalse(wd.get('withdrawn_results'))
         self.assertEqual(wd['message_analysis']['deal_count_in_message'], 0)
-        self.assertEqual(wd['message_analysis'].get('withdrawn_count_in_message'), 1)
-        self.assertIn('withdraw_ticket', [c['event_type'] for c in wd['changes']])
+        self.assertEqual(wd['message_analysis'].get('withdrawn_count_in_message', 0), 0)
+        self.assertFalse(wd['changes'])
+        self.assertEqual(wd['state']['deals'], outs[2]['state']['deals'])
+        self.assertEqual(wd['state']['next_ids'], outs[2]['state']['next_ids'])
         second = outs[6]['deal_results'][0]['deal_id']
         self.assertTrue(first.startswith('bd-') and second.startswith('bd-'))
         self.assertEqual(int(second.rsplit('-', 1)[1]), int(first.rsplit('-', 1)[1]) + 1, f'bd 序号应连续 {first} -> {second}')

@@ -3,7 +3,7 @@
 
 核心保证（严格零数据破坏）：
 1. 数据库（MySQL 5.6 / 5.7 / 8.0+ / OceanBase MySQL / SQLite 3）：
-   - 仅执行 `CREATE TABLE IF NOT EXISTS` 与缺失列的 `ALTER TABLE ... ADD COLUMN` / `ADD INDEX`（所有 MySQL 索引严格 <= 767B）；
+   - 只增补缺表、缺列和索引，并按域及会话号回填会话键，保留非标准旧键，冲突时停止；
    - 严禁执行任何 `DROP TABLE`、`TRUNCATE`、`DELETE`；
    - 升级前后自动对比全部已存在表的行数，校验 `after_count >= before_count`，确保历史业务数据 0 丢失。
 2. Elasticsearch（7.17 / 8.x）：
@@ -42,9 +42,12 @@ if _VENDOR.is_dir() and str(_VENDOR) not in sys.path:
 from huaxia.es_sync_fuzzy import EsFuzzyService  # noqa: E402
 from huaxia.persistence import (  # noqa: E402
     ALL_UNIFIED_TABLES,
+    LEGACY_SCOPE_COLUMN_DDL,
     MYSQL_SCHEMA_PATH,
     SCHEMA_COLUMN_MIGRATIONS,
+    SCHEMA_INDEX_MIGRATIONS,
     SQLITE_SCHEMA_DDL,
+    UNIQUE_SCOPE_INDEX_DDL,
     UnifiedRelationalStore,
     build_relational_store_from_env,
 )
@@ -53,6 +56,7 @@ FORBIDDEN_SQL_VERBS_RE = re.compile(r'\b(DROP\s+TABLE|DROP\s+DATABASE|TRUNCATE\s
 
 INDEX_MIGRATIONS: tuple[tuple[str, str, str, str], ...] = (
     # (table, index_name, sqlite_ddl, mysql_ddl — 全部严格遵守 MySQL 5.6/5.7 <= 767-byte 前缀索引预算)
+    *SCHEMA_INDEX_MIGRATIONS,
     (
         'hx_messages',
         'ix_hx_messages_msgid',
@@ -215,6 +219,9 @@ def migrate_database(
         _assert_sql_strictly_non_destructive(sq_ddl, f'sqlite_idx:{tbl}.{idx_n}')
         _assert_sql_strictly_non_destructive(my_ddl, f'mysql_idx:{tbl}.{idx_n}')
 
+    with store._driver.transaction(write=False) as cur:
+        store.check_queue_indexes(cur, allow_missing=True)
+
     before_tables: dict[str, int] = {}
     missing_tables: list[str] = []
     for tbl in ALL_UNIFIED_TABLES:
@@ -244,6 +251,25 @@ def migrate_database(
                     'ddl': sq_ddl if store.dialect == 'sqlite' else my_ddl,
                 })
 
+    quota_count = 0
+    if 'hx_qidian_messages' in before_tables:
+        missing_counter = any(item['table'] == 'hx_qidian_messages' and item['column'] == 'quota_attempts'
+                              for item in missing_columns)
+        with store._driver.transaction(write=False) as cur:
+            quota_count = store.legacy_quota_recovery_count(
+                cur, has_counter=not missing_counter, has_configs='hx_runtime_configs' in before_tables,
+            )
+    scope_plan = {}
+    if 'hx_sessions' in before_tables:
+        missing_scope = any(item['table'] == 'hx_sessions' and item['column'] == 'scope_key'
+                            for item in missing_columns)
+        with store._driver.transaction(write=False) as cur:
+            scope_plan = store.session_scope_migration_plan(cur, missing_column=missing_scope)
+        if scope_plan['add_legacy_column']:
+            missing_columns.append({'table': 'hx_sessions', 'column': 'legacy_scope_key', 'ddl': LEGACY_SCOPE_COLUMN_DDL})
+        if scope_plan['add_unique_index']:
+            missing_indexes.append({'table': 'hx_sessions', 'index': 'uk_hx_sessions_scope', 'ddl': UNIQUE_SCOPE_INDEX_DDL})
+
     if dry_run:
         return {
             'ok': True,
@@ -254,6 +280,8 @@ def migrate_database(
             'planned_create_tables': missing_tables,
             'planned_add_columns': missing_columns,
             'planned_add_indexes': missing_indexes,
+            'session_scope_migration': scope_plan,
+            'legacy_quota_recovery_count': quota_count,
             'destructive_operations': 0,
         }
 
@@ -296,6 +324,8 @@ def migrate_database(
         'created_tables': missing_tables,
         'added_columns': [f"{x['table']}.{x['column']}" for x in missing_columns],
         'added_indexes': [f"{x['table']}.{x['index']}" for x in missing_indexes],
+        'session_scope_migration': scope_plan,
+        'legacy_quota_recovery_count': quota_count,
         'data_loss_detected': False,
         'destructive_operations': 0,
     }

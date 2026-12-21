@@ -96,6 +96,34 @@ def bond_name_key(name: str | None) -> str:
     return re.sub(r'\s+', '', unicodedata.normalize('NFKC', str(name or ''))).upper()
 
 
+def bond_name_parts(name):
+    """拆出明确写出的发行年、主体、品种、期次、分层及括注，不从主数据猜缺项。"""
+    key = bond_name_key(name)
+    body = re.sub(r'\([^()]*\)', '', key)
+    year = re.match(r'^\d{2}(?=\D)', body)
+    body = body[2:] if year else body
+    suffix = re.search(r'(?<=\D)(?:(\d{1,4})([A-Z]{1,2}\d{0,2}|优先?|次)?|(优先?|次))$', body)
+    stem = body[:suffix.start()] if suffix else body
+    product = re.search(r'(?<=\S)(?:ABN|PPN|MTN|SCP|CP|CD|GN|二级资本债|永续债|[KYDFCG])$', stem)
+    return {
+        'name': name, 'key': key, 'year': year[0] if year else '',
+        'issuer': stem[:product.start()] if product else stem, 'product': product[0] if product else '',
+        'series': (suffix[1] or '') if suffix else '', 'layer': (suffix[2] or suffix[3] or '') if suffix else '',
+        'note': ''.join(re.findall(r'\([^()]*\)', key)),
+    }
+
+
+def bond_name_conflict(name_a, name_b):
+    if not name_a or not name_b or name_a == name_b:
+        return False
+    a, b = bond_name_parts(name_a), bond_name_parts(name_b)
+    if a['year'] and b['year'] and a['year'] != b['year']:
+        return True
+    if a['series'] and b['series']:
+        return int(a['series']) != int(b['series']) or a['layer'] != b['layer']
+    return bool(a['layer'] and b['layer'] and a['layer'] != b['layer'])
+
+
 def _name_matches(name: str, hit: dict) -> bool:
     key = bond_name_key(name)
     short = bond_name_key(
@@ -105,6 +133,8 @@ def _name_matches(name: str, hit: dict) -> bool:
         return False
     if key in (short, bond_name_key(hit.get('full_name'))):
         return True
+    if bond_name_conflict(key, short):
+        return False
     if any(key == bond_name_key(alias) for alias in hit.get('aliases') or []):
         return True
     if (
@@ -410,6 +440,7 @@ def bound_bond_entity(fields: dict, lookup: dict) -> dict | None:
 
 
 def bond_risk_text(flags: list[dict], ref: str) -> str:
-    return ' / '.join(
-        f['reason'] for f in flags if f.get('source') == 'bond_identity' and f.get('target_ref') == ref
-    )
+    return ' / '.join(dict.fromkeys(
+        f['reason'] for f in flags if f.get('source') == 'bond_identity'
+        and (f.get('target_ref') == ref or (ref and f.get('related_quote_id') == ref))
+    ))

@@ -87,7 +87,8 @@ CC_REPLACE = re.compile(
     + CC_TOKEN + r')[。！!]?')
 CC_ADD = re.compile(r'(?:补券|追加押券|补充押券|补充券|加券)\s*[:：]?\s*(.+)', re.S)
 CC_CORRECT = re.compile(r'更正|纠正|修正|说错|写错|改为|改成|改判|以.{0,16}为准')
-CC_FUNDING = re.compile(r'(?:借|出|融入|融出|回购)\s*(?:资金|隔夜|\d)|发单|融资|利率\s*[:：]?\s*\d|报价')
+CC_FUNDING = re.compile(r'(?:借|出|融入|融出|回购)\s*(?:资金|隔夜|\d)|发单|融资(?!租赁|担保)|利率\s*[:：]?\s*\d|报价')
+CC_BOND_ROW = re.compile(r'(?<!\d)\d{6,12}(?:\.(?:IB|SH|SZ|BJ)\b|(?=\s+[^\s]*[\u4e00-\u9fff]))', re.I)
 CC_WITHDRAW_MARKER = re.compile(r'^\s*\[withdraw msg\]', re.I)
 CC_BATCH = r'(?:(?:这|该|本|上)(?:一)?批(?:次)?(?:的)?(?:[对验兑送]券|券单|券清单)?|(?:这|该|本)?(?:[对验兑送]券|券单|券清单)(?:请求|申请|批次)?)'
 CC_WITHDRAW = re.compile(r'(?:请|麻烦|帮我|我)?\s*(?:(?:撤回|撤销|取消|作废)\s*' + CC_BATCH +
@@ -128,6 +129,120 @@ def cc_funding_issue(state, message):
     return check(message, state, engine)
 
 
+_CC_INLINE_SHEET = re.compile(
+    r'^((?:(?:请|麻烦|辛苦|帮忙|帮我|帮看|帮|再|重新|一批|新一批)[ \t]*){0,4}'
+    r'(?:核?对|验|兑|看)(?:一下|一批|一波|下)?券(结果|反馈|回复|回执)?)'
+    r'(?:[ \t]*[:：][ \t]*|[ \t]+)(?=\d)')
+
+
+def _cc_inline_sheet(text):
+    """标题和首券同行时仍按原有逐行规则校验。仅在解析副本中把标题单列。"""
+    heading = _CC_INLINE_SHEET.match(text)
+    if not heading:
+        return None
+    body = text[heading.end():]
+    rows = [s.strip() for s in re.split(r'[\n;；]', body) if s.strip()]
+    candidate = cc_parser(heading[1] + '\n' + body)
+    if (not candidate or candidate.get('tables') or candidate.get('issues')
+            or len(candidate.get('items') or []) != 1):
+        return None
+    item = candidate['items'][0]
+    bonds = item.get('bond_items') or []
+    if not bonds or len(rows) != len(bonds):
+        return None
+    report = item.get('kind') == 'COLLATERAL_RESULT'
+    if not report and (heading[2] or item.get('kind') != 'COLLATERAL_REQUEST'
+                       or item.get('request_kind') != 'request'):
+        return None
+    for row, bond in zip(rows, bonds):
+        code = bond.get('bond_code')
+        name = bond.get('bond_name_raw')
+        if report and not bond.get('eligibility'):
+            return None
+        if not code and not (report and name and re.search(r'[\u4e00-\u9fff]', name)):
+            return None
+        if code and not bond.get('market'):
+            # 无市场的日期、手机号均不能充当券码。纯代码请求每行只认一个标的。
+            if re.fullmatch(r'(?:19|20)\d{2}(?:0[1-9]|1[0-2])(?:0[1-9]|[12]\d|3[01])|1[3-9]\d{9}', code):
+                return None
+            if not report and not name and row.strip(' 。！!') != code:
+                return None
+    return candidate
+
+
+def _cc_inline_named_request(text):
+    """明确送券指令后，逐段核对同一行的券码和简称。简称可以没有发行年份。"""
+    header = re.match(r'^[^\d，,。；;?!？！\n]{0,20}?(?:核?对|验|兑|看)(?:一下|下|一批|一波)?券\s*[:：]?\s*(?=\d)', text)
+    if not header or re.search(r'如果|假如|要是|暂|不用|不必|不要|取消|撤销|撤回|明天|后天|稍后|历史|'
+                               r'结果|完成|已|通过|汇总|通知|询价|报价|借|回购|交易|利率|折扣', header[0]):
+        return None
+    classify = globals().get('_request_kind')
+    if classify is None:
+        from huaxia.collateral_rules import _request_kind as classify
+    if classify(text) != 'request':
+        return None
+    rows = re.split(r'[，,、;；\n]', text[header.end():].strip(' 。!！'))
+    if len(rows) < 2:
+        return None
+    bonds = []
+    for row in rows:
+        row = row.strip()
+        pair = re.fullmatch(r'(\d{6,12})(?:\.([A-Za-z]{2,4}))?[ \t]+([\w（）()—－-]{2,64})', row)
+        if not pair or not re.search(r'[\u4e00-\u9fff]', pair[3]):
+            return None
+        if re.search(r'可押|质押|通过|合格|审批|折扣|折算|待核|[验对兑]券|不可|不行|没过|[?？]|'
+                     r'面值|金额|[0-9](?:万|亿|元)|\d{6,12}', pair[3]):
+            return None
+        bond = {'bond_code': pair[1], 'bond_name_raw': pair[3], 'evidence_text': row}
+        if pair[2]:
+            bond['market'] = pair[2].upper()
+        bonds.append(bond)
+    return {'intents': ['COLLATERAL_REQUEST'], 'items': [
+        {'kind': 'COLLATERAL_REQUEST', 'request_kind': 'request', 'bond_items': bonds, 'evidence_text': text}]}
+
+
+_CC_COMPACT_RESULT = re.compile(
+    r'(\d{6,12})(?:\.([A-Za-z]{2,4}))?[ \t]+(\d+(?:\.\d+)?(?:%|％|折))'
+    r'(通过|合格|可押|可质押|可以押|不通过|未通过|不合格|不可押|不能押|不可质押)'
+    r'(?:[，,]\s*(?:折扣[价率]?|折算率|质押率)\s*[:：]?\s*(\d+(?:\.\d+)?[%％折]?))?'
+)
+
+
+def _cc_compact_result(text):
+    """只拆分明确券码后的连写折扣和判词，不把折扣当成带年份的券名。"""
+    rows = [row.strip() for row in re.split(r'[;；\n]', text.strip(' 。!！')) if row.strip()]
+    matches = [_CC_COMPACT_RESULT.fullmatch(row) for row in rows]
+    if not matches or not all(matches):
+        return None
+    ratio = globals().get('discount_to_ratio')
+    if ratio is None:
+        from huaxia.guard import discount_to_ratio as ratio
+    bonds = []
+    seen = {}
+    for row, match in zip(rows, matches):
+        code, market, discount, verdict, repeated = match.groups()
+        try:
+            value = ratio(discount)
+            if repeated and ratio(repeated) != value:
+                return {'items': [], 'intents': [], 'issues': ['DISCOUNT_CONFLICT']}
+        except ValueError:
+            return {'items': [], 'intents': [], 'issues': ['DISCOUNT_FORMAT_INVALID']}
+        outcome = '通过' if verdict in ('通过', '合格', '可押', '可质押', '可以押') else '不通过'
+        signature = ((market or '').upper(), value, outcome)
+        if code in seen:
+            if seen[code] != signature:
+                return {'items': [], 'intents': [], 'issues': [CC_CONFLICT]}
+            continue
+        seen[code] = signature
+        bond = dict(bond_code=code, discount_raw=discount, discount_ratio=value,
+                    eligibility=outcome, evidence_text=row)
+        if market:
+            bond['market'] = market.upper()
+        bonds.append(bond)
+    return {'items': [dict(kind='COLLATERAL_RESULT', bond_items=bonds, evidence_text=text)],
+            'intents': ['COLLATERAL_RESULT'], 'requires_prior_request': True}
+
+
 def cc_candidate(message, state=None):
     """保留原文，只在工作副本中分离融资子句、券单操作和券表。"""
     text = cc_text(message['raw_text'])
@@ -135,10 +250,12 @@ def cc_candidate(message, state=None):
         return None
     if CC_WITHDRAW_MARKER.match(text) or CC_WITHDRAW.fullmatch(text):
         return {'intents': [], 'items': [], 'operation': 'withdraw'}
-    mixed = bool(CC_FUNDING.search(text))
+    # 券表行内的发行人名、票面利率不是资金指令。只移除独立的资金子句。
+    parts = re.split(r'[\n；;。]', text)
+    kept = [p for p in parts if not CC_FUNDING.search(p) or CC_BOND_ROW.search(p)]
+    mixed = len(kept) != len(parts)
     if mixed:
-        parts = re.split(r'[\n；;。]', text)
-        text = '\n'.join(p for p in parts if not CC_FUNDING.search(p)).strip()
+        text = '\n'.join(kept).strip()
         if not re.search(r'[对验兑看]券|(?:债券|证券)代码|券码|\d{6,12}\.[A-Za-z]{2,4}', text):
             return None
     replace, add = CC_REPLACE.fullmatch(text), CC_ADD.fullmatch(text)
@@ -160,7 +277,11 @@ def cc_candidate(message, state=None):
                 return None
         candidate = {'intents': ['BOND_LIST'], 'items': [item]}
     else:
-        candidate = cc_parser(text)
+        candidate = _cc_compact_result(text) if not mixed and not operation else None
+        if candidate is None:
+            candidate = cc_parser(text)
+        if not candidate and not operation and not mixed:
+            candidate = _cc_inline_sheet(text) or _cc_inline_named_request(text)
         # 同一人分两次发送请求和名单时，也不能把没有单位的数值解释成折扣或面额。
         records = (state or {}).get('collateral_records', [])
         if (candidate and not operation and len(candidate.get('items', [])) == 1
@@ -257,6 +378,44 @@ def cc_identity(bond):
         market = suffix if not market or suffix == market else 'CONFLICT'
     name = unicodedata.normalize('NFKC', str(bond.get('bond_name_raw') or '')).upper()
     return code, market, re.sub(r'\s+', '', name)
+
+
+def _cc_verified_code(bond, state):
+    """只接受当前会话留存的唯一已核实债券，裸码跨市场或同名多券均不补。"""
+    known = ((state or {}).get('resolved_entities') or {}).get('bonds') or {}
+    if not isinstance(known, dict) or not known:
+        return None
+    matches = globals().get('bond_hit_matches')
+    if matches is None:
+        from huaxia.bond_identity import bond_hit_matches as matches
+    code, market, name = cc_identity(bond)
+    hits = [hit for hit in known.values() if isinstance(hit, dict) and hit.get('entity_type') == 'bond'
+            and hit.get('entity_id') and hit.get('code') and not hit.get('review_required')
+            and hit.get('match_status') != 'ambiguous' and matches(hit, code, market, name)]
+    if len(hits) != 1:
+        return None
+    return cc_identity({'bond_code': hits[0]['code']})[:2]
+
+
+def _cc_link_named_verdicts(item, records, state):
+    """先由名称和原申请的代码各自查证，再由原有选单逻辑核对来源与双方。"""
+    rows = item.get('bond_items') or []
+    if not any(b.get('bond_name_raw') and not b.get('bond_code') for b in rows):
+        return item
+    requested = {_cc_verified_code(b, state) for record in records if record.get('request_message_ids')
+                 and record.get('status') not in ('cancelled', 'withdrawn')
+                 for b in record.get('bond_items') or [] if b.get('bond_code') and not b.get('bond_name_raw')}
+    requested.discard(None)
+    if not requested:
+        return item
+    linked = []
+    for row in rows:
+        if row.get('bond_name_raw') and not row.get('bond_code'):
+            key = _cc_verified_code(row, state)
+            if key in requested:
+                row = dict(row, bond_code=key[0], market=key[1] or None)
+        linked.append(row)
+    return dict(item, bond_items=linked)
 
 
 def cc_positions(bonds, target):
@@ -446,6 +605,11 @@ def cc_short_reply(message, state):
         rows = parent['bond_items']
         if scope == 'remaining':
             rows = [b for b in rows if not b.get('eligibility')]
+        # 未指明标的的统答不能替只有裸码、且尚无唯一主数据的申请作肯定确认。
+        if (changes.get('eligibility') == '通过' and not cc_reference(message)[1]
+                and any(b.get('bond_code') and not b.get('market') and not b.get('bond_name_raw')
+                        and not _cc_verified_code(b, state) for b in rows)):
+            return {'items': [item], 'issues': [CC_UNRESOLVED]}
         if rows and (scope in ('all', 'remaining') or len(rows) == 1):
             item['bond_items'] = [dict(copy.deepcopy(b), **changes) for b in rows]
             item['parent_id'] = parent['record_id']
@@ -542,7 +706,8 @@ def cc_business_values(rows):
             for row in rows]
 
 
-def cc_apply_item(records, message, item, *, issues=(), previous_id=None, index=0, state=None):
+def cc_apply_item(records, message, item, *, issues=(), previous_id=None, index=0, state=None,
+                  requires_prior_request=False):
     """在副本完成全部检查后一次写回。返回整单、本轮点名的券和本轮风险。"""
     mid = message['message_id']
     warnings = list(issues)
@@ -551,12 +716,20 @@ def cc_apply_item(records, message, item, *, issues=(), previous_id=None, index=
     if item.get('request_kind', 'request') != 'request':
         return None, None, warnings
     reply = item.get('kind') == 'COLLATERAL_RESULT'
+    if reply and not item.get('short_scope'):
+        item = _cc_link_named_verdicts(item, records, state)
     incoming = item.get('bond_items') or []
     if reply and not any(b.get('eligibility') or b.get('discount_ratio') is not None for b in incoming):
         return cc_review(item, warnings + ['COLLATERAL_DETAILS_UNRESOLVED'])
     parent, errors = cc_select_parent(records, message, item, previous_id=previous_id, state=state)
     if errors:
         return cc_review(item, warnings + errors)
+    if requires_prior_request and (not parent or parent.get('issues') or not parent.get('request_message_ids')
+            or parent.get('request_direction') not in ('sent', 'received')
+            or parent['request_direction'] == message.get('message_direction')
+            or parent.get('request_sender_id') == message.get('sender_id')
+            or any(len(cc_positions(parent.get('bond_items') or [], row)) != 1 for row in incoming)):
+        return cc_review(item, warnings + [CC_UNRESOLVED])
     if item.get('parent_id') and (not parent or parent['record_id'] != item['parent_id']):
         return cc_review(item, warnings + [CC_UNRESOLVED])
     if parent and ('SOURCE_TEXT_INCOMPLETE' in warnings or 'IMAGE_ORIGINAL_MISSING' in warnings):
@@ -684,6 +857,37 @@ def cc_withdraw(records, message):
     return True, []
 
 
+def _cc_model_items(model_items, message):
+    """没有明确送券动作的金额和流程说明不触发送券，仍逐项执行单据原有校验。"""
+    if not isinstance(model_items, list):
+        return cc_validator(model_items, message)
+    raw = cc_text(message.get('raw_text') or '')
+    process = (not cc_reference(message)[1] and not message.get('reply_snapshot')
+               and re.search(r'\d+(?:\.\d+)?\s*(?:[亿万]|kw|[kwe])', raw, re.I)
+               and re.search(r'[对验兑看]券', raw)
+               and re.search(r'之后|后续|回头|届时|到时|一会|稍|等|待|看看|以后|后面', raw)
+               and not re.search(r'请|麻烦|帮我|给我|发我|发来|立即|现在|重新|上面|刚才|这[几批只]|'
+                                 r'清单|明细|[对验看]一下|核对|代码|券码|(?<!\d)\d{6,12}(?!\d)', raw))
+    prepared = []
+    for item in model_items:
+        if isinstance(item, dict) and item.get('kind') == 'COLLATERAL_REQUEST' and item.get('bond_items') == []:
+            # 仅模型明确标注为无券咨询时，可忽略共用结构的空评级。归类前保留其他记录的错类证据。
+            if item.get('request_kind') == 'consultation' and item.get('counterparty_grade_raw') is None:
+                item = {k: v for k, v in item.items() if k != 'counterparty_grade_raw'}
+            if (process and item.get('request_kind', 'request') == 'request'
+                    and not any(item.get(k) for k in ('borrower_account_raw', 'lender_account_raw', 'tenor', 'account_type_raw'))):
+                item = dict(item, request_kind='consultation')
+        prepared.append(item)
+    items, issues = cc_validator(prepared, message)
+    if issues == ['UNKNOWN_ITEM_FIELDS'] and len(prepared) > 1:
+        # 无效字段仅拒绝所在单据。其他单据从原始字段重新校验，保留原错误供复核。
+        valid = [item for item in prepared if cc_validator([item], message)[1] != ['UNKNOWN_ITEM_FIELDS']]
+        if valid:
+            items, remaining = cc_validator(valid, message)
+            issues.extend(remaining)
+    return items, issues
+
+
 def attach_collateral(output, message, model_items=None, candidate=None, images_missing=False):
     """Attach visible message facts and the conversation's current collateral view."""
     state = output['state']
@@ -727,7 +931,7 @@ def attach_collateral(output, message, model_items=None, candidate=None, images_
                 output['message_items'] = [cc_review(items[0], issues)[1]]
                 items = []
         elif model_items:
-            items, issues = cc_validator(model_items, message)
+            items, issues = _cc_model_items(model_items, message)
     # 非请求项会在 cc_apply_item 中忽略，不能仅因模型返回了占位项就消耗本轮去重编号。
     if issues or any(i.get('request_kind', 'request') == 'request' for i in items or []):
         state['collateral_seen_ids'] = (state.get('collateral_seen_ids', []) + [mid])[-1000:]
@@ -739,7 +943,8 @@ def attach_collateral(output, message, model_items=None, candidate=None, images_
             warnings.extend(candidate.get('issues', []))
         warnings.extend((item.get('table') or {}).get('issues', []))
         _, current, errors = cc_apply_item(records, message, item, issues=warnings, previous_id=previous_id,
-                                           index=index, state=state)
+                                           index=index, state=state,
+                                           requires_prior_request=bool(candidate and candidate.get('requires_prior_request')))
         if current:
             output['message_items'].append(current)
         issues.extend(errors)

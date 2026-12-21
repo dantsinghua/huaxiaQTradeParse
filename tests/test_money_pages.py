@@ -87,7 +87,8 @@ class MoneyPages(unittest.TestCase):
             self.assertEqual(match[1].decode('ascii') if match else 'MISSING_CHECK', 'PASS')
 
     def test_stages_and_late_labels(self):
-        self.browse('tester_batch_ui.html', r"""
+        for speaker_input in ('', 'qa+legacy06'):
+            self.browse('tester_batch_ui.html', r"""
         let gold=false;
         window.fetch=async(path,opt={})=>{
           calls.push(path);
@@ -103,9 +104,26 @@ class MoneyPages(unittest.TestCase):
         verify(find('batch-money').getAttribute('aria-selected')==='true'&&find('batch-pending').hidden,'MONEY_TAB');
         verify(!find('setup').hidden&&find('setup').textContent.includes('23 列'),'MONEY_GUIDE');
         const links=Array.from(document.querySelectorAll('a[download]')).filter(a=>a.href.includes('template.xlsx'));
-        verify(links.length===4&&links.every(a=>a.href.includes('/api/batch/money/template.xlsx')),'MONEY_TEMPLATE');
+        verify(links.length===6&&links.every(a=>a.href.includes('/api/batch/money/template.xlsx')),'MONEY_TEMPLATE');
+        const downloads = [...document.querySelectorAll('a[download][href*="template.xlsx"]')];
+        const types = downloads.map(link => {
+          const url = new URL(link.href, location.href);
+          if (url.pathname !== '/api/batch/money/template.xlsx') throw new Error('money_template_path');
+          return [url.searchParams.get('mode'), url.searchParams.get('layout') || 'legacy'].join('.');
+        });
+        if (types.sort().join(',') !== 'gold.legacy,gold.terminal,gold.terminal,raw.legacy,raw.terminal,raw.terminal')
+          throw new Error('money_template_options');
+        const speaker = document.getElementById('trader');
+        if (!speaker || speaker.disabled || speaker.readOnly || !speaker.getClientRects().length ||
+            getComputedStyle(speaker).visibility !== 'visible') throw new Error('speaker_not_editable');
+        const wantedSpeaker = '__INDEPENDENT_TRADER__';
+        if (wantedSpeaker) {
+          speaker.value = '  ' + wantedSpeaker + '  ';
+          speaker.dispatchEvent(new Event('input', {bubbles:true}));
+        } else if (speaker.value !== '') throw new Error('speaker_not_optional');
         upload('file');await tick();
-        verify(calls[0].startsWith('/api/batch/money/import?')&&!calls[0].includes('trader=')&&!find('start').hidden,'IMPORT');
+        const sentSpeaker = new URL(calls[0], location.href).searchParams.getAll('trader');
+        verify(calls[0].startsWith('/api/batch/money/import?')&&(wantedSpeaker ? sentSpeaker.length === 1 && sentSpeaker[0] === wantedSpeaker : !calls[0].includes('trader='))&&!find('start').hidden,'IMPORT');
         find('start').click();await tick(910);
         verify(calls.filter(x=>x.endsWith('/start')).length===1&&find('average').textContent==='250 ms','RUN_ONCE');
         const table=query('#details .money-table');
@@ -124,7 +142,7 @@ class MoneyPages(unittest.TestCase):
         verify(compared.querySelector('tr[data-kind=gold]').cells[22].textContent==='95%','PERCENT');
         query('[data-filter=fail]').click();await tick();
         verify(query('#rows .message').textContent.includes('原值'),'FILTER');
-        """, fragment='#money')
+        """.replace('__INDEPENDENT_TRADER__', speaker_input), fragment='#money')
 
 
     def test_inflight_import_and_details_are_scoped(self):

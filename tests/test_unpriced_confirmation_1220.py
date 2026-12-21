@@ -50,7 +50,8 @@ class UnpricedConfirmationTests(unittest.TestCase):
         self.assertFalse(inquiry.get('our_participated'))
         self.assertFalse(inquiry.get('created_by_our'))
         self.assertEqual(inquiry['related_quote_ids'], [state['quotes'][0]['quote_id']])
-        self.assertIsNone(inquiry['fields']['our_direction'])
+        self.assertEqual(inquiry['fields']['our_direction'], 'bid')
+        self.assertEqual(inquiry['fields'].get('our_direction_source'), 'counter_quote')
         for prefix in ('', 'counter_'):
             for key in ('yield_pct', 'net_price', 'full_price', 'volume_wan'):
                 self.assertIsNone(inquiry['fields'].get(prefix + key))

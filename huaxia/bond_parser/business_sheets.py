@@ -20,6 +20,7 @@ from collections import Counter, OrderedDict, defaultdict, deque
 import re
 from typing import Any
 
+from huaxia.bond_identity import bond_code_display, bond_code_parts
 from huaxia.bond_parser.business_view import (
     _format_settlement_date,
     _norm_short_name,
@@ -27,6 +28,7 @@ from huaxia.bond_parser.business_view import (
     complete_bond_identity,
     format_business_price,
 )
+from huaxia.bond_parser.extractors import format_trade_date_yyyymmdd
 from huaxia.money_brokers import broker_name
 from huaxia.spot_bond_parser import format_deal_price_display
 
@@ -396,6 +398,11 @@ def _market_leg_form(fields: dict, side: str, value, *, counter=False) -> str:
     return ''
 
 
+def reported_quotes(result: dict) -> list:
+    """补全券名只带回原行情快照。报表的报价笔数及明细均不重复计入该快照。"""
+    return [] if result.get('message_intents') == ['BOND_NAME_COMPLETED'] else result.get('quote_results') or []
+
+
 def _bond_key(code: str | None, name: str | None) -> tuple[str, str]:
     return (str(code or '').split('.')[0], _norm_short_name(name))
 
@@ -442,6 +449,8 @@ class SpotBusinessSheetBuilder:
         self._quote_hist_per_bond_maxlen = 200
         self._quote_hist_max_bonds_per_session = 2048
         self._quote_hist_seq = 0
+        self._previous_quote: dict[str, dict] = {}
+        self._quote_updates: dict[int, dict] = {}
         self._deal_snap: dict[tuple[str, str], dict[str, Any]] = {}
         self._deal_counted: set[tuple[str, str]] = set()
         self._latest_inq: dict[tuple[str, str], dict[str, Any]] = {}
@@ -453,6 +462,7 @@ class SpotBusinessSheetBuilder:
     def finish_session(self, session_key: str) -> None:
         """末条输出已投影，后续不会再查此会话盘口。成交户名仍在出表时回填。"""
         self._quote_hist.pop(session_key, None)
+        self._previous_quote.pop(session_key, None)
 
     # ------------------------------------------------------------------
     def add_message(
@@ -520,7 +530,7 @@ class SpotBusinessSheetBuilder:
                 'updated_message_id': it.get('updated_message_id'), '_seen_message_id': mid,
             }
 
-        quotes = [q for q in (res.get('quote_results') or []) if isinstance(q, dict)]
+        quotes = [q for q in reported_quotes(res) if isinstance(q, dict)]
         deals = [d for d in (res.get('deal_results') or []) if isinstance(d, dict)]
 
         # S7：成交最新状态（state.deals 与本轮 deal_supplements）里的本方户名/分配，供成交行回填
@@ -539,10 +549,22 @@ class SpotBusinessSheetBuilder:
             self._latest_deal_obj[(skey, str(dd['deal_id']))] = dd
         self._supplement_count += len(supplements)
 
-        # 本轮对手行情入会话按券历史（仅对方发出），供询价对手盘口回填；按券码/简称索引避免被他券挤出
-        if not is_sent:
+        # 工作流已判定补名时，报价快照仅用于定位原行情。不能刷新报价时间或重新发布价量。
+        previous = self._previous_quote.pop(skey, None)
+        identity_note = ''
+        if res.get('message_intents') == ['BOND_NAME_COMPLETED']:
+            snapshots = res.get('quote_results') or []
+            correction = snapshots[0] if len(snapshots) == 1 and isinstance(snapshots[0], dict) else {}
+            name = (correction.get('fields') or {}).get('bond_name') or ''
+            qid = correction.get('quote_id') or ''
+            identity_note = f'补全券名 {name}，原报价 {qid}'
+            if is_sent or not self._correct_quote_identity(skey, previous, correction, mid, msg_time):
+                identity_note += '，未匹配到原报价行'
+        elif not is_sent:
             for q in quotes:
-                self._record_quote_hist(skey, mid, msg_time, q)
+                entry = self._record_quote_hist(skey, mid, msg_time, q)
+                if entry and len(quotes) == 1:
+                    self._previous_quote[skey] = entry
 
         # ---------------- 成交 ----------------
         legacy_deals = [r for r in legacy if r.get('intent_category') == '成交' and r.get('counts_as_deal') is not False]
@@ -630,7 +652,9 @@ class SpotBusinessSheetBuilder:
         # ---------------- 覆盖核对 ----------------
         intents = list(res.get('message_intents') or [])
         n_inq = len(legacy_inqs)
-        if (res.get('message_analysis') or {}).get('pending_account'):
+        if identity_note:
+            note = identity_note
+        elif (res.get('message_analysis') or {}).get('pending_account'):
             note = '本轮本方户名归属待核，未回填询价或成交'
         elif any(r.get('counts_as_deal') is False for r in legacy):
             note = '有明示成交价，标的或其他要素待核，未计入成交单'
@@ -779,7 +803,8 @@ class SpotBusinessSheetBuilder:
             'risk_flags_text': risk_txt,
         }
 
-    def _record_quote_hist(self, skey: str, mid: str, msg_time: str, quote: dict[str, Any]) -> None:
+    @staticmethod
+    def _quote_index_keys(quote):
         qf = quote.get('fields') or {}
         b_code, b_name = _bond_key(qf.get('bond_code'), qf.get('bond_name'))
         index_keys: list[str] = []
@@ -787,10 +812,9 @@ class SpotBusinessSheetBuilder:
             index_keys.append(f'code:{b_code}')
         if b_name:
             index_keys.append(f'name:{b_name}')
-        if not index_keys:
-            return
-        self._quote_hist_seq += 1
-        entry = {'_seq': self._quote_hist_seq, 'message_id': mid, 'message_time': msg_time, 'quote': quote}
+        return index_keys
+
+    def _index_quote(self, skey, entry, index_keys):
         by_bond = self._quote_hist[skey]
         for idx_key in index_keys:
             dq = by_bond.get(idx_key)
@@ -802,6 +826,77 @@ class SpotBusinessSheetBuilder:
             dq.append(entry)
         while len(by_bond) > self._quote_hist_max_bonds_per_session:
             by_bond.popitem(last=False)
+
+    def _record_quote_hist(self, skey: str, mid: str, msg_time: str, quote: dict[str, Any]) -> dict | None:
+        keys = self._quote_index_keys(quote)
+        if not keys:
+            return None
+        self._quote_hist_seq += 1
+        entry = {'_seq': self._quote_hist_seq, 'message_id': mid, 'message_time': msg_time,
+                 'quote': quote, 'row_index': len(self.quote_rows)}
+        self._index_quote(skey, entry, keys)
+        return entry
+
+    def _correct_quote_identity(self, skey, previous, correction, mid, msg_time):
+        """只替换原行情的券标识，同一条历史仍沿用原时点和序号。"""
+        qid = correction.get('quote_id')
+        fields = correction.get('fields') or {}
+        if not previous or not qid or not fields.get('bond_name'):
+            return False
+        original = previous['quote']
+        source = previous['message_id']
+        if (qid != original.get('quote_id') or correction.get('name_source_message_id') not in (None, '', mid)
+                or (correction.get('updated_message_id') or correction.get('source_message_id') or source) != source
+                or (previous['message_time'] and msg_time
+                    and format_trade_date_yyyymmdd(previous['message_time']) != format_trade_date_yyyymmdd(msg_time))):
+            return False
+        old = original.get('fields') or {}
+        old_code, old_market = bond_code_parts(old.get('bond_code'), old.get('market'))
+        code, market = bond_code_parts(fields.get('bond_code'), fields.get('market'))
+        if (old_code and code and old_code != code) or (old_market and market and old_market != market):
+            return False
+
+        # 原报价是上一条唯一行情，只有相应索引的末项可以挪到新名称下。
+        by_bond = self._quote_hist[skey]
+        for key in self._quote_index_keys(original):
+            queue = by_bond.get(key)
+            if queue and queue[-1] is previous:
+                queue.pop()
+                if not queue:
+                    del by_bond[key]
+        corrected = {**old, 'bond_name': fields['bond_name'], 'bond_code': code or old_code,
+                     'market': market or old_market}
+        previous['quote'] = {**original, 'fields': corrected}
+        self._index_quote(skey, previous, self._quote_index_keys(previous['quote']))
+
+        # 实时投影可能已交付并清空上一轮行；磁盘工作表则在 finalize 中顺序回填。
+        index = previous['row_index']
+        if index < len(self.quote_rows):
+            row = self.quote_rows[index]
+            if row.get('quote_id') == qid and row.get('message_id') == source:
+                update = {'message_id': source, 'quote_id': qid, 'bond_name': corrected['bond_name'],
+                          'parse_note': '；'.join(filter(None, (row.get('parse_note'), f'消息 {mid} 补全券名')))}
+                if code and (market or not row.get('bond_code')):
+                    update['bond_code'] = bond_code_display(code, market or old_market)
+                if isinstance(self.quote_rows, list):
+                    self.quote_rows[index] = {**row, **update}
+                self._quote_updates[index] = update
+        return True
+
+    def corrected_quote_details(self, rows):
+        """主报告的逐笔报价明细与三表共用已定位的修正。仅调整债券身份列。"""
+        if not self._quote_updates:
+            return rows
+        completed = self._row_factory()
+        for index, row in enumerate(rows):
+            update = self._quote_updates.get(index)
+            if (update and row.get('quote_id') == update['quote_id']
+                    and row.get('message_id') == update['message_id']):
+                row = {**row, 'bond_name': update['bond_name']}
+                if update.get('bond_code'):
+                    row['bond_code'], row['market'] = bond_code_parts(update['bond_code'])
+            completed.append(row)
+        return completed
 
     def _iter_quote_hist_for_bond(self, skey: str, bond_key: tuple[str, str]):
         by_bond = self._quote_hist.get(skey)
@@ -1129,6 +1224,12 @@ class SpotBusinessSheetBuilder:
 
     def finalize(self) -> dict[str, Any]:
         # 磁盘行每次读取都是新对象，回填后必须顺序写入最终表。
+        if self._quote_updates and not isinstance(self.quote_rows, list):
+            completed = self._row_factory()
+            completed.extend({**row, **self._quote_updates[i]} if i in self._quote_updates else row
+                             for i, row in enumerate(self.quote_rows))
+            self.quote_rows = completed
+        self._quote_updates.clear()
         if self.deal_rows:
             completed = self._row_factory()
             completed.extend(self._fill_deal_accounts())
@@ -1147,7 +1248,8 @@ class SpotBusinessSheetBuilder:
         routes = Counter(r['business_route'] for r in self.quote_rows)
         events = Counter(r['deal_event'] for r in self.deal_rows)
         legacy_cat = Counter(r.get('intent_category') for r in self.legacy_rows)
-        no_rows = Counter(r['coverage_note'].split('：')[0] for r in self.coverage_rows if r['coverage_note'])
+        no_rows = Counter('补全券名' if r['coverage_note'].startswith('补全券名') else r['coverage_note'].split('：')[0]
+                          for r in self.coverage_rows if r['coverage_note'])
         return {
             'messages': len(self.coverage_rows),
             'legacy_rows': len(self.legacy_rows),

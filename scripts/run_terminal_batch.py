@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""终端八列及显式指定的旧六列 Excel 共用测试台的导入、回放、逐条核验和导出接口。"""
+"""终端八列、旧五列和旧六列 Excel 共用测试台的导入、回放、逐条核验和导出接口。"""
 from __future__ import annotations
 
 import argparse
@@ -72,7 +72,8 @@ def _check_legacy_turn(row, turn, sessions):
     message = turn.get('message') or {}
     if not isinstance(session, str) or not session or session != message.get('conversation_id'):
         raise BatchError('INVALID_LEGACY_EVIDENCE')
-    group, count = sessions.get(session, (row['group'], 0))
+    declared = row.get('group') or row.get('restored_session') or tuple(sorted((row['sender'], row['receiver'])))
+    group, count = sessions.get(session, (declared, 0))
     direction = message.get('message_direction')
     names = (message.get('our_trader_name'), message.get('counterparty_name'))
     if direction == 'received':
@@ -81,7 +82,7 @@ def _check_legacy_turn(row, turn, sessions):
     time_only = isinstance(raw_row_time, str) and 'T' not in raw_row_time and ' ' not in raw_row_time.strip()
     expected_stamp = _align_ms_timestamp(raw_row_time, time_only=time_only)
     actual_stamp = _align_ms_timestamp(message.get('message_time'), time_only=time_only)
-    if (group != row['group'] or type(turn.get('turn_no')) is not int or turn['turn_no'] != count + 1
+    if (not declared or group != declared or type(turn.get('turn_no')) is not int or turn['turn_no'] != count + 1
             or type(message.get('source_sequence')) is not int or message['source_sequence'] != row['seq']
             or direction not in ('sent', 'received') or names != (row['sender'], row['receiver'])
             or message.get('raw_text') != row['text']
@@ -91,7 +92,7 @@ def _check_legacy_turn(row, turn, sessions):
 
 
 class Tester:
-    def __init__(self, url, domain, timeout, *, legacy_six=False):
+    def __init__(self, url, domain, timeout, *, legacy_six=False, legacy_notes=False):
         endpoint = urlsplit(url)
         if (endpoint.scheme not in ('http', 'https') or not endpoint.hostname or endpoint.username is not None
                 or endpoint.query or endpoint.fragment or not math.isfinite(timeout) or timeout <= 0):
@@ -101,6 +102,7 @@ class Tester:
         self.prefix = endpoint.path.rstrip('/') + '/api/batch/' + ('money/' if domain == 'money_market' else '')
         self.domain = domain
         self.legacy_six = legacy_six
+        self.legacy_notes = legacy_notes
         self.deadline = time.monotonic() + timeout
         self._conn = None
 
@@ -191,11 +193,16 @@ class Tester:
         return metrics
 
     def matches_layout(self, row):
-        if not self.legacy_six:
-            return row.get('terminal') is True
-        return (not row.get('terminal') and type(row.get('seq')) is int
-                and all(isinstance(row.get(k), str) and row[k].strip()
-                        for k in ('group', 'sender', 'receiver', 'time', 'text')))
+        if row.get('terminal'):
+            return row['terminal'] is True and not (self.legacy_six or self.legacy_notes)
+        if self.legacy_notes and (row.get('group') or not re.fullmatch(r's[1-9]\d*', str(row.get('restored_session') or ''))):
+            return False
+        if self.legacy_six and not (isinstance(row.get('group'), str) and row['group'].strip()):
+            return False
+        if row.get('group') and not self.legacy_six:
+            return False
+        return type(row.get('seq')) is int and all(
+            isinstance(row.get(k), str) and row[k].strip() for k in ('sender', 'receiver', 'time', 'text'))
 
     def import_batch(self, path):
         if path.suffix.lower() != '.xlsx' or not 0 < path.stat().st_size <= 16 * 1024 * 1024:
@@ -206,8 +213,10 @@ class Tester:
         metrics = self.check_batch(snapshot, batch_id)
         rows = snapshot['rows']
         if (snapshot['phase'] != 'ready' or len(rows) != metrics['total']
-                or (self.legacy_six and snapshot.get('mode') != 'raw')
+                or ((self.legacy_six or self.legacy_notes) and snapshot.get('mode') != 'raw')
                 or not all(self.matches_layout(row) for row in rows)):
+            if self.legacy_notes:
+                raise BatchError('LEGACY_SESSION_NOTES_REQUIRED')
             raise BatchError('LEGACY_SIX_WORKBOOK_REQUIRED' if self.legacy_six else 'TERMINAL_WORKBOOK_REQUIRED')
         _progress(batch_id=batch_id, phase='ready', total=metrics['total'])
         return self.request(batch_id + '/start', body=b''), batch_id
@@ -248,7 +257,7 @@ class Tester:
         batch_id, workflow_id = snapshot['id'], snapshot['workflow_id']
         keys, run_ids = set(), set()
         legacy_sessions = {}
-        if self.legacy_six and snapshot.get('mode') != 'raw':
+        if (self.legacy_six or self.legacy_notes) and snapshot.get('mode') != 'raw':
             raise BatchError('LEGACY_SIX_WORKBOOK_REQUIRED')
         for ordinal, row in enumerate(snapshot['rows'], 1):
             key = _identifier(row.get('key'), r'[A-Za-z0-9_-]+')
@@ -263,16 +272,16 @@ class Tester:
                     or detail.get('workflow_id') != workflow_id or turn.get('workflow_id') != workflow_id
                     or turn.get('workflow_run_id') != run_id or turn.get('execution_engine') != 'dify-http:' + run_id
                     or turn.get('domain') != self.domain
-                    or (not self.legacy_six and turn.get('session_id') != row.get('session'))
+                    or (row.get('terminal') and turn.get('session_id') != row.get('session'))
                     or message.get('message_id') != batch_id + '-' + key
                     or not isinstance(turn.get('business_rows'), list)
                     or not all(isinstance(item, dict) for item in turn['business_rows'])):
                 raise BatchError('INVALID_WORKFLOW_EVIDENCE')
-            if self.legacy_six:
+            if not row.get('terminal'):
                 _check_legacy_turn(row, turn, legacy_sessions)
             run_ids.add(run_id)
             _progress(row=ordinal, workflow_id=workflow_id, run_id=run_id)
-        if self.legacy_six and len(legacy_sessions) != snapshot['metrics'].get('sessions'):
+        if legacy_sessions and len(legacy_sessions) != snapshot['metrics'].get('sessions'):
             raise BatchError('INVALID_LEGACY_EVIDENCE')
 
 
@@ -281,8 +290,10 @@ def main(argv=None):
     parser.add_argument('--tester-url', default='http://127.0.0.1:' + os.getenv('MSG_TESTER_PORT', '18182'))
     parser.add_argument('--domain', required=True, choices=('spot_bond', 'money_market'))
     source = parser.add_mutually_exclusive_group(required=True)
-    source.add_argument('--input', type=Path, help='原始消息工作簿 .xlsx，默认要求终端八列')
-    parser.add_argument('--legacy-six', action='store_true', help='明确使用带会话与序号的旧六列原始消息表')
+    source.add_argument('--input', type=Path, help='原始消息工作簿 .xlsx，自动识别终端八列和旧五列，旧六列使用 --legacy-six')
+    layout = parser.add_mutually_exclusive_group()
+    layout.add_argument('--legacy-six', action='store_true', help='明确使用带会话与序号的旧六列原始消息表')
+    layout.add_argument('--legacy-notes', action='store_true', help='使用经批注签名验证、可恢复原私聊分段的旧五列表')
     source.add_argument('--batch-id', help='只读核验已启动的批次，不重新运行')
     parser.add_argument('--output', type=Path, required=True, help='新建结果 .xlsx，不覆盖已有文件')
     parser.add_argument('--timeout', type=float, default=86400, help='全程时限（秒），默认 86400，超时可按批次编号继续查询')
@@ -290,7 +301,8 @@ def main(argv=None):
     try:
         if args.output.suffix.lower() != '.xlsx' or args.output.exists() or args.output.is_symlink():
             raise BatchError('NEW_XLSX_OUTPUT_REQUIRED')
-        with Tester(args.tester_url, args.domain, args.timeout, legacy_six=args.legacy_six) as tester:
+        with Tester(args.tester_url, args.domain, args.timeout, legacy_six=args.legacy_six,
+                    legacy_notes=args.legacy_notes) as tester:
             args.output.parent.mkdir(parents=True, exist_ok=True)
             if args.input:
                 snapshot, batch_id = tester.import_batch(args.input)

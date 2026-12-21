@@ -222,6 +222,13 @@ def _resolve_repo_deal_topic() -> str:
     return resolve_repo_deal_topic()
 
 
+def _snapshot_limit(value) -> int:
+    try:
+        return max(1, min(int(value), 1000))
+    except (ValueError, TypeError, OverflowError):
+        return 300
+
+
 class MqWebSocketStreamHub:
     """Kafka -> WebSocket 实时消费广播中心（严格按 `sendTime` 升序维护历史快照与增量推送）。"""
 
@@ -471,7 +478,7 @@ class MqWebSocketStreamHub:
         if topic:
             items = [x for x in items if x.get('topic') == topic]
         # 已按 (sendTime, seq) 严格升序排列，截取最近 limit 条仍保持 sendTime 升序
-        lim = max(1, min(int(limit), 1000))
+        lim = _snapshot_limit(limit)
         return items[-lim:]
 
     def serve_http_upgrade(self, handler: Any, query_params: dict[str, list[str]] | None = None) -> None:
@@ -491,7 +498,7 @@ class MqWebSocketStreamHub:
         domain_f = ((qs.get('domain') or [''])[0]).strip()
         session_f = ((qs.get('session_id') or [''])[0]).strip()
         topic_f = ((qs.get('topic') or [''])[0]).strip()
-        limit_f = int(((qs.get('limit') or ['300'])[0]) or 300)
+        limit_f = _snapshot_limit((qs.get('limit') or ['300'])[0])
 
         accept_val = compute_ws_accept(sec_key)
         sock: socket.socket = handler.connection
@@ -508,7 +515,7 @@ class MqWebSocketStreamHub:
         sub = _WsClientSubscriber(domain_filter=domain_f, session_filter=session_f, topic_filter=topic_f)
         with self._lock:
             self._subscribers.add(sub)
-            init_events = [x for x in self._ordered_events if sub.matches(x)][-max(1, min(limit_f, 1000)):]
+            init_events = [x for x in self._ordered_events if sub.matches(x)][-limit_f:]
             status_info = {
                 'source': 'kafka' if self.kafka_bootstrap_servers else 'local_outbox',
                 'kafka_bootstrap_servers': self.kafka_bootstrap_servers,
@@ -575,7 +582,7 @@ class MqWebSocketStreamHub:
                                     domain=sub.domain_filter,
                                     session_id=sub.session_filter,
                                     topic=sub.topic_filter,
-                                    limit=int(cmd.get('limit') or 300),
+                                    limit=cmd.get('limit', 300),
                                 )
                                 sub.push({
                                     'type': 'mq_snapshot',

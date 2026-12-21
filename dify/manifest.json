@@ -1,10 +1,10 @@
 {
-  "dify/huaxia-single-message.yml": "74cb4b3656bec7ee3d9a8ff6b04edaf633c11db3825af98aea70e85c8e7e98ef",
+  "dify/huaxia-single-message.yml": "8c88e966dea2076b38f5a6752d33454d880e8ebc7383d271e0398d6446773fb2",
   "schemas/contract.json": "b6a6e7677fe331c197013ba8fb3526d5a8a2cd9f4629e6bf80ac8c80b2c48c00",
   "schemas/model-output.schema.json": "39beb4e41f38512ac0e1c9140bc73ee76b21feea2237504be29b497521e83747",
   "prompts/extract.txt": "53c9f82317346568e80e9787f208c102368316a936a8fb14a1906e32941fe971",
-  "huaxia/identity.py": "c94cd1a42268a254420916db1436fa6d9f7e18d58e05c5d98c6226b74c1ffa71",
-  "huaxia/guard.py": "743765a4502c055773f92663bbca2a1b32afcf6ab5a04f7b840d2d5d02a2acbf",
+  "huaxia/identity.py": "8c82f9696af11186e5cacb39238c2e28d9d1827739fbe8dad4d0cc91cc9bcc89",
+  "huaxia/guard.py": "7ccb4397540260b8e74f189756005cf0595bf0239c554241aa4cf8bba66a7684",
   "huaxia/pipeline.py": "ab23457e300e907af57b703736c6e1f2bdca5c12a8cb3234964e893d97e795f9",
   "huaxia/collateral_rules.py": "fa371e612003452040e33d10c5af53801b4d73c8ae1280ffc7f724518a6d0e29",
   "huaxia/repo_rules.py": "95942008d0f8a953c7a4a38e02b72f61a78674be38a3001c6fbe6197ee1b1483",

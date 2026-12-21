@@ -310,15 +310,31 @@ workflow:
           \ `.env` 维护\n   `OwnIdentityProfile`（含 `own_traders` 本方交易员 UIN 清单，默认「在测交易员均为本方交易员」），\n   再通过 `message['identity_profile']`\
           \ 透传给解析引擎与 Dify 沙箱。\n3. 严禁把外部同名机构（华夏银行、华夏基金、华夏久盈、华夏人寿等）、独立简称「华夏」（行内代指华夏银行）\n   或裸外部信托/券商（中信信托、华润信托、中诚、东兴、诺德等）误判为本方。\n\
           4. 脱敏测试语料占位词（中国理财、中国、中国理、XX理财、【】）仅在 `enable_test_mask_aliases=True` 时生效，\n   生产配置默认关闭。\n\"\"\"\nimport copy\nimport\
-          \ json\nimport re\n\n\nOWN_IDENTITY_SCHEMA_VERSION = 'own-identity/v1'\n\nDEFAULT_OWN_IDENTITY_PROFILE = {\n   \
-          \ 'schema_version': OWN_IDENTITY_SCHEMA_VERSION,\n    'canonical_name': '华夏理财',\n    'org_aliases': ['华夏理财', '华夏理财有限责任公司',\
-          \ '华理'],\n    'external_lookalikes': [\n        '华夏银行', '华夏基金', '华夏基金管理', '华夏久盈', '华夏人寿', '华夏保险',\n        '华夏证券',\
-          \ '华夏期货', '华夏资管', '华夏信托', '华夏金融租赁',\n        '中国人寿', '中国银行', '中国建设', '中国工商', '中国农业', '中国民生',\n        '中国光大', '中国平安',\
-          \ '中国信达', '中国华融', '中国东方', '中国长城',\n        '中国银河', '中国国际金融', '中国外贸金融',\n    ],\n    'peer_wealth_managers': [\n\
-          \        '招银', '招商理财', '兴银', '信银', '建信理财', '工银', '中银', '农银',\n        '交银理财', '邮银', '中邮理财', '光大理财', '平安理财', '民生理财',\n\
-          \        '浦银', '苏银', '南银', '宁银', '杭银', '徽银', '上银', '北银',\n        '渤银', '恒丰理财', '广银理财', '青银理财', '贵银理财', '汇华理财',\n\
-          \        '贝莱德建信', '施罗德交银', '高盛工银', '法巴农银', '渝农商理财',\n    ],\n    'external_institution_keywords': [\n        '证券',\
-          \ '基金', '期货', '银行', '保险', '租赁', '人寿', '财险',\n        '资产管理', '国寿资产', '泰康资产', '平安资管', '华泰资管', '东证资管',\n        '人保资产',\
+          \ json\nimport re\n\n\nOWN_IDENTITY_SCHEMA_VERSION = 'own-identity/v1'\n\n\ndef slot_entity_type(role: str) -> str:\n\
+          \    \"\"\"两域统一按业务槽位限定 ES 查询。对手产品仅保留原文。\"\"\"\n    if role in ('inquiry_bond', 'quote_bond', 'deal_bond', 'collateral_bond',\
+          \ 'mentioned_bond', 'focus_bond'):\n        return 'bond'\n    if role == 'our_account':\n        return 'plan'\n\
+          \    if role == 'counterparty_institution':\n        return 'org'\n    return ''\n\n\ndef slot_entity_matches(role:\
+          \ str, entity) -> bool:\n    \"\"\"org 是机构查询别名，机构在统一主数据索引中存为 institution。\"\"\"\n    if not isinstance(entity, dict):\n\
+          \        return False\n    kind = slot_entity_type(role)\n    actual = entity.get('entity_type')\n    return bool(kind\
+          \ and (kind == actual or (kind == 'org' and actual == 'institution')))\n\n\ndef counterparty_org_text(fields: dict)\
+          \ -> str:\n    \"\"\"联系人回落或对手产品占用买卖方原文时，不能把该段送去查机构。\"\"\"\n    name = str(fields.get('counterparty_institution_raw')\
+          \ or '').strip()\n    if not name and not fields.get('counterparty_from_session'):\n        name = str(fields.get('counterparty_name')\
+          \ or '').strip()\n    product = str(fields.get('counterparty_account_raw') or '').strip()\n    if not name or fields.get('counterparty_institution_from_session'):\n\
+          \        return ''\n    if product and product in name:\n        name = name.partition(product)[0].strip(' \\t-—:：,，(（')\n\
+          \    return name\n\n\ndef collateral_own_account(doc: dict, inquiries) -> str:\n    \"\"\"按原询价方向确定本方是融资方还是出资方。方向未明时不借另一方的户名查库。\"\
+          \"\"\n    if doc.get('our_account_raw'):\n        return doc['our_account_raw']\n    direction = doc.get('funding_direction')\n\
+          \    if not direction and doc.get('inquiry_id'):\n        linked = next((i for i in inquiries if i.get('inquiry_id')\
+          \ == doc['inquiry_id']), None)\n        direction = ((linked or {}).get('fields') or {}).get('funding_direction')\n\
+          \    if direction == '借':\n        return doc.get('borrower_account_raw') or ''\n    if direction == '出':\n    \
+          \    return doc.get('lender_account_raw') or ''\n    return ''\n\nDEFAULT_OWN_IDENTITY_PROFILE = {\n    'schema_version':\
+          \ OWN_IDENTITY_SCHEMA_VERSION,\n    'canonical_name': '华夏理财',\n    'org_aliases': ['华夏理财', '华夏理财有限责任公司', '华理'],\n\
+          \    'external_lookalikes': [\n        '华夏银行', '华夏基金', '华夏基金管理', '华夏久盈', '华夏人寿', '华夏保险',\n        '华夏证券', '华夏期货',\
+          \ '华夏资管', '华夏信托', '华夏金融租赁',\n        '中国人寿', '中国银行', '中国建设', '中国工商', '中国农业', '中国民生',\n        '中国光大', '中国平安', '中国信达',\
+          \ '中国华融', '中国东方', '中国长城',\n        '中国银河', '中国国际金融', '中国外贸金融',\n    ],\n    'peer_wealth_managers': [\n        '招银',\
+          \ '招商理财', '兴银', '信银', '建信理财', '工银', '中银', '农银',\n        '交银理财', '邮银', '中邮理财', '光大理财', '平安理财', '民生理财',\n       \
+          \ '浦银', '苏银', '南银', '宁银', '杭银', '徽银', '上银', '北银',\n        '渤银', '恒丰理财', '广银理财', '青银理财', '贵银理财', '汇华理财',\n     \
+          \   '贝莱德建信', '施罗德交银', '高盛工银', '法巴农银', '渝农商理财',\n    ],\n    'external_institution_keywords': [\n        '证券', '基金',\
+          \ '期货', '银行', '保险', '租赁', '人寿', '财险',\n        '资产管理', '资管', '国寿资产', '泰康资产', '平安资管', '华泰资管', '东证资管',\n        '人保资产',\
           \ '太保资产', '太平资产', '新华资产', '阳光资产', '大家资产',\n    ],\n    'own_product_prefixes': [\n        '华夏合盈', '华夏固收', '华夏龙盈',\
           \ '华夏悦享', '华夏稳健',\n        '华夏现金', '华夏添益', '华夏惠盈', '华夏增盈', '华夏纯债',\n    ],\n    'own_managed_series': [\n      \
           \  '耀世', '汇鑫', '信诺', '瑞诚', '班公', '如意宝', '聚鑫', '丰兴',\n    ],\n    'own_account_names': [],\n    'own_trader_uins':\
@@ -393,26 +409,32 @@ workflow:
           \ = ('理财', '证券', '基金', '信托', '资管', '银行', '公司')\n_IN_TEXT_LEFT_BOUNDARY = (\n    r'(?:(?<!\\w)|(?<=[发给请与和跟同帮替定向对为由找问按从到把将叫让是在用走挂放落出买卖收报点拿归属的以经转致待看回约])'\n\
           \    r'|(?<=买自)|(?<=请问)|(?<=我方)|(?<=本方)|(?<=你们)|(?<=我们)|(?<=麻烦)|(?<=烦请)|(?<=通知)|(?<=联系)|(?<=确认)|(?<=委托)|(?<=关于))'\n\
           )\n_IN_TEXT_SHORT_RIGHT_BOUNDARY = (\n    r'(?!\\w)|(?=Z\\d{4,10}\\b)'\n    r'|(?=(?:户|账户|账号|产品|专户|这边|那边|的|出|收|买|卖|要|拿|点|给|发|报|确认|成交|问|询价|报价|做|借|押))'\n\
-          )\n\n\ndef matches_own_org_alias(name, profile=None, *, in_text=False):\n    \"\"\"机构名按完整主体匹配。短别名不得截取另一机构或产品内的同名片段。\"\
-          \"\"\n    text = str(name or '').strip()\n    prof = _as_profile(profile)\n    if not text:\n        return False\n\
-          \    if in_text:\n        text = _strip_external_lookalikes(text, prof)\n    elif is_external_lookalike(text, prof):\n\
-          \        return False\n    left = _IN_TEXT_LEFT_BOUNDARY if in_text else r'^[【\\[(（]*'\n    for alias in (prof.get('canonical_name'),\
+          )\n\n\ndef _channel_account_subject(text, prof):\n    \"\"\"明确以机构为通道或托管前缀时，按分隔符后的独立产品主体判归属。\"\"\"\n    match = re.match(\n\
+          \        r'^.{1,32}?(?:银行|信托|证券|基金|资管|资产管理)(?:股份有限公司|有限责任公司|有限公司)?(?:\\s*托管)?'\n        r'\\s*[-—·/【\\[(（]\\s*(.+?)\\\
+          s*[】\\])）]?$', text,\n    )\n    if match:\n        subject = match[1]\n        if any(subject.startswith(p) for\
+          \ p in prof.get('own_product_prefixes') or () if p):\n            return subject\n        if re.search(r'(?:专户|账户|产品|计划|[0-9一二三四五六七八九十]+[号期])$',\
+          \ subject):\n            if any(subject.startswith(p) for p in prof.get('org_aliases') or () if p):\n          \
+          \      return subject\n    return text\n\n\ndef matches_own_org_alias(name, profile=None, *, in_text=False):\n \
+          \   \"\"\"机构名按完整主体匹配。短别名不得截取另一机构或产品内的同名片段。\"\"\"\n    text = str(name or '').strip()\n    prof = _as_profile(profile)\n\
+          \    if not text:\n        return False\n    if in_text:\n        text = _strip_external_lookalikes(text, prof)\n\
+          \    else:\n        text = _channel_account_subject(text, prof)\n        if is_external_lookalike(text, prof):\n\
+          \            return False\n    left = _IN_TEXT_LEFT_BOUNDARY if in_text else r'^[【\\[(（]*'\n    for alias in (prof.get('canonical_name'),\
           \ *(prof.get('org_aliases') or ())):\n        if not alias or alias not in text:\n            continue\n       \
           \ if text == alias:\n            return True\n        # 全称及明确的机构品牌允许通道前缀及中间产品系列词（如「外贸信托-华夏理财清溪29号」）。\n        if\
           \ len(alias) > 2 and re.search(\n                r'[-—·/【\\[(（\\s]' + re.escape(alias)\n                + r'[\\\
           u4e00-\\u9fffA-Za-z0-9·_()（）]{0,20}?(?:\\d{1,6}|[一二三四五六七八九十百零〇]+)(?:号|期)',\n                text, re.I):\n     \
           \       return True\n        is_full_brand = len(alias) > 2 and alias.endswith(_FULL_ORG_BRAND_SUFFIXES)\n     \
           \   if is_full_brand:\n            suffix = ''\n        elif in_text:\n            suffix = _IN_TEXT_SHORT_RIGHT_BOUNDARY\n\
-          \        else:\n            suffix = r'(?!\\w)|(?=Z\\d{4,10}\\b)'\n        if re.search(left + re.escape(alias)\
-          \ + '(?:' + suffix + ')', text):\n            return True\n    return False\n\n\ndef classify_institution_tier(name,\
+          \        else:\n            suffix = r'(?!\\w)|(?=Z\\d{4,10}\\b)|(?=(?:户|专户|账户)[】\\])）]?$)'\n        if re.search(left\
+          \ + re.escape(alias) + '(?:' + suffix + ')', text):\n            return True\n    return False\n\n\ndef classify_institution_tier(name,\
           \ profile=None, *, clean_fn=None):\n    \"\"\"分级判定买/卖方或账户名称的本方归属优先级：\n    - 0：明确外部机构（同业理财、外部同名近邻、券商/银行/基金/保险/资管、裸外部信托或独立『华夏』）\n\
           \    - 2：强本方标识（本方机构别名、本方产品前缀、配置的本方产品户名；开启脱敏兼容时含测试占位词）\n    - 1：未命中外部排除的本方受托系列产品（如『中诚信托汇鑫69号』，仅在含受托系列词时命中，裸信托公司一律\
           \ 0）\n    \"\"\"\n    raw = str(name or '').strip()\n    s = str(clean_fn(raw) if callable(clean_fn) else raw).strip()\n\
           \    if not s:\n        return 0\n    prof = _as_profile(profile)\n\n    # 1. 显式配置的本方精确产品/专户名优先（即便挂在外部信托通道名下）\n\
           \    for acc in prof.get('own_account_names') or ():\n        if acc and (acc == s or acc in s):\n            return\
-          \ 2\n\n    # 2. 强外部同名近邻与同业银行理财直接排除\n    if any(ex and ex in s for ex in prof.get('external_lookalikes') or ()):\n\
-          \        return 0\n    if any(peer and peer in s for peer in prof.get('peer_wealth_managers') or ()):\n        return\
-          \ 0\n\n    # 3. 强本方机构别名与本方产品前缀（如 华夏理财 / 华理 / 华夏合盈46号）\n    prod_prefixes = tuple(prof.get('own_product_prefixes')\
+          \ 2\n\n    s = _channel_account_subject(s, prof)\n    # 2. 强外部同名近邻与同业银行理财直接排除\n    if any(ex and ex in s for ex\
+          \ in prof.get('external_lookalikes') or ()):\n        return 0\n    if any(peer and peer in s for peer in prof.get('peer_wealth_managers')\
+          \ or ()):\n        return 0\n\n    # 3. 强本方机构别名与本方产品前缀（如 华夏理财 / 华理 / 华夏合盈46号）\n    prod_prefixes = tuple(prof.get('own_product_prefixes')\
           \ or ())\n    has_strong_brand = matches_own_org_alias(s, prof)\n    has_own_prod = any(pref and pref in s for pref\
           \ in prod_prefixes)\n\n    # 外部机构类别词排除（除非同时含强本方品牌，如「华夏理财...基金型产品」）\n    if not has_strong_brand and not has_own_prod:\n\
           \        if any(ext and ext in s for ext in prof.get('external_institution_keywords') or ()):\n            return\
@@ -1018,7 +1040,7 @@ workflow:
           \ fn(text, profile)\n\n\ndef _detect_directions(text):\n    # Do not treat 发出/出错/看不出 or a request for somebody else's\
           \ offer as own lending.\n    borrow = bool(re.search(\n        r'(?<!不)(?<!没)(?<!未)(?<!非)正回购|'\n        r'(?<!不)(?<!没)(?<!未)(?<!出)(?:借(?!出|期)|融入)|'\n\
           \        r'(?:^|[\\s，,；;])收(?=$|\\s|资金|隔夜|整量|国股|信用|\\d)', text))\n    lend = bool(re.search(\n        r'(?<!不)(?<!没)(?<!未)(?<!非)逆回购|'\n\
-          \        r'(?<!不)(?<!没)(?<!未)(?:出借|借出)|(?<!不)(?<!没)(?<!未)融出|'\n        r'(?<!发)(?<!看不)(?<!不)(?<!没)(?<!未)出(?=$|[\\\
+          \        r'(?<!不)(?<!没)(?<!未)(?:出借|借出)|(?<!不)(?<!没)(?<!未)融出|'\n        r'(?<!发)(?<!借)(?<!看不)(?<!不)(?<!没)(?<!未)出(?=$|[\\\
           s，,；;:：0-9]|资金|隔夜|宽松|整量|信用|存单|利率|上清|中债|在账|国股|地方|二级|社保|货币|早还|[一二三四五六七八九十百千万亿])', text))\n    if borrow and re.search(r'有老板出|谁出|求出',\
           \ text):\n        lend = False\n    return ({'借'} if borrow else set()) | ({'出'} if lend else set())\n\n\ndef _repo(raw,\
           \ source_text, message_direction, identity_profile=None):\n    c = load_contract()\n    r = copy.deepcopy(c['repo_defaults']);\
@@ -2311,15 +2333,31 @@ workflow:
           \ `.env` 维护\n   `OwnIdentityProfile`（含 `own_traders` 本方交易员 UIN 清单，默认「在测交易员均为本方交易员」），\n   再通过 `message['identity_profile']`\
           \ 透传给解析引擎与 Dify 沙箱。\n3. 严禁把外部同名机构（华夏银行、华夏基金、华夏久盈、华夏人寿等）、独立简称「华夏」（行内代指华夏银行）\n   或裸外部信托/券商（中信信托、华润信托、中诚、东兴、诺德等）误判为本方。\n\
           4. 脱敏测试语料占位词（中国理财、中国、中国理、XX理财、【】）仅在 `enable_test_mask_aliases=True` 时生效，\n   生产配置默认关闭。\n\"\"\"\nimport copy\nimport\
-          \ json\nimport re\n\n\nOWN_IDENTITY_SCHEMA_VERSION = 'own-identity/v1'\n\nDEFAULT_OWN_IDENTITY_PROFILE = {\n   \
-          \ 'schema_version': OWN_IDENTITY_SCHEMA_VERSION,\n    'canonical_name': '华夏理财',\n    'org_aliases': ['华夏理财', '华夏理财有限责任公司',\
-          \ '华理'],\n    'external_lookalikes': [\n        '华夏银行', '华夏基金', '华夏基金管理', '华夏久盈', '华夏人寿', '华夏保险',\n        '华夏证券',\
-          \ '华夏期货', '华夏资管', '华夏信托', '华夏金融租赁',\n        '中国人寿', '中国银行', '中国建设', '中国工商', '中国农业', '中国民生',\n        '中国光大', '中国平安',\
-          \ '中国信达', '中国华融', '中国东方', '中国长城',\n        '中国银河', '中国国际金融', '中国外贸金融',\n    ],\n    'peer_wealth_managers': [\n\
-          \        '招银', '招商理财', '兴银', '信银', '建信理财', '工银', '中银', '农银',\n        '交银理财', '邮银', '中邮理财', '光大理财', '平安理财', '民生理财',\n\
-          \        '浦银', '苏银', '南银', '宁银', '杭银', '徽银', '上银', '北银',\n        '渤银', '恒丰理财', '广银理财', '青银理财', '贵银理财', '汇华理财',\n\
-          \        '贝莱德建信', '施罗德交银', '高盛工银', '法巴农银', '渝农商理财',\n    ],\n    'external_institution_keywords': [\n        '证券',\
-          \ '基金', '期货', '银行', '保险', '租赁', '人寿', '财险',\n        '资产管理', '国寿资产', '泰康资产', '平安资管', '华泰资管', '东证资管',\n        '人保资产',\
+          \ json\nimport re\n\n\nOWN_IDENTITY_SCHEMA_VERSION = 'own-identity/v1'\n\n\ndef slot_entity_type(role: str) -> str:\n\
+          \    \"\"\"两域统一按业务槽位限定 ES 查询。对手产品仅保留原文。\"\"\"\n    if role in ('inquiry_bond', 'quote_bond', 'deal_bond', 'collateral_bond',\
+          \ 'mentioned_bond', 'focus_bond'):\n        return 'bond'\n    if role == 'our_account':\n        return 'plan'\n\
+          \    if role == 'counterparty_institution':\n        return 'org'\n    return ''\n\n\ndef slot_entity_matches(role:\
+          \ str, entity) -> bool:\n    \"\"\"org 是机构查询别名，机构在统一主数据索引中存为 institution。\"\"\"\n    if not isinstance(entity, dict):\n\
+          \        return False\n    kind = slot_entity_type(role)\n    actual = entity.get('entity_type')\n    return bool(kind\
+          \ and (kind == actual or (kind == 'org' and actual == 'institution')))\n\n\ndef counterparty_org_text(fields: dict)\
+          \ -> str:\n    \"\"\"联系人回落或对手产品占用买卖方原文时，不能把该段送去查机构。\"\"\"\n    name = str(fields.get('counterparty_institution_raw')\
+          \ or '').strip()\n    if not name and not fields.get('counterparty_from_session'):\n        name = str(fields.get('counterparty_name')\
+          \ or '').strip()\n    product = str(fields.get('counterparty_account_raw') or '').strip()\n    if not name or fields.get('counterparty_institution_from_session'):\n\
+          \        return ''\n    if product and product in name:\n        name = name.partition(product)[0].strip(' \\t-—:：,，(（')\n\
+          \    return name\n\n\ndef collateral_own_account(doc: dict, inquiries) -> str:\n    \"\"\"按原询价方向确定本方是融资方还是出资方。方向未明时不借另一方的户名查库。\"\
+          \"\"\n    if doc.get('our_account_raw'):\n        return doc['our_account_raw']\n    direction = doc.get('funding_direction')\n\
+          \    if not direction and doc.get('inquiry_id'):\n        linked = next((i for i in inquiries if i.get('inquiry_id')\
+          \ == doc['inquiry_id']), None)\n        direction = ((linked or {}).get('fields') or {}).get('funding_direction')\n\
+          \    if direction == '借':\n        return doc.get('borrower_account_raw') or ''\n    if direction == '出':\n    \
+          \    return doc.get('lender_account_raw') or ''\n    return ''\n\nDEFAULT_OWN_IDENTITY_PROFILE = {\n    'schema_version':\
+          \ OWN_IDENTITY_SCHEMA_VERSION,\n    'canonical_name': '华夏理财',\n    'org_aliases': ['华夏理财', '华夏理财有限责任公司', '华理'],\n\
+          \    'external_lookalikes': [\n        '华夏银行', '华夏基金', '华夏基金管理', '华夏久盈', '华夏人寿', '华夏保险',\n        '华夏证券', '华夏期货',\
+          \ '华夏资管', '华夏信托', '华夏金融租赁',\n        '中国人寿', '中国银行', '中国建设', '中国工商', '中国农业', '中国民生',\n        '中国光大', '中国平安', '中国信达',\
+          \ '中国华融', '中国东方', '中国长城',\n        '中国银河', '中国国际金融', '中国外贸金融',\n    ],\n    'peer_wealth_managers': [\n        '招银',\
+          \ '招商理财', '兴银', '信银', '建信理财', '工银', '中银', '农银',\n        '交银理财', '邮银', '中邮理财', '光大理财', '平安理财', '民生理财',\n       \
+          \ '浦银', '苏银', '南银', '宁银', '杭银', '徽银', '上银', '北银',\n        '渤银', '恒丰理财', '广银理财', '青银理财', '贵银理财', '汇华理财',\n     \
+          \   '贝莱德建信', '施罗德交银', '高盛工银', '法巴农银', '渝农商理财',\n    ],\n    'external_institution_keywords': [\n        '证券', '基金',\
+          \ '期货', '银行', '保险', '租赁', '人寿', '财险',\n        '资产管理', '资管', '国寿资产', '泰康资产', '平安资管', '华泰资管', '东证资管',\n        '人保资产',\
           \ '太保资产', '太平资产', '新华资产', '阳光资产', '大家资产',\n    ],\n    'own_product_prefixes': [\n        '华夏合盈', '华夏固收', '华夏龙盈',\
           \ '华夏悦享', '华夏稳健',\n        '华夏现金', '华夏添益', '华夏惠盈', '华夏增盈', '华夏纯债',\n    ],\n    'own_managed_series': [\n      \
           \  '耀世', '汇鑫', '信诺', '瑞诚', '班公', '如意宝', '聚鑫', '丰兴',\n    ],\n    'own_account_names': [],\n    'own_trader_uins':\
@@ -2394,26 +2432,32 @@ workflow:
           \ = ('理财', '证券', '基金', '信托', '资管', '银行', '公司')\n_IN_TEXT_LEFT_BOUNDARY = (\n    r'(?:(?<!\\w)|(?<=[发给请与和跟同帮替定向对为由找问按从到把将叫让是在用走挂放落出买卖收报点拿归属的以经转致待看回约])'\n\
           \    r'|(?<=买自)|(?<=请问)|(?<=我方)|(?<=本方)|(?<=你们)|(?<=我们)|(?<=麻烦)|(?<=烦请)|(?<=通知)|(?<=联系)|(?<=确认)|(?<=委托)|(?<=关于))'\n\
           )\n_IN_TEXT_SHORT_RIGHT_BOUNDARY = (\n    r'(?!\\w)|(?=Z\\d{4,10}\\b)'\n    r'|(?=(?:户|账户|账号|产品|专户|这边|那边|的|出|收|买|卖|要|拿|点|给|发|报|确认|成交|问|询价|报价|做|借|押))'\n\
-          )\n\n\ndef matches_own_org_alias(name, profile=None, *, in_text=False):\n    \"\"\"机构名按完整主体匹配。短别名不得截取另一机构或产品内的同名片段。\"\
-          \"\"\n    text = str(name or '').strip()\n    prof = _as_profile(profile)\n    if not text:\n        return False\n\
-          \    if in_text:\n        text = _strip_external_lookalikes(text, prof)\n    elif is_external_lookalike(text, prof):\n\
-          \        return False\n    left = _IN_TEXT_LEFT_BOUNDARY if in_text else r'^[【\\[(（]*'\n    for alias in (prof.get('canonical_name'),\
+          )\n\n\ndef _channel_account_subject(text, prof):\n    \"\"\"明确以机构为通道或托管前缀时，按分隔符后的独立产品主体判归属。\"\"\"\n    match = re.match(\n\
+          \        r'^.{1,32}?(?:银行|信托|证券|基金|资管|资产管理)(?:股份有限公司|有限责任公司|有限公司)?(?:\\s*托管)?'\n        r'\\s*[-—·/【\\[(（]\\s*(.+?)\\\
+          s*[】\\])）]?$', text,\n    )\n    if match:\n        subject = match[1]\n        if any(subject.startswith(p) for\
+          \ p in prof.get('own_product_prefixes') or () if p):\n            return subject\n        if re.search(r'(?:专户|账户|产品|计划|[0-9一二三四五六七八九十]+[号期])$',\
+          \ subject):\n            if any(subject.startswith(p) for p in prof.get('org_aliases') or () if p):\n          \
+          \      return subject\n    return text\n\n\ndef matches_own_org_alias(name, profile=None, *, in_text=False):\n \
+          \   \"\"\"机构名按完整主体匹配。短别名不得截取另一机构或产品内的同名片段。\"\"\"\n    text = str(name or '').strip()\n    prof = _as_profile(profile)\n\
+          \    if not text:\n        return False\n    if in_text:\n        text = _strip_external_lookalikes(text, prof)\n\
+          \    else:\n        text = _channel_account_subject(text, prof)\n        if is_external_lookalike(text, prof):\n\
+          \            return False\n    left = _IN_TEXT_LEFT_BOUNDARY if in_text else r'^[【\\[(（]*'\n    for alias in (prof.get('canonical_name'),\
           \ *(prof.get('org_aliases') or ())):\n        if not alias or alias not in text:\n            continue\n       \
           \ if text == alias:\n            return True\n        # 全称及明确的机构品牌允许通道前缀及中间产品系列词（如「外贸信托-华夏理财清溪29号」）。\n        if\
           \ len(alias) > 2 and re.search(\n                r'[-—·/【\\[(（\\s]' + re.escape(alias)\n                + r'[\\\
           u4e00-\\u9fffA-Za-z0-9·_()（）]{0,20}?(?:\\d{1,6}|[一二三四五六七八九十百零〇]+)(?:号|期)',\n                text, re.I):\n     \
           \       return True\n        is_full_brand = len(alias) > 2 and alias.endswith(_FULL_ORG_BRAND_SUFFIXES)\n     \
           \   if is_full_brand:\n            suffix = ''\n        elif in_text:\n            suffix = _IN_TEXT_SHORT_RIGHT_BOUNDARY\n\
-          \        else:\n            suffix = r'(?!\\w)|(?=Z\\d{4,10}\\b)'\n        if re.search(left + re.escape(alias)\
-          \ + '(?:' + suffix + ')', text):\n            return True\n    return False\n\n\ndef classify_institution_tier(name,\
+          \        else:\n            suffix = r'(?!\\w)|(?=Z\\d{4,10}\\b)|(?=(?:户|专户|账户)[】\\])）]?$)'\n        if re.search(left\
+          \ + re.escape(alias) + '(?:' + suffix + ')', text):\n            return True\n    return False\n\n\ndef classify_institution_tier(name,\
           \ profile=None, *, clean_fn=None):\n    \"\"\"分级判定买/卖方或账户名称的本方归属优先级：\n    - 0：明确外部机构（同业理财、外部同名近邻、券商/银行/基金/保险/资管、裸外部信托或独立『华夏』）\n\
           \    - 2：强本方标识（本方机构别名、本方产品前缀、配置的本方产品户名；开启脱敏兼容时含测试占位词）\n    - 1：未命中外部排除的本方受托系列产品（如『中诚信托汇鑫69号』，仅在含受托系列词时命中，裸信托公司一律\
           \ 0）\n    \"\"\"\n    raw = str(name or '').strip()\n    s = str(clean_fn(raw) if callable(clean_fn) else raw).strip()\n\
           \    if not s:\n        return 0\n    prof = _as_profile(profile)\n\n    # 1. 显式配置的本方精确产品/专户名优先（即便挂在外部信托通道名下）\n\
           \    for acc in prof.get('own_account_names') or ():\n        if acc and (acc == s or acc in s):\n            return\
-          \ 2\n\n    # 2. 强外部同名近邻与同业银行理财直接排除\n    if any(ex and ex in s for ex in prof.get('external_lookalikes') or ()):\n\
-          \        return 0\n    if any(peer and peer in s for peer in prof.get('peer_wealth_managers') or ()):\n        return\
-          \ 0\n\n    # 3. 强本方机构别名与本方产品前缀（如 华夏理财 / 华理 / 华夏合盈46号）\n    prod_prefixes = tuple(prof.get('own_product_prefixes')\
+          \ 2\n\n    s = _channel_account_subject(s, prof)\n    # 2. 强外部同名近邻与同业银行理财直接排除\n    if any(ex and ex in s for ex\
+          \ in prof.get('external_lookalikes') or ()):\n        return 0\n    if any(peer and peer in s for peer in prof.get('peer_wealth_managers')\
+          \ or ()):\n        return 0\n\n    # 3. 强本方机构别名与本方产品前缀（如 华夏理财 / 华理 / 华夏合盈46号）\n    prod_prefixes = tuple(prof.get('own_product_prefixes')\
           \ or ())\n    has_strong_brand = matches_own_org_alias(s, prof)\n    has_own_prod = any(pref and pref in s for pref\
           \ in prod_prefixes)\n\n    # 外部机构类别词排除（除非同时含强本方品牌，如「华夏理财...基金型产品」）\n    if not has_strong_brand and not has_own_prod:\n\
           \        if any(ext and ext in s for ext in prof.get('external_institution_keywords') or ()):\n            return\
@@ -3019,7 +3063,7 @@ workflow:
           \ fn(text, profile)\n\n\ndef _detect_directions(text):\n    # Do not treat 发出/出错/看不出 or a request for somebody else's\
           \ offer as own lending.\n    borrow = bool(re.search(\n        r'(?<!不)(?<!没)(?<!未)(?<!非)正回购|'\n        r'(?<!不)(?<!没)(?<!未)(?<!出)(?:借(?!出|期)|融入)|'\n\
           \        r'(?:^|[\\s，,；;])收(?=$|\\s|资金|隔夜|整量|国股|信用|\\d)', text))\n    lend = bool(re.search(\n        r'(?<!不)(?<!没)(?<!未)(?<!非)逆回购|'\n\
-          \        r'(?<!不)(?<!没)(?<!未)(?:出借|借出)|(?<!不)(?<!没)(?<!未)融出|'\n        r'(?<!发)(?<!看不)(?<!不)(?<!没)(?<!未)出(?=$|[\\\
+          \        r'(?<!不)(?<!没)(?<!未)(?:出借|借出)|(?<!不)(?<!没)(?<!未)融出|'\n        r'(?<!发)(?<!借)(?<!看不)(?<!不)(?<!没)(?<!未)出(?=$|[\\\
           s，,；;:：0-9]|资金|隔夜|宽松|整量|信用|存单|利率|上清|中债|在账|国股|地方|二级|社保|货币|早还|[一二三四五六七八九十百千万亿])', text))\n    if borrow and re.search(r'有老板出|谁出|求出',\
           \ text):\n        lend = False\n    return ({'借'} if borrow else set()) | ({'出'} if lend else set())\n\n\ndef _repo(raw,\
           \ source_text, message_direction, identity_profile=None):\n    c = load_contract()\n    r = copy.deepcopy(c['repo_defaults']);\
@@ -3858,15 +3902,31 @@ workflow:
           \ `.env` 维护\n   `OwnIdentityProfile`（含 `own_traders` 本方交易员 UIN 清单，默认「在测交易员均为本方交易员」），\n   再通过 `message['identity_profile']`\
           \ 透传给解析引擎与 Dify 沙箱。\n3. 严禁把外部同名机构（华夏银行、华夏基金、华夏久盈、华夏人寿等）、独立简称「华夏」（行内代指华夏银行）\n   或裸外部信托/券商（中信信托、华润信托、中诚、东兴、诺德等）误判为本方。\n\
           4. 脱敏测试语料占位词（中国理财、中国、中国理、XX理财、【】）仅在 `enable_test_mask_aliases=True` 时生效，\n   生产配置默认关闭。\n\"\"\"\nimport copy\nimport\
-          \ json\nimport re\n\n\nOWN_IDENTITY_SCHEMA_VERSION = 'own-identity/v1'\n\nDEFAULT_OWN_IDENTITY_PROFILE = {\n   \
-          \ 'schema_version': OWN_IDENTITY_SCHEMA_VERSION,\n    'canonical_name': '华夏理财',\n    'org_aliases': ['华夏理财', '华夏理财有限责任公司',\
-          \ '华理'],\n    'external_lookalikes': [\n        '华夏银行', '华夏基金', '华夏基金管理', '华夏久盈', '华夏人寿', '华夏保险',\n        '华夏证券',\
-          \ '华夏期货', '华夏资管', '华夏信托', '华夏金融租赁',\n        '中国人寿', '中国银行', '中国建设', '中国工商', '中国农业', '中国民生',\n        '中国光大', '中国平安',\
-          \ '中国信达', '中国华融', '中国东方', '中国长城',\n        '中国银河', '中国国际金融', '中国外贸金融',\n    ],\n    'peer_wealth_managers': [\n\
-          \        '招银', '招商理财', '兴银', '信银', '建信理财', '工银', '中银', '农银',\n        '交银理财', '邮银', '中邮理财', '光大理财', '平安理财', '民生理财',\n\
-          \        '浦银', '苏银', '南银', '宁银', '杭银', '徽银', '上银', '北银',\n        '渤银', '恒丰理财', '广银理财', '青银理财', '贵银理财', '汇华理财',\n\
-          \        '贝莱德建信', '施罗德交银', '高盛工银', '法巴农银', '渝农商理财',\n    ],\n    'external_institution_keywords': [\n        '证券',\
-          \ '基金', '期货', '银行', '保险', '租赁', '人寿', '财险',\n        '资产管理', '国寿资产', '泰康资产', '平安资管', '华泰资管', '东证资管',\n        '人保资产',\
+          \ json\nimport re\n\n\nOWN_IDENTITY_SCHEMA_VERSION = 'own-identity/v1'\n\n\ndef slot_entity_type(role: str) -> str:\n\
+          \    \"\"\"两域统一按业务槽位限定 ES 查询。对手产品仅保留原文。\"\"\"\n    if role in ('inquiry_bond', 'quote_bond', 'deal_bond', 'collateral_bond',\
+          \ 'mentioned_bond', 'focus_bond'):\n        return 'bond'\n    if role == 'our_account':\n        return 'plan'\n\
+          \    if role == 'counterparty_institution':\n        return 'org'\n    return ''\n\n\ndef slot_entity_matches(role:\
+          \ str, entity) -> bool:\n    \"\"\"org 是机构查询别名，机构在统一主数据索引中存为 institution。\"\"\"\n    if not isinstance(entity, dict):\n\
+          \        return False\n    kind = slot_entity_type(role)\n    actual = entity.get('entity_type')\n    return bool(kind\
+          \ and (kind == actual or (kind == 'org' and actual == 'institution')))\n\n\ndef counterparty_org_text(fields: dict)\
+          \ -> str:\n    \"\"\"联系人回落或对手产品占用买卖方原文时，不能把该段送去查机构。\"\"\"\n    name = str(fields.get('counterparty_institution_raw')\
+          \ or '').strip()\n    if not name and not fields.get('counterparty_from_session'):\n        name = str(fields.get('counterparty_name')\
+          \ or '').strip()\n    product = str(fields.get('counterparty_account_raw') or '').strip()\n    if not name or fields.get('counterparty_institution_from_session'):\n\
+          \        return ''\n    if product and product in name:\n        name = name.partition(product)[0].strip(' \\t-—:：,，(（')\n\
+          \    return name\n\n\ndef collateral_own_account(doc: dict, inquiries) -> str:\n    \"\"\"按原询价方向确定本方是融资方还是出资方。方向未明时不借另一方的户名查库。\"\
+          \"\"\n    if doc.get('our_account_raw'):\n        return doc['our_account_raw']\n    direction = doc.get('funding_direction')\n\
+          \    if not direction and doc.get('inquiry_id'):\n        linked = next((i for i in inquiries if i.get('inquiry_id')\
+          \ == doc['inquiry_id']), None)\n        direction = ((linked or {}).get('fields') or {}).get('funding_direction')\n\
+          \    if direction == '借':\n        return doc.get('borrower_account_raw') or ''\n    if direction == '出':\n    \
+          \    return doc.get('lender_account_raw') or ''\n    return ''\n\nDEFAULT_OWN_IDENTITY_PROFILE = {\n    'schema_version':\
+          \ OWN_IDENTITY_SCHEMA_VERSION,\n    'canonical_name': '华夏理财',\n    'org_aliases': ['华夏理财', '华夏理财有限责任公司', '华理'],\n\
+          \    'external_lookalikes': [\n        '华夏银行', '华夏基金', '华夏基金管理', '华夏久盈', '华夏人寿', '华夏保险',\n        '华夏证券', '华夏期货',\
+          \ '华夏资管', '华夏信托', '华夏金融租赁',\n        '中国人寿', '中国银行', '中国建设', '中国工商', '中国农业', '中国民生',\n        '中国光大', '中国平安', '中国信达',\
+          \ '中国华融', '中国东方', '中国长城',\n        '中国银河', '中国国际金融', '中国外贸金融',\n    ],\n    'peer_wealth_managers': [\n        '招银',\
+          \ '招商理财', '兴银', '信银', '建信理财', '工银', '中银', '农银',\n        '交银理财', '邮银', '中邮理财', '光大理财', '平安理财', '民生理财',\n       \
+          \ '浦银', '苏银', '南银', '宁银', '杭银', '徽银', '上银', '北银',\n        '渤银', '恒丰理财', '广银理财', '青银理财', '贵银理财', '汇华理财',\n     \
+          \   '贝莱德建信', '施罗德交银', '高盛工银', '法巴农银', '渝农商理财',\n    ],\n    'external_institution_keywords': [\n        '证券', '基金',\
+          \ '期货', '银行', '保险', '租赁', '人寿', '财险',\n        '资产管理', '资管', '国寿资产', '泰康资产', '平安资管', '华泰资管', '东证资管',\n        '人保资产',\
           \ '太保资产', '太平资产', '新华资产', '阳光资产', '大家资产',\n    ],\n    'own_product_prefixes': [\n        '华夏合盈', '华夏固收', '华夏龙盈',\
           \ '华夏悦享', '华夏稳健',\n        '华夏现金', '华夏添益', '华夏惠盈', '华夏增盈', '华夏纯债',\n    ],\n    'own_managed_series': [\n      \
           \  '耀世', '汇鑫', '信诺', '瑞诚', '班公', '如意宝', '聚鑫', '丰兴',\n    ],\n    'own_account_names': [],\n    'own_trader_uins':\
@@ -3941,26 +4001,32 @@ workflow:
           \ = ('理财', '证券', '基金', '信托', '资管', '银行', '公司')\n_IN_TEXT_LEFT_BOUNDARY = (\n    r'(?:(?<!\\w)|(?<=[发给请与和跟同帮替定向对为由找问按从到把将叫让是在用走挂放落出买卖收报点拿归属的以经转致待看回约])'\n\
           \    r'|(?<=买自)|(?<=请问)|(?<=我方)|(?<=本方)|(?<=你们)|(?<=我们)|(?<=麻烦)|(?<=烦请)|(?<=通知)|(?<=联系)|(?<=确认)|(?<=委托)|(?<=关于))'\n\
           )\n_IN_TEXT_SHORT_RIGHT_BOUNDARY = (\n    r'(?!\\w)|(?=Z\\d{4,10}\\b)'\n    r'|(?=(?:户|账户|账号|产品|专户|这边|那边|的|出|收|买|卖|要|拿|点|给|发|报|确认|成交|问|询价|报价|做|借|押))'\n\
-          )\n\n\ndef matches_own_org_alias(name, profile=None, *, in_text=False):\n    \"\"\"机构名按完整主体匹配。短别名不得截取另一机构或产品内的同名片段。\"\
-          \"\"\n    text = str(name or '').strip()\n    prof = _as_profile(profile)\n    if not text:\n        return False\n\
-          \    if in_text:\n        text = _strip_external_lookalikes(text, prof)\n    elif is_external_lookalike(text, prof):\n\
-          \        return False\n    left = _IN_TEXT_LEFT_BOUNDARY if in_text else r'^[【\\[(（]*'\n    for alias in (prof.get('canonical_name'),\
+          )\n\n\ndef _channel_account_subject(text, prof):\n    \"\"\"明确以机构为通道或托管前缀时，按分隔符后的独立产品主体判归属。\"\"\"\n    match = re.match(\n\
+          \        r'^.{1,32}?(?:银行|信托|证券|基金|资管|资产管理)(?:股份有限公司|有限责任公司|有限公司)?(?:\\s*托管)?'\n        r'\\s*[-—·/【\\[(（]\\s*(.+?)\\\
+          s*[】\\])）]?$', text,\n    )\n    if match:\n        subject = match[1]\n        if any(subject.startswith(p) for\
+          \ p in prof.get('own_product_prefixes') or () if p):\n            return subject\n        if re.search(r'(?:专户|账户|产品|计划|[0-9一二三四五六七八九十]+[号期])$',\
+          \ subject):\n            if any(subject.startswith(p) for p in prof.get('org_aliases') or () if p):\n          \
+          \      return subject\n    return text\n\n\ndef matches_own_org_alias(name, profile=None, *, in_text=False):\n \
+          \   \"\"\"机构名按完整主体匹配。短别名不得截取另一机构或产品内的同名片段。\"\"\"\n    text = str(name or '').strip()\n    prof = _as_profile(profile)\n\
+          \    if not text:\n        return False\n    if in_text:\n        text = _strip_external_lookalikes(text, prof)\n\
+          \    else:\n        text = _channel_account_subject(text, prof)\n        if is_external_lookalike(text, prof):\n\
+          \            return False\n    left = _IN_TEXT_LEFT_BOUNDARY if in_text else r'^[【\\[(（]*'\n    for alias in (prof.get('canonical_name'),\
           \ *(prof.get('org_aliases') or ())):\n        if not alias or alias not in text:\n            continue\n       \
           \ if text == alias:\n            return True\n        # 全称及明确的机构品牌允许通道前缀及中间产品系列词（如「外贸信托-华夏理财清溪29号」）。\n        if\
           \ len(alias) > 2 and re.search(\n                r'[-—·/【\\[(（\\s]' + re.escape(alias)\n                + r'[\\\
           u4e00-\\u9fffA-Za-z0-9·_()（）]{0,20}?(?:\\d{1,6}|[一二三四五六七八九十百零〇]+)(?:号|期)',\n                text, re.I):\n     \
           \       return True\n        is_full_brand = len(alias) > 2 and alias.endswith(_FULL_ORG_BRAND_SUFFIXES)\n     \
           \   if is_full_brand:\n            suffix = ''\n        elif in_text:\n            suffix = _IN_TEXT_SHORT_RIGHT_BOUNDARY\n\
-          \        else:\n            suffix = r'(?!\\w)|(?=Z\\d{4,10}\\b)'\n        if re.search(left + re.escape(alias)\
-          \ + '(?:' + suffix + ')', text):\n            return True\n    return False\n\n\ndef classify_institution_tier(name,\
+          \        else:\n            suffix = r'(?!\\w)|(?=Z\\d{4,10}\\b)|(?=(?:户|专户|账户)[】\\])）]?$)'\n        if re.search(left\
+          \ + re.escape(alias) + '(?:' + suffix + ')', text):\n            return True\n    return False\n\n\ndef classify_institution_tier(name,\
           \ profile=None, *, clean_fn=None):\n    \"\"\"分级判定买/卖方或账户名称的本方归属优先级：\n    - 0：明确外部机构（同业理财、外部同名近邻、券商/银行/基金/保险/资管、裸外部信托或独立『华夏』）\n\
           \    - 2：强本方标识（本方机构别名、本方产品前缀、配置的本方产品户名；开启脱敏兼容时含测试占位词）\n    - 1：未命中外部排除的本方受托系列产品（如『中诚信托汇鑫69号』，仅在含受托系列词时命中，裸信托公司一律\
           \ 0）\n    \"\"\"\n    raw = str(name or '').strip()\n    s = str(clean_fn(raw) if callable(clean_fn) else raw).strip()\n\
           \    if not s:\n        return 0\n    prof = _as_profile(profile)\n\n    # 1. 显式配置的本方精确产品/专户名优先（即便挂在外部信托通道名下）\n\
           \    for acc in prof.get('own_account_names') or ():\n        if acc and (acc == s or acc in s):\n            return\
-          \ 2\n\n    # 2. 强外部同名近邻与同业银行理财直接排除\n    if any(ex and ex in s for ex in prof.get('external_lookalikes') or ()):\n\
-          \        return 0\n    if any(peer and peer in s for peer in prof.get('peer_wealth_managers') or ()):\n        return\
-          \ 0\n\n    # 3. 强本方机构别名与本方产品前缀（如 华夏理财 / 华理 / 华夏合盈46号）\n    prod_prefixes = tuple(prof.get('own_product_prefixes')\
+          \ 2\n\n    s = _channel_account_subject(s, prof)\n    # 2. 强外部同名近邻与同业银行理财直接排除\n    if any(ex and ex in s for ex\
+          \ in prof.get('external_lookalikes') or ()):\n        return 0\n    if any(peer and peer in s for peer in prof.get('peer_wealth_managers')\
+          \ or ()):\n        return 0\n\n    # 3. 强本方机构别名与本方产品前缀（如 华夏理财 / 华理 / 华夏合盈46号）\n    prod_prefixes = tuple(prof.get('own_product_prefixes')\
           \ or ())\n    has_strong_brand = matches_own_org_alias(s, prof)\n    has_own_prod = any(pref and pref in s for pref\
           \ in prod_prefixes)\n\n    # 外部机构类别词排除（除非同时含强本方品牌，如「华夏理财...基金型产品」）\n    if not has_strong_brand and not has_own_prod:\n\
           \        if any(ext and ext in s for ext in prof.get('external_institution_keywords') or ()):\n            return\
@@ -4566,7 +4632,7 @@ workflow:
           \ fn(text, profile)\n\n\ndef _detect_directions(text):\n    # Do not treat 发出/出错/看不出 or a request for somebody else's\
           \ offer as own lending.\n    borrow = bool(re.search(\n        r'(?<!不)(?<!没)(?<!未)(?<!非)正回购|'\n        r'(?<!不)(?<!没)(?<!未)(?<!出)(?:借(?!出|期)|融入)|'\n\
           \        r'(?:^|[\\s，,；;])收(?=$|\\s|资金|隔夜|整量|国股|信用|\\d)', text))\n    lend = bool(re.search(\n        r'(?<!不)(?<!没)(?<!未)(?<!非)逆回购|'\n\
-          \        r'(?<!不)(?<!没)(?<!未)(?:出借|借出)|(?<!不)(?<!没)(?<!未)融出|'\n        r'(?<!发)(?<!看不)(?<!不)(?<!没)(?<!未)出(?=$|[\\\
+          \        r'(?<!不)(?<!没)(?<!未)(?:出借|借出)|(?<!不)(?<!没)(?<!未)融出|'\n        r'(?<!发)(?<!借)(?<!看不)(?<!不)(?<!没)(?<!未)出(?=$|[\\\
           s，,；;:：0-9]|资金|隔夜|宽松|整量|信用|存单|利率|上清|中债|在账|国股|地方|二级|社保|货币|早还|[一二三四五六七八九十百千万亿])', text))\n    if borrow and re.search(r'有老板出|谁出|求出',\
           \ text):\n        lend = False\n    return ({'借'} if borrow else set()) | ({'出'} if lend else set())\n\n\ndef _repo(raw,\
           \ source_text, message_direction, identity_profile=None):\n    c = load_contract()\n    r = copy.deepcopy(c['repo_defaults']);\
@@ -5812,15 +5878,31 @@ workflow:
           \ `.env` 维护\n   `OwnIdentityProfile`（含 `own_traders` 本方交易员 UIN 清单，默认「在测交易员均为本方交易员」），\n   再通过 `message['identity_profile']`\
           \ 透传给解析引擎与 Dify 沙箱。\n3. 严禁把外部同名机构（华夏银行、华夏基金、华夏久盈、华夏人寿等）、独立简称「华夏」（行内代指华夏银行）\n   或裸外部信托/券商（中信信托、华润信托、中诚、东兴、诺德等）误判为本方。\n\
           4. 脱敏测试语料占位词（中国理财、中国、中国理、XX理财、【】）仅在 `enable_test_mask_aliases=True` 时生效，\n   生产配置默认关闭。\n\"\"\"\nimport copy\nimport\
-          \ json\nimport re\n\n\nOWN_IDENTITY_SCHEMA_VERSION = 'own-identity/v1'\n\nDEFAULT_OWN_IDENTITY_PROFILE = {\n   \
-          \ 'schema_version': OWN_IDENTITY_SCHEMA_VERSION,\n    'canonical_name': '华夏理财',\n    'org_aliases': ['华夏理财', '华夏理财有限责任公司',\
-          \ '华理'],\n    'external_lookalikes': [\n        '华夏银行', '华夏基金', '华夏基金管理', '华夏久盈', '华夏人寿', '华夏保险',\n        '华夏证券',\
-          \ '华夏期货', '华夏资管', '华夏信托', '华夏金融租赁',\n        '中国人寿', '中国银行', '中国建设', '中国工商', '中国农业', '中国民生',\n        '中国光大', '中国平安',\
-          \ '中国信达', '中国华融', '中国东方', '中国长城',\n        '中国银河', '中国国际金融', '中国外贸金融',\n    ],\n    'peer_wealth_managers': [\n\
-          \        '招银', '招商理财', '兴银', '信银', '建信理财', '工银', '中银', '农银',\n        '交银理财', '邮银', '中邮理财', '光大理财', '平安理财', '民生理财',\n\
-          \        '浦银', '苏银', '南银', '宁银', '杭银', '徽银', '上银', '北银',\n        '渤银', '恒丰理财', '广银理财', '青银理财', '贵银理财', '汇华理财',\n\
-          \        '贝莱德建信', '施罗德交银', '高盛工银', '法巴农银', '渝农商理财',\n    ],\n    'external_institution_keywords': [\n        '证券',\
-          \ '基金', '期货', '银行', '保险', '租赁', '人寿', '财险',\n        '资产管理', '国寿资产', '泰康资产', '平安资管', '华泰资管', '东证资管',\n        '人保资产',\
+          \ json\nimport re\n\n\nOWN_IDENTITY_SCHEMA_VERSION = 'own-identity/v1'\n\n\ndef slot_entity_type(role: str) -> str:\n\
+          \    \"\"\"两域统一按业务槽位限定 ES 查询。对手产品仅保留原文。\"\"\"\n    if role in ('inquiry_bond', 'quote_bond', 'deal_bond', 'collateral_bond',\
+          \ 'mentioned_bond', 'focus_bond'):\n        return 'bond'\n    if role == 'our_account':\n        return 'plan'\n\
+          \    if role == 'counterparty_institution':\n        return 'org'\n    return ''\n\n\ndef slot_entity_matches(role:\
+          \ str, entity) -> bool:\n    \"\"\"org 是机构查询别名，机构在统一主数据索引中存为 institution。\"\"\"\n    if not isinstance(entity, dict):\n\
+          \        return False\n    kind = slot_entity_type(role)\n    actual = entity.get('entity_type')\n    return bool(kind\
+          \ and (kind == actual or (kind == 'org' and actual == 'institution')))\n\n\ndef counterparty_org_text(fields: dict)\
+          \ -> str:\n    \"\"\"联系人回落或对手产品占用买卖方原文时，不能把该段送去查机构。\"\"\"\n    name = str(fields.get('counterparty_institution_raw')\
+          \ or '').strip()\n    if not name and not fields.get('counterparty_from_session'):\n        name = str(fields.get('counterparty_name')\
+          \ or '').strip()\n    product = str(fields.get('counterparty_account_raw') or '').strip()\n    if not name or fields.get('counterparty_institution_from_session'):\n\
+          \        return ''\n    if product and product in name:\n        name = name.partition(product)[0].strip(' \\t-—:：,，(（')\n\
+          \    return name\n\n\ndef collateral_own_account(doc: dict, inquiries) -> str:\n    \"\"\"按原询价方向确定本方是融资方还是出资方。方向未明时不借另一方的户名查库。\"\
+          \"\"\n    if doc.get('our_account_raw'):\n        return doc['our_account_raw']\n    direction = doc.get('funding_direction')\n\
+          \    if not direction and doc.get('inquiry_id'):\n        linked = next((i for i in inquiries if i.get('inquiry_id')\
+          \ == doc['inquiry_id']), None)\n        direction = ((linked or {}).get('fields') or {}).get('funding_direction')\n\
+          \    if direction == '借':\n        return doc.get('borrower_account_raw') or ''\n    if direction == '出':\n    \
+          \    return doc.get('lender_account_raw') or ''\n    return ''\n\nDEFAULT_OWN_IDENTITY_PROFILE = {\n    'schema_version':\
+          \ OWN_IDENTITY_SCHEMA_VERSION,\n    'canonical_name': '华夏理财',\n    'org_aliases': ['华夏理财', '华夏理财有限责任公司', '华理'],\n\
+          \    'external_lookalikes': [\n        '华夏银行', '华夏基金', '华夏基金管理', '华夏久盈', '华夏人寿', '华夏保险',\n        '华夏证券', '华夏期货',\
+          \ '华夏资管', '华夏信托', '华夏金融租赁',\n        '中国人寿', '中国银行', '中国建设', '中国工商', '中国农业', '中国民生',\n        '中国光大', '中国平安', '中国信达',\
+          \ '中国华融', '中国东方', '中国长城',\n        '中国银河', '中国国际金融', '中国外贸金融',\n    ],\n    'peer_wealth_managers': [\n        '招银',\
+          \ '招商理财', '兴银', '信银', '建信理财', '工银', '中银', '农银',\n        '交银理财', '邮银', '中邮理财', '光大理财', '平安理财', '民生理财',\n       \
+          \ '浦银', '苏银', '南银', '宁银', '杭银', '徽银', '上银', '北银',\n        '渤银', '恒丰理财', '广银理财', '青银理财', '贵银理财', '汇华理财',\n     \
+          \   '贝莱德建信', '施罗德交银', '高盛工银', '法巴农银', '渝农商理财',\n    ],\n    'external_institution_keywords': [\n        '证券', '基金',\
+          \ '期货', '银行', '保险', '租赁', '人寿', '财险',\n        '资产管理', '资管', '国寿资产', '泰康资产', '平安资管', '华泰资管', '东证资管',\n        '人保资产',\
           \ '太保资产', '太平资产', '新华资产', '阳光资产', '大家资产',\n    ],\n    'own_product_prefixes': [\n        '华夏合盈', '华夏固收', '华夏龙盈',\
           \ '华夏悦享', '华夏稳健',\n        '华夏现金', '华夏添益', '华夏惠盈', '华夏增盈', '华夏纯债',\n    ],\n    'own_managed_series': [\n      \
           \  '耀世', '汇鑫', '信诺', '瑞诚', '班公', '如意宝', '聚鑫', '丰兴',\n    ],\n    'own_account_names': [],\n    'own_trader_uins':\
@@ -5895,26 +5977,32 @@ workflow:
           \ = ('理财', '证券', '基金', '信托', '资管', '银行', '公司')\n_IN_TEXT_LEFT_BOUNDARY = (\n    r'(?:(?<!\\w)|(?<=[发给请与和跟同帮替定向对为由找问按从到把将叫让是在用走挂放落出买卖收报点拿归属的以经转致待看回约])'\n\
           \    r'|(?<=买自)|(?<=请问)|(?<=我方)|(?<=本方)|(?<=你们)|(?<=我们)|(?<=麻烦)|(?<=烦请)|(?<=通知)|(?<=联系)|(?<=确认)|(?<=委托)|(?<=关于))'\n\
           )\n_IN_TEXT_SHORT_RIGHT_BOUNDARY = (\n    r'(?!\\w)|(?=Z\\d{4,10}\\b)'\n    r'|(?=(?:户|账户|账号|产品|专户|这边|那边|的|出|收|买|卖|要|拿|点|给|发|报|确认|成交|问|询价|报价|做|借|押))'\n\
-          )\n\n\ndef matches_own_org_alias(name, profile=None, *, in_text=False):\n    \"\"\"机构名按完整主体匹配。短别名不得截取另一机构或产品内的同名片段。\"\
-          \"\"\n    text = str(name or '').strip()\n    prof = _as_profile(profile)\n    if not text:\n        return False\n\
-          \    if in_text:\n        text = _strip_external_lookalikes(text, prof)\n    elif is_external_lookalike(text, prof):\n\
-          \        return False\n    left = _IN_TEXT_LEFT_BOUNDARY if in_text else r'^[【\\[(（]*'\n    for alias in (prof.get('canonical_name'),\
+          )\n\n\ndef _channel_account_subject(text, prof):\n    \"\"\"明确以机构为通道或托管前缀时，按分隔符后的独立产品主体判归属。\"\"\"\n    match = re.match(\n\
+          \        r'^.{1,32}?(?:银行|信托|证券|基金|资管|资产管理)(?:股份有限公司|有限责任公司|有限公司)?(?:\\s*托管)?'\n        r'\\s*[-—·/【\\[(（]\\s*(.+?)\\\
+          s*[】\\])）]?$', text,\n    )\n    if match:\n        subject = match[1]\n        if any(subject.startswith(p) for\
+          \ p in prof.get('own_product_prefixes') or () if p):\n            return subject\n        if re.search(r'(?:专户|账户|产品|计划|[0-9一二三四五六七八九十]+[号期])$',\
+          \ subject):\n            if any(subject.startswith(p) for p in prof.get('org_aliases') or () if p):\n          \
+          \      return subject\n    return text\n\n\ndef matches_own_org_alias(name, profile=None, *, in_text=False):\n \
+          \   \"\"\"机构名按完整主体匹配。短别名不得截取另一机构或产品内的同名片段。\"\"\"\n    text = str(name or '').strip()\n    prof = _as_profile(profile)\n\
+          \    if not text:\n        return False\n    if in_text:\n        text = _strip_external_lookalikes(text, prof)\n\
+          \    else:\n        text = _channel_account_subject(text, prof)\n        if is_external_lookalike(text, prof):\n\
+          \            return False\n    left = _IN_TEXT_LEFT_BOUNDARY if in_text else r'^[【\\[(（]*'\n    for alias in (prof.get('canonical_name'),\
           \ *(prof.get('org_aliases') or ())):\n        if not alias or alias not in text:\n            continue\n       \
           \ if text == alias:\n            return True\n        # 全称及明确的机构品牌允许通道前缀及中间产品系列词（如「外贸信托-华夏理财清溪29号」）。\n        if\
           \ len(alias) > 2 and re.search(\n                r'[-—·/【\\[(（\\s]' + re.escape(alias)\n                + r'[\\\
           u4e00-\\u9fffA-Za-z0-9·_()（）]{0,20}?(?:\\d{1,6}|[一二三四五六七八九十百零〇]+)(?:号|期)',\n                text, re.I):\n     \
           \       return True\n        is_full_brand = len(alias) > 2 and alias.endswith(_FULL_ORG_BRAND_SUFFIXES)\n     \
           \   if is_full_brand:\n            suffix = ''\n        elif in_text:\n            suffix = _IN_TEXT_SHORT_RIGHT_BOUNDARY\n\
-          \        else:\n            suffix = r'(?!\\w)|(?=Z\\d{4,10}\\b)'\n        if re.search(left + re.escape(alias)\
-          \ + '(?:' + suffix + ')', text):\n            return True\n    return False\n\n\ndef classify_institution_tier(name,\
+          \        else:\n            suffix = r'(?!\\w)|(?=Z\\d{4,10}\\b)|(?=(?:户|专户|账户)[】\\])）]?$)'\n        if re.search(left\
+          \ + re.escape(alias) + '(?:' + suffix + ')', text):\n            return True\n    return False\n\n\ndef classify_institution_tier(name,\
           \ profile=None, *, clean_fn=None):\n    \"\"\"分级判定买/卖方或账户名称的本方归属优先级：\n    - 0：明确外部机构（同业理财、外部同名近邻、券商/银行/基金/保险/资管、裸外部信托或独立『华夏』）\n\
           \    - 2：强本方标识（本方机构别名、本方产品前缀、配置的本方产品户名；开启脱敏兼容时含测试占位词）\n    - 1：未命中外部排除的本方受托系列产品（如『中诚信托汇鑫69号』，仅在含受托系列词时命中，裸信托公司一律\
           \ 0）\n    \"\"\"\n    raw = str(name or '').strip()\n    s = str(clean_fn(raw) if callable(clean_fn) else raw).strip()\n\
           \    if not s:\n        return 0\n    prof = _as_profile(profile)\n\n    # 1. 显式配置的本方精确产品/专户名优先（即便挂在外部信托通道名下）\n\
           \    for acc in prof.get('own_account_names') or ():\n        if acc and (acc == s or acc in s):\n            return\
-          \ 2\n\n    # 2. 强外部同名近邻与同业银行理财直接排除\n    if any(ex and ex in s for ex in prof.get('external_lookalikes') or ()):\n\
-          \        return 0\n    if any(peer and peer in s for peer in prof.get('peer_wealth_managers') or ()):\n        return\
-          \ 0\n\n    # 3. 强本方机构别名与本方产品前缀（如 华夏理财 / 华理 / 华夏合盈46号）\n    prod_prefixes = tuple(prof.get('own_product_prefixes')\
+          \ 2\n\n    s = _channel_account_subject(s, prof)\n    # 2. 强外部同名近邻与同业银行理财直接排除\n    if any(ex and ex in s for ex\
+          \ in prof.get('external_lookalikes') or ()):\n        return 0\n    if any(peer and peer in s for peer in prof.get('peer_wealth_managers')\
+          \ or ()):\n        return 0\n\n    # 3. 强本方机构别名与本方产品前缀（如 华夏理财 / 华理 / 华夏合盈46号）\n    prod_prefixes = tuple(prof.get('own_product_prefixes')\
           \ or ())\n    has_strong_brand = matches_own_org_alias(s, prof)\n    has_own_prod = any(pref and pref in s for pref\
           \ in prod_prefixes)\n\n    # 外部机构类别词排除（除非同时含强本方品牌，如「华夏理财...基金型产品」）\n    if not has_strong_brand and not has_own_prod:\n\
           \        if any(ext and ext in s for ext in prof.get('external_institution_keywords') or ()):\n            return\
@@ -6520,7 +6608,7 @@ workflow:
           \ fn(text, profile)\n\n\ndef _detect_directions(text):\n    # Do not treat 发出/出错/看不出 or a request for somebody else's\
           \ offer as own lending.\n    borrow = bool(re.search(\n        r'(?<!不)(?<!没)(?<!未)(?<!非)正回购|'\n        r'(?<!不)(?<!没)(?<!未)(?<!出)(?:借(?!出|期)|融入)|'\n\
           \        r'(?:^|[\\s，,；;])收(?=$|\\s|资金|隔夜|整量|国股|信用|\\d)', text))\n    lend = bool(re.search(\n        r'(?<!不)(?<!没)(?<!未)(?<!非)逆回购|'\n\
-          \        r'(?<!不)(?<!没)(?<!未)(?:出借|借出)|(?<!不)(?<!没)(?<!未)融出|'\n        r'(?<!发)(?<!看不)(?<!不)(?<!没)(?<!未)出(?=$|[\\\
+          \        r'(?<!不)(?<!没)(?<!未)(?:出借|借出)|(?<!不)(?<!没)(?<!未)融出|'\n        r'(?<!发)(?<!借)(?<!看不)(?<!不)(?<!没)(?<!未)出(?=$|[\\\
           s，,；;:：0-9]|资金|隔夜|宽松|整量|信用|存单|利率|上清|中债|在账|国股|地方|二级|社保|货币|早还|[一二三四五六七八九十百千万亿])', text))\n    if borrow and re.search(r'有老板出|谁出|求出',\
           \ text):\n        lend = False\n    return ({'借'} if borrow else set()) | ({'出'} if lend else set())\n\n\ndef _repo(raw,\
           \ source_text, message_direction, identity_profile=None):\n    c = load_contract()\n    r = copy.deepcopy(c['repo_defaults']);\

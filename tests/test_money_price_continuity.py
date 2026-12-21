@@ -159,7 +159,7 @@ class PriceContinuityTests(unittest.TestCase):
         slots = {'counterparty_account': {'entity_type': 'product', 'short_name': '合成稳健基金'}}
         row, = project_money_rows(msg, result, es_resolved={'slots': slots})
         self.assertEqual(row['our_account'], '合成组合有限责任公司')
-        self.assertEqual(row['counter_account'], '合成稳健基金')
+        self.assertEqual(row['counter_account'], None)
         unbound, = project_money_rows(msg, _result(msg, our_account_raw='合成基金'),
                                       es_resolved={'slots': slots})
         self.assertFalse(unbound['our_account'])

@@ -17,6 +17,54 @@ import re
 
 OWN_IDENTITY_SCHEMA_VERSION = 'own-identity/v1'
 
+
+def slot_entity_type(role: str) -> str:
+    """两域统一按业务槽位限定 ES 查询。对手产品仅保留原文。"""
+    if role in ('inquiry_bond', 'quote_bond', 'deal_bond', 'collateral_bond', 'mentioned_bond', 'focus_bond'):
+        return 'bond'
+    if role == 'our_account':
+        return 'plan'
+    if role == 'counterparty_institution':
+        return 'org'
+    return ''
+
+
+def slot_entity_matches(role: str, entity) -> bool:
+    """org 是机构查询别名，机构在统一主数据索引中存为 institution。"""
+    if not isinstance(entity, dict):
+        return False
+    kind = slot_entity_type(role)
+    actual = entity.get('entity_type')
+    return bool(kind and (kind == actual or (kind == 'org' and actual == 'institution')))
+
+
+def counterparty_org_text(fields: dict) -> str:
+    """联系人回落或对手产品占用买卖方原文时，不能把该段送去查机构。"""
+    name = str(fields.get('counterparty_institution_raw') or '').strip()
+    if not name and not fields.get('counterparty_from_session'):
+        name = str(fields.get('counterparty_name') or '').strip()
+    product = str(fields.get('counterparty_account_raw') or '').strip()
+    if not name or fields.get('counterparty_institution_from_session'):
+        return ''
+    if product and product in name:
+        name = name.partition(product)[0].strip(' \t-—:：,，(（')
+    return name
+
+
+def collateral_own_account(doc: dict, inquiries) -> str:
+    """按原询价方向确定本方是融资方还是出资方。方向未明时不借另一方的户名查库。"""
+    if doc.get('our_account_raw'):
+        return doc['our_account_raw']
+    direction = doc.get('funding_direction')
+    if not direction and doc.get('inquiry_id'):
+        linked = next((i for i in inquiries if i.get('inquiry_id') == doc['inquiry_id']), None)
+        direction = ((linked or {}).get('fields') or {}).get('funding_direction')
+    if direction == '借':
+        return doc.get('borrower_account_raw') or ''
+    if direction == '出':
+        return doc.get('lender_account_raw') or ''
+    return ''
+
 DEFAULT_OWN_IDENTITY_PROFILE = {
     'schema_version': OWN_IDENTITY_SCHEMA_VERSION,
     'canonical_name': '华夏理财',
@@ -37,7 +85,7 @@ DEFAULT_OWN_IDENTITY_PROFILE = {
     ],
     'external_institution_keywords': [
         '证券', '基金', '期货', '银行', '保险', '租赁', '人寿', '财险',
-        '资产管理', '国寿资产', '泰康资产', '平安资管', '华泰资管', '东证资管',
+        '资产管理', '资管', '国寿资产', '泰康资产', '平安资管', '华泰资管', '东证资管',
         '人保资产', '太保资产', '太平资产', '新华资产', '阳光资产', '大家资产',
     ],
     'own_product_prefixes': [
@@ -266,6 +314,22 @@ _IN_TEXT_SHORT_RIGHT_BOUNDARY = (
 )
 
 
+def _channel_account_subject(text, prof):
+    """明确以机构为通道或托管前缀时，按分隔符后的独立产品主体判归属。"""
+    match = re.match(
+        r'^.{1,32}?(?:银行|信托|证券|基金|资管|资产管理)(?:股份有限公司|有限责任公司|有限公司)?(?:\s*托管)?'
+        r'\s*[-—·/【\[(（]\s*(.+?)\s*[】\])）]?$', text,
+    )
+    if match:
+        subject = match[1]
+        if any(subject.startswith(p) for p in prof.get('own_product_prefixes') or () if p):
+            return subject
+        if re.search(r'(?:专户|账户|产品|计划|[0-9一二三四五六七八九十]+[号期])$', subject):
+            if any(subject.startswith(p) for p in prof.get('org_aliases') or () if p):
+                return subject
+    return text
+
+
 def matches_own_org_alias(name, profile=None, *, in_text=False):
     """机构名按完整主体匹配。短别名不得截取另一机构或产品内的同名片段。"""
     text = str(name or '').strip()
@@ -274,8 +338,10 @@ def matches_own_org_alias(name, profile=None, *, in_text=False):
         return False
     if in_text:
         text = _strip_external_lookalikes(text, prof)
-    elif is_external_lookalike(text, prof):
-        return False
+    else:
+        text = _channel_account_subject(text, prof)
+        if is_external_lookalike(text, prof):
+            return False
     left = _IN_TEXT_LEFT_BOUNDARY if in_text else r'^[【\[(（]*'
     for alias in (prof.get('canonical_name'), *(prof.get('org_aliases') or ())):
         if not alias or alias not in text:
@@ -294,7 +360,7 @@ def matches_own_org_alias(name, profile=None, *, in_text=False):
         elif in_text:
             suffix = _IN_TEXT_SHORT_RIGHT_BOUNDARY
         else:
-            suffix = r'(?!\w)|(?=Z\d{4,10}\b)'
+            suffix = r'(?!\w)|(?=Z\d{4,10}\b)|(?=(?:户|专户|账户)[】\])）]?$)'
         if re.search(left + re.escape(alias) + '(?:' + suffix + ')', text):
             return True
     return False
@@ -317,6 +383,7 @@ def classify_institution_tier(name, profile=None, *, clean_fn=None):
         if acc and (acc == s or acc in s):
             return 2
 
+    s = _channel_account_subject(s, prof)
     # 2. 强外部同名近邻与同业银行理财直接排除
     if any(ex and ex in s for ex in prof.get('external_lookalikes') or ()):
         return 0

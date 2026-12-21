@@ -400,19 +400,24 @@ class RedisClient:
             )
             return True
 
+    def renew_session_lock(self, lane, scope_key, token, ttl_seconds):
+        key = self._key("lock", lane, scope_key)
+        lua = ("if redis.call('get',KEYS[1])==ARGV[1] then "
+               "return redis.call('pexpire',KEYS[1],ARGV[2]) else return 0 end")
+        try:
+            return bool(self.command("EVAL", lua, 1, key, token, max(1000, int(ttl_seconds * 1000))))
+        except RedisError as exc:
+            log_warn("REDIS", "session_renew_fallback_mysql", lane=lane,
+                     scope=short_id(scope_key), reason=exc.code)
+            return False
+
     def release_session_lock(self, lane, scope_key, token):
         key = self._key("lock", lane, scope_key)
         started = time.monotonic()
         lua = "if redis.call('get',KEYS[1])==ARGV[1] then return redis.call('del',KEYS[1]) else return 0 end"
         try:
-            try:
-                removed = self.command("EVAL", lua, 1, key, token)
-            except RedisError as exc:
-                if "NOSCRIPT" in exc.code or "NOPERM" in exc.code or "UNKNOWN" in exc.code or "ERR" in exc.code:
-                    current = self.command("GET", key)
-                    removed = self.command("DEL", key) if current == token else 0
-                else:
-                    raise
+            # 不能把验证和释放拆成两次请求。无法执行原子释放时，让已有 TTL 自然到期。
+            removed = self.command("EVAL", lua, 1, key, token)
             log_debug(
                 "REDIS",
                 "session_lock_released",

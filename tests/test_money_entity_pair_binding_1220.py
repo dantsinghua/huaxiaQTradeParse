@@ -11,7 +11,7 @@ _MINE, _PEER, _ORG = '甲杉一号', '乙桐二号', '丙桥投资'
 _ROLES = ('our_account', 'counterparty_account', 'counterparty_institution')
 
 
-def _hit(raw, name, code, kind='product', *, full=None, short=None, score=1.0, es_score=8.0, last=False):
+def _hit(raw, name, code, kind='plan', *, full=None, short=None, score=1.0, es_score=8.0, last=False):
     start = raw.rindex(name) if last else raw.index(name)
     return dict(
         entity_type=kind, entity_id=kind + '-' + code, code=code, full_name=full or name,
@@ -75,7 +75,7 @@ class TestMoneyEntityPairBinding(unittest.TestCase):
             for kind in ('product', 'plan'):
                 with self.subTest(role=role, kind=kind):
                     text = f'{named} 借7D，{other}'
-                    expected = ('A', '', '') if role == 'received' else ('', 'A', '')
+                    expected = (('A', '', '') if role == 'received' and kind == 'plan' else ('', '', ''))
                     self._run(text, [_hit(text, named, 'A', kind)], expected, direction=role)
 
     def test_partial_and_unrelated_second_hit_does_not_validate_an_account(self):
@@ -86,14 +86,14 @@ class TestMoneyEntityPairBinding(unittest.TestCase):
                     hits = [_hit(text, _MINE, 'A', score=0.96),
                             _hit(text, _PEER[:2], 'B', full='乙桐三号', score=0.84, es_score=raw_score)]
                     _, _, es = self._run(text, hits[::-1] if reverse else hits, ('A', '', ''))
-                    self.assertEqual({i['code'] for i in es['items']}, {'A', 'B'})
+                    self.assertEqual({i['code'] for i in es['items']}, {'A'})
 
     def test_institution_and_product_with_same_spelling_have_separate_codes(self):
         text = f'{_MINE}，{_PEER}'
         for reverse in (False, True):
             with self.subTest(reverse=reverse):
                 hits = [_hit(text, _MINE, 'A'), _hit(text, _PEER, 'P'), _hit(text, _PEER, 'I', 'institution')]
-                self._run(text, hits[::-1] if reverse else hits, ('A', 'P', 'I'), institution=_PEER)
+                self._run(text, hits[::-1] if reverse else hits, ('A', '', 'I'), institution=_PEER)
 
     def test_institution_only_does_not_supply_product_or_override_other_institution(self):
         text = f'{_MINE}，{_PEER}，{_ORG}'
@@ -109,7 +109,7 @@ class TestMoneyEntityPairBinding(unittest.TestCase):
             with self.subTest(is_full=ours == full):
                 hits = [_hit(text, _MINE, 'A', full=full), _hit(text, _PEER, 'P', 'plan'),
                         _hit(text, _ORG, 'I', 'institution')]
-                self._run(text, hits, ('A', 'P', 'I'), ours=ours)
+                self._run(text, hits, ('A', '', 'I'), ours=ours)
 
     def test_tied_product_and_plan_cannot_be_resolved_by_raw_es_score(self):
         text = f'借入户：{_MINE}，借出户：{_PEER}'
@@ -121,7 +121,7 @@ class TestMoneyEntityPairBinding(unittest.TestCase):
     def test_same_confirmed_product_on_both_sides_is_not_globally_deduplicated(self):
         text = f'借入户：{_MINE}，借出户：{_MINE}'
         hits = [_hit(text, _MINE, 'A'), _hit(text, _MINE, 'A', last=True)]
-        self._run(text, hits, ('A', 'A', ''), peer=_MINE)
+        self._run(text, hits, ('A', '', ''), peer=_MINE)
 
     def test_older_summary_with_unrelated_badges_does_not_change_selected_fields(self):
         text = f'借入户：{_MINE}，借出户：{_PEER}，{_ORG}'

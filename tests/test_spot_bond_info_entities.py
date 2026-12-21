@@ -50,7 +50,8 @@ def test_amount_cannot_be_an_unrelated_product_but_real_queries_still_work():
     assert result['counts_by_type']['product'] == 0
     assert result['counts_by_type']['bond'] == 1
     _, free = _resolve(_event('查产品1000'), {}, _hit('1000'))
-    assert free['counts_by_type']['product'] == 1
+    assert free['counts_by_type']['product'] == 0
+    assert free['counts_by_type']['plan'] == 0
 
 
 def test_different_party_does_not_run_the_previous_partys_search():

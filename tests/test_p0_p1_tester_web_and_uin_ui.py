@@ -261,15 +261,24 @@ class BatchImportIdentityForwardingTests(unittest.TestCase):
             raise OSError('receiver down')
 
         gw = _FakeGateway(unavailable)
-        spot_xlsx = _make_xlsx_bytes(
-            ['发送方', '接收方', '序号', '消息时间', '消息内容'],
-            [['陌生对手', '国利信用', 1, '2026-12-19 10:00:00', '25国开05 bid 1.85 3000']],
-            sheet_name='现券跑批',
-        )
+
         with _TesterWebServerHarness(gw) as h:
-            code, _, snap = h.request(
-                'POST', '/api/batch/import?filename=fallback.xlsx', spot_xlsx, 'application/octet-stream'
-            )
+            def upload(recipient):
+                spot_xlsx = _make_xlsx_bytes(
+                    ['发送方', '接收方', '序号', '消息时间', '消息内容'],
+                    [['陌生对手', recipient, 1, '2026-12-19 10:00:00', '25国开05 bid 1.85 3000']],
+                    sheet_name='现券跑批',
+                )
+                return h.request(
+                    'POST', '/api/batch/import?filename=fallback.xlsx', spot_xlsx, 'application/octet-stream'
+                )
+
+            code, _, snap = upload('国利信用')
+            self.assertEqual(code, 400, snap)
+            self.assertIn('无法识别本方', snap['error'])
+            self.assertNotIn('id', snap)
+
+            code, _, snap = upload('本方交易员')
             self.assertEqual(code, 200, snap)
             job = h.spot_batches.get(snap['id'])
             self.assertEqual(job.items[0]['direction'], 'received')

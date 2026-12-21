@@ -108,12 +108,14 @@ class SpotEntityRequestRoleTests(unittest.TestCase):
         trade, = state['deals']
         requests = result['entity_lookup_requests']
         self.assertCountEqual([q['role'] for q in requests],
-                              ['deal_bond', 'counterparty_institution', 'our_account', 'counterparty_account'])
+                              ['deal_bond', 'our_account'])
         by_role = {q['role']: q for q in requests}
         self.assertEqual(by_role['deal_bond']['ref'], trade['deal_id'])
         self.assertEqual(by_role['our_account']['raw_text'], '华夏理财合盈38号')
-        self.assertEqual(by_role['counterparty_account']['raw_text'], '青屿稳盈11号')
-        self.assertEqual(by_role['counterparty_institution']['raw_text'], trade['fields']['counterparty_name'])
+        self.assertNotIn('counterparty_account', by_role)
+        self.assertEqual(trade['fields']['counterparty_account_raw'], '青屿稳盈11号')
+        self.assertEqual(trade['fields']['counterparty_name'], trade['fields']['counterparty_account_raw'])
+        self.assertNotIn('counterparty_institution', by_role)
 
     def test_optional_sidecar_candidates_are_grounded_deduplicated_and_separate(self):
         prepared = _prepare(1, _TICKET)

@@ -45,14 +45,12 @@ def _strip_future(code: str) -> str:
     return re.sub(r'^\s*from __future__ import annotations\s*$', '', code, flags=re.M)
 
 
-def _assemble_code(*paths: Path, tail: str, prune_roots: tuple[str, ...] = (), post_prune: str = '') -> str:
-    sources = (ROOT / 'huaxia/workflow_wire.py', *paths)
+def _assemble_code(*paths: Path, tail: str, prune_roots: tuple[str, ...] = ()) -> str:
+    sources = (ROOT / 'huaxia/workflow_wire.py', ROOT / 'huaxia/message_scope.py', *paths)
     body = '\n\n'.join(_strip_future(p.read_text(encoding='utf-8')) for p in sources)
     compiled_src = 'from __future__ import annotations\n\n' + body + '\n\n' + tail.strip() + '\n'
     if prune_roots:
         compiled_src = prune_unused_top_level(compiled_src, prune_roots)
-    if post_prune:
-        compiled_src = compiled_src + '\n' + post_prune.strip() + '\n'
     compiled_src = minify_sandbox_code(compiled_src)
     # Dify 沙箱约定：from __future__ 之后注入 _DIFY_SANDBOX = True 与 DeprecationWarning 过滤
     compiled_src = inject_sandbox_marker(compiled_src)
@@ -92,11 +90,25 @@ def spot_sandbox_smoke_calls() -> dict:
         if 'ofr' not in str(msg.get('ocr_text_normalized') or '').lower() or not msg.get('ocr_replacements'):
             raise RuntimeError('spot imageprompt OCR normalize failed in sandbox')
 
+    def stopped(status, code):
+        def check(out):
+            result = json.loads(out['result_json'])
+            if (out['security_blocked'] != 'yes' or result['processing_status'] != status
+                    or not any(i.get('code') == code for i in result['issues'])
+                    or json.loads(out['entity_lookup_requests_json'])):
+                raise RuntimeError('spot prompt early exit failed: ' + code)
+        return check
+
+    rejected = json.dumps(dict(json.loads(smoke_msg), raw_text='\x00'))
+    blocked = ((rejected, '{}', '[]', '', '{}'), stopped('security_blocked', 'PROMPT_INPUT_BLOCKED'))
+    bad_ocr = ((smoke_img, '{}', '[]', '{}', '{}'), stopped('needs_clarification', 'OCR_FAILED'))
+
     return {
         'pre': [((smoke_msg, '{}', '[]', 'no', '[]'), None)],
         'preimg': [((smoke_img, '{}', '[]', 'yes', '[]'), None)],
-        'textprompt': [((smoke_msg, '{}', '[]', '', '{}'), None)],
-        'imageprompt': [((smoke_img, '{}', '[]', '{"transcription":"0fr 256250.SH 24湖产06 1.72"}', '{}'), ocr_check)],
+        'textprompt': [((smoke_msg, '{}', '[]', '', '{}'), None), blocked],
+        'imageprompt': [((smoke_img, '{}', '[]', '{"transcription":"0fr 256250.SH 24湖产06 1.72"}', '{}'), ocr_check),
+                        blocked, bad_ocr],
         'textmerge': [(('{"events":[]}', smoke_msg, '{}', '[]', '{}'), None)],
     }
 
@@ -200,9 +212,9 @@ def build_015() -> dict:
             'load_spot_state',
             '_compact_spot_state',
             '_format_spot_output',
+            '_ignore_spot_turn',
             '_expire_stale_inquiries',
         ),
-        post_prune='process_spot_message = None',
     )
     finish_code = _assemble_code(
         security_path,
@@ -841,6 +853,7 @@ def main() -> None:
         dsl_015_path,
         dsl_118_path,
         ROOT / 'huaxia/workflow_wire.py',
+        ROOT / 'huaxia/message_scope.py',
         ROOT / 'huaxia/prompt_injection.py',
         ROOT / 'huaxia/money_brokers.py',
         ROOT / 'huaxia/identity.py',
