@@ -295,7 +295,9 @@ function applyDomainUI(dom) {
   messageMetadata(state.metadata || {});
   document.getElementById('our-party').value = state.our;
   document.getElementById('peer-party').value = state.peer;
-  document.getElementById('session-id').value = state.sid || buildTerminalSessionId(state.our, state.peer);
+  document.getElementById('session-id').value = state.sid || buildTerminalSessionId(
+    state.our, state.peer, document.getElementById('peer-org')?.value.trim() || '', document.getElementById('peer-type')?.value.trim() || '',
+  );
   document.getElementById('msg-input').value = state.draft || '';
   document.getElementById('import-paste-text').value = state.paste ?? (isSpot ? SPOT_PASTE_SAMPLE : MONEY_PASTE_SAMPLE);
   selectComposerRole(state.role || 'sent');
@@ -793,8 +795,12 @@ async function runPresetSequential(presetId) {
 async function simulateQuickRound() {
   const our = document.getElementById('our-party').value.trim() || (currentDomain === 'spot_bond' ? '我方交易员' : '华夏资金交易员');
   const peer = document.getElementById('peer-party').value.trim() || (currentDomain === 'spot_bond' ? '平安信用债' : '股份行资金台');
-  const sid = capSessionId(document.getElementById('session-id').value.trim()) || buildTerminalSessionId(our, peer);
-  const pair = currentDomain === 'spot_bond'
+  const org = document.getElementById('peer-org')?.value.trim() || '';
+  const peerType = document.getElementById('peer-type')?.value.trim() || '';
+  const sid = capSessionId(document.getElementById('session-id').value.trim()) || buildTerminalSessionId(our, peer, org, peerType);
+  // 对方机构与用户类型同属会话身份：逐条随消息传入，播放时 messageMetadata(item) 才不会清空表单并分出另一会话。
+  const peerMeta = { counterparty_institution: org, counterparty_type: peerType };
+  const pair = (currentDomain === 'spot_bond'
     ? [
         { role: '我方', our_party: our, counterparty: peer, session_id: sid, raw_text: '242580034.IB 25成都银行永续债01 我要收券，实际bid 2.55，询ofr 2.60 2000万' },
         { role: '对方', our_party: our, counterparty: peer, session_id: sid, raw_text: '2.57最低了，2000万可以出' },
@@ -802,7 +808,7 @@ async function simulateQuickRound() {
     : [
         { role: '我方', our_party: our, counterparty: peer, session_id: sid, raw_text: '青禾稳健19号借7D，5000万，1.55%，发海岳信托锦程8号。' },
         { role: '对方', our_party: our, counterparty: peer, session_id: sid, raw_text: '上面这笔利率改成1.54%，其他不动。' },
-      ];
+      ]).map((item) => ({ ...item, ...Object.fromEntries(Object.entries(peerMeta).filter(([, v]) => v)) }));
   await playMessagesSequentially(pair, {
     domain: currentDomain,
     resetBefore: false,
@@ -1041,7 +1047,7 @@ function renderRepoDealsAndBusinessCard(turn, focused = false) {
             <td class="mono" style="color:#FCD34D;">${df.rate_pct != null ? escapeHtml(df.rate_pct) + '%' : '—'}</td>
             <td class="mono">${df.amount_wan != null ? escapeHtml(df.amount_wan) : '—'}</td>
             <td>${escapeHtml([df.our_account_raw, cp].filter(Boolean).join(' → '))}</td>
-            <td class="mono">${escapeHtml(df.settlement_speed || 'T+0')}</td>
+            <td class="mono">${escapeHtml(moneySettlement(df) || '—')}</td>
           </tr>
         `;
       }).join('');
@@ -1086,7 +1092,7 @@ function renderRepoDealsAndBusinessCard(turn, focused = false) {
         <td class="mono" data-label="我方价 / 量(万)">${r.our_rate_pct != null ? escapeHtml(r.our_rate_pct) + '%' : '--'} / ${r.our_amount_wan != null ? escapeHtml(r.our_amount_wan) : '--'}</td>
         <td class="mono" data-label="对手价 / 量(万)">${r.counter_rate_pct != null ? escapeHtml(r.counter_rate_pct) + '%' : '--'} / ${r.counter_amount_wan != null ? escapeHtml(r.counter_amount_wan) : '--'}</td>
         <td class="mono" data-label="成交 ID / 询价单号">${idCol}</td>
-        <td data-label="本方户 / 对手 / 清算" style="font-size:11px;">${escapeHtml([r.our_account, r.counterparty_name, r.settlement_speed].filter(Boolean).join(' ｜ ') || '—')}</td>
+        <td data-label="本方户 / 对手 / 清算" style="font-size:11px;">${escapeHtml([r.our_account, r.counterparty_name, moneySettlement(r)].filter(Boolean).join(' ｜ ') || '—')}</td>
         <td data-label="风险标记">${riskCell}</td>
       </tr>
     `;
@@ -1940,6 +1946,7 @@ function renderMoneyTurnResult(turn) {
         <td data-label="利率" class="mono">${item.rate_pct != null ? escapeHtml(item.rate_pct) + '%' : '—'}</td>
         <td data-label="金额(万)" class="mono">${escapeHtml(item.amount_wan ?? '—')}</td>
         <td data-label="账户">${escapeHtml([item.our_account_raw, item.counterparty_account_raw].filter(Boolean).join(' → ') || '—')}</td>
+        <td data-label="清算" class="mono">${escapeHtml(moneySettlement(item) || '—')}</td>
         <td><span class="mini-badge ${status}">${escapeHtml(item.status_cn || item.inquiry_status_cn || '—')}</span></td>
       </tr>`;
   }).join('');
@@ -1988,6 +1995,14 @@ function renderMoneyTurnResult(turn) {
   renderMoneyMqStreamPanel(turn);
 }
 
+/** 清算三要素：原文、速度、基准日。只取这一笔自己的字段，缺失时返回空串由调用方显示 —，不伪造 T+0。 */
+function moneySettlement(item) {
+  if (!item) return '';
+  const basis = item.settlement_base_date;
+  return [...new Set([item.settlement_raw, item.settlement_speed,
+    basis && '基准日 ' + basis].filter(Boolean))].join(' · ');
+}
+
 function renderMoneyPanels(turn, focused) {
   const v = turn.ui_view;
   const stBadge = document.getElementById('mm-status-badge');
@@ -2030,6 +2045,8 @@ function renderMoneyPanels(turn, focused) {
     const subHtml = ie ? `<span class="acct-ent-sub">${escapeHtml(ie.full_name)}</span>` : '';
     acctLines.push(`<div class="acct-ent-line"><span>交易对手: <strong>${escapeHtml(rawInst)}</strong></span>${badgeHtml}${subHtml}</div>`);
   }
+  const settlement = moneySettlement(v);
+  if (focused || settlement) acctLines.push(`<div>清算速度：${escapeHtml(settlement || '—')}</div>`);
   document.getElementById('mm-accounts').innerHTML = acctLines.length ? `<div class="acct-ent-stack">${acctLines.join('')}</div>` : '—';
 
   document.getElementById('mm-tenor').textContent = v.tenor || ((v.tenor_options && v.tenor_options.length) ? v.tenor_options.join('/') : '—');
@@ -2076,13 +2093,13 @@ function renderMoneyPanels(turn, focused) {
       <div class="repo-deal-card">
         <div class="spot-deal-head">
           <strong style="font-size:13px;color:#ECFDF5;">回购成交 #${idx + 1} · ${escapeHtml(rd.huaxia_repo_direction || rd.funding_direction || '回购')} <span class="mono" style="color:#93C5FD;">${escapeHtml(rd.deal_id)}</span></strong>
-          <span class="mini-badge deal mono">v${escapeHtml(rd.version)} · ${escapeHtml(rd.settlement_speed || 'T+0')}</span>
+          <span class="mini-badge deal mono">v${escapeHtml(rd.version)} · ${escapeHtml(moneySettlement(rd) || '—')}</span>
         </div>
         <div class="deal-core-grid">
           <div class="deal-core-cell"><div class="meta-box-label">回购方向</div><div class="meta-box-value">${escapeHtml(rd.huaxia_repo_direction || '—')} (${escapeHtml(rd.funding_direction || '—')})</div></div>
           <div class="deal-core-cell"><div class="meta-box-label">回购期限</div><div class="meta-box-value mono">${escapeHtml(rd.tenor || '—')}</div></div>
           <div class="deal-core-cell"><div class="meta-box-label">成交利率</div><div class="meta-box-value mono" style="color:#FDE68A;">${rd.rate_pct != null ? escapeHtml(rd.rate_pct) + '%' : '—'}</div></div>
-          <div class="deal-core-cell"><div class="meta-box-label">成交金额 / 清算</div><div class="meta-box-value mono" style="color:#6EE7B7;">${rd.amount_wan != null ? escapeHtml(rd.amount_wan) + ' 万元' : '—'} · ${escapeHtml(rd.settlement_speed || 'T+0')}</div></div>
+          <div class="deal-core-cell"><div class="meta-box-label">成交金额 / 清算</div><div class="meta-box-value mono" style="color:#6EE7B7;">${rd.amount_wan != null ? escapeHtml(rd.amount_wan) + ' 万元' : '—'} · ${escapeHtml(moneySettlement(rd) || '—')}</div></div>
         </div>
         <div class="repo-party-banner" style="margin-bottom:0;">
           ${renderFuzzyPartyBoxHtml('交易对手（模糊匹配机构）', rd.counterparty_institution_raw, rd.counterparty_institution_entity, '待识别交易对手')}

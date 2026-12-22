@@ -411,7 +411,7 @@ def build_bond_business_rows(
                 short = (str(name or '').strip() or h_short or None)
                 out_flags = list(dict.fromkeys([*flags, *seen_fcodes]))
                 row_id_cache[ckey] = (full, short, out_flags)
-                return full, short, out_flags
+                return full, short, list(out_flags)
         es_degraded = bool(isinstance(es_resolved, dict) and (es_resolved.get('es_warnings') or []))
         shared_bond_cache = es_resolved.get('_bond_id_cache') if isinstance(es_resolved, dict) else None
         shared_key = f'{str(code or "").strip()}\x1f{str(market or "").strip()}\x1f{str(name or "").strip()}'
@@ -422,7 +422,7 @@ def build_bond_business_rows(
             flags.extend(str(r) for r in (cached_val[3] or []) if r)
             out_flags = list(dict.fromkeys([*flags, *seen_fcodes]))
             row_id_cache[ckey] = (full, short, out_flags)
-            return full, short, out_flags
+            return full, short, list(out_flags)
         risk_list: list[str] = []
         full, short = complete_bond_identity(
             code, name, market=market, state=state, fuzzy_service=(None if es_degraded else fuzzy_service), risks=risk_list,
@@ -432,7 +432,7 @@ def build_bond_business_rows(
             shared_bond_cache[shared_key] = [full, short, True, list(risk_list)]
         out_flags = list(dict.fromkeys([*flags, *seen_fcodes]))
         row_id_cache[ckey] = (full, short, out_flags)
-        return full, short, out_flags
+        return full, short, list(out_flags)
 
     raw_msg_text = str(msg.get('raw_text') or engine_result.get('raw_text') or '')
     if raw_msg_text.lstrip().lower().startswith('[withdraw msg]'):

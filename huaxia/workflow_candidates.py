@@ -3,8 +3,8 @@ from __future__ import annotations
 
 import re
 
-from huaxia.identity import classify_institution_tier, extract_identity_profile
-from huaxia.message_scope import has_media_placeholder, media_business_text
+from huaxia.identity import classify_institution_tier, extract_identity_profile, is_external_lookalike
+from huaxia.message_scope import _SCOPE_MEDIA, has_media_placeholder, media_business_text, strip_media_placeholders
 from huaxia.prompt_injection import scan_prompt_input
 
 _CONTROL_CHAR_RE = re.compile(r'[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]')
@@ -56,6 +56,42 @@ def _is_pure_ack_or_chitchat(text: str) -> bool:
     if any(p == '1' for p in parts):
         return False
     return all(p in _PURE_ACK_SINGLE for p in parts)
+
+
+def _explicit_external_account(text, profile) -> bool:
+    """Tier 0 且带外部机构/同业理财证据的户名（如「招银理财招睿1号」）不得送本方 plan 索引。
+
+    无品牌的裸产品名（如「稳利1号」）同为 Tier 0，但缺少外部证据，仍按原路径处理。
+    """
+    s = str(text or '').strip()
+    if not s or classify_institution_tier(s, profile):
+        return False
+    return bool(_ORG_SPAN.search(s) or is_external_lookalike(s, profile)
+                or any(p and p in s for p in (profile or {}).get('peer_wealth_managers') or ()))
+
+
+def _media_query_text(message, raw):
+    """与工作流同口径（message_scope.media_business_text）：返回可送主数据查询的正文，图文缺附件返回 None。
+
+    - 无占位符且非 mixed：原样返回。
+    - 已转录（ocr_status=='ok'，或 effective_ocr_message 产物）且正文以转录结尾：只把正文部分（转录前）
+      的占位符替换为等长空白，转录原样保留（转录内的文件名/「[图片]」是图中文字，不触发 MEDIA_CAPTION）。
+      等长替换保证命中坐标仍指向原文。
+    - 其余带占位符或 mixed 的消息即 MEDIA_CAPTION：不发查询。
+    """
+    tagged = has_media_placeholder(raw)
+    if not tagged and message.get('content_type') != 'mixed':
+        return raw
+    transcript = message.get('ocr_text_normalized') or message.get('transcription')
+    transcript = transcript.strip() if isinstance(transcript, str) else ''
+    trusted = message.get('ocr_status') == 'ok' or (
+        message.get('source_raw_text') is not None and message.get('transcription') == message.get('ocr_text_normalized'))
+    if trusted and transcript and strip_media_placeholders(transcript) and raw.endswith(transcript):
+        head = raw[:len(raw) - len(transcript)]
+        return _SCOPE_MEDIA.sub(lambda m: ' ' * len(m.group(0)), head) + transcript
+    if not tagged and media_business_text(message, images_present=False)[1] != 'MEDIA_CAPTION':
+        return raw
+    return None
 
 
 def _sanitize_query_text(raw: str) -> str:
@@ -162,13 +198,14 @@ def _query_spans(raw, domain, message):
             if not party and (_BOND_SPAN.search(text) or _ORG_SPAN.search(text)):
                 for tok in _BOND_TOKEN.finditer(raw, start, end):
                     if _PRODUCT_SPAN.search(tok[0]):
-                        if own_side:
+                        # 现券：发件默认本方的推断不得把 Tier 0 外部产品送 plan。
+                        if own_side and not (spot and _explicit_external_account(tok[0], profile)):
                             add('plan', tok.start(), tok.end())
                     elif _BOND_SPAN.search(tok[0]):
                         add('bond', tok.start(), tok.end())
                     elif _ORG_SPAN.search(tok[0]) and not classify_institution_tier(tok[0], profile):
                         add('org', tok.start(), tok.end())
-            elif own_side:
+            elif own_side and not (spot and not own and _explicit_external_account(text, profile)):
                 add('plan', start, end)
             return
         if party:
@@ -178,6 +215,23 @@ def _query_spans(raw, domain, message):
             add('org', start, end)
         elif _BOND_SPAN.search(text):
             add('bond', start, end)
+
+    def party_segment(start, end, known_own):
+        """现券转让句的买卖方段可能紧贴券码/券名（如「240210 卖给X」左侧只有券码）。
+        先把纯券 token 送 bond，再把剩余区间按买卖方处理；户名仍按 Tier 规则判定是否进 plan。"""
+        if not spot:
+            ordinary(start, end, party=True, known_own=known_own)
+            return
+        keep = []
+        for tok in _BOND_TOKEN.finditer(raw, start, end):
+            word = tok[0]
+            if (_BOND_SPAN.search(word) and not _PRODUCT_SPAN.search(word) and not _ORG_SPAN.search(word)
+                    and not classify_institution_tier(word, profile)):
+                add('bond', tok.start(), tok.end())
+            else:
+                keep.append(tok)
+        if keep:
+            ordinary(keep[0].start(), keep[-1].end(), party=True, known_own=known_own)
 
     def segment(start, end):
         if start >= end:
@@ -196,8 +250,8 @@ def _query_spans(raw, domain, message):
             ordinary(start, left)
             first = raw[left:transfer.start()]
             last = raw[transfer.end():end]
-            ordinary(left, transfer.start(), party=True, known_own=bool(peer and peer in last and peer not in first))
-            ordinary(transfer.end(), end, party=True, known_own=bool(peer and peer in first and peer not in last))
+            party_segment(left, transfer.start(), bool(peer and peer in last and peer not in first))
+            party_segment(transfer.end(), end, bool(peer and peer in first and peer not in last))
         else:
             ordinary(start, end)
 
@@ -215,6 +269,20 @@ def _query_spans(raw, domain, message):
         for idx, label in enumerate(labels):
             end = labels[idx+1].start() if idx+1 < len(labels) else m.end()
             own = label['party'] in ('本方', '我方', '我司', '本家')
+            if spot:
+                # 我方/贵方以当前发言人为基准，与资金口径一致：收到的消息里「我方」是对手，「贵方/对方」是本方。
+                value = raw[label.end():end].strip()
+                direction = message.get('message_direction')
+                if direction == 'received':
+                    own = not own
+                    if (not own and label['party'] == '本方'
+                            and classify_institution_tier(value, profile) >= 1):
+                        # 对手转发本方模板的单侧「本方户」，以本方产品证据识别。
+                        own = True
+                if own and label['slot'] != '机构' and _explicit_external_account(value, profile):
+                    continue
+                if not own and label['slot'] == '机构' and classify_institution_tier(value, profile):
+                    continue
             if not spot:
                 role = label[1] or label['party']
                 role = {'我司': '我方', '本家': '本方', '交易对手': '对手', '贵方': '你方'}.get(role, role)
@@ -317,12 +385,13 @@ def effective_ocr_message(message, result):
 def workflow_candidates(service, domain, message, history):
     original = str(message.get('raw_text') or '')
     raw = _sanitize_query_text(original)
-    if (not raw or has_media_placeholder(raw) or service is None or getattr(service, 'business_disabled', False) is True
+    query_raw = _media_query_text(message, raw) if raw else None
+    if (not raw or query_raw is None or service is None or getattr(service, 'business_disabled', False) is True
             or not (callable(getattr(service, 'fuzzy_match_cached', None)) or callable(getattr(service, 'fuzzy_match', None)))
             or _is_pure_ack_or_chitchat(raw)
             or scan_prompt_input({'message': message, 'history': history})['verdict'] == 'block'):
         return None
-    matches, failed = _typed_matches(service, domain, message, raw)
+    matches, failed = _typed_matches(service, domain, message, query_raw)
     warnings = [{'code': 'MASTER_LOOKUP_UNAVAILABLE', 'entity_types': [kind]} for kind in sorted(failed)]
     source = original if domain == 'spot_bond' else original.strip()
     if raw != source:

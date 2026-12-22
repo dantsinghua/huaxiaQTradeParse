@@ -96,6 +96,7 @@ _SPOT_PARSER_SYMBOLS = (
     'split_code_market',
     'strip_broker_decor',
     'strip_placeholder_noise',
+    'PLACEHOLDER_NOISE_RE',
 )
 if not all(_n in globals() for _n in _SPOT_PARSER_SYMBOLS):
     try:
@@ -142,6 +143,7 @@ if not all(_n in globals() for _n in _SPOT_PARSER_SYMBOLS):
             split_code_market,
             strip_broker_decor,
             strip_placeholder_noise,
+            PLACEHOLDER_NOISE_RE,
         )
     except ImportError:
         # Dify Code 节点内联模式下上述符号已在全局作用域
@@ -3431,9 +3433,46 @@ def _ticket_product_position(raw, token, party, start, end, *, own):
         else:
             start = transfer.start(3)
     pos = raw.find(token, start, end)
-    if pos < 0 and len(norm_spot_text(raw)) == len(raw):
-        pos = norm_spot_text(raw).find(norm_spot_text(token), start, end)
+    if pos < 0:
+        # 原文可能含全角括号、\r\n 等，在逐字归一文本上查找后映回原文坐标，只接受等长命中。
+        text, offs = _norm_char_offsets(raw)
+        key = norm_spot_text(token)
+        lo = next((i for i, o in enumerate(offs) if o >= start), len(text))
+        hi = next((i for i, o in enumerate(offs) if o >= end), len(text))
+        hit = text.find(key, lo, hi) if key else -1
+        if hit >= 0 and offs[hit + len(key)] - offs[hit] == len(token):
+            pos = offs[hit]
     return pos
+
+
+def _norm_char_offsets(raw):
+    """逐字执行 norm_spot_text，返回归一文本及各字符的原文下标（末尾附原文长度）。"""
+    chars, offs, i = [], [], 0
+    while i < len(raw):
+        piece = '\n' if raw[i] == '\r' else norm_spot_text(raw[i])
+        chars.append(piece)
+        offs.extend([i] * len(piece))
+        i += 2 if raw.startswith('\r\n', i) else 1
+    return ''.join(chars), offs + [len(raw)]
+
+
+def _norm_raw_offsets(raw, norm_raw):
+    """norm_raw（归一、去占位符、去首尾空白）到原文的坐标表。无法逐字对齐时返回 None。"""
+    text, offs = _norm_char_offsets(raw)
+    if text != norm_spot_text(raw):
+        return None
+    out, mapped, last = [], [], 0
+    for m in PLACEHOLDER_NOISE_RE.finditer(text):
+        out += [text[last:m.start()], ' ']
+        mapped += offs[last:m.start()] + [offs[m.start()]]
+        last = m.end()
+    out.append(text[last:])
+    mapped += offs[last:-1]
+    text = ''.join(out)
+    lead = len(text) - len(text.lstrip())
+    if text.strip() != norm_raw:
+        return None
+    return mapped[lead:lead + len(norm_raw)] + [len(raw)]
 
 
 def _deal_products(message, fields, deal, issues, *, start=0, end=None):
@@ -3502,8 +3541,9 @@ _PRODUCT_AMEND_NON_ASSERTIVE = re.compile(
     r'待审批|待落实|待提供|待核|待回复|拟定|确定后|确认后|核实后|谁|能用|可以用'
 )
 _NAMED_TRADE_PARTY = re.compile(
+    # 只用于 fullmatch。期次只核末位数字，前面的数字由 .{2,} 吸收，避免长数字串回溯。
     r'.{2,}(?:银行|证券|信托|基金|理财|保险|资产管理|资管|财务公司)(?:股份有限公司|有限责任公司|有限公司)?'
-    r'|.{2,}(?:[一二三四五六七八九十百\d]+(?:号|期|类)|(?:集合|资管|信托|资产管理)计划)'
+    r'|.{2,}(?:[一二三四五六七八九十百\d](?:号|期|类)|(?:集合|资管|信托|资产管理)计划)'
 )
 
 
@@ -6748,6 +6788,16 @@ _COLLECTIVE_SCOPE_RE = re.compile(
 )
 _COLLECTIVE_DONE_RE = re.compile(r'^(?:确认)?(?:done|成交了?|成了)(?:吧|哈|啦)?$', re.I)
 _COLLECTIVE_TAKE_RE = re.compile(r'^(?:(?:可以)?(?:收|要|拿|点|给我|给你|tkn|taken|gvn|given))(?:一下|了|吧|哈)?$', re.I)
+_COLLECTIVE_CANCEL_RE = re.compile(
+    r'^(?:不要|不做|不出|不收|撤单?|撤销|撤掉|撤回|取消|作废|算)了?(?:吧|哈|啦|哦)?$')
+# 局部例外：“除了…”叠加整组词，或“其中一笔”。范围不能从原句唯一拆出，整句拦停。
+_COLLECTIVE_PARTIAL_RE = re.compile(
+    r'(?:(?:除了|除开|除去|除掉)(?!此).*?(?:都|全|均|所有|all|[两俩几二三四五六七八九十\d](?:笔|单|张|只))'
+    r'|(?:都|全|均|所有|all|[两俩几二三四五六七八九十\d](?:笔|单|张|只)).*?(?:除了|除开|除去|除掉)(?!此)'
+    r'|其中(?:有)?[一二两三1-9](?:笔|单|张|只|个))', re.I)
+_COLLECTIVE_ACTION_RE = re.compile(
+    r'成交|done|改|换|撤|取消|不要|作废|清算|交割|结算|明天|今天|行权|到期|量|产品|户|收|要|拿|点|给你|给我'
+    r'|tkn|taken|gvn|given', re.I)
 _COLLECTIVE_QTY_RE = re.compile(
     r'^(?:各|每笔)?(?:(?:成交)?(?:数量|量|面值|金额)?(?:修改|更正|调整|变更|改)(?:成交)?(?:数量|量|面值|金额)?)'
     r'(?:为|成|至|到)?(\d+(?:\.\d+)?(?:kw?|ed?|w|千万|亿元?|万元?)?)$', re.I,
@@ -6759,6 +6809,8 @@ def _collective_instruction(raw):
     if len(raw) > 260 or '\n' in raw:
         return None
     text = _strip_confirm_decor(_ack_core(raw))
+    if _COLLECTIVE_PARTIAL_RE.search(text) and _COLLECTIVE_ACTION_RE.search(text):
+        return 'partial', None, '', ''
     if not re.search(r'都|全|均|所有|all', text, re.I):
         return None
     compact = re.sub(r'\s+', '', text)
@@ -6780,7 +6832,10 @@ def _collective_instruction(raw):
     if _COLLECTIVE_DONE_RE.fullmatch(body):
         return 'done', count, kind, ''
     if _COLLECTIVE_TAKE_RE.fullmatch(body):
-        return 'accept', count, kind, body
+        # “可以”只是语气，方向只看其后的动作词。
+        return 'accept', count, kind, re.sub(r'^可以', '', body)
+    if _COLLECTIVE_CANCEL_RE.fullmatch(body):
+        return 'cancel', count, kind, ''
     # 对范围不明的限制词和问句不能拆掉半句后回退到单笔询价或最后一张成交。
     if (QUESTION_MARKER_RE.search(text) or _PRODUCT_AMEND_NON_ASSERTIVE.search(text)
             or CONDITIONAL_RE.search(text) or _AMEND_REFUSAL.search(text)
@@ -6808,7 +6863,7 @@ def _collective_instruction(raw):
         amount = _COLLECTIVE_QTY_RE.fullmatch(body)
         if amount and (re.search('量|面值|金额', body) or _EXPLICIT_VOL_UNIT_RE.search(amount[1])):
             return 'volume_wan', count, kind, parse_single_volume(amount[1])
-        ex = re.fullmatch(r'(?:行权|到期)?(?:改|更正|调整)(?:为|成)?(行权|到期)', body)
+        ex = re.fullmatch(r'(?:行权|到期)?(?:修改|更改|变更|改|更正|调整)(?:为|成)?(行权|到期)', body)
         if ex:
             return 'exercise_flag', count, kind, ex[1]
         if _PRODUCT_LABEL_RE.search(body):
@@ -6934,7 +6989,7 @@ def _align_oral_done(state, inq, is_sent, amount):
 
 
 def _collective_action(state, message, reference, raw, *, intents, deal_results, amendment_results,
-                       current_items, target_ids, target_quote_ids, issues, gates, attribution):
+                       current_items, target_ids, target_quote_ids, issues, gates, attribution, quote_results=None):
     if message.get('conversation_type') == 'group':
         return False
     cmd = _collective_instruction(raw)
@@ -6955,6 +7010,8 @@ def _collective_action(state, message, reference, raw, *, intents, deal_results,
 
     if field == 'hold':
         return reject(None)
+    if field == 'partial':
+        return reject()
     if field == 'invalid':
         return reject('DEAL_AMEND_TARGET_CONFLICT')
     if field in ('settlement_raw', 'settle_done') and not resolve_delivery_date(value, message.get('message_time')):
@@ -6989,6 +7046,15 @@ def _collective_action(state, message, reference, raw, *, intents, deal_results,
     if domain == 'deal':
         if field in ('done', 'accept'):
             return reject(None)
+        if field == 'cancel':
+            for deal in batch:
+                _withdraw_deal(state, deal, mid, target_ids)
+                deal_results.append(copy.deepcopy(deal))
+                current_items.append(copy.deepcopy(deal))
+            intents.append('CANCEL')
+            attribution.append((level, f'逐笔撤销本组 {len(batch)} 笔成交'))
+            gates.append('COLLECTIVE_INSTRUCTION')
+            return True
         if field == 'settle_done':
             field = 'settlement_raw'
         changes = _collective_deal_changes(state, message, batch, field, value, issues)
@@ -7013,7 +7079,26 @@ def _collective_action(state, message, reference, raw, *, intents, deal_results,
                or (not sent and q.get('counterparty_sender_id') and q['counterparty_sender_id'] != message.get('sender_id'))
                for q in batch):
             return reject()
-        if field in ('done', 'settle_done', 'accept'):
+        if field == 'cancel':
+            for q in batch:
+                q.update(status='cancelled', version=q['version'] + 1, updated_message_id=mid)
+                if state.get('focus_inquiry_id') == q['inquiry_id']:
+                    _set_focus(state, None)
+                target_ids.append(q['inquiry_id'])
+                _link_message_entity(state, mid, q['inquiry_id'])
+                for deal in state.get('deals', ()):
+                    if deal.get('inquiry_id') == q['inquiry_id'] and deal.get('status') == 'matched':
+                        _withdraw_deal(state, deal, mid, target_ids)
+                        deal_results.append(copy.deepcopy(deal))
+                for quote in state.get('quotes', ()):
+                    if quote.get('status') == 'active' and quote['quote_id'] in (q.get('related_quote_ids') or ()):
+                        _cancel_active_quote(state, quote, mid, quote_results if quote_results is not None else [],
+                                             target_quote_ids)
+                current_items.append(copy.deepcopy(q))
+            state['recent_batch_inquiry_ids'] = []
+            intents.append('CANCEL')
+            attribution.append((level, f'逐笔撤销本组 {len(batch)} 笔在谈询价'))
+        elif field in ('done', 'settle_done', 'accept'):
             side = None
             if field == 'accept' and value:
                 buy = not re.match('给你|gvn|given', value, re.I)
@@ -7052,7 +7137,7 @@ def _collective_action(state, message, reference, raw, *, intents, deal_results,
                 _set_focus(state, target_ids[-1])
             intents.append('MATCH_CONFIRM')
             attribution.append((level, f'逐笔确认本组 {len(batch)} 笔询价'))
-        elif field in ('settlement_raw', 'volume_wan'):
+        elif field in ('settlement_raw', 'volume_wan', 'exercise_flag'):
             if not value:
                 return reject()
             key = 'counter_volume_wan' if field == 'volume_wan' and not sent else field
@@ -7066,6 +7151,8 @@ def _collective_action(state, message, reference, raw, *, intents, deal_results,
                 f[key] = value
                 if key == 'settlement_raw':
                     enrich_delivery_date_fields(f, message.get('message_time'))
+                elif key == 'exercise_flag':
+                    f.update(exercise_type=value, is_exercise=value == '行权')
                 else:
                     if sent:
                         f['remaining_volume_wan'] = max(0, value - (f.get('filled_volume_wan') or 0))
@@ -11925,6 +12012,10 @@ def _ingest_deal_ticket(
         chain_target = _first_sized_confirmation(
             state, deal_dict, message, reserved=reserved, separate_legs=separate_legs,
         )
+        if (chain_target and receipt_issue == 'DEAL_AGREEMENT_REUSED'
+                and chain_target['fields'].get('agreement_no') != deal_dict.get('agreement_no')):
+            # 约定号已被另一笔占用时，不能借首次给量把同号写到别的口头单上。
+            chain_target = None
     if volume is not None and (chain_target or amend_target) and not _volume_fits(state, chain_target or amend_target, volume):
         issues.append({'message_id': mid, 'code': 'DEAL_VOLUME_CONFLICT'})
         return
@@ -13420,10 +13511,14 @@ def process_spot_message(
                 and not _AMEND_REFUSAL.search(between) and not CONDITIONAL_RE.search(between)):
             supplement_rows.add(index)
     before_ticket, after_deals_text = _ticket_product_prefixes(after_deals_text, ticket_positions)
+    # 单据位置是 norm_raw 坐标，产品证据在原文上查找，须先映回原文。
+    offsets = _norm_raw_offsets(raw_text, norm_raw) if deals and raw_text != norm_raw else None
+    at = (lambda p: offsets[min(p, len(offsets) - 1)]) if offsets else (lambda p: p)
     collective = not deals and _collective_action(
         state, message, reference, norm_raw, intents=intents, deal_results=deal_results,
         amendment_results=amendment_results, current_items=message_items, target_ids=target_inquiry_ids,
         target_quote_ids=target_quote_ids, issues=issues, gates=gate_reasons, attribution=attribution_records,
+        quote_results=quote_results,
     )
     followup = _deal_term_followup(state, message, norm_raw) if not deals and state.get('deals') and not collective else None
     if collective:
@@ -13459,15 +13554,18 @@ def process_spot_message(
             elif state.get('pending_deal_product_question'):
                 attribution_records.append(('L2_REPLY_REFERENCE', '询问原成交产品，等待对应方答复'))
         elif _is_pure_ack(norm_raw) and len(state['seen_message_ids']) >= 2:
-            prev_mid = state['seen_message_ids'][-2]
+            # “你看下”等请对方考虑的话不算新的上文，回溯到被请考虑的修改。
+            prev_mid = next((m for m in reversed(state['seen_message_ids'][:-1]) if not _is_consider_request(
+                str((state['sources'].get(m) or {}).get('raw_text') or ''))), '')
             previous = state['sources'].get(prev_mid) or {}
             recent = [d for d in _live_deals(state) if (d.get('last_revision') or {}).get('source_message_id') == prev_mid
                       and _deal_on_message_day(state, d, message)]
             group_revision = set(previous.get('group_revision_ids') or ())
-            if (recent and (len(recent) == 1 or group_revision == {d['deal_id'] for d in recent})
+            recent_ids = {d['deal_id'] for d in recent}
+            if (recent and (len(recent) == 1 or group_revision == recent_ids)
                     and previous.get('message_direction') != message.get('message_direction')
                     and (not (reference['has_reference'] or message.get('target_quote_id'))
-                         or _reply_deals(state, message) == recent)):
+                         or recent_ids <= {d['deal_id'] for d in _reply_deals(state, message)})):
                 for amended in recent:
                     _confirm_deal_revision(state, amended, mid)
                 after_deals_text = ''
@@ -13604,8 +13702,8 @@ def process_spot_message(
             attribution_records,
             amendment_results,
             issues,
-            ticket_start=ticket_positions[index],
-            ticket_end=ticket_positions[index + 1] if index + 1 < len(ticket_positions) else None,
+            ticket_start=at(ticket_positions[index]),
+            ticket_end=at(ticket_positions[index + 1]) if index + 1 < len(ticket_positions) else None,
             separate_legs=separate, reserved=reserved,
             supplement=index in supplement_rows,
         )

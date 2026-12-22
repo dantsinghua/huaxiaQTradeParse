@@ -411,9 +411,13 @@ class WorkflowParser:
         if result.get('processing_status') == 'security_blocked':
             raise ValueError('workflow_blocked')
         add_reference_risk(result, risk)
+        # 工作流已返回 business_rows（含空列表）即本轮权威结论：制表时不再另查主数据，
+        # 空列表也不得按本地投影重写（与 export_spot_business_excel.projection_service 同口径）。
+        workflow_rows = result.get('business_rows') if isinstance(result.get('business_rows'), list) else None
+        builder.fuzzy_service = None if workflow_rows is not None else self.fuzzy_service
         records = _project(builder, payload, result, after)
         context = projection_context(payload, result, after, inquiry_ids(result, after, sid))
-        self.last_business_rows = business_rows({'records': records, **context})
+        self.last_business_rows = [] if workflow_rows == [] else business_rows({'records': records, **context})
         self.last_used_llm = ev.get('used_llm') if 'used_llm' in ev else workflow_used_model(result, ev)
         self.last_workflow_id = str(ev.get('workflow_id') or '')
         with self._state_lock:
@@ -769,6 +773,9 @@ class _TesterBondLookup:
     def fuzzy_match(self, request):
         text = request['text']
         types = tuple(request.get('entity_types') or ['bond'])
+        # 对手机构槽位只查 org；旧调用方的 'institution' 是同义别名。
+        if types == ('institution',):
+            types = ('org',)
         if types not in (('bond',), ('plan',), ('org',)):
             return {'matches': []}
         key = (text, types, request.get('size', 100))
@@ -1494,7 +1501,7 @@ class BatchJob:
         used_llm = getattr(parser, 'last_used_llm', None)
         wf_id = str(getattr(parser, 'last_workflow_id', '') or '')
         biz_rows = getattr(parser, 'last_business_rows', None) if self.domain == 'spot_bond' else None
-        actual_biz = (records if self.receiver_replay else (biz_rows or business_rows({'records': records}))) if self.domain == 'spot_bond' else None
+        actual_biz = (records if self.receiver_replay else (biz_rows if biz_rows is not None else business_rows({'records': records}))) if self.domain == 'spot_bond' else None
         # 只在详情请求时展开该轮，不把整个批次的业务快照加入每次轮询。
         packed = None
         if self.receiver_replay and parser.turn is not None:

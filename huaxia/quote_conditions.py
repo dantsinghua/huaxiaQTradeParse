@@ -15,9 +15,11 @@ if 'extract_identity_profile' not in globals():
 
 QC_NUM = r'(?:\d{1,3}(?:,\d{3})+|\d+)(?:\.\d+)?'
 QC_AMOUNT = QC_NUM + r'\s*(?:kw|k|w|e|亿元|万元|亿|万|元)?'
+QC_AMOUNT_TIGHT = QC_NUM + r'(?:\s*(?:kw|k|w|e|亿元|万元|亿|万|元))?'
 QC_PREFIX = r'(小于等于|大于等于|不高于|不超过|不低于|不少于|低于|小于|高于|大于|超过|至多|至少|<=|>=|≤|≥|<|>)'
 QC_SUFFIX = r'(以下|以内|以上|起)'
-QC_RULE = re.compile(r'(?:本期|本档|该期|该档)?\s*(?:单笔(?:金额|量)?|金额|量)?\s*(?:'+QC_PREFIX+r'\s*('+QC_AMOUNT+r')|('+QC_AMOUNT+r')\s*'+QC_SUFFIX+r')\s*(?:的)?\s*(?:([+＋\-－]|加|减)\s*('+QC_NUM+r')\s*bp|(?:报价|报|利率)?\s*('+QC_NUM+r')\s*%)', re.I)
+# 可选前缀自带尾随空白，不与下一段空白并列；数字只在数串起点开始匹配。保证长空白、长数字串下为线性时间。
+QC_RULE = re.compile(r'(?:(?:本期|本档|该期|该档)\s*)?(?:(?:单笔(?:金额|量)?|金额|量)\s*)?(?:'+QC_PREFIX+r'\s*(?<![\d,.])('+QC_AMOUNT_TIGHT+r')|(?<![\d,.])('+QC_AMOUNT_TIGHT+r')\s*'+QC_SUFFIX+r')\s*(?:的\s*)?(?:([+＋\-－]|加|减)\s*(?<![\d,.])('+QC_NUM+r')\s*bp|(?:(?:报价|报|利率)\s*)?(?<![\d,.])('+QC_NUM+r')\s*%)', re.I)
 QC_OPERATORS = {'低于':'lt','小于':'lt','<':'lt','不高于':'lte','不超过':'lte','至多':'lte','小于等于':'lte','<=':'lte','≤':'lte','以下':'lte','以内':'lte',
                 '高于':'gt','大于':'gt','超过':'gt','>':'gt','不低于':'gte','不少于':'gte','至少':'gte','大于等于':'gte','>=':'gte','≥':'gte','以上':'gte','起':'gte'}
 QC_EXTRA = ('tenor_min','tenor_max','tenor_options','amount_parts_wan','amount_min_wan','amount_max_wan','min_ticket_wan',

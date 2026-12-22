@@ -327,8 +327,9 @@ def am_operations(message, e):
     # 清算的加号和期限数字都不能参与金额运算。
     ops = []
     for match in e['SETTLEMENT_TERM'].finditer(raw):
-        speed = 'T+1' if match[0].endswith('1') or match[0].startswith('明天') else 'T+0'
-        ops.append({'field': 'settlement_speed', 'operation': 'set', 'value': speed, 'unit': '清算', 'source_text': match[0]})
+        # 与整组清算同口径：“明天+0”是次日基准、T+0，原文和基准日一并保留。
+        for field, value in am_settlement_values(match[0], message, e).items():
+            ops.append({'field': field, 'operation': 'set', 'value': value, 'unit': '清算', 'source_text': match[0]})
     for span in (e['SETTLEMENT_SPAN'], e['UNSUPPORTED_TENOR']):
         raw = span.sub(lambda m: ' ' * len(m[0]), raw)
     rate_raw = re.sub('[^，,；;\\n。]*(?:折扣|折算|换券)[^，,；;\\n。]*', lambda match: ' ' * len(match[0]), raw)
@@ -420,10 +421,42 @@ def am_apply_candidate(state,record,fields,message):
 
 
 _AM_ACCOUNT_NOUN = r'(?:产品(?:账户|帐户|名称|户|名)?|账户|帐户|户名|户)'
-_AM_ACCOUNT_PARTIES = ('本方', '对方', '对手方', '对手', '我方', '我们', '我', '你方', '你们', '你',
-                       '借入方', '融资方', '出资方', '出借方')
+_AM_LOCAL_PARTIES = ('本方', '我方', '我司', '我们', '我')
+_AM_ACCOUNT_PARTIES = ('本方', '对方', '对手方', '对手', '我方', '我司', '我们', '我', '你方', '你们', '你',
+                       '贵方', '贵司', '贵行', '借入方', '融资方', '出资方', '出借方')
 _AM_RECEIVER_ACCOUNT = re.compile(
-    r'(?:对方|对手方?|你方|你们?|贵方)(?:的)?\s*(?:专户|' + _AM_ACCOUNT_NOUN + r')')
+    r'(?:对方|对手方?|你方|你们?|贵方|贵司|贵行)(?:的)?\s*(?:专户|' + _AM_ACCOUNT_NOUN + r')')
+_AM_PAIR_VALUE = r'(?:\s*(?:更正为|改为|改成|换成|换为|改用|应为|为|是|用))?(?:\s*[:：])?\s*([^\s，,；;。\n]{2,60})'
+_AM_SENDER_PAIR = re.compile(r'本方(?:的)?\s*(?:专户|' + _AM_ACCOUNT_NOUN + r')' + _AM_PAIR_VALUE)
+_AM_RECEIVER_PAIR = re.compile(_AM_RECEIVER_ACCOUNT.pattern + _AM_PAIR_VALUE)
+
+
+def am_explicitly_external(name, profile):
+    """Tier 0 且带同业理财、外部机构关键词或近邻名的户名。无品牌的裸产品名不算。"""
+    text = str(name or '').strip()
+    if not text or classify_institution_tier(text, profile):
+        return False
+    lookalike = globals().get('is_external_lookalike')
+    if lookalike is None:
+        from huaxia.identity import is_external_lookalike as lookalike
+    return bool(lookalike(text, profile) or any(
+        tok and tok in text for group in ('peer_wealth_managers', 'external_institution_keywords')
+        for tok in (profile.get(group) or ())))
+
+
+def am_paired_relay(message, profile=None):
+    """收件成对列出本方户和对方户时默认按发言人视角。仅当对方户值是明确外部机构、本方户值有本方证据时，
+    才是中介或对手转发本方要素单（外部机构不能成为本方户）。fast_terms 与主数据候选共用此口径。"""
+    if message.get('message_direction') != 'received':
+        return False
+    raw = str(message.get('raw_text') or '')
+    own, other = _AM_SENDER_PAIR.search(raw), _AM_RECEIVER_PAIR.search(raw)
+    if not own or not other:
+        return False
+    profile = profile or extract_identity_profile(message)
+    value = own.group(own.lastindex)
+    return bool((has_explicit_own_institution_evidence(value, profile) or classify_institution_tier(value, profile) >= 1)
+                and am_explicitly_external(other.group(other.lastindex), profile))
 
 
 def am_account_label_pattern(profile=None):
@@ -432,7 +465,7 @@ def am_account_label_pattern(profile=None):
     names = set(_AM_ACCOUNT_PARTIES)
     names.update(name for name in (profile.get('org_aliases') or ()) if isinstance(name, str) and name)
     return re.compile('(' + '|'.join(re.escape(k) for k in sorted(names, key=lambda x: (-len(x), x)))
-                      + r')(?:的)?\s*' + _AM_ACCOUNT_NOUN)
+                      + r')(?:的)?\s*(?:专户|' + _AM_ACCOUNT_NOUN + ')')
 
 
 def am_labeled_account_field(role, message, record=None, value=None):
@@ -445,8 +478,12 @@ def am_labeled_account_field(role, message, record=None, value=None):
     elif role in _AM_ACCOUNT_PARTIES:
         if message.get('message_direction') not in ('sent', 'received'):
             return None
-        local = (message['message_direction'] == 'sent') == (role in ('本方', '我方', '我们', '我'))
-        if (not local and role == '本方' and value
+        local = (message['message_direction'] == 'sent') == (role in _AM_LOCAL_PARTIES)
+        if message['message_direction'] == 'received' and role in ('本方', '对方', '对手方', '对手', '你方', '你们', '你',
+                                                               '贵方', '贵司', '贵行') and am_paired_relay(message):
+            # 转发本方要素单：本方标签就是本方，另一侧是外部对手。
+            local = role == '本方'
+        elif (not local and role == '本方' and value
                 and not _AM_RECEIVER_ACCOUNT.search(message.get('raw_text') or '')):
             # 收到双侧标签时，收件方已有独立户名，不能再按品牌把发件方的户名翻到本方。
             # 只转发单侧“本方户”时，才用该标签内的本方产品证据识别转发模板。
@@ -475,7 +512,8 @@ def am_account_role_supported(field, value, message, record):
         if re.search(r'(?:双方|两边)(?:的)?\s*' + _AM_ACCOUNT_NOUN, prefix):
             return False
         matched = False
-        for match in labels.finditer(prefix):
+        # 只有紧邻在值前的标签管辖该值。同一分句中前一组“本方户：A”不能串到后一组“贵司户：B”。
+        for match in list(labels.finditer(prefix))[-1:]:
             matched = True
             slot = am_labeled_account_field(match[1], message, record, value)
             if not slot:
@@ -599,7 +637,8 @@ def am_new_inquiry_accounts(message, direction, *, is_local=None):
 
 
 AM_DIRECT_RESOLUTIONS = ('unique_context', 'explicit_quote_id', 'quoted_message')
-AM_DIRECT_FIELDS = ('amount_wan', 'rate_pct', 'tenor', 'settlement_speed', 'collateral_types')
+AM_DIRECT_FIELDS = ('amount_wan', 'rate_pct', 'tenor', 'settlement_speed', 'settlement_raw', 'settlement_base_date',
+                    'collateral_types')
 # M4 (用户裁决 2026-12-11): an explicit account correction with a unique target applies directly.
 AM_ACCOUNT_DIRECT_FIELDS = ('our_account_raw', 'counterparty_account_raw')
 AM_ACCOUNT_CORRECTION = re.compile(r'更正|改为|改成|换成|换为|改用|应为|写错|以.{0,16}为准')
@@ -732,23 +771,50 @@ def am_direct_apply(state, record, computed, message, e, *, proposal_id=None):
 
 _AM_ALL_FIELD = (r'(?:金额|本金|量|利率|价格|期限|清算|结算|交收|'
                  r'(?:本方|我方|对方|对手方|对手|你方|你们|借入方|出借方|融资方|出资方)?(?:的)?' + _AM_ACCOUNT_NOUN + r')')
+# 相邻的可选空白不能并列（否则对长空白串回溯呈平方级）。空白只跟在已消费的词之后。
 _AM_ALL = re.compile(
-    r'^(?:(?:这|上面|刚才)?([一二两三四五六七八九十\d]{1,3})笔)?\s*'
-    r'(' + _AM_ALL_FIELD + r')?\s*(?:全部都?|全都|都|全|所有都?|均|一起|all(?![a-z]))'
-    r'(?:的)?(?:询价单?|成交单|成交(?=清算|结算|交收|改|调))?(?:笔)?\s*(.*)$', re.I)
+    r'^(?:(?:这|上面|刚才)?([一二两三四五六七八九十\d]{1,3})笔\s*)?'
+    r'(?:(' + _AM_ALL_FIELD + r')\s*)?(?:全部都?|全都|都|全|所有都?|均|一起|all(?![a-z]))'
+    r'(?:的)?(?:询价单?|成交单|成交(?=清算|结算|交收|改|调))?(?:笔)?(.*)$', re.I)
 _AM_ALL_SET = r'(?:更正为|改为|改成|改到|改用|改|调整为|调整到|换成|换为)'
 _AM_ALL_SETTLEMENT = re.compile(
-    r'(?:清算|结算|交收)?\s*(?:' + _AM_ALL_SET + r')?\s*((?:T\s*\+\s*[01])|(?:[今明][天日](?:\s*\+\s*[01])?))',
+    r'(?:(?:清算|结算|交收)\s*)?(?:' + _AM_ALL_SET + r'\s*)?(T\s*\+\s*[01]|[今明][天日](?:\s*\+\s*[01])?)',
     re.I)
+# 整组指令前的应答词（“好的，全部成交”）只是装饰，整句仍按整组指令走提议方、私聊和版本门闩。
+_AM_ACK_LEAD = re.compile(
+    r'(?:好(?:的|滴|嘞|哒)?|ok(?:的|a|k+)?|可以(?:的)?|行|嗯+|收到|没问题|欧克|1(?!\d))[，,、。！!~～ ]*', re.I)
+
+
+def am_settlement_values(term, message, e):
+    """单笔与整组共用清算口径：基准日取今/明或明示日期，速度取 +N，原文另存。"""
+    text = re.sub(r'^\s*(?:清算|结算|交收)\s*(?:' + _AM_ALL_SET + r')?\s*[:：]?\s*', '', str(term or '')).strip()
+    if not text:
+        return {}
+    digit = re.search(r'\+\s*([01])\s*$', text)
+    values = {'settlement_speed': 'T+' + digit[1] if digit else 'T+0', 'settlement_raw': text}
+    try:
+        today = date.fromisoformat(e['_date'](message))
+    except (KeyError, TypeError, ValueError):
+        return values
+    head = re.sub(r'\s*\+\s*[01]\s*$', '', text)
+    explicit = re.fullmatch(r'(?:(\d{4})[-/.年])?(0?[1-9]|1[0-2])[-/.月](0?[1-9]|[12]\d|3[01])日?', head)
+    if explicit:
+        try:
+            values['settlement_base_date'] = date(int(explicit[1] or today.year), int(explicit[2]), int(explicit[3])).isoformat()
+        except ValueError:
+            pass
+    elif head == '' or head.upper() == 'T' or head[:1] in ('今', '明'):
+        values['settlement_base_date'] = (today + timedelta(days=int(head.startswith('明')))).isoformat()
+    return values
 
 
 def _am_all_ops(body, message, records, state, e):
     """批量修改只认一条完整且唯一的赋值指令，不能把合计额逐笔写入。"""
     settle = _AM_ALL_SETTLEMENT.fullmatch(body)
     if settle:
-        basis = date.fromisoformat(e['_date'](message)) + timedelta(days=int(settle[1].startswith('明')))
-        values = {'settlement_speed': 'T+1' if settle[1].endswith('1') else 'T+0', 'settlement_raw': settle[1],
-                  'settlement_base_date': basis.isoformat()}
+        values = am_settlement_values(settle[1], message, e)
+        if 'settlement_base_date' not in values:
+            return []
     else:
         numeric = re.fullmatch(r'(?:(?:金额|量|本金|利率|价格|期限)\s*)?' + _AM_ALL_SET +
                                r'\s*(?:隔夜|' + AM_NUM + r'\s*(?:' + AM_UNIT + r'|%|[DM天日月]|个月)?)',
@@ -783,9 +849,16 @@ def _am_all_ops(body, message, records, state, e):
 def _am_collective(message, state, e):
     """只在当日私聊处理明确的整组动作。确认必须仍指向原提议的同一组同一版本。"""
     raw = _am_guard('cg_strip_broker')(message['raw_text']).strip().rstrip('。!！~～ ')
+    if len(raw) > 200:
+        return None
+    raw = re.sub(r'[ \t\u3000]+', ' ', raw)
     prior = state.get('last_content') or {}
     match = _AM_ALL.fullmatch(raw)
-    body = ((match[2] or '') + match[3]).strip() if match else ''
+    if not match:
+        lead = _AM_ACK_LEAD.match(raw)
+        if lead and 0 < lead.end() < len(raw):
+            match = _AM_ALL.fullmatch(raw[lead.end():])
+    body = ((match[2] or '') + match[3].lstrip()).strip() if match else ''
     pending = prior.get('kind') == 'deal_intent' and prior.get('inquiry_ids')
     accepting = pending and (_am_guard('cg_is_ack')(raw) or _am_guard('cg_is_ack_deal')(raw)
                              or (match and (not body or _am_guard('cg_is_ack')(body))))
@@ -863,8 +936,10 @@ def _am_collective(message, state, e):
     source = (state.get('sources') or {}).get(prior.get('message_id')) or {}
     if (not pending and prior.get('kind') in ('proposal', 'deal_intent')):
         return refuse('TARGET_AMBIGUOUS')
-    same = (prior.get('proposer_direction', source.get('message_direction')) == message['message_direction']
-            or prior.get('proposer_id', source.get('sender_id')) == message['sender_id'])
+    # 只有整组意向才有提议方。插话、稍等等普通上文的发言人不是提议方，改按每笔自身来源核对。
+    same = bool(pending) and (
+        prior.get('proposer_direction', source.get('message_direction')) == message['message_direction']
+        or prior.get('proposer_id', source.get('sender_id')) == message['sender_id'])
     if not source or source.get('source_text_complete') is False or e['_privacy_filtered'](source):
         return refuse('TARGET_AMBIGUOUS')
     if not pending:
@@ -881,7 +956,29 @@ def _am_collective(message, state, e):
     return out
 
 
+def am_partial_exception(message, state, e):
+    """局部例外句不按整组执行，也不跌落到被排除的单笔：原样留待核对。"""
+    if (message['message_id'] in state.get('seen_message_ids', [])
+            or not any(i.get('status') not in ('cancelled', 'withdrawn') for i in state.get('inquiries', []))
+            or not _am_guard('cg_partial_exception')(message.get('raw_text'))):
+        return None
+    out = e['apply_events'](message, state, [{'event_type': 'noop'}])
+    if out.get('processing_status') != 'ok':
+        return out
+    out['processing_status'] = 'needs_clarification'
+    out['issues'].append({'message_id': message['message_id'], 'code': 'TARGET_AMBIGUOUS'})
+    out['message_analysis'] = {'intent': 'OTHER', 'target_quote_id': None, 'candidate_quote_ids': [],
+                               'target_inquiry_ids': [], 'target_resolution': 'TARGET_PARTIAL_EXCEPTION',
+                               'reply_to_message_id': am_reference(message)[0], 'observation_only': True,
+                               'target_warning': '局部例外不能按整组执行，请逐笔确认'}
+    out['amendment_results'] = []
+    return out
+
+
 def am_special(message, state, e, model_events=None, *, ordinal_target=None):
+    exception = am_partial_exception(message, state, e)
+    if exception is not None:
+        return exception
     intent = am_intent(message)
     ref, present, ref_error = am_reference(message)
     if message['message_id'] not in state.get('seen_message_ids', []):
@@ -1247,8 +1344,11 @@ def am_ack_resolution(out, message, state, registry, engine):
     ack_deal = False
     if not _am_guard('cg_is_ack')(raw):
         # "好的，成交" / "可以，done" / "done" also accepts a pending proposal or modification.
+        # “这笔，成交”只是把成交词指向当前这笔，同样要核对提议方，不能绕过自确认门闩。
+        deal_text = re.sub(r'^\s*(?:这笔|本笔|该笔|那笔|这单)\s*[，,、 ]*', '', _am_guard('cg_strip_broker')(raw))
         context = state.get('last_content') or {}
-        if not (context.get('kind') in ('proposal', 'modification', 'deal_intent') and _am_guard('cg_is_ack_deal')(raw)):
+        if not (context.get('kind') in ('proposal', 'modification', 'deal_intent')
+                and (_am_guard('cg_is_ack_deal')(raw) or (deal_text and _am_guard('cg_is_ack_deal')(deal_text)))):
             return None
         ack_deal = True
         if context.get('kind') == 'proposal':

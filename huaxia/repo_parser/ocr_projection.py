@@ -30,9 +30,22 @@ def _account_codes(result, resolved):
                 row['counterparty_code'] = str(code)
 
 
+def _row_risks(row, reasons):
+    current = [s for s in str(row.get('_risk') or '').split(' / ') if s]
+    merged = list(dict.fromkeys([*current, *(r for r in reasons if r)]))
+    if merged != current:
+        row['_risk'] = ' / '.join(merged)
+
+
 def _bond_codes(result, resolved, previous_flags):
     lookup = resolved.get('bond_lookup') or {}
     documents = {x['record_id']: x for x in result.get('collateral_results') or [] if x.get('record_id')}
+    # 后置 ES 新检出的高风险（主数据冲突、多券匹配）按单据位置同步到对应业务行。
+    high = {}
+    for flag in resolved.get('risk_flags') or []:
+        if (isinstance(flag, dict) and flag.get('target_ref')
+                and flag.get('code') in ('BOND_IDENTITY_CONFLICT', 'BOND_MULTIPLE_MATCHES')):
+            high.setdefault(flag['target_ref'], []).append(str(flag.get('reason') or flag.get('code')))
     for row, link in zip(result.get('money_rows') or [], result.get('money_row_links') or []):
         doc = documents.get(link.get('collateral_id'))
         if not doc or 'COLLATERAL_BOND_AMBIGUOUS' in (doc.get('issues') or []):
@@ -45,21 +58,22 @@ def _bond_codes(result, resolved, previous_flags):
         bond = bonds[index]
         if 'COLLATERAL_BOND_AMBIGUOUS' in (bond.get('issues') or []):
             continue
-        hit = bound_bond_entity(bond, lookup)
-        if not hit:
-            continue
-        old, market = bond_code_parts(row.get('bond_code'))
-        code, standard_market = bond_code_parts(hit.get('code'), hit.get('market'))
-        if code and (not old or (old == code and not market and standard_market)):
-            row['bond_code'] = bond_code_display(code, standard_market)
-        if not row.get('bond_name') and hit.get('short_name'):
-            row['bond_name'] = hit['short_name']
         ref = f"{doc['record_id']}#{index + 1}"
-        removed = {f.get('reason') for f in previous_flags if isinstance(f, dict)
-                   and f.get('target_ref') == ref and f.get('code') == 'BOND_IDENTITY_UNRESOLVED'
-                   and f not in (result.get('review_flags') or [])}
-        if removed and isinstance(row.get('_risk'), str):
-            row['_risk'] = ' / '.join(s for s in row['_risk'].split(' / ') if s not in removed)
+        hit = bound_bond_entity(bond, lookup)
+        if hit:
+            old, market = bond_code_parts(row.get('bond_code'))
+            code, standard_market = bond_code_parts(hit.get('code'), hit.get('market'))
+            if code and (not old or (old == code and not market and standard_market)):
+                row['bond_code'] = bond_code_display(code, standard_market)
+            if not row.get('bond_name') and hit.get('short_name'):
+                row['bond_name'] = hit['short_name']
+            removed = {f.get('reason') for f in previous_flags if isinstance(f, dict)
+                       and f.get('target_ref') == ref and f.get('code') == 'BOND_IDENTITY_UNRESOLVED'
+                       and f not in (result.get('review_flags') or [])}
+            if removed and isinstance(row.get('_risk'), str):
+                row['_risk'] = ' / '.join(s for s in row['_risk'].split(' / ') if s not in removed)
+        if high.get(ref):
+            _row_risks(row, high[ref])
 
 
 def complete_ocr_rows(result, resolved, *, previous_flags=()):

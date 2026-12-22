@@ -18,8 +18,8 @@ if 'am_finalize' not in globals():
     )
 if 'cg_strip_broker' not in globals():
     from huaxia.context_guards import (
-        CG_ORDINAL as _ORD, cg_account_shape_ok, cg_action_clauses, cg_deal_intent, cg_is_ack, cg_nonassertive_instruction,
-        cg_ordinal as _ordinal, cg_strip_broker, cg_target_selector as _selector,
+        CG_ORDINAL as _ORD, cg_account_shape_ok, cg_action_clauses, cg_deal_intent, cg_is_ack, cg_is_ack_deal,
+        cg_nonassertive_instruction, cg_ordinal as _ordinal, cg_strip_broker, cg_target_selector as _selector,
     )
 else:
     _ORD = CG_ORDINAL  # type: ignore[name-defined]
@@ -534,7 +534,9 @@ def reconcile_money_target(message, before, result, *, force=False):
         return result
     if _REFUSED.search(text):
         return result
-    if (not ref and re.fullmatch(r'(?:好[的滴嘞]?\s*)?(?:成交(?:了|哈|吧)?|done|已成交|敲定)[!！~～。\s]*', text, re.I)
+    # 应答词加成交词（“可以，done”“OK，成交”）在多笔在谈且无唯一上文时同样留待核对，不静默放过。
+    if (not ref and (re.fullmatch(r'(?:好[的滴嘞]?\s*)?(?:成交(?:了|哈|吧)?|done|已成交|敲定)[!！~～。\s]*', text, re.I)
+                     or cg_is_ack_deal(text))
             and len([i for i in before.get('inquiries') or [] if i.get('status') != 'cancelled']) > 1):
         return _held(message, before, 'TARGET_AMBIGUOUS')
     if cg_is_ack(text):

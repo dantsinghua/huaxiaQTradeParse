@@ -1665,6 +1665,9 @@ def parse_deal_tickets(
             'seller_raw': seller, 'buyer_raw': buyer,
             **({'seller_account_raw': accounts['卖']} if '卖' in accounts else {}),
             **({'buyer_account_raw': accounts['买']} if '买' in accounts else {}),
+            # 方向未定时按本方、对方标签原样保留，待口头单或询价定向后再投影到买卖侧。
+            **({'our_account_raw': accounts['本']} if side is None and accounts.get('本') else {}),
+            **({'counterparty_account_raw': accounts['对']} if side is None and accounts.get('对') else {}),
             'counterparty_name': cp_name, 'our_direction': side,
             'our_direction_cn': '买入(收券)' if side == 'bid' else ('卖出(出券)' if side == 'ofr' else None),
             'evidence_text': line.strip(),

@@ -112,8 +112,38 @@ def cg_action_clauses(raw):
     return [c.strip() for c in parts if c.strip() and not (CG_KEEP.search(c) or CG_NEGATED.search(c))]
 
 
+CG_EXCEPTION_CLAUSE = _cg_re.compile(r'除(?:了|开|去|掉)[^，,；;。\n]*')
+CG_EXCEPTION_MARK = _cg_re.compile(r'除(?:了|开|去|掉)?|以外|之外|其余|其他|其它|剩下|剩余|别的')
+CG_EXCEPTION_SOME = _cg_re.compile(r'其中\s*(?:[一二两三四五六七八九十]|\d{1,3})\s*(?:笔|档)')
+CG_COLLECTIVE_WORD = _cg_re.compile(
+    r'全部|全都|所有|都|均|一起|(?<![a-z])all(?![a-z])|'
+    r'全(?=\s*(?:成交|改|清算|结算|交收|[今明]|T|要|点|给|撤|取消|done|可以|行|ok))', _cg_re.I)
+CG_COLLECTIVE_ACTION = _cg_re.compile(
+    r'成交|done|敲定|发前台|改|调|换|更正|清算|结算|交收|T\s*\+|[今明][天日]|要|点|给|拿|收|撤|取消|作废|'
+    r'可以|行|好|ok|确认|[0-9]', _cg_re.I)
+CG_EXCEPTION_KEEP = _cg_re.compile(r'原来|原先|之前|照旧|一样|同上|维持|按原')
+
+
+def cg_partial_exception(raw):
+    """局部例外（“除了第一笔都成交”“其余都改…”“其中一笔…”）不是完整的整组指令，只能逐笔确认。"""
+    text = cg_strip_broker(raw)
+    if not text or len(text) > 400:
+        return False
+    if CG_EXCEPTION_SOME.search(text):
+        return True
+    if not CG_EXCEPTION_MARK.search(text):
+        return False
+    for clause in CG_CLAUSE_BOUNDARY.split(text)[::2]:
+        if (CG_COLLECTIVE_WORD.search(clause) and CG_COLLECTIVE_ACTION.search(clause)
+                and not (CG_KEEP.search(clause) or CG_NEGATED.search(clause) or CG_EXCEPTION_KEEP.search(clause))):
+            return True
+    return False
+
+
 def cg_target_selector(text):
     """只用动作之前的既有要素定位，修改后的账户或期限是新值。"""
+    # “除了第一笔”里的序数和户名是被排除的对象，不能作为目标。
+    text = CG_EXCEPTION_CLAUSE.sub(lambda m: ' ' * len(m[0]), text or '')
     # “只改甲户那笔”中的甲户是目标。“改为甲户”中的甲户是新值。
     text = _cg_re.sub(r'^(?:只|仅)?改(?!\s*(?:[成为到至\d]|隔夜|O/N|ON|(?:本方|我方|对手)?(?:户|户名|账户)[为成]))', '', text)
     return _cg_re.split(r'改|更正|调整|换成|减至|降至|加到|变为|增加|减少|合计|总计', text, maxsplit=1)[0]

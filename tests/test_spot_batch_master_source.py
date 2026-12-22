@@ -40,7 +40,7 @@ def test_no_implicit_samples_and_no_cache_for_raw_or_incomplete_remote(monkeypat
 def test_explicit_configured_can_open_legacy_source(monkeypatch, tmp_path):
     monkeypatch.setenv('BUSINESS_ES_MODE', 'configured')
     svc = Mock()
-    svc.status_snapshot.return_value = {'total_entities': 1}
+    svc.status_snapshot.return_value = {'total_documents': 1}
     factory = Mock(return_value=svc)
     monkeypatch.setattr(es_sync_fuzzy, 'EsFuzzyService', factory)
     assert export.make_fuzzy_service(tmp_path) is svc
@@ -271,13 +271,13 @@ def test_configured_sync_directory_wins_without_loading_existing_cache(monkeypat
     monkeypatch.setenv('BUSINESS_ES_MODE', 'configured')
     monkeypatch.setenv('ES_SYNC_DIR', str(directory))
     service = Mock()
-    service.status_snapshot.return_value = {'total_entities': 0}
+    service.status_snapshot.return_value = {'total_documents': 0}
     factory = Mock(return_value=service)
     monkeypatch.setattr(es_sync_fuzzy, 'EsFuzzyService', factory)
     assert export.make_fuzzy_service(tmp_path) is service
     assert factory.call_args.kwargs['sync_dir'] == directory
     assert not factory.call_args.kwargs.get('storage_path')
-    service.sync_from_directory.assert_called_once_with(replace_type=False, push_remote=False)
+    service.sync_from_directory.assert_called_once_with(push_remote=False)
     assert old.read_bytes() == b'old'
 
 

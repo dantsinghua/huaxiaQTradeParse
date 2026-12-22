@@ -21,11 +21,13 @@ def inquiry(account='', *, status='confirmed', iid='fund-i'):
     }
 
 
-def step(state, seq, text, *, change=None):
+def step(state, seq, text, *, change=None, analysis=None):
     mid = f'm{seq}'
     message = {'conversation_id': 'synthetic', 'message_id': mid, 'message_direction': 'sent',
                'raw_text': text, 'message_time': '2026-12-16T10:00:00+08:00'}
     result = {'state': state, 'changes': [], 'message_id': mid}
+    if analysis is not None:
+        result['message_analysis'] = analysis
     if change:
         for item in state['inquiries']:
             item['updated_message_id'] = mid
@@ -119,7 +121,12 @@ class RepoDealConditionConsistency(unittest.TestCase):
             self.assertFalse(first)
             self.assertEqual([m['eventType'] for m in events], ['inquiry.created', 'inquiry.created'])
             self.assertEqual(step(state, 2, 'done'), ([], []))
-            done, events = step(state, 3, '全部成交')
+            # 整组成交词未经整组门闩（提议方/私聊/版本）授予时，账本不得凭文本兜底（审查 6b844a4 P0-3）。
+            self.assertEqual(step(state, 3, '全部成交'), ([], []))
+            ids = ['fund-i', 'fund-ii']
+            gate = {'target_resolution': 'explicit_all', 'target_inquiry_ids': ids,
+                    'ack_resolution': {'kind': 'deal_intent', 'inquiry_ids': ids, 'effect': 'deal_confirmed'}}
+            done, events = step(state, 4, '全部成交', analysis=gate)
             self.assertEqual(len(done), 2)
             self.assertEqual([m['eventType'] for m in events], ['deal.created', 'deal.created'])
 

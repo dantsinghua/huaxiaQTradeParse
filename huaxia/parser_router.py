@@ -392,13 +392,14 @@ class ParserMasterRouter:
         claimed_collector_id: str | None = None,
         global_api_token: str | None = None,
         global_post_secret: str | None = None,
+        require_auth: bool = False,
     ) -> tuple[bool, str | None, str | None]:
         """校验采集端入站请求身份，返回 `(authorized, bound_collector_id, error_code)`。
 
         支持：
         1. 采集端专属 API Key（`COLLECTOR_API_KEYS_JSON`）或专属签名密钥（`COLLECTOR_POST_SECRETS_JSON`），并严格防伪造 `collector_id`；
         2. 全局 `MSG_RECEIVER_API_KEY` 或全局 `MSG_RECEIVER_POST_SECRET`（允许多端通过 `X-Huaxia-Collector-Id` / 报文 `collector_id` 区分身份）；
-        3. 若上述任何密钥均未配置，仅本机调试免鉴权放行。
+        3. 若上述任何密钥均未配置，仅本机调试免鉴权放行；调用方声明 `require_auth=True`（已配置其他生产凭据）时一律拒绝。
         """
         claimed = (claimed_collector_id or '').strip() or None
         auth = (auth_header or '').strip()
@@ -415,6 +416,8 @@ class ParserMasterRouter:
 
         any_configured = bool(fp_map or sec_map or global_api_token or global_post_secret)
         if not any_configured:
+            if require_auth:
+                return False, None, 'UNAUTHORIZED'
             return True, claimed, None
 
         # 1. 优先匹配采集端独立 API Key

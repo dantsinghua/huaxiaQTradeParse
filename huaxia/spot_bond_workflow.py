@@ -7,7 +7,7 @@ import math
 import re
 
 if 'message_scope' not in globals():
-    from huaxia.message_scope import message_scope, scope_history, scope_reply
+    from huaxia.message_scope import message_scope, scope_history, scope_reply, strip_media_placeholders
 
 if 'pack_workflow_object' not in globals():
     from huaxia.workflow_wire import (
@@ -1433,6 +1433,12 @@ def prepare_spot_context(
     history = scope_history(history, 'spot', state)
     can_transcribe = images_present and _is_spot_llm_enabled(message) and _effective_vision(message) != 'off'
     scoped, reason = message_scope(message, 'spot', images_present=can_transcribe, state=state)
+    if (reason == 'MEDIA_CAPTION' and message.get('content_type') == 'image'
+            and not strip_media_placeholders(message.get('raw_text'))):
+        # 声明为图片且只有占位符：与空正文纯图同路，保留 IMAGE_ORIGINAL_MISSING / IMAGE_SKIPPED 诊断。
+        # text/mixed 的纯占位仍按「混合图文缺实际附件整条忽略」处理。
+        scoped, reason = dict(message, raw_text='',
+                              source_raw_text=message.get('source_raw_text', message.get('raw_text') or '')), ''
     if reason:
         # 仍经过原归约器的会话与重复消息校验，不进入补名、OCR 或模型。
         out = e['process_spot_message'](message, state)

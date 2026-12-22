@@ -83,11 +83,12 @@ class FastRulesTests(unittest.TestCase):
 
     def test_explicit_multiline_terms_and_roles(self):
         text = '本方账户：晨星产品一号\n对手账户：远帆产品二号\n方向：借\n金额：2kw\n期限：1M\n利率：1.62'
-        for direction, wanted in [('sent', '借'), ('received', '出')]:
+        # 收件按发言人视角：方向翻转时账户一并对调（审查 6b844a4 P1-7，与 _query_spans 同口径）。
+        for direction, wanted, ours in [('sent', '借', '晨星产品一号'), ('received', '出', '远帆产品二号')]:
             msg, state, events = self.run_fast(text, direction=direction)
             self.assertEqual(events[0]['event_type'], 'open')
             self.assertEqual(events[0]['fields']['funding_direction'], wanted)
-            self.assertEqual(events[0]['fields']['our_account_raw'], '晨星产品一号')
+            self.assertEqual(events[0]['fields']['our_account_raw'], ours)
             out = engine.apply_events(msg, state, events)
             self.assertEqual(out['processing_status'], 'ok')
             self.assertEqual(out['current_results'][0]['status'], 'confirmed')

@@ -451,6 +451,7 @@ class SpotBusinessSheetBuilder:
         self._quote_hist_seq = 0
         self._previous_quote: dict[str, dict] = {}
         self._quote_updates: dict[int, dict] = {}
+        self._inquiry_updates: dict[int, dict] = {}
         self._deal_snap: dict[tuple[str, str], dict[str, Any]] = {}
         self._deal_counted: set[tuple[str, str]] = set()
         self._latest_inq: dict[tuple[str, str], dict[str, Any]] = {}
@@ -833,7 +834,7 @@ class SpotBusinessSheetBuilder:
             return None
         self._quote_hist_seq += 1
         entry = {'_seq': self._quote_hist_seq, 'message_id': mid, 'message_time': msg_time,
-                 'quote': quote, 'row_index': len(self.quote_rows)}
+                 'quote': quote, 'row_index': len(self.quote_rows), 'inquiry_index': len(self.inquiry_rows)}
         self._index_quote(skey, entry, keys)
         return entry
 
@@ -881,6 +882,20 @@ class SpotBusinessSheetBuilder:
                 if isinstance(self.quote_rows, list):
                     self.quote_rows[index] = {**row, **update}
                 self._quote_updates[index] = update
+        # 定向报价在同一条消息里另有询价行，按原券标识同步回填券名。
+        old_key = _bond_key(old_code, old.get('bond_name'))
+        for index in range(previous.get('inquiry_index', len(self.inquiry_rows)), len(self.inquiry_rows)):
+            row = self.inquiry_rows[index]
+            if row.get('message_id') != source:
+                break
+            if _bond_key(row.get('bond_code'), row.get('bond_name')) != old_key:
+                continue
+            update = {'bond_name': corrected['bond_name']}
+            if code and not row.get('bond_code'):
+                update['bond_code'] = bond_code_display(code, market or old_market)
+            if isinstance(self.inquiry_rows, list):
+                self.inquiry_rows[index] = {**row, **update}
+            self._inquiry_updates[index] = update
         return True
 
     def corrected_quote_details(self, rows):
@@ -1230,6 +1245,12 @@ class SpotBusinessSheetBuilder:
                              for i, row in enumerate(self.quote_rows))
             self.quote_rows = completed
         self._quote_updates.clear()
+        if self._inquiry_updates and not isinstance(self.inquiry_rows, list):
+            completed = self._row_factory()
+            completed.extend({**row, **self._inquiry_updates[i]} if i in self._inquiry_updates else row
+                             for i, row in enumerate(self.inquiry_rows))
+            self.inquiry_rows = completed
+        self._inquiry_updates.clear()
         if self.deal_rows:
             completed = self._row_factory()
             completed.extend(self._fill_deal_accounts())

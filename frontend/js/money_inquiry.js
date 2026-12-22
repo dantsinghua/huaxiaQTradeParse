@@ -18,6 +18,8 @@ function linkedRows(turn, id) {
       our_rate_pct: row['我方报价'], our_amount_wan: row['我方报量'],
       counter_rate_pct: row['对方报价'], counter_amount_wan: row['对方报量'],
       our_account: row['本方户'], counterparty_name: row['对方户'], settlement_speed: row['清算速度'],
+      // 宽表只有清算速度。原文与基准日只取该行关联显式给出的值，缺失留空，不伪造 T+0。
+      settlement_raw: link.settlement_raw ?? row['清算原文'], settlement_base_date: link.settlement_base_date ?? row['清算基准日'],
     }];
   });
 }
@@ -71,7 +73,12 @@ export function projectMoneyInquiry(turns, selectedIndex, id) {
   return {
     domain: turn.domain, sourceTurn: source?.turn_no, sourceTurns: sourceTurns.sort((a, b) => a - b),
     execution_engine: source?.execution_engine, parser: { fast_path: source?.parser?.fast_path },
-    risk_flags: riskFlags, business_rows: rows.map(row => ({ ...row, risk_flags_text: codes })),
+    risk_flags: riskFlags, business_rows: rows.map(row => ({
+      ...row, risk_flags_text: codes,
+      // 同编号同版本的询价已记录清算原文/基准日时补齐；行内已有值优先。
+      settlement_raw: row.settlement_raw ?? item.settlement_raw,
+      settlement_base_date: row.settlement_base_date ?? item.settlement_base_date,
+    })),
     engine_result: { deal_results: (source?.engine_result?.deal_results || []).filter(row => matches(row, id)) },
     ui_view: {
       ...item, inquiry_status: item.status || item.inquiry_status, inquiry_status_cn: item.status_cn || item.inquiry_status_cn,

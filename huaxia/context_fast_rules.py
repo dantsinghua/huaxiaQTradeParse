@@ -214,22 +214,31 @@ def fast_terms(raw, message, state, engine):
         return None
     dir_subject = 'sender'
     if message.get('message_direction') == 'received':
+        # 与主数据候选（workflow_candidates._query_spans → am_labeled_account_field）同口径：
+        # 成对的本方/对手账户按发言人视角，账户与方向一起对调；只有对手账户是明确外部机构、
+        # 本方账户有本方证据时，才是转发本方要素单。单侧本方账户须有本方证据，否则交给模型。
         profile = extract_identity_profile(message, state)
         raw_our = fields.get('our_account_raw')
         raw_cp = fields.get('counterparty_account_raw')
         our_tier = classify_institution_tier(raw_our, profile) if raw_our else 0
         cp_tier = classify_institution_tier(raw_cp, profile) if raw_cp else 0
-        if our_tier >= 1 and our_tier > cp_tier:
+        if raw_cp:
+            relay = our_tier >= 1 and cp_tier == 0 and _fast_is_explicitly_external(raw_cp, profile)
+            if relay:
+                if not has_explicit_own_institution_evidence(raw, profile):
+                    return None
+                dir_subject = 'local'
+            elif our_tier >= 1 and cp_tier >= 1:
+                return None
+            else:
+                fields['our_account_raw'] = raw_cp
+                fields['counterparty_account_raw'] = raw_our
+        elif our_tier >= 1 and not _fast_is_explicitly_external(raw_our, profile):
             if not has_explicit_own_institution_evidence(raw, profile):
                 return None
             dir_subject = 'local'
-        elif our_tier == 0 and (
-            cp_tier >= 1
-            or (_fast_is_explicitly_external(raw_our, profile) and raw_cp and not _fast_is_explicitly_external(raw_cp, profile))
-        ):
-            fields['our_account_raw'] = raw_cp
-            fields['counterparty_account_raw'] = raw_our
-            dir_subject = 'sender'
+        else:
+            return None
     resolved_dir = engine['_direction_from_source'](message, dir_subject) if raw_dir else None
     if resolved_dir is None:
         return None

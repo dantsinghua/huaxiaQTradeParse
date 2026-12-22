@@ -60,7 +60,7 @@ from huaxia.bond_parser.business_view import build_bond_business_rows
 from huaxia.bond_parser.extractors import parse_message_datetime
 from huaxia.bond_parser.quebee import build_quebee_mq_messages, enrich_spot_result_with_quebee_fields
 from huaxia.context_client import DIFY_QUOTA_EXHAUSTED, DifyContextClient, is_dify_quota_exhausted, workflow_used_model
-from huaxia.workflow_wire import loads_workflow_field, loads_workflow_object, workflow_state_input
+from huaxia.workflow_wire import loads_workflow_field, loads_workflow_object, restore_workflow_object, workflow_state_input
 from huaxia.context_engine import _instant, _scope_date
 from huaxia.corpus_io import (
     build_preset_catalog,
@@ -257,7 +257,7 @@ from huaxia.repo_parser.fuzzy_enrichment import (
     enrich_repo_result_with_fuzzy_entities,
     reconcile_ocr_review_flags,
 )
-from huaxia.repo_parser.targets import inquiry_targets, reconcile_money_target
+from huaxia.repo_parser.targets import inquiry_targets, money_effect_blocked, reconcile_money_target
 from huaxia.repo_parser.mq_format import build_repo_mq_messages, build_repo_raw_message_mq_item
 from huaxia.session_dispatcher import SessionParallelDispatcher, build_session_pair_id
 from huaxia.spot_bond_context import SPOT_INTENT_LABELS_CN, is_market_quote_intent
@@ -1334,6 +1334,38 @@ _DSL_EXECUTOR_CACHE: OrderedDict[tuple[str, str, str], DifyDslNodeExecutor] = Or
 _DSL_CACHE_LOCK = threading.Lock()
 
 
+def load_workflow_side_output(raw):
+    """解码 Dify 旁路 `*_json` 输出：超长字典由 `workflow_side_json` 归档为 `_hx_archive_v1`，此处无损还原。
+    损坏或跨对象归档返回 None；带 `_side_truncated` 的瘦身副本原样返回，由调用方决定是否采用。"""
+    try:
+        parsed = json.loads(raw) if isinstance(raw, (str, bytes, bytearray)) else raw
+    except (TypeError, ValueError):
+        return None
+    if isinstance(parsed, dict) and '_hx_archive_v1' in parsed:
+        try:
+            parsed = restore_workflow_object(parsed, 'side')
+        except ValueError:
+            return None
+    return parsed
+
+
+def restore_message_analysis_side(res_obj: dict, packed_out: dict) -> dict:
+    """结果缺少 message_analysis（或缺 OCR 归一正文、忽略原因）时，从旁路输出无损补齐；截断副本不当权威。"""
+    if not isinstance(res_obj, dict) or not isinstance(packed_out, dict) or not packed_out.get('message_analysis_json'):
+        return res_obj
+    side = load_workflow_side_output(packed_out['message_analysis_json'])
+    if not isinstance(side, dict) or not side or side.get('_side_truncated'):
+        return res_obj
+    current = res_obj.get('message_analysis')
+    if not isinstance(current, dict):
+        res_obj['message_analysis'] = side
+        return res_obj
+    for key in ('ocr_text_normalized', 'ignored_reason'):
+        if key not in current and side.get(key) not in (None, ''):
+            current[key] = side[key]
+    return res_obj
+
+
 def get_or_compile_dsl_executor(dsl_path: Path | str, *, domain: str, extra_allowed_dirs: set[Path] | None = None) -> DifyDslNodeExecutor:
     resolved = validate_dsl_path(dsl_path, extra_allowed_dirs=extra_allowed_dirs)
     st = resolved.stat()
@@ -1457,7 +1489,7 @@ class DifyDslNodeExecutor:
                             res_obj[field_k] = parsed_v
                     except (TypeError, ValueError):
                         pass
-            return res_obj
+            return restore_message_analysis_side(res_obj, packed_out)
 
         if prep.get('fast') == 'yes' or 'textprompt' not in self._mains:
             res = _restore_side_outputs(loads_workflow_object(prep['result_json'], 'result'), prep)
@@ -1539,7 +1571,7 @@ class DifyDslNodeExecutor:
                             res_obj[field_k] = parsed_v
                     except (TypeError, ValueError):
                         pass
-            return res_obj
+            return restore_message_analysis_side(res_obj, packed_out)
 
         if prep.get('fast') == 'yes':
             res = _restore_side_outputs(loads_workflow_object(prep['result_json'], 'result'), prep)
@@ -3703,11 +3735,17 @@ class SessionEngineHub:
             sync_dir=default_samples if default_samples.is_dir() else None,
             index_schema_path=_resolve_entity_index_schema_path(),
         )
-        self._business_es = (
-            workflow_source._business_es if workflow_source is not None else
-            business_es_override((tester_settings_snapshot or {}) if tester_sandbox else os.environ,
-                                 tester=self._managed_tester)
-        )
+        if workflow_source is not None:
+            self._business_es_settings, self._business_es_tester = None, False
+            self._business_es = workflow_source._business_es
+        else:
+            self._business_es_settings, self._business_es_tester = self._business_es_source(
+                tester_sandbox, tester_settings_snapshot, explicit_es_service=es_service is not None,
+            )
+            self._business_es = (
+                business_es_override(self._business_es_settings, tester=self._business_es_tester)
+                if self._business_es_settings is not None else None
+            )
         eff_kafka = (
             kafka_bootstrap_servers
             if kafka_bootstrap_servers is not None
@@ -3893,7 +3931,63 @@ class SessionEngineHub:
     @property
     def business_es_service(self):
         # 解析、回放和联网共享业务只读源。手工模糊匹配和后台同步仍使用管理入口自己的服务。
+        if self.workflow_source is not None and self.es_service is self.workflow_source.es_service:
+            # 测试台子引擎跟随共享源的运行时切换（如管理台切到 db_direct）。
+            return self.workflow_source.business_es_service
         return self._business_es if self._business_es is not None else self.es_service
+
+    @staticmethod
+    def _business_es_source(tester_sandbox, snapshot, *, explicit_es_service):
+        """返回业务只读源的配置来源与是否按测试口径（无配置时不含样本）。
+
+        - 非测试：读进程环境，按生产口径。
+        - 测试且有快照：只读快照。
+        - 测试但无快照：显式 `BUSINESS_ES_*` 环境优先；调用方未注入服务时不得回落到含样本的本地索引。
+        """
+        if not tester_sandbox:
+            return os.environ, False
+        if snapshot is not None:
+            return snapshot, True
+        explicit_env = any(str(os.environ.get(k) or '').strip() for k in ('BUSINESS_ES_MODE', 'BUSINESS_ES_BASE_URL'))
+        if explicit_env or not explicit_es_service:
+            return os.environ, True
+        return None, True
+
+    def refresh_business_es(self):
+        """管理台切换主数据来源后重算业务只读源。未显式指定 BUSINESS_ES_* 时跟随管理入口当前来源模式。"""
+        if self.workflow_source is not None:
+            return self.workflow_source.refresh_business_es()
+        base = self._business_es_settings
+        if base is None:
+            return self.business_es_service
+        settings = dict(base)
+        if any(str(settings.get(k) or '').strip() for k in ('BUSINESS_ES_MODE', 'BUSINESS_ES_BASE_URL')):
+            # 显式指定的业务源不随管理入口切换。
+            return self.business_es_service
+        settings['MASTER_DATA_SOURCE_MODE'] = getattr(self.es_service, 'source_mode', '') or ''
+        new_reader = business_es_override(settings, tester=self._business_es_tester)
+        cur_reader = self._business_es
+        if (new_reader is not None and cur_reader is not None
+                and getattr(new_reader, 'business_disabled', False) and getattr(cur_reader, 'business_disabled', False)):
+            return self.business_es_service
+        with self._config_lock:
+            old_reader, self._business_es = self._business_es, new_reader
+            current = self.business_es_service
+            if old_reader is not new_reader:
+                prev = old_reader if old_reader is not None else self.es_service
+                for attr_name in ('bond_pipeline', 'repo_pipeline', 'spot_parser_driver', 'repo_parser_driver'):
+                    target = getattr(self, attr_name, None)
+                    if target is not None and getattr(target, 'fuzzy_service', None) is prev:
+                        try:
+                            target.fuzzy_service = current
+                        except Exception:
+                            pass
+        if old_reader is not None and old_reader is not new_reader:
+            try:
+                old_reader.close()
+            except Exception:
+                self.logger.warning('[ES] closing previous business reader failed')
+        return current
 
     @staticmethod
     def _init_domain_pipeline(cls, fuzzy_service: EsFuzzyService):
@@ -4015,6 +4109,8 @@ class SessionEngineHub:
                         self.es_service.update_config(
                             source_mode=saved_mdm.get('source_mode'), master_db=saved_source,
                         )
+                        if saved_mdm.get('source_mode') is not None:
+                            self.refresh_business_es()
                     except ValueError:
                         self.logger.warning('[DB] master data configuration rejected, retaining startup settings')
             saved_id = self.db_store.load_config('own_identity')
@@ -5703,8 +5799,16 @@ class SessionEngineHub:
         if isinstance(out_res.get('state'), dict):
             from huaxia.repo_parser.rules import sync_repo_deals
             eff_dsl_msg = self._effective_ocr_message(message, out_res)
-            sync_repo_deals(out_res['state'], out_res, eff_dsl_msg, prev_deals=prev_deals, prev_deal_seq=prev_deal_seq)
+            sync_repo_deals(out_res['state'], out_res, eff_dsl_msg, prev_deals=prev_deals, prev_deal_seq=prev_deal_seq,
+                            deal_condition_rule=self._money_deal_rule(eff_dsl_msg))
         return out_res, out_tag
+
+    def _money_deal_rule(self, msg) -> str | None:
+        """成交条件规则以本条消息为准，否则取本引擎（或共享工作流来源）配置；不得回落到进程环境默认值。"""
+        rule = msg.get('deal_condition_rule') if isinstance(msg, dict) else None
+        if not (isinstance(rule, str) and rule.strip()):
+            rule = (self.workflow_source or self).deal_condition_rule
+        return str(rule or '').strip() or None
 
     def _select_money_date_bucket(self, sess: dict, message: dict) -> tuple[str, dict | None, list[dict]]:
         from huaxia.context_collateral import cc_live_source, cc_reference
@@ -5762,6 +5866,7 @@ class SessionEngineHub:
                     sync_claim=None):
         avail_images = self._extract_available_images(payload)
         image_meta = image_meta_from_payload(payload.get('original_images'))
+        raw_mq_request = None
         with self._hold_session_ref(
             domain,
             session_id,
@@ -5843,7 +5948,9 @@ class SessionEngineHub:
 
                     is_replay = (self.replay_scope is not None) or self._replay_mode
                     if domain == 'money_market' and not is_replay:
-                        # 资金消息：确保原始消息与消息引用先行写入 `huaxia.repo.message`（同一会话同一 message_id 幂等只发一次）
+                        # 资金消息：原始消息与消息引用写入 `huaxia.repo.message`（同一会话同一 message_id 幂等只发一次）。
+                        # 此处只在锁内准备报文；同步 Kafka 外发一律在本轮状态提交、释放会话锁后执行，
+                        # Dify 失败或轮次冲突重试时不会提前发出。
                         raw_in_for_mq = {**payload, **message}
                         im_sub = payload.get('im') if isinstance(payload.get('im'), dict) else None
                         if im_sub and im_sub.get('message_id'):
@@ -5852,11 +5959,10 @@ class SessionEngineHub:
                             sess_pref = f'{session_id}:'
                             if rep_mid.startswith(sess_pref):
                                 raw_in_for_mq['reply_to_message_id'] = rep_mid[len(sess_pref):]
-                        raw_mq_deliveries = self.emit_repo_raw_message_once(
+                        raw_mq_request = (
                             (payload.get('_repo_raw_event') if queue_claim is not None else None) or raw_in_for_mq,
-                            session_id=session_id,
-                            session_epoch=sess_epoch,
-                            seq_hint=int(sess.get('total_turns', 0)) + 1,
+                            sess_epoch,
+                            int(sess.get('total_turns', 0)) + 1,
                         )
 
                     memories = sess.setdefault('money_prices_by_date', {})
@@ -6025,7 +6131,9 @@ class SessionEngineHub:
                             )
                             if remote:
                                 es_resolved = engine_out.get('es_entity_recognitions') or {}
-                                if has_post_ocr and self.business_es_service is not None:
+                                # 与内网运行时一致：待澄清/阻断的消息不再后置查 ES，也不重写复核标签。
+                                if (has_post_ocr and self.business_es_service is not None
+                                        and not money_effect_blocked(engine_out)):
                                     previous_flags = list(engine_out.get('review_flags') or [])
                                     if hasattr(self.business_es_service, 'fuzzy_match') or hasattr(self.business_es_service, 'fuzzy_match_cached'):
                                         engine_out, ocr_es = enrich_authoritative_ocr_result(
@@ -6035,6 +6143,7 @@ class SessionEngineHub:
                                             previous_collaterals=(prev_state or {}).get('collateral_records'),
                                             prev_deals=prev_deals_snap,
                                             prev_deal_seq=prev_deal_seq_snap,
+                                            deal_condition_rule=self._money_deal_rule(eff_msg),
                                         )
                                         es_resolved = ocr_es
                                     else:
@@ -6074,9 +6183,12 @@ class SessionEngineHub:
                                             reconcile_ocr_review_flags(engine_out, es_resolved, {})
                                     engine_out['es_entity_recognitions'] = {k: v for k, v in es_resolved.items() if k != 'bond_lookup'}
                                     complete_ocr_rows(engine_out, es_resolved, previous_flags=previous_flags)
-                                    p_meta_repo['review_flags'] = list(engine_out['review_flags'])
-                                    p_meta_repo['review_status'] = 'flagged' if engine_out['review_flags'] else ''
-                                    p_meta_repo['business_rows'] = engine_out['business_rows']
+                                    if isinstance(p_meta_repo, dict):
+                                        post_flags = list(engine_out.get('review_flags') or [])
+                                        p_meta_repo['review_flags'] = post_flags
+                                        p_meta_repo['review_status'] = 'flagged' if post_flags else ''
+                                        if isinstance(engine_out.get('business_rows'), list):
+                                            p_meta_repo['business_rows'] = engine_out['business_rows']
                             else:
                                 engine_out, es_resolved = enrich_repo_result_with_fuzzy_entities(
                                     engine_out,
@@ -6085,6 +6197,7 @@ class SessionEngineHub:
                                     previous_collaterals=(prev_state or {}).get('collateral_records'),
                                     prev_deals=prev_deals_snap,
                                     prev_deal_seq=prev_deal_seq_snap,
+                                    deal_condition_rule=self._money_deal_rule(eff_msg),
                                 )
                             if prev_mq_ledger_snap and isinstance(engine_out.get('state'), dict) and '_repo_mq_ledger' not in engine_out['state']:
                                 engine_out['state']['_repo_mq_ledger'] = prev_mq_ledger_snap
@@ -6119,6 +6232,7 @@ class SessionEngineHub:
                                     fuzzy_service=(self.business_es_service if (not remote or has_post_ocr) else None),
                                     workflow_authoritative=remote,
                                     business_rows=b_rows_pre,
+                                    deal_condition_rule=self._money_deal_rule(eff_msg),
                                 )
                                 engine_out['repo_mq_messages'] = [copy.deepcopy(m['payload']) for m in prebuilt_mq_msgs]
                         elapsed_ms = (time.perf_counter() - t0) * 1000.0
@@ -6377,6 +6491,27 @@ class SessionEngineHub:
         # PERF-P0-3: 状态提交后立即释放 live_session['lock']，下游 HTTP 推送、MQ 外发与磁盘日志在锁外完成。
         if is_replay:
             return turn_record
+
+        def _emit_raw_after_commit():
+            # 本轮已提交，原始消息外发异常只留痕，由 Outbox 补投，不影响已落库的解析结果。
+            if raw_mq_request is None:
+                return list(raw_mq_deliveries)
+            try:
+                return self.emit_repo_raw_message_once(
+                    raw_mq_request[0],
+                    session_id=session_id,
+                    session_epoch=raw_mq_request[1],
+                    seq_hint=raw_mq_request[2],
+                )
+            except Exception:
+                self.logger.exception('[MQ] raw message emit failed after commit session=%s',
+                                      hashlib.sha256(session_id.encode()).hexdigest()[:16])
+                return []
+
+        if not transactional_mq:
+            # 无事务 Outbox：原始消息先于业务 MQ 外发。
+            raw_mq_deliveries = _emit_raw_after_commit()
+            turn_record['mq_deliveries'] = list(raw_mq_deliveries)
         self.tester_jobs.phase('delivery')
         deliveries = self.pusher.push_for_message(
             domain,
@@ -6393,6 +6528,8 @@ class SessionEngineHub:
         self.tester_jobs.phase('mq')
         if transactional_mq:
             business_mq = self.mq_publisher.publish_committed_messages(mq_drafts, inserted_mq)
+            # 业务草稿已随本轮事务落入 Outbox；原始消息随后落库并外发，保证 Outbox 行序与实际投递序一致。
+            raw_mq_deliveries = _emit_raw_after_commit()
         else:
             business_mq = self.mq_publisher.enqueue_prebuilt_messages(**mq_args)
         turn_record['mq_deliveries'] = [*raw_mq_deliveries, *business_mq]
@@ -8143,10 +8280,8 @@ def make_receiver_handler(hub: SessionEngineHub, api_token: str | None = None, *
                     return False, None
                 return True, (gw_src.strip() if gw_src else None)
 
-            # 仅配置采集端身份时，管理面也已退出本机免鉴权模式。
-            if not hub.source_auth.has_admin_key() and (
-                hub.parser_router.has_collector_credentials() or (os.environ.get('MSG_RECEIVER_POST_SECRET') or '').strip()
-            ):
+            # 任一生产凭据（采集端、企点席位、QTrade、Webhook、复核回调）已配置时，管理面已退出本机免鉴权模式。
+            if not hub.source_auth.has_admin_key() and self._production_auth_configured():
                 return False, None
             return hub.source_auth.authenticate_http_request(
                 auth_hdr,
@@ -8154,13 +8289,30 @@ def make_receiver_handler(hub: SessionEngineHub, api_token: str | None = None, *
                 allow_source_token=allow_source_token,
             )
 
+        def _production_auth_configured(self) -> bool:
+            """只要配置了任意一种生产凭据，就全局退出本机免鉴权模式（fail-closed）。"""
+            if api_token:
+                return True
+            src_auth = getattr(hub, 'source_auth', None)
+            if src_auth is not None and (src_auth.has_admin_key() or src_auth.has_dedicated_source_keys()):
+                return True
+            router = getattr(hub, 'parser_router', None)
+            if router is not None and router.has_collector_credentials():
+                return True
+            if getattr(hub, 'upstream_webhook_secret', None):
+                return True
+            if any((os.environ.get(k) or '').strip() for k in (
+                    'MSG_RECEIVER_POST_SECRET', 'UPSTREAM_WEBHOOK_SECRET', 'REVIEW_CALLBACK_SECRET')):
+                return True
+            return bool(live is not None and getattr(live, 'secrets', None))
+
         def _authenticate_public(self, raw_body: bytes, *, dedicated=False) -> tuple[bool, str | None, str | None]:
             """对外多采集端鉴权：支持采集端专属密钥（COLLECTOR_API_KEYS_JSON / COLLECTOR_POST_SECRETS_JSON）
             以及全局 Bearer/X-API-Key 或 go-cqhttp X-Signature；旧企点席位密钥 QIDIAN_SOURCE_KEYS_JSON 仍仅用于 /v1/qidian/batches。
             """
             secret = (os.environ.get('MSG_RECEIVER_POST_SECRET') or '').strip() or None
             hdr_cid = (self.headers.get('X-Huaxia-Collector-Id') or '').strip() or None
-            return hub.parser_router.authenticate_collector_request(
+            ok_pub, cid_pub, err_pub = hub.parser_router.authenticate_collector_request(
                 raw_body=raw_body,
                 auth_header=self.headers.get('Authorization'),
                 x_api_key=self.headers.get('X-API-Key'),
@@ -8170,7 +8322,18 @@ def make_receiver_handler(hub: SessionEngineHub, api_token: str | None = None, *
                 claimed_collector_id=hdr_cid,
                 global_api_token=None if dedicated else api_token,
                 global_post_secret=None if dedicated else secret,
+                require_auth=self._production_auth_configured(),
             )
+            if (not ok_pub and not dedicated and err_pub != 'COLLECTOR_ID_MISMATCH'
+                    and hub.source_auth.has_admin_key()):
+                # 仅经 SourceAuthRegistry 注入的全局管理密钥与 MSG_RECEIVER_API_KEY 同等对待。
+                auth_hdr = (self.headers.get('Authorization') or '').strip()
+                x_key = (self.headers.get('X-API-Key') or '').strip()
+                if not auth_hdr and x_key:
+                    auth_hdr = f'Bearer {x_key}'
+                if auth_hdr and hub.source_auth.authenticate_http_request(auth_hdr, None, allow_source_token=False)[0]:
+                    return True, hdr_cid, None
+            return ok_pub, cid_pub, err_pub
 
         def _check_auth(self) -> bool:
             ok, _ = self._authenticate(allow_source_token=False)
@@ -9024,6 +9187,9 @@ def make_receiver_handler(hub: SessionEngineHub, api_token: str | None = None, *
                         source_mode=body.get('source_mode'),
                         master_db=body.get('master_db') if isinstance(body.get('master_db'), dict) else None,
                     )
+                    if body.get('source_mode') is not None and hasattr(hub, 'refresh_business_es'):
+                        # 管理台切到 db_direct 等来源后，解析主链的业务只读源同步切换。
+                        hub.refresh_business_es()
                     if hub.db_store is not None and (body.get('source_mode') is not None or isinstance(body.get('master_db'), dict)):
                         saved_db_cfg = hub.es_service.db_source.public_config_snapshot()
                         saved_db_cfg.pop('password_masked', None)

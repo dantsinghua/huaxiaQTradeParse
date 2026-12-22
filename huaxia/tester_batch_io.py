@@ -728,7 +728,7 @@ def _private_direction(sender, receiver, trader, identity_profile, tab, row):
         raise _location(tab, row, '本方身份必须与收发一方一致')
     evidence = set()
     for name, sent in ((sender, True), (receiver, False)):
-        if (name == own or re.fullmatch(r'(?:(?:我方|本方)(?:交易员)?|交易员)[A-Za-z0-9]*', name)
+        if (name == own or re.fullmatch(r'(?:(?:我方|本方|本人)(?:交易员)?|交易员)[A-Za-z0-9]*', name)
                 or is_own_trader_name(name, identity_profile) or is_own_trader_uin(name, identity_profile)
                 or is_own_bot_name(name, identity_profile) or is_own_bot_uin(name, identity_profile)
                 or name in ((identity_profile or {}).get('org_aliases') or ())):

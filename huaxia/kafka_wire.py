@@ -363,6 +363,10 @@ class _ProduceOutcomeUnknown(KafkaWireError):
     """写入已开始，未收到明确回执。只允许由持久 Outbox 退避。"""
 
 
+class _ProduceNotSent(ConnectionError):
+    """写请求尚未发出（建连或协议协商超时）。可安全刷新元数据换 leader 重试。"""
+
+
 def _parse_bootstrap_host_port(bootstrap_servers: str) -> tuple[str, int]:
     first = str(bootstrap_servers or '127.0.0.1:9092').split(',')[0].strip()
     if '://' in first:
@@ -540,13 +544,21 @@ class _KafkaTcpConn:
                     if resp_corr != corr:
                         raise KafkaWireError(f'CORRELATION_MISMATCH:{resp_corr}!={corr}')
                     return resp[4:]
+                except KafkaWireError as exc:
+                    # 响应帧错位后连接已不可信，立即关闭，防止残留字节毒化后续全部 RPC。
+                    self._close_unlocked()
+                    if producing:
+                        raise _ProduceOutcomeUnknown(f'KAFKA_PRODUCE_UNKNOWN:{exc}') from exc
+                    raise
                 except (OSError, ConnectionError, TimeoutError) as exc:
                     last_exc = exc
                     self._close_unlocked()
-                    if api_key == 0 and isinstance(exc, TimeoutError):
-                        raise
                     if producing:
+                        # 写请求已发出（含超时）：结果未知，禁止重发，交由 Outbox 退避。
                         raise _ProduceOutcomeUnknown(f'KAFKA_PRODUCE_UNKNOWN:{type(exc).__name__}') from exc
+                    if api_key == 0 and isinstance(exc, TimeoutError):
+                        # 尚未发出写请求的连接超时：不在同一 Broker 上再等一轮，由调用方刷新元数据换 leader。
+                        raise _ProduceNotSent(f'KAFKA_PRODUCE_NOT_SENT:{type(exc).__name__}') from exc
                     if attempt == 0:
                         time.sleep(0.05)
             assert last_exc is not None
@@ -852,7 +864,11 @@ class PureKafkaProducer(_KafkaCluster):
                 if address is None:
                     raise _LeaderChanged(f'KAFKA_NO_LEADER:{topic}:{part_idx}')
                 conn = self._connection(address)
-                p_ver = conn.get_plan().produce_version
+                try:
+                    p_ver = conn.get_plan().produce_version
+                except TimeoutError as plan_exc:
+                    # ApiVersions 协商超时时写请求尚未发出，可换 leader 重试。
+                    raise _ProduceNotSent(f'KAFKA_PRODUCE_NOT_SENT:{type(plan_exc).__name__}') from plan_exc
                 req_body = self._build_produce_request(
                     produce_version=p_ver,
                     topic=topic,
@@ -866,6 +882,7 @@ class PureKafkaProducer(_KafkaCluster):
             except (_ProduceOutcomeUnknown, _LeaderChanged, OSError) as exc:
                 with self._meta_lock:
                     self._topic_routes.pop(topic, None)
+                # 只有写请求确定未发出才可换 leader 重试；裸超时与结果未知均可能已写入，不得重发。
                 if attempt == 3 or isinstance(exc, (TimeoutError, _ProduceOutcomeUnknown)):
                     raise
                 time.sleep(0.2)

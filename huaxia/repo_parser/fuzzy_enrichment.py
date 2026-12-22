@@ -761,7 +761,13 @@ def enrich_repo_result_with_fuzzy_entities(
         )
         if (not inf.get('our_account_raw') or explicit_our_acct_change) and our_acc_cand is not None:
             val = _display_entity_name(our_acc_cand)
-            if val and val != inf.get('our_account_raw') and not _party_name_matches(our_acc_cand, inf.get('counterparty_account_raw')):
+            current_our = str(inf.get('our_account_raw') or '').strip()
+            # 改户句的原文同时含旧户与新户。工作流已写入新户时只接受与新户一致的候选，
+            # 不得拿旧户位置的命中覆写回旧户、复活旧主键。
+            written_now = mid in ((((inq.get('field_sources') or {}).get('our_account_raw') or {}).get('message_ids')) or [])
+            stale = bool(current_our and written_now and not _party_name_matches(our_acc_cand, current_our))
+            if (val and val != inf.get('our_account_raw') and not stale
+                    and not _party_name_matches(our_acc_cand, inf.get('counterparty_account_raw'))):
                 inf['our_account_raw'] = val
                 changed = True
         if not inf.get('counterparty_institution_raw') and cp_inst_cand is not None:

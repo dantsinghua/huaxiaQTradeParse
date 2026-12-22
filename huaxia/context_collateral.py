@@ -88,7 +88,13 @@ CC_REPLACE = re.compile(
 CC_ADD = re.compile(r'(?:补券|追加押券|补充押券|补充券|加券)\s*[:：]?\s*(.+)', re.S)
 CC_CORRECT = re.compile(r'更正|纠正|修正|说错|写错|改为|改成|改判|以.{0,16}为准')
 CC_FUNDING = re.compile(r'(?:借|出|融入|融出|回购)\s*(?:资金|隔夜|\d)|发单|融资(?!租赁|担保)|利率\s*[:：]?\s*\d|报价')
-CC_BOND_ROW = re.compile(r'(?<!\d)\d{6,12}(?:\.(?:IB|SH|SZ|BJ)\b|(?=\s+[^\s]*[\u4e00-\u9fff]))', re.I)
+# 券表行：券码后接空白/逗号/竖线/制表符分隔的券名或结论，或独立券名（年份+简称+MTN/债/CP/PPN 等后缀）。
+# 券名中的“融资”、票面利率列和通过/不通过结论都不是资金指令。
+CC_BOND_NAME = (r'(?<![\d.])\d{2}(?:(?![亿万元天个月日号笔点年倍])[\u4e00-\u9fff]){2,12}?'
+                r'(?:MTN|SCP|CP|PPN|ABN|ABS|CD|债|\d{2,4})[A-Z0-9]{0,4}(?![\d.%])')
+CC_BOND_ROW = re.compile(
+    r'(?<!\d)\d{6,12}(?:\.(?:IB|SH|SZ|BJ)(?![A-Za-z])|(?=[ \t]*[,，|\t][ \t]*[^\s,，|]*[\u4e00-\u9fffA-Za-z])'
+    r'|(?=\s+[^\s]*[\u4e00-\u9fff]))|' + CC_BOND_NAME, re.I)
 CC_WITHDRAW_MARKER = re.compile(r'^\s*\[withdraw msg\]', re.I)
 CC_BATCH = r'(?:(?:这|该|本|上)(?:一)?批(?:次)?(?:的)?(?:[对验兑送]券|券单|券清单)?|(?:这|该|本)?(?:[对验兑送]券|券单|券清单)(?:请求|申请|批次)?)'
 CC_WITHDRAW = re.compile(r'(?:请|麻烦|帮我|我)?\s*(?:(?:撤回|撤销|取消|作废)\s*' + CC_BATCH +

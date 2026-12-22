@@ -108,7 +108,9 @@ def bond_name_parts(name):
     return {
         'name': name, 'key': key, 'year': year[0] if year else '',
         'issuer': stem[:product.start()] if product else stem, 'product': product[0] if product else '',
-        'series': (suffix[1] or '') if suffix else '', 'layer': (suffix[2] or suffix[3] or '') if suffix else '',
+        'series': (suffix[1] or '') if suffix else '',
+        # “优”是“优先”的简写，分层相同。
+        'layer': re.sub(r'^优先$', '优', (suffix[2] or suffix[3] or '') if suffix else ''),
         'note': ''.join(re.findall(r'\([^()]*\)', key)),
     }
 
@@ -133,6 +135,7 @@ def _name_matches(name: str, hit: dict) -> bool:
         return False
     if key in (short, bond_name_key(hit.get('full_name'))):
         return True
+    # 分层/期次明确冲突时别名不能抹掉；“优”与“优先”已在 bond_name_parts 归一，不再误判冲突。
     if bond_name_conflict(key, short):
         return False
     if any(key == bond_name_key(alias) for alias in hit.get('aliases') or []):

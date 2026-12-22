@@ -65,6 +65,10 @@ _ORAL_REPO_DEAL_RE = re.compile(
     re.I,
 )
 _REPO_DEAL_NEG_GUARD_RE = re.compile(CG_NONASSERTIVE.pattern + r'|撤回|撤销|取消|作废', re.I)
+# 整组成交词只能由整组门闩（_am_collective：提议方、私聊、版本）授予，账本不得凭文本兜底。
+_REPO_COLLECTIVE_ORAL_RE = re.compile(
+    r'(?:全部|全都|所有|都|均|一起|(?<![a-z])all(?![a-z])|全)\s*(?:的|这几|这|两|[一二三四五六七八九十\d]{1,3})?\s*'
+    r'(?:笔|档)?\s*(?:' + CG_REPO_ORAL.pattern + r')', re.I)
 _REPO_CHAT_WITHDRAW_RE = re.compile(r'^\s*\[withdraw msg\]\s*', re.I)
 _REPO_WITHDRAW_DEAL_RE = re.compile(r'(?:撤销|作废|取消)\s*成交|成交\s*(?:撤销|作废|取消)', re.I)
 _INLINE_COLLATERAL_REQ_RE = re.compile(
@@ -100,7 +104,8 @@ def _extract_explicit_settlement_speed(raw_text: str) -> str | None:
     m = SETTLEMENT_TERM.search(raw_text or '')
     if not m:
         return None
-    return 'T+1' if m[0].endswith('1') or m[0].startswith('明天') else 'T+0'
+    # 与整组清算同口径：“明天+0”是次日基准、速度 T+0，速度只取 +N。
+    return 'T+1' if m[0].rstrip().endswith('1') else 'T+0'
 
 
 def _extract_settlement_speed(raw_text: str) -> str:
@@ -461,6 +466,10 @@ def sync_repo_deals(
         if resolution.startswith(('REFERENCE_', 'TARGET_')):
             is_oral_deal = False
     targets = inquiry_targets(message, state, result)
+    if (is_oral_deal and not ack_deal_iid and not collective_ack
+            and analysis.get('target_resolution') != 'anchored'
+            and (len(targets) > 1 or _REPO_COLLECTIVE_ORAL_RE.search(raw_text))):
+        is_oral_deal = False
     # 行情自带的押券种类仅约束该条报价。没有明确修订关系时不触及历史成交。
     if result.get('quote_results') and not (ref_mid or analysis.get('target_inquiry_ids')):
         targets = targets.intersection(touched_non_cancel_iids)

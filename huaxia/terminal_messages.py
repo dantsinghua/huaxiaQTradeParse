@@ -168,9 +168,32 @@ def order_terminal_items(items: list[dict]) -> None:
         a.update(session=sid, seq=counters[sid], mid=f'm{idx}')
 
 
+def _inherit_plain_five_dates(items: list[dict]) -> None:
+    """纯时分秒行按 (our, peer) 继承同双方已带日期行的基准日期，不能打上运行当天的系统日期。
+
+    取同表源行距离最近的带日期行（等距时取上方行）；同表没有时取其他表同双方的带日期行。
+    同双方全表都没有日期时保持原样。
+    """
+    dated = defaultdict(list)
+    for item in items:
+        if 'T' in (item.get('time') or ''):
+            dated[item['our'], item['peer']].append(item)
+    for item in items:
+        stamp = item.get('time') or ''
+        if 'T' in stamp:
+            continue
+        pool = dated.get((item['our'], item['peer']))
+        if not pool:
+            continue
+        ref = min(pool, key=lambda d: (d['tab'] != item['tab'], abs(d['row'] - item['row']), d['row'] > item['row']))
+        base = ref['time']
+        item['time'] = base.split('T', 1)[0] + 'T' + stamp if stamp else base
+
+
 def order_plain_five_items(items: list[dict]) -> None:
     """无批注的五列原表先排时间，再按双方和源序号分段，避免倒序消息被误拆。"""
     day = datetime.now(_LOCAL).date().isoformat()
+    _inherit_plain_five_dates(items)
 
     def order(item):
         stamp = item['time']

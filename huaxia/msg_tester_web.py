@@ -927,6 +927,8 @@ def make_tester_handler(
                 '/api/identity/config', '/api/config/own-identity',
                 '/api/es/sync', '/api/es/sync-upload', '/api/es/config', '/api/es/db-probe',
                 '/api/entities/db-probe', '/api/sessions/reset', '/api/collectors/messages', '/api/mq/drain',
+                # 兼容批量入口会以管理令牌转发 reset_before=True 重置后端会话，与 /api/sessions/reset 同级管控。
+                '/api/import-text', '/api/import-file', '/api/presets/run',
             )):
                 return self._send_json(403, {'error': 'TESTER_CONFIG_FORBIDDEN'})
 

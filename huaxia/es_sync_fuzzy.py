@@ -1644,6 +1644,14 @@ _CREDIT_RATING_TOKEN_RE = re.compile(
 )
 
 
+# 「地域/国名 + 单一机构类别（+ 法定后缀）」虽全由通用词拼成，但本身就是真实机构名（中国银行、上海银行、
+# 北京银行、上海证券、中国国际金融），不得当作模板噪声阻断 org 查询。
+_REAL_ORG_COMPOSITION_RE = re.compile(
+    r'(?:(?:中国|上海|北京|深圳|广东|浙江|江苏)(?:银行|证券|信托|保险|期货|基金)|中国国际金融)'
+    r'(?:股份有限公司|有限责任公司|有限公司|股份公司)?'
+)
+
+
 @functools.lru_cache(maxsize=32768)
 def is_generic_boilerplate_span(text: str) -> bool:
     raw_strip = text.strip()
@@ -1654,6 +1662,8 @@ def is_generic_boilerplate_span(text: str) -> bool:
     norm = normalize_entity_name(text)
     if not norm or norm in CHAT_ACK_AND_QUOTE_NOISE_SPANS:
         return True
+    if _REAL_ORG_COMPOSITION_RE.fullmatch(norm):
+        return False
     if raw_strip in GENERIC_BOILERPLATE_SPANS or norm in GENERIC_BOILERPLATE_SPANS:
         return True
     if BARE_SERIAL_OR_VARIETY_ONLY_RE.match(norm):
@@ -3387,6 +3397,12 @@ class _MatchQueryCache:
             self._store.clear()
 
 
+def valid_es_index_name(index) -> bool:
+    """ES 索引名严格白名单：小写字母、数字与 `._-`，禁止 `.`/`..` 及任何路径、查询、片段字符。"""
+    return (isinstance(index, str) and re.fullmatch(r'[a-z0-9._-]{1,255}', index) is not None
+            and index not in ('.', '..'))
+
+
 class BusinessEsReader:
     """独立的只读业务检索入口。无地址时不加载样本、测试快照或数据库。"""
 
@@ -3398,7 +3414,7 @@ class BusinessEsReader:
         self.es_base_url = endpoint if not self.business_disabled else ''
         self._reader = None
         if not self.business_disabled:
-            if not re.fullmatch(r'[a-z0-9._-]{1,255}', index) or index in ('.', '..'):
+            if not valid_es_index_name(index):
                 raise ValueError('BUSINESS_ES_INDEX_INVALID')
             # 不接管理入口，不复用其他地址的凭据。无同步目录、无本地快照、无数据库预热。
             self._reader = EsFuzzyService(
@@ -4271,6 +4287,9 @@ class EsFuzzyService:
                 clear_sync_dir = True
 
         if es_index is not None and not isinstance(es_index, str):
+            raise ValueError('ES_INDEX_INVALID')
+        if isinstance(es_index, str) and es_index.strip() and not valid_es_index_name(es_index.strip()):
+            # 索引名直接拼进请求路径，禁止借 `..`、`/`、`?`、`#` 携带 ApiKey 访问集群管理端点。
             raise ValueError('ES_INDEX_INVALID')
         if es_api_key is not None and not isinstance(es_api_key, str):
             raise ValueError('ES_API_KEY_INVALID')

@@ -16,6 +16,7 @@
 - 口头单经确认后推进状态和确认链。已有价且从未给量的口头成交，原询价、同券、同向、同价和双方唯一可核且无冲突时，首张正式回单允许给出首次数量，沿用原编号核销一次。沿用前须排除另起交易和多笔歧义。不得用这条规则覆盖原先已有的数量。
 - 已确认的重复回单不能再次核销或无故升版。未挂询价的成交同样支持按唯一目标改量、改清算、改产品或改行权。冲突时不对多笔批量覆写。
 - “都、全部、全、all”明确指向当前可确定的一组时逐笔验证和修改，或按成交确认条件逐笔判断。不得扩到历史无关单。清算和产品修订保留成交号，确认已有修改不重复核量。
+- 局部例外（除了、除开、以外、其余、其中 N 笔……配合整组词和动作）现券、资金一律拦停待核，不改状态，不落单笔焦点，也不得命中被排除项。整组撤单逐笔撤当前一组，笔数不符拒收。前导应答加整组成交（“好的，全部成交”）照样过提议方门闩，账本不得凭原文整组词自行补口头成交。细则见 `docs/私聊主数据与整组操作-20261222.md` 第 6 节。
 - 现券和资金业务槽位只查单类主数据。债券查 `bond`，本方户查 `plan`，对手机构查 `org`。对方户只留原文。混合图文缺实际附件整条忽略，转录成功去掉占位后将 OCR 结果附在正文后，聊天原文另留。普通无批注五列和终端八列均按时间和私聊分组。
 - 继续出、继续要、来、拿是新询价。之后再成交，是新的成交编号。
 - 旁边还有未结案询价，这句话又没点名、没引用时，焦点退回那张询价。同人紧跟一笔成交确认并复述原量或补充缺失要素时，不得把短句写进不相干的在谈询价。
@@ -64,6 +65,7 @@
   - HTTP 服务（`MsgReceiverHTTPServer`）使用有界线程池与 `request_queue_size=256`，以保障线程局部 Keep-Alive 连接复用；单条消息仅深拷贝当日/当前桶，不深拷贝 7 天历史桶；`security_blocked` 消息跳过 ES 实体识别。
 - **ES 与主数据热路径**：
   - `resolve_corpus_entities` 在远程 ES 模式下合并批预取 `_msearch`、复用窄类型缓存避免 Step 2.5 二次查库并受轮次预算（`turn_budget_s`）约束；`/v1/entities/fuzzy-match` 必须走 `fuzzy_match_cached(..., respect_circuit_breaker=True)`；`db_direct` 刷新采用后台 stale-while-revalidate（不阻塞请求线程）。
+- **接入鉴权与外发**：配置任一生产凭据（管理密钥、采集端、企点席位、QTrade、`UPSTREAM_WEBHOOK_SECRET`、`REVIEW_CALLBACK_SECRET`、`MSG_RECEIVER_POST_SECRET`）后，管理与公网接口一律 fail-closed；`deal_condition_rule` 须透传到账本、OCR 后置、模糊回填与 MQ 构建；原始消息 MQ 在会话锁外、提交后发送；Kafka 仅在 Produce 确定未发出时换 leader 重试，结果未知不得重发；`es_index` 须过 `valid_es_index_name`。
 - **持久化、调度器与内网运行时**：
   - SQLite WAL 只读事务走独立只读连接池（检测到 trace 回调自动回退）；大 JSON 序列化前置到写事务外；MySQL 连接空闲超阈值才 `COM_PING`；`hx_qidian_messages` 保留 `(source_id, batch_id, status)` 与 `(session_id, status, occurred_at_ms)` 索引。
   - `SessionParallelDispatcher` 按单消息量子公平调度，队列排空时先释放 `_session_active` 再结算 `Future`；资金 Kafka 导出保持单遍顺序扫描。

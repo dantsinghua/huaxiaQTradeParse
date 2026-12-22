@@ -148,8 +148,10 @@ def make_fuzzy_service(cache_dir: Path | None = None, *, offline: bool = False, 
         sync_dir=directory, preserve_existing=True, use_env_credentials=False,
     )
     try:
-        if (svc.status_snapshot().get('total_entities') or 0) == 0 and directory.is_dir():
-            svc.sync_from_directory(replace_type=False, push_remote=False)
+        # status_snapshot() 的真实计数键是 total_documents；sync_from_directory 不接受 replace_type
+        # （preserve_existing=True 已负责保留既有文档）。
+        if (svc.status_snapshot().get('total_documents') or 0) == 0 and directory.is_dir():
+            svc.sync_from_directory(push_remote=False)
     except Exception:
         svc.close()
         raise

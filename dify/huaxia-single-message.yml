@@ -1040,7 +1040,7 @@ workflow:
           \ fn(text, profile)\n\n\ndef _detect_directions(text):\n    # Do not treat 发出/出错/看不出 or a request for somebody else's\
           \ offer as own lending.\n    borrow = bool(re.search(\n        r'(?<!不)(?<!没)(?<!未)(?<!非)正回购|'\n        r'(?<!不)(?<!没)(?<!未)(?<!出)(?:借(?!出|期)|融入)|'\n\
           \        r'(?:^|[\\s，,；;])收(?=$|\\s|资金|隔夜|整量|国股|信用|\\d)', text))\n    lend = bool(re.search(\n        r'(?<!不)(?<!没)(?<!未)(?<!非)逆回购|'\n\
-          \        r'(?<!不)(?<!没)(?<!未)(?:出借|借出)|(?<!不)(?<!没)(?<!未)融出|'\n        r'(?<!发)(?<!借)(?<!看不)(?<!不)(?<!没)(?<!未)出(?=$|[\\\
+          \        r'(?<!不)(?<!没)(?<!未)(?:出借|借出)|(?<!不)(?<!没)(?<!未)融出|'\n        r'(?<!发)(?<!借)(?<!融)(?<!看不)(?<!不)(?<!没)(?<!未)出(?=$|[\\\
           s，,；;:：0-9]|资金|隔夜|宽松|整量|信用|存单|利率|上清|中债|在账|国股|地方|二级|社保|货币|早还|[一二三四五六七八九十百千万亿])', text))\n    if borrow and re.search(r'有老板出|谁出|求出',\
           \ text):\n        lend = False\n    return ({'借'} if borrow else set()) | ({'出'} if lend else set())\n\n\ndef _repo(raw,\
           \ source_text, message_direction, identity_profile=None):\n    c = load_contract()\n    r = copy.deepcopy(c['repo_defaults']);\
@@ -3063,7 +3063,7 @@ workflow:
           \ fn(text, profile)\n\n\ndef _detect_directions(text):\n    # Do not treat 发出/出错/看不出 or a request for somebody else's\
           \ offer as own lending.\n    borrow = bool(re.search(\n        r'(?<!不)(?<!没)(?<!未)(?<!非)正回购|'\n        r'(?<!不)(?<!没)(?<!未)(?<!出)(?:借(?!出|期)|融入)|'\n\
           \        r'(?:^|[\\s，,；;])收(?=$|\\s|资金|隔夜|整量|国股|信用|\\d)', text))\n    lend = bool(re.search(\n        r'(?<!不)(?<!没)(?<!未)(?<!非)逆回购|'\n\
-          \        r'(?<!不)(?<!没)(?<!未)(?:出借|借出)|(?<!不)(?<!没)(?<!未)融出|'\n        r'(?<!发)(?<!借)(?<!看不)(?<!不)(?<!没)(?<!未)出(?=$|[\\\
+          \        r'(?<!不)(?<!没)(?<!未)(?:出借|借出)|(?<!不)(?<!没)(?<!未)融出|'\n        r'(?<!发)(?<!借)(?<!融)(?<!看不)(?<!不)(?<!没)(?<!未)出(?=$|[\\\
           s，,；;:：0-9]|资金|隔夜|宽松|整量|信用|存单|利率|上清|中债|在账|国股|地方|二级|社保|货币|早还|[一二三四五六七八九十百千万亿])', text))\n    if borrow and re.search(r'有老板出|谁出|求出',\
           \ text):\n        lend = False\n    return ({'借'} if borrow else set()) | ({'出'} if lend else set())\n\n\ndef _repo(raw,\
           \ source_text, message_direction, identity_profile=None):\n    c = load_contract()\n    r = copy.deepcopy(c['repo_defaults']);\
@@ -4632,7 +4632,7 @@ workflow:
           \ fn(text, profile)\n\n\ndef _detect_directions(text):\n    # Do not treat 发出/出错/看不出 or a request for somebody else's\
           \ offer as own lending.\n    borrow = bool(re.search(\n        r'(?<!不)(?<!没)(?<!未)(?<!非)正回购|'\n        r'(?<!不)(?<!没)(?<!未)(?<!出)(?:借(?!出|期)|融入)|'\n\
           \        r'(?:^|[\\s，,；;])收(?=$|\\s|资金|隔夜|整量|国股|信用|\\d)', text))\n    lend = bool(re.search(\n        r'(?<!不)(?<!没)(?<!未)(?<!非)逆回购|'\n\
-          \        r'(?<!不)(?<!没)(?<!未)(?:出借|借出)|(?<!不)(?<!没)(?<!未)融出|'\n        r'(?<!发)(?<!借)(?<!看不)(?<!不)(?<!没)(?<!未)出(?=$|[\\\
+          \        r'(?<!不)(?<!没)(?<!未)(?:出借|借出)|(?<!不)(?<!没)(?<!未)融出|'\n        r'(?<!发)(?<!借)(?<!融)(?<!看不)(?<!不)(?<!没)(?<!未)出(?=$|[\\\
           s，,；;:：0-9]|资金|隔夜|宽松|整量|信用|存单|利率|上清|中债|在账|国股|地方|二级|社保|货币|早还|[一二三四五六七八九十百千万亿])', text))\n    if borrow and re.search(r'有老板出|谁出|求出',\
           \ text):\n        lend = False\n    return ({'借'} if borrow else set()) | ({'出'} if lend else set())\n\n\ndef _repo(raw,\
           \ source_text, message_direction, identity_profile=None):\n    c = load_contract()\n    r = copy.deepcopy(c['repo_defaults']);\
@@ -6608,7 +6608,7 @@ workflow:
           \ fn(text, profile)\n\n\ndef _detect_directions(text):\n    # Do not treat 发出/出错/看不出 or a request for somebody else's\
           \ offer as own lending.\n    borrow = bool(re.search(\n        r'(?<!不)(?<!没)(?<!未)(?<!非)正回购|'\n        r'(?<!不)(?<!没)(?<!未)(?<!出)(?:借(?!出|期)|融入)|'\n\
           \        r'(?:^|[\\s，,；;])收(?=$|\\s|资金|隔夜|整量|国股|信用|\\d)', text))\n    lend = bool(re.search(\n        r'(?<!不)(?<!没)(?<!未)(?<!非)逆回购|'\n\
-          \        r'(?<!不)(?<!没)(?<!未)(?:出借|借出)|(?<!不)(?<!没)(?<!未)融出|'\n        r'(?<!发)(?<!借)(?<!看不)(?<!不)(?<!没)(?<!未)出(?=$|[\\\
+          \        r'(?<!不)(?<!没)(?<!未)(?:出借|借出)|(?<!不)(?<!没)(?<!未)融出|'\n        r'(?<!发)(?<!借)(?<!融)(?<!看不)(?<!不)(?<!没)(?<!未)出(?=$|[\\\
           s，,；;:：0-9]|资金|隔夜|宽松|整量|信用|存单|利率|上清|中债|在账|国股|地方|二级|社保|货币|早还|[一二三四五六七八九十百千万亿])', text))\n    if borrow and re.search(r'有老板出|谁出|求出',\
           \ text):\n        lend = False\n    return ({'借'} if borrow else set()) | ({'出'} if lend else set())\n\n\ndef _repo(raw,\
           \ source_text, message_direction, identity_profile=None):\n    c = load_contract()\n    r = copy.deepcopy(c['repo_defaults']);\

@@ -349,9 +349,9 @@ def _direction_from_source(source,subject):
             value='出' if tok in ('出','借出','出借') else '借'
             return value if source['message_direction']=='received' else ('出' if value=='借' else '借')
     directions=[]
-    if re.search(r'(?<!不)(?<!没)(?<!未)(?<!非)正回购|(?<!不)(?<!没)(?<!未)(?<!出)借(?!出|期)|融入|(?:^|[\s，,；;])收(?=$|\s|资金|隔夜|O/N|ON(?![A-Za-z])|国股|信用|大?整量|\d)',s,re.I):directions.append('借')
-    if re.search(r'(?<!不)(?<!没)(?<!未)(?<!非)逆回购|(?<!不)(?<!没)(?<!未)借出|(?<!不)(?<!没)(?<!未)出借|(?<!不)(?<!没)(?<!未)(?<!发)(?<!借)出(?=$|\s|给|隔夜|O/N|ON(?![A-Za-z])|资金|宽松|整量|存单|信用|利率|上清|中债|在账|在库|国股|地方|二级|社保|货币|早还|CD|\d)|融出',s,re.I):directions.append('出')
-    if (not directions and re.search(r'(?<![不没未发卖支输退])出(?:一点|点|一些|些|部分|少量|大额|小额|短|长|几|大|小)', s)
+    if re.search(r'(?<!不)(?<!没)(?<!未)(?<!非)正回购|(?<!不)(?<!没)(?<!未)(?<!出)借(?!出|期)|(?<!不)(?<!没)(?<!未)融入|(?:^|[\s，,；;])收(?=$|\s|资金|隔夜|O/N|ON(?![A-Za-z])|国股|信用|大?整量|\d)',s,re.I):directions.append('借')
+    if re.search(r'(?<!不)(?<!没)(?<!未)(?<!非)逆回购|(?<!不)(?<!没)(?<!未)借出|(?<!不)(?<!没)(?<!未)出借|(?<!不)(?<!没)(?<!未)(?<!发)(?<!借)(?<!融)出(?=$|\s|给|隔夜|O/N|ON(?![A-Za-z])|资金|宽松|整量|存单|信用|利率|上清|中债|在账|在库|国股|地方|二级|社保|货币|早还|CD|\d)|(?<!不)(?<!没)(?<!未)融出',s,re.I):directions.append('出')
+    if (not directions and re.search(r'(?<![不没未发卖支输退融])出(?:一点|点|一些|些|部分|少量|大额|小额|短|长|几|大|小)', s)
             and _source_tenors(s) and _rates(s) and not re.search(r'[?？]|吗|能否|假如|如果|不出|没出|取消|撤', s)):
         directions.append('出')
     if not directions:return None

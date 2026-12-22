@@ -8,7 +8,9 @@ _SCOPE_WITHDRAWN = re.compile(
     r'撤回了(?:一条|一则|此条)(?:聊天)?消息(?:\]|】)?[。.!！]?\s*$)', re.I)
 _SCOPE_MEDIA = re.compile(
     r'\[\s*[/\\]?(?:pic|image|png|jpe?g|bmp|gif|webp)(?:[/\\:][^\]\r\n]*)?\]|\[(?:图片|图片文件)\]|'
-    r'(?<![\w.])(?:[a-z]+://)?[^\s<>【】"\'\[\]]{1,400}\.(?:jpe?g|png|bmp|webp|gif|pic)'
+    # 独立的文件名或路径须由空白、括号或冒号隔开，不跨中文标点吞掉正文；紧贴正文时只认 ASCII 文件名。
+    r'(?:(?<![^\s<>【】"\'\[\]:：])[^\s<>【】"\'\[\]，,；;。！!？?、：]{1,400}'
+    r'|(?<![A-Za-z0-9_.\-/\\:])[A-Za-z0-9_\-~%+()]{1,200})\.(?:jpe?g|png|bmp|webp|gif|pic)'
     r'(?=$|[\s<>【】"\'\[\]?#,，;；。!！])', re.I)
 _SCOPE_DAILY = re.compile(
     r'(?:资金|存单|债市|债券|货币市场|利率|信用债|银行间|现券|固收).{0,28}'
@@ -164,6 +166,10 @@ def has_media_placeholder(text):
     return bool(_SCOPE_MEDIA.search(str(text or '')))
 
 
+def strip_media_placeholders(text):
+    return _SCOPE_MEDIA.sub(' ', str(text or '')).strip()
+
+
 def media_business_text(message, *, images_present=False):
     """聊天路径只标示附件。先保存可读正文，图片不可用时不把剩余文字当作独立指令。"""
     text = str(message.get('raw_text') or '')
@@ -171,8 +177,9 @@ def media_business_text(message, *, images_present=False):
     if not tagged and message.get('content_type') != 'mixed':
         return message, ''
     transcript = message.get('ocr_text_normalized') or message.get('transcription')
-    if (message.get('ocr_status') == 'ok' and isinstance(transcript, str) and transcript.strip()
-            and text.endswith(transcript) and not has_media_placeholder(transcript)):
+    # 转录是图中文字，可能本身带文件名或“[图片]”。只从正文部分去占位符，转录原样保留。
+    if (message.get('ocr_status') == 'ok' and isinstance(transcript, str) and strip_media_placeholders(transcript)
+            and text.endswith(transcript)):
         if not tagged:
             return message, ''
         # 也兼容直接从图像节点进入、尚未移除占位符的转录包。转录只接在正文后一次。
@@ -225,12 +232,27 @@ def scope_history(history, domain, state=None):
         if state and ((state.get('sources') or {}).get(old.get('message_id')) or {}).get('ignored_reason'):
             continue
         item, reason = message_scope(old, domain, state=state)
+        if reason == 'MEDIA_CAPTION':
+            item, reason = _transcribed_history(old, domain, state)
         if reason:
             continue
         if item is not old:
             item = {key: val for key, val in item.items() if key != 'source_raw_text'}
         cleaned.append(item)
     return cleaned
+
+
+def _transcribed_history(old, domain, state):
+    """历史图文已在当轮转录并进入业务时保留：可用未失败的转录，或会话已登记、不含占位符的业务正文。"""
+    if old.get('ocr_status') in (None, '', 'ok'):
+        item, reason = message_scope(dict(old, ocr_status='ok'), domain, state=state)
+        if not reason:
+            return item, ''
+    src = ((state or {}).get('sources') or {}).get(str(old.get('message_id'))) or {}
+    raw = src.get('raw_text')
+    if isinstance(raw, str) and raw.strip() and not src.get('ignored_reason') and not has_media_placeholder(raw):
+        return message_scope(dict(old, raw_text=raw, content_type='text'), domain, state=state)
+    return old, 'MEDIA_CAPTION'
 
 
 def scope_reply(message, domain):
