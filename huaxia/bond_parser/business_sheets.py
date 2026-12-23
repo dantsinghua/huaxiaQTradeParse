@@ -563,6 +563,8 @@ class SpotBusinessSheetBuilder:
                 identity_note += '，未匹配到原报价行'
         elif not is_sent:
             for q in quotes:
+                if q.get('reference_only'):
+                    continue
                 entry = self._record_quote_hist(skey, mid, msg_time, q)
                 if entry and len(quotes) == 1:
                     self._previous_quote[skey] = entry
@@ -736,6 +738,9 @@ class SpotBusinessSheetBuilder:
             if q.get('quote_id') and q.get('quote_id') in (it.get('related_quote_ids') or [])
         ]
         notes: list[str] = []
+        if q.get('reference_only'):
+            route = '参考盘口'
+            notes.append('本方转发市场盘口，只供参考' if is_sent else '对手坚持原盘口，本轮未变更')
         if bid_p is None and ofr_p is None and form not in ('质押折扣', '质押式回购'):
             notes.append('未解析出价格')
         if bid_v is None and ofr_v is None and form not in ('质押折扣',):
@@ -1218,6 +1223,15 @@ class SpotBusinessSheetBuilder:
         # S7：成交行当时没有户名时，用同会话后续同一成交 / 关联询价的最新户名回填
         for row in self.deal_rows:
             skey = row.pop('_session_key', '')
+            # 旧口头总单保持当时明细。仅当同会话正式分笔双向可核时，排除总单的重复计数。
+            did = str(row.get('deal_id') or '')
+            latest = self._latest_deal_obj.get((skey, did)) or {}
+            children = latest.get('allocated_to_deal_ids') or ()
+            if (latest.get('status') == 'allocated' and latest.get('counts_as_deal') is False
+                    and len(set(children)) == len(children) >= 2
+                    and all((self._latest_deal_obj.get((skey, child)) or {}).get('provisional_deal_id') == did
+                            for child in children)):
+                row['counted_in_deals'] = '否'
             if row.get('our_account_raw') or row.get('account_allocations_text'):
                 yield row
                 continue

@@ -29,6 +29,7 @@ from huaxia.bond_identity import (
 from huaxia.bond_parser.extractors import format_epoch_ms, format_trade_date_yyyymmdd
 from huaxia.context_amendments import am_reference
 from huaxia.context_collateral import cc_positions
+from huaxia.context_engine import validate_deal_condition_rule
 from huaxia.guard import discount_to_ratio
 from huaxia.im_protocol import parse_cq_string, parse_time_ms
 from huaxia.money_brokers import BROKERS, broker_label_id
@@ -38,8 +39,9 @@ from huaxia.repo_parser.collateral_binding import (
     is_collateral_action, mark_inquiry_review,
 )
 from huaxia.repo_parser.fuzzy_enrichment import _lookup_persisted_bond, account_binding
-from huaxia.identity import counterparty_org_text, slot_entity_matches
+from huaxia.identity import counterparty_org_text, message_counterparty_org, slot_entity_matches
 from huaxia.repo_parser.targets import _reference_ids, money_effect_blocked, pending_amendment, source_quote_id
+from huaxia.workflow_wire import money_deal_has_proof
 
 REPO_TOPIC_DEAL_DEFAULT = 'huaxia.repo.deal'
 REPO_TOPIC_QUOTE_DEFAULT = 'huaxia.repo.quote'
@@ -366,7 +368,8 @@ def evaluate_repo_deal_condition(
     - `four_elements_and_account`: 四核心要素 + 至少确认一方产品户名称（`our_account_raw` 或 `counterparty_account_raw`）。
     行方下游消费 `huaxia.repo.deal` 时只需取 `dealId` 非空即为成交。
     """
-    mode = (rule_mode or os.environ.get('REPO_DEAL_CONDITION_RULE') or 'confirmed_or_oral').strip().lower()
+    mode = (validate_deal_condition_rule(rule_mode)
+            or validate_deal_condition_rule(os.environ.get('REPO_DEAL_CONDITION_RULE')) or 'confirmed_or_oral')
     inf = inq.get('fields') or {}
     has_four = all(
         inf.get(k) not in (None, '')
@@ -451,8 +454,16 @@ def _discount_value(bond: dict) -> float | None:
     return None
 
 
+def _quote_conditions(quote: dict[str, Any]) -> dict[str, Any]:
+    """分档条件只留在内部账本。单笔上下限不代表行情实际余额。"""
+    fields = quote.get('fields') if isinstance(quote.get('fields'), dict) else {}
+    return {key: value for key in ('min_ticket_wan', 'max_ticket_exclusive_wan', 'ticket_condition',
+                                   'collateral_types', 'rating_requirement_raw')
+            if (value := fields.get(key) or quote.get(key))}
+
+
 def _unpriced_quote_id(inquiry, message, state, quotes_ledger):
-    """尚未报量时只追溯开单消息明确引用的起量行情，不据此承价。"""
+    """尚未报量时只追溯开单消息明确引用的单笔限额行情，不据此承价。"""
     fields = inquiry.get('fields') or {}
     if (inquiry.get('inherited_price_invalid') or fields.get('amount_wan') is not None
             or inquiry.get('status') in ('cancelled', 'withdrawn')):
@@ -479,7 +490,9 @@ def _unpriced_quote_id(inquiry, message, state, quotes_ledger):
             or inquiry.get('source_quote_id') not in (None, '', key, card.get('entity_id'))):
         return ''
     quote = next((q for q in state.get('quotes') or [] if q.get('quote_id') == card.get('entity_id')), None)
-    if (not quote or not quote.get('min_ticket_wan') or quote.get('condition_evaluation_required')
+    conditions = _quote_conditions(quote or {})
+    if (not quote or not any(k in conditions for k in ('min_ticket_wan', 'max_ticket_exclusive_wan', 'ticket_condition'))
+            or quote.get('condition_evaluation_required')
             or quote.get('unresolved_quote_conditions') or quote.get('source_text_complete') is False
             or quote.get('status') in ('cancelled', 'withdrawn') or quote.get('superseded_by_quote_id')
             or quote.get('review_status') == 'needs_clarification'
@@ -613,6 +626,9 @@ def build_repo_mq_messages(
     并将跨轮持久化的业务编号账本写入 `enriched_result['state']['_repo_mq_ledger']`。
     """
     del business_rows
+    deal_condition_rule = (validate_deal_condition_rule(message.get('deal_condition_rule'))
+                           or validate_deal_condition_rule(deal_condition_rule)
+                           or validate_deal_condition_rule(os.environ.get('REPO_DEAL_CONDITION_RULE')))
     ack_res = (enriched_result.get('message_analysis') or {}).get('ack_resolution') or {}
     if money_effect_blocked(enriched_result) or ack_res.get('effect') in ('proposer_self_ack', 'target_held'):
         return []
@@ -643,8 +659,8 @@ def build_repo_mq_messages(
         ledger['id_scope'] = id_scope
 
     our_trader_default = str(message.get('our_trader_name') or message.get('source_account_id') or '').strip()
-    cp_inst_default = str(message.get('counterparty_name') or '').strip()
     msg_dir = str(message.get('message_direction') or 'sent').strip().lower()
+    cp_inst_default = message_counterparty_org(message)
 
     es_info = es_resolved or enriched_result.get('es_entity_recognitions') or {}
     bond_lookup = es_info.get('bond_lookup') or {}
@@ -669,13 +685,13 @@ def build_repo_mq_messages(
         q_status = 'cancelled' if q_status_raw in ('cancelled', 'withdrawn') else 'active'
 
         explicit_quote_party = str(qf.get('quote_party_raw') or q.get('quote_party_raw') or '').strip()
-        raw_inst = explicit_quote_party or (cp_inst_default if msg_dir == 'received' else our_trader_default)
+        raw_inst = explicit_quote_party or (cp_inst_default if msg_dir == 'received' else message.get('sender_org'))
         raw_inst = str(raw_inst or '').strip()
         broker = broker_label_id(raw_inst)
         if broker:
             inst_std, inst_pk = BROKERS[broker][0], ''
         elif not explicit_quote_party and msg_dir == 'sent':
-            # 本方交易员姓名（our_trader_default）不是机构实体，严禁拿人名去 ES 查 institution 浪费 3 轮检索
+            # 本方只使用机构列，不能将交易员姓名作为机构补入。
             inst_std, inst_pk = raw_inst, ''
         else:
             inst_slot = account_binding(es_info, 'counterparty_institution', raw_inst, allow_fuzzy=True) if msg_dir == 'received' else None
@@ -687,18 +703,21 @@ def build_repo_mq_messages(
         # 同一档可以有多笔活跃行情，内部编号或明确引用优先。
         internal_ids = list(dict.fromkeys(str(q[k]) for k in ('quote_id', 'quote_snapshot_id', 'business_quote_id')
                                           if q.get(k)))
-        refs = set(internal_ids)
-        if q.get('base_quote_id'):
-            refs.add(str(q['base_quote_id']))
+        parent_ids = {str(q[k]) for k in ('base_quote_id', 'replaces_quote_id') if q.get(k)}
+        refs = parent_ids.union(internal_ids)
         keys = [key for key, meta in quotes_ledger.items()
                 if refs.intersection(meta.get('internal_quote_ids') or ())]
-        if not keys and reply_to_id:
+        # 新档的回复关系只留在外层。重放、改价、撤销仍按内部编号或明确的原档编号匹配。
+        independent = bool(internal_ids and q.get('independent_offer') is True)
+        if not keys and (parent_ids or (independent and q_status == 'cancelled')):
+            continue
+        if not keys and not independent and reply_to_id:
             keys = [key for key, meta in quotes_ledger.items() if reply_to_id == meta.get('source_message_id')
                     or reply_to_id in (meta.get('message_ids') or [])]
         if len(keys) > 1:
             # 一条引用覆盖多档，不能按字典顺序选一笔。
             continue
-        if not keys and (q_dir or q_tenor):
+        if not keys and not independent and (q_dir or q_tenor):
             candidates = []
             for key, meta in quotes_ledger.items():
                 snap = meta.get('last_snapshot') or {}
@@ -708,8 +727,7 @@ def build_repo_mq_messages(
                     candidates.append(key)
             if len(candidates) == 1:
                 keys = candidates
-            elif len(candidates) > 1 and (q_status == 'cancelled' or not internal_ids or reply_to_id
-                                           or q.get('base_quote_id')):
+            elif len(candidates) > 1 and (q_status == 'cancelled' or not internal_ids or reply_to_id):
                 # 多档无唯一目标时，不撤单、不覆盖；有独立新编号的新报单可另开。
                 continue
         slot_key = keys[0] if keys else None
@@ -762,10 +780,11 @@ def build_repo_mq_messages(
                 )
 
         slots_used_in_message.add(slot_key)
+        if conditions := _quote_conditions(q):
+            existing_q['conditions'] = copy.deepcopy(conditions)
         q_turn_cleared: set[str] = set()
-        for q_ref in (q.get('quote_snapshot_id'), q.get('quote_id'), q.get('base_quote_id'), q.get('business_quote_id')):
-            if q_ref:
-                q_turn_cleared.update(turn_cleared_map.get(str(q_ref), ()))
+        for q_ref in refs:
+            q_turn_cleared.update(turn_cleared_map.get(q_ref, ()))
         q_amt, q_rate = _resolve_repo_amount_rate(
             q,
             qf,
@@ -824,6 +843,7 @@ def build_repo_mq_messages(
     inq_ledger: dict[str, dict[str, Any]] = ledger.setdefault('inquiries', {})
     state_deals = [d for d in (state.get('deals') or []) if isinstance(d, dict)]
     turn_deals = [d for d in (enriched_result.get('deal_results') or []) if isinstance(d, dict)]
+    authoritative = workflow_authoritative or enriched_result.get('deals_synced')
     deal_by_iid: dict[str, dict[str, Any]] = {}
     for d in [*state_deals, *turn_deals]:
         diid = str(d.get('inquiry_id') or '').strip()
@@ -844,6 +864,21 @@ def build_repo_mq_messages(
         inf = inq.get('fields') or {}
         rec_entry = inq_ledger.get(internal_iid)
         is_new_inq = rec_entry is None
+        # 成交号对应已提交的成交版本。询价改动、主数据刷新和旧快照都不能重签一笔成交。
+        committed = None
+        if authoritative and (internal_iid in deal_by_iid or (rec_entry or {}).get('deal_id')):
+            matching = [d for d in state_deals if d.get('inquiry_id') == internal_iid]
+            if len(matching) != 1 or not matching[0].get('deal_id'):
+                continue
+            committed = matching[0]
+            changed = [d for d in turn_deals if d.get('inquiry_id') == internal_iid]
+            if (len(changed) != 1 or changed[0] != committed or not money_deal_has_proof(committed, msg_id)
+                    or committed['version'] <= ((rec_entry or {}).get('committed_version') or 0)
+                    or (rec_entry or {}).get('committed_id') not in (None, committed['deal_id'])):
+                continue
+            inf = committed.get('fields') or {}
+            deal_by_iid[internal_iid] = committed
+            inq = dict(inq, fields=inf, status=committed['status'])
         if (collateral_turn and ((rec_entry or {}).get('last_snapshot') or {}).get('status') == 'cancelled'
                 and msg_id not in (inq.get('created_message_id'), inq.get('updated_message_id'))
                 and not any(d.get('inquiry_id') == internal_iid and d.get('updated_message_id') == msg_id
@@ -872,17 +907,19 @@ def build_repo_mq_messages(
                 src_quote_id = linked_quotes[0]
                 if rec_entry:
                     rec_entry['source_quote_id'] = src_quote_id
-        elif is_new_inq and quotes_ledger:
-            f_dir_now = str(inf.get('funding_direction') or '').strip()
-            t_now = str(inf.get('tenor') or '').strip()
-            choices = [meta for meta in quotes_ledger.values()
-                       if meta.get('source_message_id') != msg_id
-                       and (meta.get('last_snapshot') or {}).get('status') != 'cancelled'
-                       and (not reply_to_id or reply_to_id == meta.get('source_message_id') or reply_to_id in (meta.get('message_ids') or []))
-                       and (not meta.get('tenor') or not t_now or meta['tenor'] == t_now)
-                       and (not meta.get('direction') or not f_dir_now or meta['direction'] == f_dir_now)]
-            if len(choices) == 1:
-                src_quote_id = str(choices[0]['quote_id'])
+        elif (not workflow_authoritative and is_new_inq and not reply_to_id and not origin
+              and not state.get('quotes') and not state.get('sources') and not state.get('conversation_id')
+              and inf.get('funding_direction') and inf.get('tenor')):
+            # 历史离线快照可能只有旧格式 QT，完全没有 q-、消息关联或状态作用域。
+            # 仅在完整同方向同期限、价格相容且唯一时保留旧协议关联，绝不参与定价。
+            legacy = [q['quote_id'] for q in quotes_ledger.values()
+                      if 'internal_quote_ids' not in q and not q.get('independent_offer')
+                      and q.get('source_message_id') and not q.get('conditions')
+                      and (q.get('last_snapshot') or {}).get('status') == 'active'
+                      and q.get('direction') == inf['funding_direction'] and q.get('tenor') == inf['tenor']
+                      and (q.get('last_snapshot') or {}).get('ratePct') == inf.get('rate_pct')]
+            if len(legacy) == 1:
+                src_quote_id = legacy[0]
 
         if is_new_inq:
             ext_inq_id = _alloc_prefixed_id(ledger, 'inquiry', 'INQ', date_tag)
@@ -964,10 +1001,21 @@ def build_repo_mq_messages(
         cp_trader = str(inf.get('counterparty_trader_raw') or prev_snap.get('counterpartyTrader') or '').strip()
 
         had_deal_before = bool(rec_entry.get('deal_id'))
-        # 正式流程只给工作流已签发的成交分配外部编号。询价要素齐备不能代替成交。
-        if workflow_authoritative:
+        ack_res = (enriched_result.get('message_analysis') or {}).get('ack_resolution') or {}
+        ack_suppressed = bool(
+            isinstance(ack_res, dict) and ack_res.get('effect') != 'deal_confirmed' and (
+                ack_res.get('kind') in ('proposal', 'amendment', 'modification')
+                or ack_res.get('effect') in (
+                    'proposal_applied', 'modification_applied', 'already_applied', 'proposer_self_ack', 'target_held',
+                )
+            )
+        )
+        # 正式流程或账本已同步（deals_synced=True）时严格尊重账本判定，禁止在账本未签单或修改确认应答时伪发 deal.created。
+        if authoritative:
             deal_satisfied_now = bool(not is_cancelled and linked_deal and linked_deal.get('deal_id')
                                       and linked_deal.get('status') == 'confirmed')
+        elif ack_suppressed:
+            deal_satisfied_now = False
         else:
             deal_satisfied_now = (not is_cancelled) and evaluate_repo_deal_condition(
                 inq, linked_deal, rule_mode=deal_condition_rule,
@@ -1011,6 +1059,8 @@ def build_repo_mq_messages(
         if has_deal:
             d_payload['tradeDate'] = str(rec_entry.get('trade_date') or date_tag)
 
+        if committed:
+            rec_entry.update(committed_id=committed['deal_id'], committed_version=committed['version'])
         if not is_new_inq and rec_entry.get('last_snapshot') == d_payload:
             continue
         rec_entry['last_snapshot'] = copy.deepcopy(d_payload)
@@ -1067,6 +1117,7 @@ def build_repo_mq_messages(
     # 3. 对券 (`huaxia.repo.collateral.match`) 与 验券 (`huaxia.repo.collateral.verify`)
     # =========================================================================
     col_ledger: dict[str, dict[str, Any]] = ledger.setdefault('collaterals', {})
+    committed_lists = {r['record_id']: r for r in state.get('collateral_records') or [] if r.get('record_id')}
     if raw_collaterals and (reply_to_id or message.get('reply_reference')) and am_reference(message)[2]:
         return mq_items
     for c_idx, c_rec in enumerate(raw_collaterals):
@@ -1076,6 +1127,13 @@ def build_repo_mq_messages(
         if (not msg_id or str(last_mid) != msg_id or not is_collateral_action(c_rec, message)
                 or c_rec.get('kind') not in ('COLLATERAL_RESULT', 'COLLATERAL_REQUEST', 'BOND_LIST')):
             continue
+        saved_record = committed_lists.get(c_rec.get('record_id')) or {}
+        if authoritative and (c_rec.get('list_revision') or saved_record.get('list_revision')):
+            if (not saved_record or saved_record.get('status') in ('withdrawn', 'cancelled')
+                    or any(c_rec.get(k) != saved_record.get(k) for k in (
+                        'record_id', 'source_message_id', 'list_revision', 'result_revision', 'kind', 'bond_items',
+                        'inquiry_id', 'deal_id', 'request_sender_id', 'request_direction', 'list_changed'))):
+                continue
         bond_items_in = [b for b in (c_rec.get('bond_items') or []) if isinstance(b, dict)]
         if not bond_items_in or len(bond_items_in) != len(c_rec.get('bond_items') or []):
             continue

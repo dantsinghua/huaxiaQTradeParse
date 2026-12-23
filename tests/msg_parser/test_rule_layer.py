@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import re
 import unittest
+from decimal import Decimal
 
 from huaxia.spot_bond_parser import parse_market_quotes
 
@@ -142,6 +143,91 @@ def _legacy_undirected_kind(case, expect):
     return None
 
 
+def _priced_bid_origin(case, item):
+    """从同一私聊的输入和原期望判定买方证据，不从待验结果反推。"""
+    if case.get('bench_id'):
+        segment, turn = S.locate_turn(case['bench_id'])
+        messages = S.segment_messages(segment)[:turn + 1]
+    else:
+        conv = f"rl-{case['id']}"
+        messages = [S.make_message(f'{conv}-{i}', text, role, conv=conv, idx=i)
+                    for i, (role, text) in enumerate(case['turns'])]
+    fields = item['fields']
+    pos = len(messages) - 1
+    if fields['volume_wan'] is not None:
+        # 后续补量只允许承接同一询价，中间仅可有对手的过程性应答。
+        pos -= 1
+        while pos > 0 and messages[pos]['message_direction'] == 'received' and re.fullmatch(
+                r'\s*(?:(?:我|帮你|我去|我再)?(?:问|看|查)(?:下|一下|一问|问|看|查)?|稍等)[。～~!！\s]*',
+                messages[pos]['raw_text']):
+            pos -= 1
+    if pos < 1:
+        return None
+    source, question = messages[pos - 1:pos + 1]
+    if source['message_direction'] != 'sent' or question['message_direction'] != 'sent':
+        return None
+    if any(m['conversation_id'] != source['conversation_id']
+           or m.get('conversation_type', 'single') not in ('private', 'single')
+           or m['message_time'][:10] != source['message_time'][:10]
+           or m.get('source_text_complete') is False
+           or (m['message_direction'] == 'sent' and m['sender_id'] != source['sender_id'])
+           for m in messages[pos - 1:]):
+        return None
+    ask = re.fullmatch(
+        r'\s*(?:这个|这只|这笔)?\s*(\d{2,4}|\d{1,2}\.\d+)%?\s*'
+        r'(?:还\s*)?有\s*(?:没有\s*(?:量|券)?[吗么嘛]?|(?:量|券)?[吗么嘛])[?？!！。~～\s]*',
+        question['raw_text'])
+    if not ask:
+        return None
+    rows, _ = parse_market_quotes(source['raw_text'])
+    if len(rows) != 1:
+        return None
+    quote = rows[0]
+    leg = (quote.get('market_prices') or {}).get('ofr') or {}
+    if (item['bond'] not in (quote.get('bond_name'), quote.get('bond_code'))
+            or quote.get('risk') or leg.get('risk') or leg.get('kind') not in (None, 'Y')
+            or not S.num_eq(quote.get('ofr_yield_pct'), fields['yield_pct'])):
+        return None
+    # 明示收益率直接核对，尾数必须与本券 OFR 的小数位完全对应。
+    rate = Decimal(str(fields['yield_pct']))
+    token = ask.group(1)
+    if (rate if '.' in token else rate % 1 * 10 ** len(token)) != Decimal(token):
+        return None
+    return source, question, quote
+
+
+def _check_priced_bid(tc, origin, previous, state, current, original):
+    source, question, quote = origin
+    for snapshot in (previous, state):
+        tc.assertEqual(snapshot.get('conversation_id'), source['conversation_id'])
+    saved = previous['sources'].get(source['message_id']) or {}
+    tc.assertEqual(saved.get('message_direction'), 'sent')
+    tc.assertFalse(saved.get('withdrawn'))
+    tc.assertTrue(saved.get('raw_text') == source['raw_text'])
+    tc.assertEqual(saved.get('bond_info_size'), len(source['raw_text']))
+    tc.assertEqual(current.get('created_message_id'), question['message_id'])
+    tc.assertTrue((state['sources'].get(question['message_id']) or {}).get('raw_text') == question['raw_text'])
+    if original['volume_wan'] is not None:
+        prior = S.find_inquiry(previous, quote['bond_name'])
+        tc.assertIsNotNone(prior)
+        tc.assertEqual(prior['inquiry_id'], current['inquiry_id'])
+        tc.assertEqual(prior.get('created_message_id'), question['message_id'])
+        tc.assertEqual(prior['fields'].get('our_direction_source'), 'priced_availability')
+        tc.assertEqual(prior['fields'].get('our_direction'), 'bid')
+        tc.assertTrue(S.num_eq(prior['fields'].get('yield_pct'), original['yield_pct']))
+    for snapshot in (previous, state):
+        active = [q for q in S.inquiries(snapshot) if q.get('status') in ('inquiring', 'negotiating')
+                  and q['fields'].get('bond_name') == quote['bond_name']]
+        if snapshot is previous and original['volume_wan'] is None:
+            tc.assertEqual(len(active), 0)
+        else:
+            tc.assertEqual(len(active), 1)
+            tc.assertEqual(active[0]['inquiry_id'], current['inquiry_id'])
+            tc.assertEqual(active[0]['fields'].get('bond_code'), quote.get('bond_code'))
+    tc.assertTrue(S.num_eq(current['fields'].get('yield_pct'), original['yield_pct']))
+    tc.assertEqual(current['fields'].get('our_direction_source'), 'priced_availability')
+
+
 def _check_undirected_inquiry(tc, case, expect, prev_state, resp):
     kind = _legacy_undirected_kind(case, expect)
     if kind is None:
@@ -153,7 +239,11 @@ def _check_undirected_inquiry(tc, case, expect, prev_state, resp):
     tc.assertIsNotNone(current)
     # 缺少明确方向的新私聊询价按默认买入展示，不借用双边盘口的任何一腿。
     tc.assertEqual(current['fields'].get('our_direction'), 'bid')
-    tc.assertEqual(current['fields'].get('our_direction_source'), 'default_bid')
+    origin = _priced_bid_origin(case, item) if kind == 'inquiry' else None
+    if origin is None:
+        tc.assertEqual(current['fields'].get('our_direction_source'), 'default_bid')
+    else:
+        _check_priced_bid(tc, origin, prev_state, state, current, original)
     updated = {**original, 'our_direction': 'bid'}
     if kind == 'book':
         previous = S.find_inquiry(prev_state, item['bond'])
@@ -186,6 +276,62 @@ def _check_undirected_inquiry(tc, case, expect, prev_state, resp):
             tc.assertIsNone(leg.get('bid_volume_wan'))
             tc.assertEqual(leg['ofr_volume_wan'], original['counter_volume_wan'])
     return {**expect, 'inquiry': {**item, 'fields': updated}}
+
+
+class PricedAvailabilityGateTests(unittest.TestCase):
+    """仅使用合成输入反查验收判断，避免被测方向来源授予自身例外。"""
+
+    def _exercise(self, question, reported, *, room='rl-proof', withdrawn=False, duplicate=False,
+                  prior=None):
+        text = '260001.IB 26附息国债01 2.20/2.19'
+        case = {'id': 'proof', 'turns': [('sent', text), ('sent', question)]}
+        if prior is not None:
+            case['turns'].extend([('received', '问'), ('sent', '可以2000')])
+        fields = dict(our_direction='bid', yield_pct=2.19, volume_wan=2000 if prior is not None else None,
+                      counter_yield_pct=None, counter_volume_wan=None)
+        expect = {'inquiry': {'bond': '26附息国债01', 'fields': fields}}
+        self.assertEqual(_legacy_undirected_kind(case, expect), 'inquiry')
+        source = dict(raw_text=text, message_direction='sent', bond_info_size=len(text), withdrawn=withdrawn)
+        before = dict(conversation_id=room, inquiries=[], sources={'rl-proof-0': source})
+        record = dict(fields=dict(fields, bond_name='26附息国债01', bond_code='260001',
+                                  our_direction_source=reported),
+                      inquiry_id='i', created_message_id='rl-proof-1', status='inquiring')
+        state = dict(conversation_id='rl-proof', inquiries=[record],
+                     sources={'rl-proof-1': {'raw_text': question}})
+        if prior is not None:
+            saved_fields = dict(record['fields'], volume_wan=None)
+            saved_fields.update(prior.get('fields', {}))
+            before['inquiries'] = [dict(record, fields=saved_fields, inquiry_id=prior.get('id', 'i'))]
+        if duplicate:
+            state['inquiries'].append(dict(record, inquiry_id='another'))
+        _check_undirected_inquiry(self, case, expect, before, {'state': state})
+
+    def test_buyer_evidence_is_required_and_specific(self):
+        for query in ('19还有吗', '19有么', '2.19有吗'):
+            self._exercise(query, 'priced_availability')
+            for unsupported in ('default_bid', 'other', None):
+                with self.assertRaises(AssertionError):
+                    self._exercise(query, unsupported)
+
+    def test_undirected_still_requires_default(self):
+        self._exercise('19吗', 'default_bid')
+        for unsupported in ('priced_availability', 'other', None):
+            with self.assertRaises(AssertionError):
+                self._exercise('19吗', unsupported)
+
+    def test_follow_up_size_requires_the_same_priced_inquiry(self):
+        self._exercise('19还有吗', 'priced_availability', prior={})
+        for prior in ({'id': 'different'}, {'fields': {'yield_pct': 2.20}},
+                      {'fields': {'our_direction_source': 'default_bid'}}):
+            with self.assertRaises(AssertionError):
+                self._exercise('19还有吗', 'priced_availability', prior=prior)
+
+    def test_cross_room_withdrawn_and_ambiguous_evidence_is_rejected(self):
+        with self.assertRaises(AssertionError):
+            self._exercise('20还有吗', 'priced_availability')
+        for change in ({'room': 'other'}, {'withdrawn': True}, {'duplicate': True}):
+            with self.assertRaises(AssertionError):
+                self._exercise('19还有吗', 'priced_availability', **change)
 
 
 def _replay_expectations(tc, case, prev_state, resp):

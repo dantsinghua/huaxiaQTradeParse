@@ -360,7 +360,11 @@ class KafkaWireError(RuntimeError):
 
 
 class _ProduceOutcomeUnknown(KafkaWireError):
-    """写入已开始，未收到明确回执。只允许由持久 Outbox 退避。"""
+    """写入已开始，未收到明确回执。Outbox 必须保留待核，禁止自动重发。"""
+
+
+class _ProduceTimeout(TimeoutError, _ProduceOutcomeUnknown):
+    """保留 RPC 超时的调用方捕获契约，同时让队列区分写前和写后超时。"""
 
 
 class _ProduceNotSent(ConnectionError):
@@ -554,7 +558,7 @@ class _KafkaTcpConn:
                     last_exc = exc
                     self._close_unlocked()
                     if producing:
-                        # 写请求已发出（含超时）：结果未知，禁止重发，交由 Outbox 退避。
+                        # 写请求已发出（含超时），结果未知，交由 Outbox 登记待核。
                         raise _ProduceOutcomeUnknown(f'KAFKA_PRODUCE_UNKNOWN:{type(exc).__name__}') from exc
                     if api_key == 0 and isinstance(exc, TimeoutError):
                         # 尚未发出写请求的连接超时：不在同一 Broker 上再等一轮，由调用方刷新元数据换 leader。
@@ -878,7 +882,10 @@ class PureKafkaProducer(_KafkaCluster):
                     send_time_ms=send_time_ms,
                     headers=headers,
                 )
-                resp = conn.rpc(0, p_ver, req_body)
+                try:
+                    resp = conn.rpc(0, p_ver, req_body)
+                except TimeoutError as exc:
+                    raise _ProduceTimeout(*exc.args) from exc
             except (_ProduceOutcomeUnknown, _LeaderChanged, OSError) as exc:
                 with self._meta_lock:
                     self._topic_routes.pop(topic, None)
@@ -888,23 +895,25 @@ class PureKafkaProducer(_KafkaCluster):
                 time.sleep(0.2)
                 routes = self._routes_for_topic(topic)
                 continue
-            pos = 0
-            (t_cnt,) = struct.unpack_from('>i', resp, pos)
-            pos += 4
-            if t_cnt <= 0:
-                raise KafkaWireError('KAFKA_PRODUCE_EMPTY_RESPONSE')
-            _tname, pos = _unpack_kstr(resp, pos)
-            (p_cnt,) = struct.unpack_from('>i', resp, pos)
-            pos += 4
-            if p_cnt <= 0:
-                raise KafkaWireError('KAFKA_PRODUCE_NO_PARTITION_RESPONSE')
-            if p_ver >= 2:
-                r_part, err_code, base_offset, _append_ts = struct.unpack_from('>ihqq', resp, pos)
-            else:
-                r_part, err_code, base_offset = struct.unpack_from('>ihq', resp, pos)
-
+            try:
+                (t_cnt,) = struct.unpack_from('>i', resp, 0)
+                if t_cnt != 1:
+                    raise _ProduceOutcomeUnknown('KAFKA_PRODUCE_EMPTY_RESPONSE')
+                _tname, pos = _unpack_kstr(resp, 4)
+                (p_cnt,) = struct.unpack_from('>i', resp, pos)
+                pos += 4
+                if p_cnt != 1:
+                    raise _ProduceOutcomeUnknown('KAFKA_PRODUCE_NO_PARTITION_RESPONSE')
+                if p_ver >= 2:
+                    r_part, err_code, base_offset, _append_ts = struct.unpack_from('>ihqq', resp, pos)
+                else:
+                    r_part, err_code, base_offset = struct.unpack_from('>ihq', resp, pos)
+            except struct.error as exc:
+                raise _ProduceOutcomeUnknown('KAFKA_PRODUCE_TRUNCATED_RESPONSE') from exc
             if _tname != topic or r_part != part_idx:
-                raise KafkaWireError('KAFKA_PRODUCE_PARTITION_MISMATCH')
+                raise _ProduceOutcomeUnknown('KAFKA_PRODUCE_PARTITION_MISMATCH')
+            if err_code in (7, 20):  # REQUEST_TIMED_OUT / NOT_ENOUGH_REPLICAS_AFTER_APPEND
+                raise _ProduceOutcomeUnknown(f'KAFKA_PRODUCE_UNKNOWN:code={err_code}')
             if err_code == 0:
                 return {'topic': topic, 'partition': r_part, 'offset': base_offset, 'produce_version': p_ver}
             if err_code in (35, 43) and p_ver >= 3:

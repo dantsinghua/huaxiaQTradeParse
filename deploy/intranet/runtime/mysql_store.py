@@ -13,9 +13,13 @@ from uuid import uuid4
 import pymysql
 from pymysql.cursors import DictCursor
 
-from huaxia.context_amendments import am_reference
 from huaxia.context_engine import _instant, initial_state, validate_message
-from huaxia.context_store import immutable_content_differs, mark_failed_state, response_status as _response_status, scope_key
+from huaxia.context_store import (
+    CLAIM_IDENTITY_REJECTED, ELIGIBLE_HISTORY_SQL,
+    immutable_content_differs, mark_failed_state, matching_reference, prepare_store_claim,
+    response_scope, response_status as _response_status, scope_key,
+)
+from huaxia.conversation_storage import clean_money_state
 from runtime.obs_log import log_debug, log_error, log_info, log_warn, preview_text, short_id
 
 
@@ -244,6 +248,8 @@ class MySQLStore:
         inserted = 0
         for message in messages:
             validate_message(message)
+            if "sender_id_is_display_name" in message:
+                message = {k: v for k, v in message.items() if k != "sender_id_is_display_name"}
             seq = message.get("source_sequence", 0)
             if type(seq) is not int or not -(2**63) <= seq < 2**63:
                 raise ValueError("SOURCE_SEQUENCE_INVALID")
@@ -258,16 +264,6 @@ class MySQLStore:
             seen = cur.fetchone()
             if seen:
                 scope = seen["scope_key"]
-            else:
-                reference, _, error = am_reference(message)
-                if reference and not error:
-                    cur.execute("SELECT scope_key,raw_json FROM hx_messages WHERE message_key=%s", (_id(reference),))
-                    target = cur.fetchone()
-                    if target:
-                        source = json.loads(target["raw_json"])
-                        if (all(source.get(k) == message[k] for k in ("source_account_id", "conversation_id"))
-                                and _instant(source) <= _instant(message)):
-                            scope = target["scope_key"]
             cur.execute("INSERT INTO hx_conversations (scope_key,version,state_json,updated_at) "
                         "VALUES (%s,0,%s,UTC_TIMESTAMP(6)) ON DUPLICATE KEY UPDATE scope_key=scope_key",
                         (scope, _json(initial_state(message))))
@@ -352,10 +348,23 @@ class MySQLStore:
         if type(lease_seconds) is not int or lease_seconds <= 0:
             raise ValueError("LEASE_SECONDS_INVALID")
         excluded = tuple(s for s in (exclude_scopes or ()) if s)
+        while True:
+            claim = self._claim_one(scope, lease_seconds, excluded)
+            if claim is not CLAIM_IDENTITY_REJECTED:
+                return claim
+
+    def _claim_one(self, scope, lease_seconds, excluded):
         with self._transaction() as cur:
+            # 日期桶保留原主键。同一私聊有更早待处理消息或其他日持有租约时不能越过。
             sql = ("SELECT c.* FROM hx_conversations c WHERE "
                    "(c.lease_until IS NULL OR c.lease_until<=UTC_TIMESTAMP(6)) AND EXISTS "
-                   "(SELECT 1 FROM hx_messages m WHERE m.scope_key=c.scope_key AND m.status='pending') ")
+                   "(SELECT 1 FROM hx_messages m WHERE m.scope_key=c.scope_key AND m.status='pending' "
+                   "AND NOT EXISTS (SELECT 1 FROM hx_messages p JOIN hx_conversations other ON other.scope_key=p.scope_key "
+                   "WHERE p.status='pending' AND p.scope_key<>m.scope_key "
+                   "AND (other.lease_until>UTC_TIMESTAMP(6) OR (p.occurred_at,p.source_sequence,p.received_at) "
+                   "<(m.occurred_at,m.source_sequence,m.received_at)) "
+                   "AND JSON_EXTRACT(p.raw_json,'$.source_account_id')=JSON_EXTRACT(m.raw_json,'$.source_account_id') "
+                   "AND JSON_EXTRACT(p.raw_json,'$.conversation_id')=JSON_EXTRACT(m.raw_json,'$.conversation_id'))) ")
             args = []
             if scope:
                 sql += "AND c.scope_key=%s "
@@ -394,17 +403,44 @@ class MySQLStore:
                         "WHERE scope_key=%s", (lease, lease_seconds, scope))
             cur.execute("UPDATE hx_messages SET attempts=attempts+1 WHERE message_key=%s", (row["message_key"],))
             # A failed call has no trusted privacy verdict. Only completed, filtered results can enter history.
-            cur.execute("SELECT raw_json FROM hx_messages WHERE scope_key=%s AND status IN ('processed','needs_review') "
-                        "AND privacy_filtered=0 AND parsed_json IS NOT NULL "
-                        "AND (occurred_at,source_sequence,received_at,message_key)<(%s,%s,%s,%s) "
-                        "ORDER BY occurred_at DESC,source_sequence DESC,received_at DESC,message_key DESC LIMIT 16",
-                        (scope, row["occurred_at"], row["source_sequence"], row["received_at"], row["message_key"]))
-            history = [json.loads(h["raw_json"]) for h in reversed(cur.fetchall())]
+            def read_history(key):
+                cur.execute("SELECT raw_json FROM hx_messages WHERE scope_key=%s AND status IN ('processed','needs_review') "
+                            "AND privacy_filtered=0 AND parsed_json IS NOT NULL AND COALESCE(source_complete,1)=1 "
+                            f"AND {ELIGIBLE_HISTORY_SQL} "
+                            "AND (occurred_at,source_sequence,received_at,message_key)<(%s,%s,%s,%s) "
+                            "ORDER BY occurred_at DESC,source_sequence DESC,received_at DESC,message_key DESC LIMIT 16",
+                            (key, row["occurred_at"], row["source_sequence"], row["received_at"], row["message_key"]))
+                return [json.loads(h["raw_json"]) for h in reversed(cur.fetchall())]
+
+            def read_reference(mid):
+                # 本日引用已有快照。先核实原消息，只有跨日才额外加载另一份大状态。
+                cur.execute("SELECT scope_key,raw_json FROM hx_messages WHERE message_key=%s "
+                            "AND status IN ('processed','needs_review') AND privacy_filtered=0 "
+                            f"AND {ELIGIBLE_HISTORY_SQL} "
+                            "AND parsed_json IS NOT NULL AND COALESCE(source_complete,1)=1",
+                            (_id(mid),))
+                ref = cur.fetchone()
+                if ref and ref["scope_key"] != scope:
+                    cur.execute("SELECT version,state_json FROM hx_conversations WHERE scope_key=%s", (ref["scope_key"],))
+                    original = cur.fetchone()
+                    return {**ref, **original} if original else None
+                return ref
+
+            history = read_history(scope)
             message = json.loads(row["raw_json"])
             if row["original_images_json"] is not None:
                 message["original_images"] = json.loads(row["original_images_json"])
             if row["source_complete"] is not None:
                 message["source_text_complete"] = bool(row["source_complete"])
+            claim = dict(scope_key=scope, lease_id=lease, version=conv["version"], message=message,
+                         state=json.loads(conv["state_json"]), history=history, attempts=row["attempts"] + 1)
+            prepared = prepare_store_claim(claim, read_reference, read_history)
+            if prepared is CLAIM_IDENTITY_REJECTED:
+                cur.execute("UPDATE hx_messages SET status='needs_review',error='SESSION_IDENTITY_CONFLICT' "
+                            "WHERE message_key=%s AND status='pending'", (row["message_key"],))
+                cur.execute("UPDATE hx_conversations SET lease_id=NULL,lease_until=NULL WHERE scope_key=%s AND lease_id=%s",
+                            (scope, lease))
+                return prepared
             log_info(
                 "DB",
                 "session_claimed",
@@ -418,8 +454,7 @@ class MySQLStore:
                 lease_s=lease_seconds,
                 excluded_active_scopes=len(excluded),
             )
-            return dict(scope_key=scope, lease_id=lease, version=conv["version"], message=message,
-                        state=json.loads(conv["state_json"]), history=history, attempts=row["attempts"] + 1)
+            return prepared
 
     def renew_parse_lease(self, claim, lease_seconds):
         """只续当前版本、仍有效的原租约，不接管已过期或已失效的任务。"""
@@ -447,6 +482,7 @@ class MySQLStore:
 
     def commit_result(self, claim, response, elapsed_seconds, run_id=None):
         status = _response_status(claim, response)
+        target = response_scope(claim, response)
         if not math.isfinite(elapsed_seconds) or elapsed_seconds < 0:
             raise ValueError("ELAPSED_SECONDS_INVALID")
         scope, mid = claim["scope_key"], claim["message"]["message_id"]
@@ -458,7 +494,8 @@ class MySQLStore:
             live = cur.fetchone()
             inv_lease = _invalidated_lease_id(claim.get("lease_id"))
             if (not live or not live["lease_active"] or live["lease_id"] != claim["lease_id"]
-                    or live["version"] != claim["version"] or json.loads(live["state_json"]) != claim["state"]):
+                    or live["version"] != claim["version"]
+                    or json.loads(live["state_json"]) != clean_money_state(claim["state"])):
                 # 只回收过期的无主租约，迟到的旧响应不能清除新任务的退避。
                 if live and live["lease_id"] is None:
                     cur.execute("UPDATE hx_conversations SET lease_until=NULL WHERE scope_key=%s AND lease_id IS NULL "
@@ -468,14 +505,32 @@ class MySQLStore:
                                 (scope, live["lease_id"]))
                 stale = True
             else:
+                if claim.get("reference_scope_key"):
+                    cur.execute("SELECT c.scope_key,c.state_json,c.version,(c.lease_until>UTC_TIMESTAMP(6)) AS lease_active "
+                                "FROM hx_conversations c JOIN hx_messages m ON m.scope_key=c.scope_key "
+                                "WHERE c.scope_key=%s AND m.message_key=%s AND m.status IN ('processed','needs_review') "
+                                f"AND {ELIGIBLE_HISTORY_SQL} "
+                                "AND m.privacy_filtered=0 AND m.parsed_json IS NOT NULL "
+                                "AND COALESCE(m.source_complete,1)=1 FOR UPDATE",
+                                (claim["reference_scope_key"], _id(claim["reference_message_id"])))
+                    other = cur.fetchone()
+                    if not matching_reference(claim, other) or other["lease_active"]:
+                        stale = True
+                if stale:
+                    cur.execute("UPDATE hx_conversations SET lease_id=NULL,lease_until=NULL "
+                                "WHERE scope_key=%s AND lease_id=%s", (scope, claim["lease_id"]))
+            if not stale:
                 cur.execute("SELECT status FROM hx_messages WHERE message_key=%s AND scope_key=%s FOR UPDATE", (key, scope))
                 row = cur.fetchone()
                 if not row or row["status"] != "pending" or not self._lease_active_after_lock(cur, claim):
                     stale = True
             if not stale:
                 state = response["state"]
+                if target != scope:
+                    cur.execute("UPDATE hx_conversations SET lease_id=NULL,lease_until=NULL WHERE scope_key=%s", (scope,))
+                    cur.execute("UPDATE hx_messages SET scope_key=%s WHERE message_key=%s", (target, key))
                 cur.execute("UPDATE hx_conversations SET version=%s,state_json=%s,lease_id=NULL,lease_until=NULL,"
-                            "updated_at=UTC_TIMESTAMP(6) WHERE scope_key=%s", (state["version"], _json(state), scope))
+                            "updated_at=UTC_TIMESTAMP(6) WHERE scope_key=%s", (state["version"], _json(state), target))
                 public = {k: v for k, v in response.items() if k != "state"}
                 cur.execute("UPDATE hx_messages SET status=%s,parsed_json=%s,privacy_filtered=%s,error=NULL WHERE message_key=%s",
                             (status, _json(public), bool(response.get("privacy_filtered")), key))
@@ -485,11 +540,11 @@ class MySQLStore:
                         cur.execute("INSERT INTO hx_revisions "
                                     "(scope_key,inquiry_key,inquiry_id,version,message_key,message_id,revision_json) "
                                     "VALUES (%s,%s,%s,%s,%s,%s,%s)",
-                                    (scope, _id(inquiry), inquiry, rev["version"], key, mid, _json(rev)))
+                                    (target, _id(inquiry), inquiry, rev["version"], key, mid, _json(rev)))
                 run_id = run_id or uuid4().hex
                 cur.execute("INSERT INTO hx_runs (run_key,run_id,scope_key,message_key,message_id,finished_at,elapsed_seconds,result_json) "
                             "VALUES (%s,%s,%s,%s,%s,UTC_TIMESTAMP(6),%s,%s)",
-                            (_id(run_id), run_id, scope, key, mid, elapsed_seconds, _json(response)))
+                            (_id(run_id), run_id, target, key, mid, elapsed_seconds, _json(response)))
                 from runtime.outbox import enqueue_result
                 delivery_id = enqueue_result(cur, claim["message"], public, run_id)
                 log_info(

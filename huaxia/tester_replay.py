@@ -12,13 +12,31 @@ import threading
 import time
 
 from huaxia.context_client import (
-    DIFY_MAX_ATTEMPTS, DIFY_MODEL_OUTPUT_RETRIES, DIFY_QUOTA_EXHAUSTED, DifyRunError, is_dify_quota_exhausted,
+    DIFY_MAX_ATTEMPTS, DIFY_MODEL_OUTPUT_RETRIES, DIFY_QUOTA_EXHAUSTED, DifyRunError, _redact_secrets,
+    is_dify_quota_exhausted,
 )
+
+
+# 两端只传这些固定诊断，禁止把工作流报文或异常正文回显给测试台。
+WORKFLOW_RESULT_ERRORS = frozenset({
+    'DIFY_RUN_ID_MISSING', 'DIFY_OUTPUTS_INVALID', 'DIFY_OUTPUTS_JSON_MISSING', 'DIFY_OUTPUTS_JSON_INVALID',
+    'DIFY_OUTPUTS_OBJECT_REQUIRED', 'WORKFLOW_ARCHIVE_INVALID', 'WORKFLOW_IDENTITY_MISMATCH',
+    'WORKFLOW_EVIDENCE_REQUIRED', 'DIFY_WORKFLOW_STATE_MISMATCH', 'DIFY_WORKFLOW_STATE_INCOMPLETE',
+    'DIFY_BUSINESS_ROWS_REQUIRED', 'DIFY_BLOCKED_RESULT_INVALID',
+    'MONEY_WORKFLOW_ROWS_INVALID', 'MONEY_ROW_LINKS_MISMATCH', 'MONEY_WORKFLOW_ROWS_BLOCKED',
+    'MONEY_DEAL_PROOF_INVALID',
+})
 
 
 def _identifier(value):
     text = str(value or '')
     return text if re.fullmatch(r'[a-zA-Z0-9._:-]{1,128}', text) else ''
+
+
+def workflow_error_id(value):
+    """错误详情和日志只保留格式合法且不含凭证片段的标识。"""
+    text = _identifier(value)
+    return text if _redact_secrets(text) == text else ''
 
 
 def validate_tester_result(domain, message, result, proof):
@@ -55,8 +73,8 @@ def validate_tester_result(domain, message, result, proof):
 class ReplayChanged(RuntimeError):
     def __init__(self, run_id='', workflow_id=''):
         super().__init__('REPLAY_WORKFLOW_CHANGED')
-        self.run_id = _identifier(run_id)
-        self.workflow_id = _identifier(workflow_id)
+        self.run_id = workflow_error_id(run_id)
+        self.workflow_id = workflow_error_id(workflow_id)
 
 
 @dataclass
@@ -219,13 +237,18 @@ class ReplayRegistry:
         except ReplayChanged as exc:
             return 409, {'error': 'REPLAY_WORKFLOW_CHANGED', 'run_id': exc.run_id, 'workflow_id': exc.workflow_id}
         except (DifyRunError, http.client.HTTPException, ConnectionError, TimeoutError, ValueError, OSError, RuntimeError) as exc:
-            run_id = _identifier(getattr(exc, 'run_id', None))
+            run_id = workflow_error_id(getattr(exc, 'run_id', None))
+            workflow_id = workflow_error_id(getattr(exc, 'workflow_id', None))
             logging.getLogger(__name__).warning('Replay failed type=%s run=%s', type(exc).__name__, run_id)
             if is_dify_quota_exhausted(exc):
-                return 429, {'error': DIFY_QUOTA_EXHAUSTED, 'run_id': run_id,
-                             'workflow_id': _identifier(getattr(exc, 'workflow_id', None))}
-            return 502, {'error': 'REPLAY_FAILED', 'run_id': run_id,
-                         'workflow_id': _identifier(getattr(exc, 'workflow_id', None))}
+                return 429, {'error': DIFY_QUOTA_EXHAUSTED, 'run_id': run_id, 'workflow_id': workflow_id}
+            failure = {'error': 'REPLAY_FAILED', 'run_id': run_id, 'workflow_id': workflow_id}
+            if str(exc) in WORKFLOW_RESULT_ERRORS:
+                failure['reason'] = str(exc)
+                field = getattr(exc, 'output_field', '')
+                if field in ('result_json', 'state_json'):
+                    failure['output_field'] = field
+            return 502, failure
         finally:
             try:
                 if data.get('last_message') is True:

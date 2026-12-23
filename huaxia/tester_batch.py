@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
+import hashlib
 import http.client
+import inspect
 import json
 import logging
 import os
@@ -23,11 +25,14 @@ from huaxia.bond_parser.business_sheets import SpotBusinessSheetBuilder
 from huaxia.context_client import (
     DIFY_QUOTA_EXHAUSTED, DifyContextClient, DifyRunError, is_dify_quota_exhausted, workflow_used_model,
 )
-from huaxia.context_engine import _scope_date
+from huaxia.context_engine import validate_deal_condition_rule
+from huaxia.conversation_storage import money_turn_input, money_write_day, rejected_reference
 from huaxia.es_sync_fuzzy import EsFuzzyService, business_es_override, discover_sync_txt_files, validate_es_sync_dir
 from huaxia.fuzzy_errors import fuzzy_error_response
+from huaxia.identity import build_identity_profile_from_env
 from huaxia.money_fields import MONEY_DOMAIN, MONEY_LABELS, money_detail
 from huaxia.money_scoring import money_compare
+from huaxia.persistence import MessageIdConflictError, compute_immutable_message_sha256
 from huaxia.repo_parser.fuzzy_enrichment import enrich_repo_result_with_fuzzy_entities
 from huaxia.repo_parser.money_rows import project_money_rows, validate_money_workflow_rows
 from huaxia.repo_parser.rules import sync_repo_deals
@@ -36,6 +41,7 @@ from huaxia.spot_reference import add_reference_risk, prepare_reference
 from huaxia.workflow_candidates import workflow_candidates
 from huaxia.terminal_messages import SPOT_DEAL_FIELDS, legacy_playback_message, playback_message
 from huaxia.tester_batch_io import HEADERS, KEYS, associate, import_workbook
+from huaxia.tester_replay import WORKFLOW_RESULT_ERRORS, workflow_error_id
 from scripts.spot_eval.bank_review import adjudicate, is_bank_feedback
 from scripts.spot_eval.fields import filled, message, quote_parts
 from scripts.spot_eval.project import (
@@ -57,7 +63,21 @@ _FIELDS = {**_LABELS, 'code': '证券代码或简称'}
 
 # 日志里可能带出凭证片段，一律脱敏；批次错误日志仅记录白名单分类与运行号，不落盘原始响应正文。
 _SECRET_RE = re.compile(r'(?i)\b(app|sk)-[A-Za-z0-9_\-]{4,}|\bBearer\s+[^\s,;"\']+')
-_SAFE_RUN_ID_RE = re.compile(r'^[A-Za-z0-9._:-]{1,128}$')
+_BATCH_VALUE_CODES = frozenset({
+    'workflow_blocked', 'workflow_identity', 'MONEY_WORKFLOW_RESULT_INVALID',
+    'MONEY_WORKFLOW_ROWS_INVALID', 'MONEY_ROW_LINKS_MISMATCH', 'MONEY_WORKFLOW_ROWS_BLOCKED',
+    'MONEY_DEAL_PROOF_INVALID',
+})
+_MONEY_RESULT_REASONS = {
+    'result_invalid': 'result_json 不是对象',
+    'result_empty': 'result_json 为空',
+    'message_id_missing': '缺少 message_id',
+    'message_id_mismatch': 'message_id 不匹配',
+    'state_invalid': 'state_json 不是对象',
+    'state_empty': 'state_json 为空',
+    'conversation_id_missing': '缺少 state.conversation_id',
+    'conversation_id_mismatch': 'state.conversation_id 不匹配',
+}
 _SAFE_DIFY_CODES = frozenset({
     'unauthorized',
     'invalid_api_key',
@@ -70,6 +90,7 @@ _SAFE_DIFY_CODES = frozenset({
     'workflow_not_found',
     'workflow_not_published',
     'workflow_failed',
+    'workflow_blocked',
     'workflow_not_succeeded',
     'workflow_request_error',
     'completion_request_error',
@@ -125,8 +146,7 @@ def _classify_batch_exception(exc):
             if isinstance(att, dict) and att.get('workflow_run_id'):
                 raw_run_id = att['workflow_run_id']
                 break
-    run_id_cand = str(raw_run_id or '').strip()
-    run_id = run_id_cand if _SAFE_RUN_ID_RE.fullmatch(run_id_cand) else '-'
+    run_id = workflow_error_id(str(raw_run_id or '').strip()) or '-'
 
     if http_status in (401, 403) or dify_code in ('unauthorized', 'invalid_api_key', 'access_denied', 'forbidden'):
         category = 'auth_failed'
@@ -147,15 +167,13 @@ def _classify_batch_exception(exc):
             category = 'run_id_missing'
         elif msg_code == 'dify_invalid_response_body':
             category = 'invalid_response'
-        elif msg_code in _SAFE_DIFY_CODES:
+        elif msg_code in _SAFE_DIFY_CODES or str(exc) in WORKFLOW_RESULT_ERRORS:
             category = msg_code
         else:
             category = 'workflow_failed'
     elif isinstance(exc, TimeoutError):
         category = 'request_timeout'
-    elif isinstance(exc, ValueError) and str(exc) in (
-        'workflow_blocked', 'workflow_identity', 'MONEY_WORKFLOW_RESULT_INVALID'
-    ):
+    elif isinstance(exc, ValueError) and str(exc) in _BATCH_VALUE_CODES:
         category = str(exc).lower()
     elif isinstance(exc, (http.client.HTTPException, ConnectionError, OSError)):
         category = 'network_error'
@@ -165,14 +183,17 @@ def _classify_batch_exception(exc):
     diag_tag = ''
     if http_status:
         diag_tag = f'（HTTP {http_status}{(" " + dify_code) if dify_code else ""}）'
+    elif category == 'money_deal_proof_invalid':
+        diag_tag = '（MONEY_DEAL_PROOF_INVALID，成交回执不完整或与本轮账本不一致）'
     elif isinstance(exc, DifyRunError):
-        diag_tag = f'（Dify {dify_code or category}）'
+        field = getattr(exc, 'output_field', '')
+        suffix = f'，{field}' if field in ('result_json', 'state_json') else ''
+        diag_tag = f'（Dify {dify_code or category}{suffix}）'
     elif isinstance(exc, TimeoutError):
         diag_tag = '（请求超时）'
-    elif isinstance(exc, ValueError) and str(exc) in (
-        'workflow_blocked', 'workflow_identity', 'MONEY_WORKFLOW_RESULT_INVALID'
-    ):
-        diag_tag = f'（{exc}）'
+    elif isinstance(exc, ValueError) and str(exc) in _BATCH_VALUE_CODES:
+        reason = _MONEY_RESULT_REASONS.get(getattr(exc, 'result_reason', ''))
+        diag_tag = f'（{exc}，{reason}）' if reason else f'（{exc}）'
 
     return http_status, dify_code, run_id, category, diag_tag
 
@@ -322,7 +343,11 @@ class ReceiverReplayParser:
             exc.workflow_id = response.get('workflow_id') or ''
             raise exc
         if code != 200:
-            exc = DifyRunError('workflow_failed', run_id=response.get('run_id'))
+            reason = response.get('reason')
+            if not isinstance(reason, str) or reason not in WORKFLOW_RESULT_ERRORS:
+                reason = 'workflow_failed'
+            exc = DifyRunError(reason, run_id=response.get('run_id'))
+            exc.output_field = response.get('output_field')
             exc.workflow_id = response.get('workflow_id') or ''
             raise exc
         turn = response['turn']
@@ -332,7 +357,9 @@ class ReceiverReplayParser:
         if not turn.get('workflow_id') or not turn.get('workflow_run_id'):
             raise DifyRunError('DIFY_RUN_ID_MISSING')
         if (turn.get('engine_result') or {}).get('processing_status') == 'security_blocked':
-            raise DifyRunError('workflow_blocked', run_id=turn['workflow_run_id'])
+            exc = DifyRunError('workflow_blocked', run_id=turn['workflow_run_id'])
+            exc.workflow_id = turn.get('workflow_id') or ''
+            raise exc
         records = _workflow_records(turn)
         self.local.turn = turn
         return records, turn['workflow_run_id']
@@ -341,16 +368,30 @@ class ReceiverReplayParser:
 class WorkflowParser:
     """每个批次独立持有状态（支持跨会话线程并发、同会话严格串行）。请求失败时不推进会话，也不复制标注到请求中。"""
 
-    def __init__(self, client, workflow_id='', fuzzy_service=None):
+    def __init__(self, client, workflow_id='', fuzzy_service=None, *, _owns_client=False, _owns_fuzzy_service=False):
         self.client = client
         self.workflow_id = workflow_id
         self.sessions = {}
         self.fuzzy_service = fuzzy_service
+        self._owns_client = bool(_owns_client)
+        self._owns_fuzzy_service = bool(_owns_fuzzy_service)
         self._state_lock = threading.Lock()
         self._tls = threading.local()
         self._last_business_rows = None
         self._last_used_llm = None
         self._last_workflow_id = ''
+
+    def close(self):
+        if self._owns_client and callable(getattr(self.client, 'close', None)):
+            try:
+                self.client.close()
+            except Exception:
+                pass
+        if self._owns_fuzzy_service and callable(getattr(self.fuzzy_service, 'close', None)):
+            try:
+                self.fuzzy_service.close()
+            except Exception:
+                pass
 
     @property
     def last_business_rows(self):
@@ -405,19 +446,31 @@ class WorkflowParser:
         ev = evidence if isinstance(evidence, dict) else {}
         if self.workflow_id and ev.get('workflow_id') != self.workflow_id:
             raise BatchError(409, '解析工作流版本已变化，本批已停止，请核对配置后重新导入。')
-        after = result.pop('state')
-        if result.get('message_id') != payload['message_id'] or after.get('conversation_id', sid) != sid:
+        if not isinstance(result, dict):
             raise ValueError('workflow_identity')
         if result.get('processing_status') == 'security_blocked':
-            raise ValueError('workflow_blocked')
+            if result.get('message_id') not in (None, payload['message_id']):
+                raise ValueError('workflow_identity')
+            exc = DifyRunError('workflow_blocked', run_id=ev.get('workflow_run_id'))
+            exc.workflow_id = str(ev.get('workflow_id') or '')
+            raise exc
+        after = result.pop('state', None)
+        if (not isinstance(after, dict)
+                or result.get('message_id') != payload['message_id']
+                or after.get('conversation_id', sid) != sid):
+            raise ValueError('workflow_identity')
         add_reference_risk(result, risk)
         # 工作流已返回 business_rows（含空列表）即本轮权威结论：制表时不再另查主数据，
         # 空列表也不得按本地投影重写（与 export_spot_business_excel.projection_service 同口径）。
         workflow_rows = result.get('business_rows') if isinstance(result.get('business_rows'), list) else None
         builder.fuzzy_service = None if workflow_rows is not None else self.fuzzy_service
         records = _project(builder, payload, result, after)
-        context = projection_context(payload, result, after, inquiry_ids(result, after, sid))
-        self.last_business_rows = [] if workflow_rows == [] else business_rows({'records': records, **context})
+        if workflow_rows == []:
+            records = []
+            self.last_business_rows = []
+        else:
+            context = projection_context(payload, result, after, inquiry_ids(result, after, sid))
+            self.last_business_rows = business_rows({'records': records, **context})
         self.last_used_llm = ev.get('used_llm') if 'used_llm' in ev else workflow_used_model(result, ev)
         self.last_workflow_id = str(ev.get('workflow_id') or '')
         with self._state_lock:
@@ -635,18 +688,33 @@ class _MoneyLookup(EsFuzzyService):
 class MoneyWorkflowParser:
     """按案例和业务日隔离资金状态（支持跨会话线程并发、同会话严格串行）。解析、校验与投影均成功后才推进上下文。"""
 
-    def __init__(self, client, workflow_id='', fuzzy_service=None):
+    def __init__(self, client, workflow_id='', fuzzy_service=None, *, _owns_client=False, _owns_fuzzy_service=False):
         self.client = client
         self.workflow_id = workflow_id
         self.sessions = {}
         self.fuzzy_service = fuzzy_service
+        self._owns_client = bool(_owns_client)
+        self._owns_fuzzy_service = bool(_owns_fuzzy_service)
         self.day = datetime.now(timezone(timedelta(hours=8))).date().isoformat()
         self.price_memory = {}
-        self.message_days = {}
+        self.session_days = {}
+        self.receipts = {}
         self._state_lock = threading.Lock()
         self._tls = threading.local()
         self._last_used_llm = None
         self._last_workflow_id = ''
+
+    def close(self):
+        if self._owns_client and callable(getattr(self.client, 'close', None)):
+            try:
+                self.client.close()
+            except Exception:
+                pass
+        if self._owns_fuzzy_service and callable(getattr(self.fuzzy_service, 'close', None)):
+            try:
+                self.fuzzy_service.close()
+            except Exception:
+                pass
 
     @property
     def last_used_llm(self):
@@ -672,21 +740,31 @@ class MoneyWorkflowParser:
         if isinstance(self.fuzzy_service, _MoneyLookup):
             self.fuzzy_service.unavailable = False
             self.fuzzy_service.match_warning = ''
+        if not isinstance(payload.get('message_id'), str) or not payload['message_id'].strip():
+            # 在读取历史和发起远端请求前拒收无幂等键的消息，保留本批上一轮状态。
+            raise DifyRunError('MESSAGE_ID_REQUIRED')
         # 资金引擎需要完整时间。仅在请求副本补足批次日期，预览和导出不引入虚构时间。
         stamp = payload['message_time']
         if 'T' not in stamp:
             stamp = self.day + 'T' + (stamp or '00:00:00+08:00')
         msg = {**payload, 'message_time': stamp}
+        validate_deal_condition_rule(msg.get('deal_condition_rule'))
         sid = msg['conversation_id']
+        digest = compute_immutable_message_sha256(msg)
         with self._state_lock:
-            day = self.message_days.get((sid, msg.get('reply_to_message_id')), _scope_date(msg))
-            key = (sid, day)
-            before, history = self.sessions.get(key, ({}, deque(maxlen=16)))
-            memory_ref = self.price_memory.get(key, {})
+            receipt = self.receipts.get(sid, {}).get(msg['message_id'])
+            buckets = {day: self.sessions[sid, day] for day in self.session_days.get(sid, ())}
+        if receipt is not None:
+            previous_digest, rows, run_id, used_llm, workflow_id = receipt
+            if previous_digest != digest:
+                raise MessageIdConflictError('MESSAGE_ID_CONTENT_CONFLICT')
+            self.last_used_llm, self.last_workflow_id = used_llm, workflow_id
+            return deepcopy(rows), run_id
         # 同会话严格串行，深拷贝放在全局锁外，降低跨会话锁竞争
-        before_copy = deepcopy(before)
-        history_copy = deepcopy(list(history))
-        memory_copy = deepcopy(memory_ref)
+        states = {day: pair[0] for day, pair in buckets.items()}
+        histories = {day: pair[1] for day, pair in buckets.items()}
+        _, before_copy, history_copy = money_turn_input(msg, states, histories)
+        before_copy = before_copy or {}
         authoritative = isinstance(DifyContextClient, type) and isinstance(self.client, DifyContextClient)
         if authoritative:
             master = workflow_candidates(self.fuzzy_service, MONEY_DOMAIN, msg, history_copy)
@@ -694,38 +772,83 @@ class MoneyWorkflowParser:
         else:
             result, evidence = self.client.parse(msg, state=before_copy, history=history_copy)
         ev = evidence if isinstance(evidence, dict) else {}
+
+        def rejected(error, reason=''):
+            error.run_id = workflow_error_id(ev.get('workflow_run_id'))
+            error.workflow_id = workflow_error_id(ev.get('workflow_id'))
+            error.result_reason = reason
+            return error
+
+        def invalid(reason):
+            return rejected(ValueError('MONEY_WORKFLOW_RESULT_INVALID'), reason)
+
         if self.workflow_id and ev.get('workflow_id') != self.workflow_id:
-            raise BatchError(409, '资金工作流版本已变化，本批已停止，请核对配置后重新导入。')
-        if (not isinstance(result, dict) or result.get('message_id') != msg['message_id']
-                or not isinstance(result.get('state'), dict)
-                or result['state'].get('conversation_id', sid) != sid
-                or result.get('processing_status') == 'security_blocked'):
-            raise ValueError('MONEY_WORKFLOW_RESULT_INVALID')
+            raise rejected(BatchError(409, '资金工作流版本已变化，本批已停止，请核对配置后重新导入。'))
+        if not isinstance(result, dict):
+            raise invalid('result_invalid')
+        mid = result.get('message_id')
+        if result.get('processing_status') == 'security_blocked':
+            if mid not in (None, msg['message_id']):
+                raise invalid('message_id_mismatch')
+            raise rejected(DifyRunError('workflow_blocked'))
+        if not mid:
+            # 客户端会将 state_json 放回 result，不能把这个字段当作非空结果的凭据。
+            raise invalid('result_empty' if not result or result.keys() == {'state'} else 'message_id_missing')
+        if mid != msg['message_id']:
+            raise invalid('message_id_mismatch')
+        state = result.get('state')
+        if not isinstance(state, dict):
+            raise invalid('state_invalid')
+        # 旧版非权威客户端允许省略会话号。正式工作流不能用请求会话号填补缺失的返回值。
+        if authoritative and not state:
+            raise invalid('state_empty')
+        if authoritative or 'conversation_id' in state:
+            if not state.get('conversation_id'):
+                raise invalid('conversation_id_missing')
+            if state['conversation_id'] != sid:
+                raise invalid('conversation_id_mismatch')
+        try:
+            day = money_write_day(msg, before_copy, state)
+        except ValueError as exc:
+            raise invalid('state_invalid') from exc
+        key = (sid, day)
+        before_copy = deepcopy(states.get(day) or {})
+        with self._state_lock:
+            memory_ref = self.price_memory.get(key, {})
+        memory_copy = deepcopy(memory_ref)
         if authoritative:
             # 已签发的资金工作流自行完成归属、成交及投影，宿主不能再用本地数据重判。
-            validate_money_workflow_rows(result)
+            try:
+                validate_money_workflow_rows(result)
+            except RuntimeError as exc:
+                raise rejected(ValueError(str(exc) or 'MONEY_WORKFLOW_RESULT_INVALID')) from exc
             rows = result['money_rows']
         else:
             if not isinstance(self.client, _LocalDslClient) and not result.get('targets_reconciled'):
                 result = reconcile_money_target(msg, before_copy, result)
             prior = dict(prev_deals=deepcopy(before_copy.get('deals') or []), prev_deal_seq=before_copy.get('deal_seq') or 0)
+            deal_rule = str(msg.get('deal_condition_rule') or '').strip() or None
             if not result.get('deals_synced'):
-                sync_repo_deals(result['state'], result, msg, **prior)
+                sync_repo_deals(result['state'], result, msg, deal_condition_rule=deal_rule, **prior)
             resolved = None
             if self.fuzzy_service is not None:
                 result, resolved = enrich_repo_result_with_fuzzy_entities(
                     result, message=msg, fuzzy_service=self.fuzzy_service,
-                    previous_collaterals=before_copy.get('collateral_records'), **prior)
+                    previous_collaterals=before_copy.get('collateral_records'),
+                    deal_condition_rule=deal_rule, **prior)
             rows = project_money_rows(msg, result, es_resolved=resolved, fuzzy_service=self.fuzzy_service,
                                       price_memory=memory_copy)
         self.last_used_llm = ev.get('used_llm') if 'used_llm' in ev else workflow_used_model(result, ev)
         self.last_workflow_id = str(ev.get('workflow_id') or '')
+        receipt = digest, deepcopy(rows), ev.get('workflow_run_id', ''), self.last_used_llm, self.last_workflow_id
         with self._state_lock:
-            self.price_memory[key] = memory_copy
-            self.message_days[sid, msg['message_id']] = day
-            _, cur_hist = self.sessions.get(key, ({}, deque(maxlen=16)))
-            cur_hist.append(msg)
-            self.sessions[key] = result['state'], cur_hist
+            self.receipts.setdefault(sid, {})[msg['message_id']] = receipt
+            if not rejected_reference(result):
+                self.price_memory[key] = memory_copy
+                self.session_days.setdefault(sid, set()).add(day)
+                _, cur_hist = self.sessions.get(key, ({}, deque(maxlen=16)))
+                cur_hist.append(msg)
+                self.sessions[key] = result['state'], cur_hist
         return rows, ev.get('workflow_run_id', '')
 
     def release_session(self, sid):
@@ -734,8 +857,8 @@ class MoneyWorkflowParser:
                 self.sessions.pop(k, None)
             for k in [k for k in self.price_memory if k[0] == sid]:
                 self.price_memory.pop(k, None)
-            for k in [k for k in self.message_days if k[0] == sid]:
-                self.message_days.pop(k, None)
+            self.session_days.pop(sid, None)
+            self.receipts.pop(sid, None)
 
 
 class _TesterBondLookup:
@@ -806,10 +929,86 @@ def _standalone_timeout(domain):
     return timeout
 
 
+def _probe_gateway_replay(gateway) -> bool:
+    """私有测试后端若尚未同步 supports_replay（例如切换引擎或初次请求），先轻探一次 GET /v1/identity/config。"""
+    if gateway is None:
+        return False
+    if getattr(gateway, 'supports_replay', False) is True:
+        return True
+    if getattr(gateway, 'private_test_backend', False) is True and callable(getattr(gateway, 'call', None)):
+        try:
+            call_fn = gateway.call
+            if 'timeout' in inspect.signature(call_fn).parameters:
+                call_fn('GET', '/v1/identity/config', timeout=3.0)
+            else:
+                call_fn('GET', '/v1/identity/config')
+        except Exception:
+            pass
+    return getattr(gateway, 'supports_replay', False) is True
+
+
+def _configured_standalone_fuzzy_service(domain):
+    """独立 Dify 跑批主数据源：禁止在已配 ES_BASE_URL / db_direct / db_schedule / ES_SYNC_DIR 时静默回落示例 TXT。"""
+    reader = business_es_override(os.environ, tester=True)
+    if reader is not None:
+        return reader, True
+    es_url = (os.environ.get('ES_BASE_URL') or '').strip()
+    source_mode = (os.environ.get('MASTER_DATA_SOURCE_MODE') or '').strip().lower()
+    raw_sync_dir = (os.environ.get('ES_SYNC_DIR') or os.environ.get('SYNC_DATA_DIR') or '').strip()
+    has_master_db = any(
+        (os.environ.get(k) or '').strip()
+        for k in ('MASTER_DB_HOST', 'MASTER_DB_SQLITE_PATH', 'MASTER_DB_DATABASE', 'MASTER_DB_SERVICE_NAME', 'MASTER_DB_SID')
+    )
+    if es_url or source_mode in ('db_direct', 'db_schedule') or has_master_db:
+        from huaxia.master_db_source import MasterDataDbSource
+
+        root = Path(__file__).resolve().parents[1]
+        schema_p = root / 'deploy' / 'intranet' / 'runtime' / 'entity_index.json'
+        es_index = (os.environ.get('ES_INDEX') or 'huaxia_entity_master').strip()
+        es_api_key = (os.environ.get('ES_API_KEY') or '').strip() or None
+        try:
+            es_timeout = int(os.environ.get('ES_TIMEOUT_SECONDS') or '10')
+        except ValueError:
+            es_timeout = 10
+        eff_source_mode = source_mode or ('db_direct' if has_master_db and not es_url else 'file_schedule')
+        db_source = MasterDataDbSource.from_env() if eff_source_mode in ('db_direct', 'db_schedule') else None
+        sync_dir = (
+            (Path(raw_sync_dir) if Path(raw_sync_dir).is_absolute() else (root / raw_sync_dir))
+            if raw_sync_dir and not es_url and eff_source_mode == 'file_schedule'
+            else None
+        )
+        return EsFuzzyService(
+            es_base_url=es_url or None,
+            es_index=es_index,
+            es_api_key=es_api_key,
+            es_timeout=es_timeout,
+            ca_file=(os.environ.get('HTTP_CA_FILE') or '').strip() or None,
+            sync_dir=sync_dir,
+            index_schema_path=schema_p if schema_p.is_file() else None,
+            source_mode=eff_source_mode,
+            db_source=db_source,
+            preserve_existing=True,
+            use_env_credentials=bool(es_url),
+        ), True
+    if raw_sync_dir:
+        root = Path(__file__).resolve().parents[1]
+        sync_dir = Path(raw_sync_dir) if Path(raw_sync_dir).is_absolute() else (root / raw_sync_dir)
+        svc = EsFuzzyService(sync_dir=sync_dir, preserve_existing=True, use_env_credentials=False)
+        try:
+            if (svc.status_snapshot().get('total_documents') or 0) == 0 and sync_dir.is_dir():
+                svc.sync_from_directory(push_remote=False)
+        except Exception:
+            svc.close()
+            raise
+        return svc, True
+    svc = money_local_fuzzy_service() if domain == MONEY_DOMAIN else local_fuzzy_service()
+    return svc, False
+
+
 def configured_parser(*, tester_gateway=None, domain='spot_bond'):
     """部署在私有测试端时始终走与模拟及联网相同的接收器。独立开发工具兼容显式 HTTP 客户端。"""
     # 新版接收器会在读取测试配置时声明共享回放能力。旧版带独立地址的工具仅兼容旧表。
-    if tester_gateway is not None and getattr(tester_gateway, 'supports_replay', False) is True:
+    if _probe_gateway_replay(tester_gateway):
         return ReceiverReplayParser(tester_gateway, domain)
     if domain == MONEY_DOMAIN:
         mode = _batch_mode(domain)
@@ -830,15 +1029,18 @@ def configured_parser(*, tester_gateway=None, domain='spot_bond'):
             )
         except (OSError, ValueError):
             raise BatchError(503, '资金跑批密钥文件不可读或为空。') from None
-        entities = _MoneyLookup(tester_gateway) if tester_gateway else (
-            business_es_override(os.environ, tester=True) or money_local_fuzzy_service())
-        return MoneyWorkflowParser(client, workflow_id, entities)
+        if tester_gateway:
+            entities, owns_entities = _MoneyLookup(tester_gateway), True
+        else:
+            entities, owns_entities = _configured_standalone_fuzzy_service(domain)
+        return MoneyWorkflowParser(client, workflow_id, entities, _owns_client=True, _owns_fuzzy_service=owns_entities)
     if domain != 'spot_bond':
         raise BatchError(400, '跑批类型无效。')
 
     def securities():
-        return _TesterBondLookup(tester_gateway) if tester_gateway else (
-            business_es_override(os.environ, tester=True) or local_fuzzy_service())
+        if tester_gateway:
+            return _TesterBondLookup(tester_gateway), False
+        return _configured_standalone_fuzzy_service(domain)
 
     mode = _batch_mode()
     if mode != 'dify':
@@ -857,7 +1059,14 @@ def configured_parser(*, tester_gateway=None, domain='spot_bond'):
         )
     except (OSError, ValueError):
         raise BatchError(503, '现券跑批密钥文件不可读或为空。') from None
-    return WorkflowParser(client, os.environ.get('MSG_TESTER_BATCH_WORKFLOW_ID', '').strip(), securities())
+    entities, owns_entities = securities()
+    return WorkflowParser(
+        client,
+        os.environ.get('MSG_TESTER_BATCH_WORKFLOW_ID', '').strip(),
+        entities,
+        _owns_client=True,
+        _owns_fuzzy_service=owns_entities,
+    )
 
 
 def _fields(record):
@@ -1010,10 +1219,31 @@ def _row(item, key, state='pending'):
 class BatchJob:
     """支持跨会话并行、同会话严格 FIFO 串行，以及逐行评分容错与可选同会话错误阻断。"""
 
-    def __init__(self, mode, items, *, domain='spot_bond', halt_session_on_error=None, max_snapshot_bytes=None):
+    def __init__(
+        self,
+        mode,
+        items,
+        *,
+        domain='spot_bond',
+        halt_session_on_error=None,
+        max_snapshot_bytes=None,
+        trader='',
+        identity_profile=None,
+        deal_condition_rule=None,
+    ):
         self.id = secrets.token_hex(16)
         self.phase, self.mode, self.error = 'ready', mode, ''
         self.domain = domain
+        self.trader = str(trader or '').strip()
+        if identity_profile is not None:
+            self.identity_profile = deepcopy(identity_profile)
+        elif any(k.startswith('OWN_') and str(v).strip() for k, v in os.environ.items()):
+            self.identity_profile = build_identity_profile_from_env(os.environ, production_default_masks=True)
+        else:
+            self.identity_profile = None
+        self.deal_condition_rule = validate_deal_condition_rule(
+            deal_condition_rule if deal_condition_rule is not None else os.environ.get('REPO_DEAL_CONDITION_RULE')
+        ) if domain == MONEY_DOMAIN else ''
         self.fields = money_detail if domain == MONEY_DOMAIN else _fields
         self.local_dsl = False
         self.engine = 'dify'
@@ -1027,6 +1257,7 @@ class BatchJob:
         self.rows = {item['mid']: _row(item, item['mid']) for item in items}
         self.details = {}
         self.turn_snapshots = OrderedDict()
+        self.turn_evidence = {}
         self.deal_revisions = {}
         self.receipt_confirmations = {}
         self._turn_snapshots_bytes = 0
@@ -1227,22 +1458,53 @@ class BatchJob:
                 raise BatchError(404, '找不到这条消息。')
             version = self.version
             data = self.turn_snapshots.get(key)
+            evidence = dict(self.turn_evidence[key]) if key in self.turn_evidence else None
             result = {
                 'row': dict(self.rows[key]),
                 'details': self.details.get(key, []),
                 'run_id': self.run_ids.get(key, ''),
                 'used_llm': self.used_llm.get(key),
-                'workflow_id': self.workflow_ids.get(key, '') if self.receiver_replay else self.workflow_id,
+                'workflow_id': self.workflow_ids.get(
+                    key, '' if self.receiver_replay or self.rows[key]['error'] else self.workflow_id,
+                ),
                 'error': self.rows[key]['error'],
             }
         if data:
             result['turn'] = json.loads(zlib.decompress(data))
             if self.domain == MONEY_DOMAIN:
                 result['inquiry_history'] = self._money_history(result['turn'])
+        elif evidence is not None:
+            result['turn_evicted'] = True
+            result['turn_evidence'] = evidence
         return result, version
 
     def _store_turn(self, key, turn, packed):
         """在提交这一轮的锁内登记明细引用，并按总字节预算淘汰最旧快照，防止超大跑批 OOM。"""
+        msg_obj = turn.get('message') if isinstance(turn.get('message'), dict) else {}
+        biz_rows = turn.get('business_rows')
+        valid_biz_rows = isinstance(biz_rows, list) and all(isinstance(item, dict) for item in biz_rows)
+        self.turn_evidence[key] = {
+            'domain': turn.get('domain'),
+            'session_id': turn.get('session_id'),
+            'turn_no': turn.get('turn_no'),
+            'workflow_id': turn.get('workflow_id'),
+            'workflow_run_id': turn.get('workflow_run_id'),
+            'execution_engine': turn.get('execution_engine'),
+            'business_rows_valid': valid_biz_rows,
+            'business_row_count': len(biz_rows) if valid_biz_rows else None,
+            'message_id': msg_obj.get('message_id'),
+            'conversation_id': msg_obj.get('conversation_id'),
+            'source_sequence': msg_obj.get('source_sequence'),
+            'message_direction': msg_obj.get('message_direction'),
+            'our_trader_name': msg_obj.get('our_trader_name'),
+            'counterparty_name': msg_obj.get('counterparty_name'),
+            'message_time': msg_obj.get('message_time'),
+            'raw_text_sha256': (
+                hashlib.sha256(msg_obj['raw_text'].encode('utf-8')).hexdigest()
+                if isinstance(msg_obj.get('raw_text'), str)
+                else None
+            ),
+        }
         old = self.turn_snapshots.pop(key, None)
         if old is not None:
             old_size = len(old) if isinstance(old, (bytes, bytearray, memoryview)) else len(str(old).encode('utf-8'))
@@ -1387,10 +1649,7 @@ class BatchJob:
                     '[BATCH] id=%s domain=%s mid=%s skip_grade_exception=%s',
                     self.id[:12], self.domain, key, type(grade_exc).__name__)
                 skip_details = _plain([], fields=self.fields)
-            try:
-                skip_biz = business_rows({'records': []}) if self.domain == 'spot_bond' else None
-            except Exception:  # noqa: BLE001
-                skip_biz = None
+            skip_biz = [] if self.domain == 'spot_bond' else None
             skip_totals = Counter()
             skip_row_patch = {'state': 'skipped_after_error', 'seconds': 0.0, 'error': skip_err}
             if self.mode == 'gold':
@@ -1432,10 +1691,19 @@ class BatchJob:
             msg = legacy_playback_message(item, self.started_day)
             msg.update(session_id=sess_key, message_id=self.id + '-' + key)
         else:
+            sent = item['direction'] == 'sent'
+            our_org = item.get('sender_org' if sent else 'receiver_org', '') or ''
+            peer_org = item.get('receiver_org' if sent else 'sender_org', '') or ''
             msg = message(
                 self.id + '-' + key, self.id + '-' + sess_key, item['sender'], item['our'], item['peer'],
                 item['direction'], item['time'], item['text'], item['seq'],
+                org=our_org, peer_org=peer_org,
             )
+        if not self.receiver_replay:
+            if self.identity_profile is not None:
+                msg['identity_profile'] = deepcopy(self.identity_profile)
+            if self.domain == MONEY_DOMAIN and self.deal_condition_rule:
+                msg['deal_condition_rule'] = self.deal_condition_rule
         if self.domain == 'spot_bond' and item.get('preceding_private_messages'):
             msg['preceding_private_messages'] = item['preceding_private_messages']
         if self.domain == MONEY_DOMAIN and 'reply_mid' in item:
@@ -1460,22 +1728,27 @@ class BatchJob:
                 return
             # 资金跑批结算已发起消息的耗时和缺失标注，之后终止整个批次。
             fatal, error = exc, str(exc)
-            rejected_workflow = getattr(exc, 'workflow_id', '')
-            records, rid = [], getattr(exc, 'run_id', '')
+            rejected_workflow = workflow_error_id(getattr(exc, 'workflow_id', ''))
+            records, rid = [], workflow_error_id(getattr(exc, 'run_id', ''))
         except (OSError, http.client.HTTPException, DifyRunError, ValueError, KeyError, TypeError) as exc:
-            rejected_workflow = getattr(exc, 'workflow_id', '')
+            rejected_workflow = workflow_error_id(getattr(exc, 'workflow_id', ''))
             http_status, dify_code, run_id, category, diag_tag = _classify_batch_exception(exc)
             logging.getLogger(__name__).warning(
                 '[BATCH] id=%s domain=%s row=%d run_id=%s exception=%s http_status=%s dify_code=%s category=%s ms=%.1f',
                 self.id[:12], self.domain, ordinal, run_id, type(exc).__name__,
                 http_status or '-', dify_code or '-', category, (time.monotonic() - then) * 1000)
-            error = (
-                f'本条解析失败{diag_tag}，同会话后续消息将跳过。'
-                if self.halt_session_on_error
-                else f'本条解析失败{diag_tag}，后续消息沿用上一条成功状态。'
-            )
+            is_blocked = category == 'workflow_blocked'
+            if is_blocked:
+                error = f'本条触发安全拦截{diag_tag}，同会话后续消息继续执行。'
+            else:
+                error = (
+                    f'本条解析失败{diag_tag}，同会话后续消息将跳过。'
+                    if self.halt_session_on_error
+                    else f'本条解析失败{diag_tag}，后续消息沿用上一条成功状态。'
+                )
             records, rid = [], ('' if run_id == '-' else run_id)
-            broken_sessions.add(sess_key)
+            if not is_blocked:
+                broken_sessions.add(sess_key)
             if is_dify_quota_exhausted(exc):
                 error = _QUOTA_NOTICE
                 fatal = BatchError(429, error)
@@ -1528,7 +1801,7 @@ class BatchJob:
             if used_llm is not None:
                 self.used_llm[key] = bool(used_llm)
                 row['used_llm'] = bool(used_llm)
-            if rid and (wf_id or rejected_workflow):
+            if (rid and wf_id) or rejected_workflow:
                 self.workflow_ids[key] = wf_id or rejected_workflow
             if wf_id and not self.workflow_id:
                 self.workflow_id = wf_id
@@ -1584,9 +1857,9 @@ class BatchJob:
                 and isinstance(raw_client, DifyContextClient)
                 and not hasattr(raw_client, 'assert_called')
             )
-            # 终端八列必须按全局业务时间发起，不能把整段会话移到其他更早的消息之前。
-            terminal = bool(self.items and self.items[0].get('terminal'))
-            parallel_safe = (not terminal and len(session_groups) > 1 and max_workers > 1
+            # 八列和无批注五列均已按全局时间排序，不能按会话整段抢先发起。
+            chronological = bool(self.items and (self.items[0].get('terminal') or self.items[0].get('plain_five')))
+            parallel_safe = (not chronological and len(session_groups) > 1 and max_workers > 1
                              and (self.receiver_replay or
                                   (isinstance(parser, (WorkflowParser, MoneyWorkflowParser)) and is_real_dify)))
             if parallel_safe:
@@ -1637,6 +1910,14 @@ class BatchJob:
         finally:
             if self.receiver_replay:
                 parser.close()
+            elif callable(getattr(parser, 'close', None)):
+                try:
+                    parser.close()
+                except Exception:
+                    pass
+            if getattr(parser, '_owns_fuzzy_service', False):
+                with self.lock:
+                    self.fuzzy_service = None
             if held:
                 serial.release()
             self.finished_event.set()
@@ -1675,7 +1956,7 @@ class BatchJob:
                 details[key] = self._grade(item, links[key]['gold'], results_snap[key])
                 _mark(rows[key], details[key], totals)
                 if self.domain == 'spot_bond':
-                    actual = business_snap.get(key) or business_rows({'records': results_snap[key]})
+                    actual = business_snap[key] if business_snap.get(key) is not None else business_rows({'records': results_snap[key]})
                     _review_spot(rows[key], item, links[key], actual, totals)
         for item in items_snap:
             key = item['mid']
@@ -1886,13 +2167,26 @@ class BatchService:
         if len(self.jobs) >= self.limit:
             raise BatchError(409, '现有测试批次都在执行，请稍后再试。')
 
-    def load(self, filename, data, mode='auto', trader='', *, identity_profile=None):
-        return self.register(*import_workbook(
-            filename, data, mode=mode, trader=trader, domain=self.domain, identity_profile=identity_profile,
-        ))
+    def load(self, filename, data, mode='auto', trader='', *, identity_profile=None, deal_condition_rule=None):
+        return self.register(
+            *import_workbook(
+                filename, data, mode=mode, trader=trader, domain=self.domain, identity_profile=identity_profile,
+            ),
+            trader=trader,
+            identity_profile=identity_profile,
+            deal_condition_rule=deal_condition_rule,
+        )
 
-    def register(self, mode, items):
-        job = BatchJob(mode, items, domain=self.domain, halt_session_on_error=self.halt_session_on_error)
+    def register(self, mode, items, *, trader='', identity_profile=None, deal_condition_rule=None):
+        job = BatchJob(
+            mode,
+            items,
+            domain=self.domain,
+            halt_session_on_error=self.halt_session_on_error,
+            trader=trader,
+            identity_profile=identity_profile,
+            deal_condition_rule=deal_condition_rule,
+        )
         job._row_budget = self._row_budget
         with self.lock:
             self._evict_for_capacity_locked(len(job.rows))
@@ -1914,6 +2208,6 @@ class BatchService:
     def start(self, ident):
         job = self.get(ident)
         gateway = self.replay_gateway
-        if gateway is not None and (job.items[0].get('terminal') or gateway.supports_replay):
+        if gateway is not None and (job.items[0].get('terminal') or _probe_gateway_replay(gateway)):
             return job.start(lambda: ReceiverReplayParser(gateway, self.domain), self.serial)
         return job.start(self.factory, self.serial)

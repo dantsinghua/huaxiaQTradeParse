@@ -23,15 +23,23 @@ def _fast_strip_broker(raw):
     return fn(raw)
 
 
-def _fast_is_explicitly_external(name, profile):
+_FAST_EXTERNAL_ORG_KW = ('信托', '财务公司', '金融租赁', '农商行', '城商行', '农信社', '消费金融', '投行')
+
+
+def _fast_is_explicitly_external(name, profile=None):
     s = str(name or '').strip()
     if not s:
+        return False
+    profile = profile or extract_identity_profile()
+    if classify_institution_tier(s, profile) >= 1:
         return False
     if is_external_lookalike(s, profile):
         return True
     for group in ('peer_wealth_managers', 'external_institution_keywords'):
         if any(tok and tok in s for tok in (profile.get(group) or ())):
             return True
+    if any(tok in s for tok in _FAST_EXTERNAL_ORG_KW):
+        return True
     return False
 
 
@@ -48,7 +56,7 @@ def fast_number(token, engine, rate=False):
     values = engine['_rates' if rate else '_amounts'](token if rate else '金额 ' + token)
     if len(values) != 1 or not fast_math.isfinite(values[0]):
         return None
-    return values[0] if values[0] >= 0 and (rate or values[0] > 0) else None
+    return values[0] if (values[0] >= 0 if rate else values[0] >= 1.0) else None
 
 
 def fast_event(kind, fields, message, target=None):
@@ -182,12 +190,16 @@ def fast_account(value):
     return bool(fast_re.search(r'户|产品|计划|基金|理财|[0-9一二三四五六七八九十]+号', value))
 
 
-def fast_terms(raw, message, state, engine):
+def fast_terms(raw, message, state, engine, *, receipt_base=None):
     labels = {'本方账户': 'our_account_raw', '对手账户': 'counterparty_account_raw',
               '方向': 'funding_direction', '金额': 'amount_wan', '期限': 'tenor', '利率': 'rate_pct'}
     fields = {}
     raw_dir = None
-    for line in raw.splitlines():
+    for index, line in enumerate(raw.splitlines()):
+        if index == 0 and fast_match(
+                r'(?:资金|质押式回购|回购)?(?:成交(?:回报|确认单|确认书|回单|单|要素)|要素单|交易回单|确认单|回单|回执)',
+                line.strip().rstrip('：:').strip('【】[]')):
+            continue
         match = fast_match(r'([^:：]+)[:：]\s*(.+)', line.strip())
         if not match or match[1] not in labels or labels[match[1]] in fields:
             return None
@@ -243,17 +255,26 @@ def fast_terms(raw, message, state, engine):
     if resolved_dir is None:
         return None
     fields['funding_direction'] = resolved_dir
-    active = [i for i in state['inquiries'] if i.get('status') != 'cancelled']
-    if not active:
+    # 连续制式回单各自匹配本组开始时的询价，不让前一张刚开的询价成为下一张的候选。
+    pool = state['inquiries'] if receipt_base is None else receipt_base
+    active = [i for i in pool if i['status'] != 'cancelled']
+    candidates = [i for i in active if all(i['fields'].get(k) in (None, fields[k]) for k in
+                  ('our_account_raw', 'tenor', 'funding_direction'))]
+    if not active or (receipt_base is not None and not candidates and fields.get('counterparty_account_raw')):
         ev = fast_event('open', fields, message)
         if dir_subject != 'sender':
             ev['direction_subject'] = dir_subject
         return [ev]
-    candidates = [i for i in active if all(i['fields'].get(k) in (None, fields[k]) for k in
-                  ('our_account_raw', 'tenor', 'funding_direction'))]
     if len(candidates) != 1:
         return None
     target = candidates[0]
+    if receipt_base is not None:
+        # 一笔原询价只能被本组核对一次，回单也不授权改写已有的金额或利率。
+        saved = next((i for i in state['inquiries'] if i['inquiry_id'] == target['inquiry_id']), None)
+        if (saved is None or saved.get('version') != target.get('version')
+                or saved.get('updated_message_id') != target.get('updated_message_id')
+                or any(target['fields'].get(k) not in (None, fields[k]) for k in ('amount_wan', 'rate_pct'))):
+            return None
     if not fast_can_update(target, message):
         return None
     if len(active) > 1 and target['fields'].get('our_account_raw') != fields['our_account_raw']:
@@ -286,7 +307,7 @@ def fast_market_move(raw, message, state, engine):
                                  'rate_pct': rate}, message)]
 
 
-def context_fast_events(message, state, engine) -> list[dict] | None:
+def context_fast_events(message, state, engine, *, receipt_base=None):
     """Return grounded event candidates or None to defer the whole message.
 
     Caller supplies validated message/state and the context_engine function dict.
@@ -320,7 +341,7 @@ def context_fast_events(message, state, engine) -> list[dict] | None:
     if fast_bond_list(raw):
         return [{'event_type': 'collateral'}]
     if '\n' in raw:
-        return fast_terms(original.strip(), message, state, engine)
+        return fast_terms(original.strip(), message, state, engine, receipt_base=receipt_base)
     # Entire message must be a sender-side inventory broadcast (or broker-relayed own-institution broadcast), without accounts.
     stripped = _fast_strip_broker(raw)
     quote = fast_match(r'(?:([^\s,，:：]{1,32}?)\s*)?(借|出|正回购|逆回购)\s*(' + FAST_TENOR + r')\s+(' + FAST_AMOUNT + r')\s+(' + FAST_RATE + ')', stripped)

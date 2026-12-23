@@ -28,6 +28,9 @@ def money_detail(record: dict | None) -> dict:
     if not record:
         return {}
     detail = {label: record.get(key) for key, label in MONEY_LABELS.items()}
+    # 跟随实测行配对，独立于模板列、核对字段、报量和押券要求。
+    if record.get('independent_offer'):
+        detail.update({k: record[k] for k in ('independent_offer', 'ticket_label', 'ticket_condition') if k in record})
     if record.get('_risk'):
         detail['_risk'] = record['_risk']
     return detail

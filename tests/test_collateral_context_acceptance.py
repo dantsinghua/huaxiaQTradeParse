@@ -24,7 +24,7 @@ PROTECTED_SHA256 = {
     'datasets/source-extract.json': '50142e0ad0197ee71b9a3818a247c65ebc8ea7c6f93122a3d2b766c874f9d023',
     'datasets/original_messages.jsonl': 'ab770962e1a9f16d6685dfae47a75286f72d392d10dccb1c293ab52b9ea7a2c9',
     'datasets/gold.jsonl': '701cc6d72c0eebd1160ae83680132102dc66c53fa06558f4f3c2edf1cb47641b',
-    'schemas/contract.json': 'b6a6e7677fe331c197013ba8fb3526d5a8a2cd9f4629e6bf80ac8c80b2c48c00',
+    'schemas/contract.json': 'e0cc12e6da44e00eebc34900bf2caff17136b26ff0129f135f181add6eddb543',
 }
 
 

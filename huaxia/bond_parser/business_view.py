@@ -578,6 +578,10 @@ def build_bond_business_rows(
         ):
             continue
         inf = inq.get('fields') or {}
+        if (turn_deals and inq.get('deal_locked')
+                and any(d.get('inquiry_id') == iid_cur for d in turn_deals)):
+            # 后一句另开新询价时，旧询价的结案不能再展示成一次询价动作。
+            continue
         if turn_deals and has_formal_ticket_in_msg:
             # 只省略成交附带的询价核销。同条中的其他券须按自己的报价与询价独立展示。
             if (any(d.get('inquiry_id') == iid_cur for d in turn_deals)
@@ -613,7 +617,8 @@ def build_bond_business_rows(
         our_p, our_pf = _extract_price_and_form(inf, 'our')
         cnt_p, cnt_pf = _extract_price_and_form(inf, 'counter')
         cnt_vol = inf.get('counter_volume_wan')
-        if (is_sent and (quote_results_list or (engine_result.get('message_analysis') or {}).get('bond_mentions'))
+        if (is_sent and not ((state.get('sources') or {}).get(mid) or {}).get('reported_counter_quote')
+                and (quote_results_list or (engine_result.get('message_analysis') or {}).get('bond_mentions'))
                 and str(inq.get('created_message_id') or '') == mid):
             if inq.get('has_pending_ask'):
                 # 我方转发对手结构化盘口并追问议价（如 "3k 可以点 问问价格能不能好点儿"）：我方报量保留、我方报价待定留空，保留对手方盘口报价/报量
@@ -740,7 +745,10 @@ def build_bond_business_rows(
             our_dir_q = 'bid' if q_side == 'ofr' else ('ofr' if q_side == 'bid' else '')
         else:
             intent_cls = '行情'
-            sub = '撤销行情' if q_status == 'cancelled' else ('我方发布行情' if is_sent else '对方发布行情')
+            if q.get('reference_only'):
+                sub = '本方转发，仅供参考' if is_sent else '坚持原盘口，未更新'
+            else:
+                sub = '撤销行情' if q_status == 'cancelled' else ('我方发布行情' if is_sent else '对方发布行情')
             our_p, our_v = None, None
             cnt_p, cnt_v = None, None
             our_dir_q = ''
@@ -772,10 +780,12 @@ def build_bond_business_rows(
                 'price_form': qf.get('price_form') or q_form,
                 'has_trailing_phrase': has_trailing_phrase,
                 **_business_market_legs(qf),
+                **({'reference_only': True} if q.get('reference_only') else {}),
                 'sub_intent': sub,
                 'bond_name': bname or '',
                 'bond_code': bcode or '',
-                'our_direction': our_dir_q,
+                'our_direction': 'bid' if analysis.get('our_direction_source') == 'default_bid' else our_dir_q,
+                **({'our_direction_source': 'default_bid'} if analysis.get('our_direction_source') == 'default_bid' else {}),
                 'our_price': our_p,
                 'our_price_form': q_form if our_p is not None else '',
                 'our_volume_wan': our_v,
@@ -825,12 +835,23 @@ def build_bond_business_rows(
                 existing['risk_flags'] = list(dict.fromkeys([*existing['risk_flags'], *flags]))
                 existing['risk_flags_text'] = ' / '.join(existing['risk_flags'])
             continue
+        reference = [f for f in analysis.get('reference_quotes') or ()
+                     if _same_display_bond(f,code,name)]
+        snapshot = _business_market_legs(reference[0]) if len(reference)==1 else {}
         rows.append({
             'intent_category': '券信息', 'bond_name': name or '', 'bond_code': code or '',
-            'sub_intent': '', 'exercise_type': '', 'settlement_date': '',
+            'sub_intent': '本方转发，仅供参考' if snapshot else '', 'exercise_type': '', 'settlement_date': '',
+            **({'reference_only':True,**snapshot} if snapshot else {}),
             'inquiry_id': '', 'deal_id': '', 'our_direction': '',
             'our_price': None, 'our_volume_wan': None, 'counter_price': None, 'counter_volume_wan': None,
             'fast_path': fast_path, 'fast_path_label': fast_label,
             'risk_flags': flags, 'risk_flags_text': ' / '.join(flags),
         })
+    segments = (analysis.get('context_delta') or {}).get('segments') or ()
+    if len(segments) > 1 and any(s.get('status') for s in segments):
+        order = {}
+        for i, step in enumerate(segments):
+            for key in step.get('target_ids') or ():
+                order.setdefault(key, i)
+        rows.sort(key=lambda row: order.get(row.get('deal_id') or row.get('inquiry_id') or row.get('quote_id'), len(segments)))
     return rows

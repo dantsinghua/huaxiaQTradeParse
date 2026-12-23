@@ -8,6 +8,8 @@ import math
 import re
 import unicodedata
 
+if 'amount_expression_spans' not in globals():
+    from huaxia.amount_expression import AMOUNT_NUMBER_PATTERN, MONEY_UNIT_PATTERN
 if 'restore_workflow_object' not in globals():
     from huaxia.workflow_wire import restore_workflow_object
 if 'has_explicit_own_institution_evidence' not in globals():
@@ -21,15 +23,41 @@ NUM = r'\d+(?:\.\d+)?'
 VALUE_END = re.compile(
     r'[ \t]*(?:$|[，,；;。！!？?\n]|(?:吧|哈|啊|了)[。！!\s]*$|'
     r'(?:合计|总计|总共|金额|本金|价格|利率|期限|清算|发给|发|押|隔夜|借|出|再加|再减|其余|其他))')
+_SETTLE_DATE = (r'(?:(?:\d{4}[-/.年])?(?:1[0-2]|0?[1-9])[-/.月](?:3[01]|[12]\d|0?[1-9])日?'
+                r'|\d{8})(?![\d.])')
 SETTLEMENT_PREFIX = (
-    r'(?<![0-9A-Za-z.])(?:T|[今明]天|(?:清算|交收|结算)(?:改[成为]?)?|'
-    r'(?:\d{4}[-/.年])?(?:0?[1-9]|1[0-2])[-/.月](?:0?[1-9]|[12]\d|3[01])日?)\s*')
+    r'(?<![0-9A-Za-z.])(?:T|[今明][天日]|(?:清算日?|交收日?|结算日?|起息日?)(?:(?:改|调整)[成为到]?|调[为到至]?)?|'
+    + _SETTLE_DATE + r')\s*')
 SETTLEMENT_TERM = re.compile(SETTLEMENT_PREFIX + r'\+\s*[01](?![0-9A-Za-z.]|\s*(?:万|亿|元|bp))', re.I)
-# 先屏蔽整段清算和不支持的期限表达式，不能把未支持的 T+N 当作金额增量。
-SETTLEMENT_SPAN = re.compile(SETTLEMENT_PREFIX + r'[+\-]\s*' + NUM + r'(?![0-9A-Za-z.]|\s*(?:万|亿|元|bp))', re.I)
+# 先屏蔽整段清算和不支持的期限表达式，不能把未支持的 T+N 当作金额增量（不含小数加总式如 5.24+1.25+10亿）。
+SETTLEMENT_SPAN = re.compile(
+    SETTLEMENT_PREFIX + r'[+\-]\s*\d+(?![0-9A-Za-z.+＋]|\s*(?:[+＋]|kw|k|w|e|万|亿|元|bp))',
+    re.I,
+)
 UNSUPPORTED_TENOR = re.compile(r'(?<![\d.])' + NUM + r'\s*(?:个\s*)?(?:周|星期|礼拜|年(?!化|利率)|工作日|交易日|自然日|[yY]\b)')
-UNITS = {'k':Decimal('.1'),'kw':Decimal('1000'),'w':Decimal('1'),'e':Decimal('10000'),
+UNITS = {'k':Decimal('1000'),'kw':Decimal('1000'),'w':Decimal('1'),'e':Decimal('10000'),
          '万':Decimal('1'),'万元':Decimal('1'),'亿':Decimal('10000'),'亿元':Decimal('10000'),'元':Decimal('.0001')}
+UNITS.update({'千万': Decimal(1000), '千万元': Decimal(1000), '百万': Decimal(100), '百万元': Decimal(100), '个亿': Decimal(10000)})
+_SUM_UNIT = MONEY_UNIT_PATTERN
+_AMOUNT_SUM_RE = re.compile(
+    r'(?<![\d.])(?:' + AMOUNT_NUMBER_PATTERN + r'(?:[ \t]*' + _SUM_UNIT + r'(?![A-Za-z0-9]))?)'
+    r'(?:(?:[ \t]*[+＋])+[ \t]*' + AMOUNT_NUMBER_PATTERN + r'(?:[ \t]*' + _SUM_UNIT + r'(?![A-Za-z0-9]))?)+',
+    re.I,
+)
+_NEGATED_DIR_PHRASE_RE = re.compile(
+    r'(?:不(?:能|再|要|会|愿|想|做|用|可|敢|打算|准备)|没(?:法|办法|有办法|能力)|无法|别|无需|拒绝|禁止|暂不|先不|停止|取消)\s*'
+    r'(?:正回购|逆回购|出借|借出|融入|融出|借|出|收)|'
+    r'(?:出借|借出|融入|融出|借|出)\s*不(?:到|了|出去|去|成|下来|出来|动|行|着)|'
+    r'(?:借不出|融不出|收不到|收不了)'
+)
+_SETTLE_EXPLICIT_RE = re.compile(
+    r'(?:清算日?|结算日?|交收日?|起息日?)\s*(?:更正为|改为|改成|改到|调整为|调整到|调为|调到|调至|改|[:：])?\s*'
+    r'(T\s*\+\s*[01]|[今明][天日](?:\s*\+\s*[01])?|'
+    + _SETTLE_DATE + r'(?:\s*\+\s*[01])?(?!\s*(?:[+\d.]|万|亿|元|%))|'
+    r'\+\s*[01](?![0-9A-Za-z.]|\s*(?:万|亿|元|bp)))|'
+    r'(?:更正为|改为|改成|改到|调整为|调整到|调为|调到|调至|改)\s*(\+\s*[01])(?![0-9A-Za-z.]|\s*(?:万|亿|元|bp))',
+    re.I,
+)
 
 
 class ContextError(ValueError):
@@ -70,8 +98,20 @@ def _scope_date(message):
     return _date(message)
 
 
+def validate_deal_condition_rule(rule):
+    """只有缺省或空白才读取部署口径。显式错误不得降级成宽松配置。"""
+    if rule is None:
+        return ''
+    if isinstance(rule, str):
+        mode = rule.strip().lower()
+        if mode in ('', 'confirmed_or_oral', 'oral_required', 'four_elements_and_account'):
+            return mode
+    raise ContextError('DEAL_CONDITION_RULE_INVALID')
+
+
 def validate_message(message):
     if not isinstance(message,dict):raise ContextError('MESSAGE_OBJECT_REQUIRED')
+    validate_deal_condition_rule(message.get('deal_condition_rule'))
     for key in ('message_id','conversation_id','source_account_id','sender_id','message_time'):
         if not isinstance(message.get(key),str) or not message[key].strip():raise ContextError(key.upper()+'_REQUIRED')
     if message.get('message_direction') not in ('sent','received'):raise ContextError('MESSAGE_DIRECTION_INVALID')
@@ -94,7 +134,9 @@ def load_state(value, message):
         state = initial_state(message)
     if state.get('conversation_id') != message['conversation_id'] or state.get('source_account_id') != message['source_account_id']:
         raise ContextError('CONVERSATION_SCOPE_MISMATCH')
-    if state.get('business_date') != _scope_date(message) and not (message.get('reply_to_message_id') or message.get('reply_reference')):
+    if state.get('business_date') != _scope_date(message) and not (message.get('reply_to_message_id')
+            or message.get('reply_reference') or isinstance(message.get('reply_snapshot'), dict)
+            and message['reply_snapshot'].get('message_id')):
         raise ContextError('BUSINESS_DATE_SCOPE_MISMATCH')
     if not isinstance(state.get('inquiries'), list) or not isinstance(state.get('quotes'), list):
         raise ContextError('STATE_SHAPE_INVALID')
@@ -133,11 +175,55 @@ def _model_projection(value):
     return value
 
 
-def _record_source(state, message):
+def _money_private_conflict(message, state, ref=None):
+    """只比较已保存的私聊身份。旧态缺失 ID 时不得拿机构、联系人或会话号推测。"""
+    if message.get('conversation_type') == 'group' or not isinstance(state, dict):
+        return False
+    src = (state.get('sources') or {}).get(ref) or {}
+    known = [state.get('counterparty_id'), src.get('counterparty_id'), message.get('counterparty_id'),
+             message.get('reference_counterparty_id')]
+    im = message.get('im') if isinstance(message.get('im'), dict) else {}
+    if im.get('peer_id'):
+        known.append(im['peer_id'])
+    if not state.get('counterparty_id'):
+        known.extend(v.get('counterparty_id') for v in (state.get('sources') or {}).values()
+                     if isinstance(v, dict) and not v.get('ignored_reason'))
+    if ref:
+        known.extend(doc.get('counterparty_id') for doc in state.get('collateral_records') or []
+                     if ref in (doc.get('source_message_ids') or []))
+    for key in ('reply_reference', 'reply_snapshot'):
+        if isinstance(message.get(key), dict):
+            known.append(message[key].get('counterparty_id'))
+    ids = {str(v).strip() for v in known if v is not None and str(v).strip()}
+    if message.get('message_direction') == 'received':
+        # 原生私聊的 user_id 是实际发言账号；企点采集以 sender_id 为准，不能拿会话号代替。
+        if im.get('user_id'):
+            ids.add(str(im['user_id']).strip())
+        sender = str(message.get('sender_id') or '').strip()
+        display = (message.get('sender_id_is_display_name') is True
+                   and sender == str(message.get('sender_name') or '').strip()
+                   and sender == str(message.get('counterparty_name') or '').strip())
+        if sender and not display:
+            ids.add(sender)
+    return len(ids) > 1
+
+
+def _record_source(state, message, *, bind_peer=True):
     source = {k: message.get(k) for k in ("message_id", "sender_id", "message_direction", "message_time", "raw_text", "conversation_id", "source_account_id", "source_text_complete", "source_raw_text", "reply_to_message_id", "reply_reference", "target_quote_id")}
-    for opt_k in ("ocr_text_raw", "ocr_text_normalized", "transcription"):
-        if message.get(opt_k):
+    if type(message.get('target_ordinal')) is int and message['target_ordinal'] > 0:
+        source['target_ordinal'] = message['target_ordinal']
+    if (bind_peer and message.get('counterparty_id') and message.get('conversation_type') != 'group'
+            and message.get('source_text_complete') is not False and not _privacy_filtered(message)):
+        source['counterparty_id'] = message['counterparty_id']
+        state.setdefault('counterparty_id', message['counterparty_id'])
+    for opt_k in ("ocr_text_raw", "ocr_text_normalized", "transcription", "conversation_type", "source_sequence",
+                  "target_record_id", "collateral_record_id", "list_revision", "historical_reference_id",
+                  "reference_source_account_id", "reference_conversation_id", "reference_counterparty_id"):
+        if message.get(opt_k) is not None:
             source[opt_k] = message.get(opt_k)
+    if message.get('reply_snapshot'):
+        source['snapshot_digest'] = hashlib.sha256(json.dumps(
+            message['reply_snapshot'], ensure_ascii=False, sort_keys=True).encode()).hexdigest()
     if _privacy_filtered(message):
         source["privacy_filtered"] = True
     state.setdefault("sources", {})[message["message_id"]] = source
@@ -151,7 +237,7 @@ def _source_texts(state, message, source_ids):
         if not isinstance(mid, str):
             raise ContextError('SOURCE_ID_INVALID')
         source = message if mid == message['message_id'] else state.get('sources', {}).get(mid)
-        if not source:
+        if not source or (mid != message['message_id'] and source.get('diagnostic_only')):
             raise ContextError('SOURCE_NOT_AVAILABLE')
         if source.get('conversation_id') != message['conversation_id'] or source.get('source_account_id') != message['source_account_id']:
             raise ContextError('CROSS_CONVERSATION_SOURCE')
@@ -175,11 +261,17 @@ def _tenor(raw):
     return m[1]+('M' if m[2] in ('M','月','个月') else 'D')
 
 
+def _broken_tenor(text):
+    """只判定单元格或行边界打断的期限，不把分隔符删除后重新组数。"""
+    return bool(re.search(r'(?<!\d)0*[1-9]\d* *[^\S ]\s*(?:个月|[dDmM天日月])', _norm(text)))
+
+
 def _source_tenors(text):
     text=SETTLEMENT_SPAN.sub(' ',text)
     # 日期中的月、日不是期限。金额/利率掩码还会移除合法期限，因此这里只屏蔽日期。
     text=re.sub(r'(?<!\d)(?:\d{4}\s*年\s*)?\d{1,2}\s*月\s*\d{1,2}\s*[日号]|\d{4}[-/.]\d{1,2}[-/.]\d{1,2}日?', ' ', text)
-    return {_tenor(t) for t in re.findall(r'隔夜|O/N|(?<![A-Za-z])ON(?![A-Za-z])|[1-9]\d*\s*(?:个月|[dDmM天日月])',text,re.I)}
+    return {_tenor(t) for t in re.findall(r'隔夜|O/N|(?<![A-Za-z])ON(?![A-Za-z])|[1-9]\d*\s*(?:个月|[dDmM天日月])',text,re.I)
+            if not _broken_tenor(t)}
 
 
 def _financial_source(text,field):
@@ -189,29 +281,82 @@ def _financial_source(text,field):
     return handler(UNSUPPORTED_TENOR.sub(' ', SETTLEMENT_SPAN.sub(' ', text)), field)
 
 
-def _amounts(text):
-    values=[]
-    s=re.sub(r'(?<=\d),(?=\d{3}(?:\D|$))','',_financial_source(text,'amount_wan'))
-    for m in re.finditer(r'(?<![\d.])('+NUM+r')\s*(?:(kw|k|w|e)(?![A-Za-z0-9])|(亿元|万元|亿|万|元))',s,re.I):
-        values.append(float(Decimal(m[1])*UNITS[(m[2] or m[3]).lower()]))
-    # Unitless integers inside an explicitly monetary statement mean ten-thousands.
-    # Standalone replies need a question binding and are handled separately.
-    if re.search(r'借|出|金额|合计|改成|总计',s):
-        for m in re.finditer(r'(?<![A-Za-z0-9.])([1-9]\d*)(?=\s|[,，。!?？！]|$)',s):
-            if VALUE_END.match(s, m.end()):
-                values.append(float(m[1]))
+def _settlement_triple_from_term(term, message):
+    text = re.sub(
+        r'^\s*(?:清算日?|结算日?|交收日?|起息日?)\s*(?:更正为|改为|改成|改到|改用|调整为|调整到|调为|调到|调至|改)?\s*[:：]?\s*',
+        '', str(term or ''),
+    ).strip()
+    if not text:
+        return {}
+    digit = re.search(r'\+\s*([01])\s*$', text)
+    values = {'settlement_speed': 'T+' + digit[1] if digit else 'T+0', 'settlement_raw': text}
+    try:
+        today = datetime.fromisoformat(_date(message)).date()
+    except (KeyError, TypeError, ValueError, ContextError):
+        return values
+    head = re.sub(r'\s*\+\s*[01]\s*$', '', text)
+    if re.fullmatch(r'\d{8}', head):
+        head = head[:4] + '-' + head[4:6] + '-' + head[6:]
+    explicit = re.fullmatch(r'(?:(\d{4})[-/.年])?(0?[1-9]|1[0-2])[-/.月](0?[1-9]|[12]\d|3[01])日?', head)
+    if explicit:
+        try:
+            values['settlement_base_date'] = datetime(
+                int(explicit[1] or today.year), int(explicit[2]), int(explicit[3])
+            ).date().isoformat()
+        except ValueError:
+            return {}
+    elif head == '' or head.upper() == 'T' or head[:1] in ('今', '明'):
+        values['settlement_base_date'] = (today + timedelta(days=int(head.startswith('明')))).isoformat()
     return values
+
+
+def extract_settlement_triple(text, message):
+    """统一提取清算三元组 (settlement_speed, settlement_raw, settlement_base_date)。"""
+    norm = _norm(text)
+    if not norm:
+        return {}
+    m = SETTLEMENT_TERM.search(norm)
+    if m:
+        return _settlement_triple_from_term(m[0], message)
+    m2 = _SETTLE_EXPLICIT_RE.search(norm)
+    if m2:
+        return _settlement_triple_from_term(m2[1] or m2[2], message)
+    return {}
+
+
+def _money_numeric_source(text):
+    raw = unicodedata.normalize('NFKC', str(text or ''))
+    for pattern in (UNSUPPORTED_TENOR, SETTLEMENT_SPAN):
+        raw = pattern.sub(lambda m: ' ' * len(m[0]), raw)
+    return raw
+
+
+def _amount_sum_spans(text):
+    """与来源校验共用整段金额坐标，拒绝区间也包括非法分组与缺项。"""
+    handler = globals().get('financial_amount_spans')
+    if handler is None:
+        from huaxia.source_evidence import financial_amount_spans as handler
+    valid, rejected = handler(_money_numeric_source(text))
+    return [item for item in valid if len(item[3]) > 1], rejected
+
+
+def _amount_sums(text):
+    return _amount_sum_spans(text)[0]
+
+
+def _money_numbers(text, field):
+    handler = globals().get('numeric_source_values')
+    if handler is None:
+        from huaxia.source_evidence import numeric_source_values as handler
+    return handler(_money_numeric_source(text), field, include_parts=False, contextual=True)
+
+
+def _amounts(text):
+    return _money_numbers(text, 'amount_wan')
 
 
 def _rates(text):
-    s=_financial_source(text,'rate_pct')
-    values=[]
-    for m in re.finditer(r'(?<![\d.])('+NUM+r')\s*(%)?',s):
-        before=s[max(0,m.start()-8):m.start()];after=s[m.end():m.end()+5]
-        if re.match(r'\s*(?:bp|kw|k|w|e|亿|万|元|天|日|d|D|m|M|个月|年)',after,re.I):continue
-        if re.search(r'折扣|折算|打折',before) or re.match(r'折',after):continue
-        if '.' in m[1] or m[2]:values.append(float(m[1]))
-    return values
+    return _money_numbers(text, 'rate_pct')
 
 
 def _quote_limits(text):
@@ -222,12 +367,18 @@ def _quote_limits(text):
     return {'min_ticket_wan':max(limits) if limits else None,'unresolved_quote_conditions':marker and not limits}
 
 
-def _quote_amount_eligible(quote,amount):
+def _quote_amount_eligible(quote,amount,raw=''):
     if quote.get('status') in ('cancelled','withdrawn') or quote.get('superseded_by_quote_id'):return False
     # Conditional expressions are displayable facts, not an unconditional base
     # price. A caller must evaluate the amount branch before applying that rate.
     if quote.get('condition_evaluation_required'):return False
     if quote.get('unresolved_quote_conditions'):return False
+    if quote.get('independent_offer'):
+        eligible = globals().get('qc_tier_eligible')
+        if eligible is None:
+            from huaxia.quote_conditions import qc_tier_eligible as eligible
+        if not eligible(quote['fields'], amount, raw):
+            return False
     minimum=quote.get('min_ticket_wan')
     return minimum is None or (amount is not None and not isinstance(amount,bool) and amount>=minimum)
 
@@ -244,9 +395,50 @@ def _quote_side_eligible(quote, inquiry, state, message=None):
     return bool(creator_dir and q_dir != creator_dir)
 
 
-def _quote_price_eligible(quote,inquiry,state):
+def _pledge_evidence(inquiry, state, message=None):
+    """选已绑定询价最近一次明示的押品，金额和报户短句不能冲掉原有押品限制。"""
+    mid = inquiry.get('pledge_message_id') or inquiry.get('created_message_id')
+    source = message if message and message.get('message_id') == mid else (state.get('sources') or {}).get(mid)
+    if not source or source.get('source_text_complete') is False:
+        return ''
+    return source.get('raw_text') or ''
+
+
+def _update_quote_pledge(inquiry, quote, message):
+    """有效档位的条件只由本轮明示承接、修改更新。保留原话来源以便后续重新校验。"""
+    if not quote or not quote.get('independent_offer') or message.get('source_text_complete') is False:
+        return False
+    required = quote.get('fields') or {}
+    if not (required.get('collateral_types') or required.get('rating_requirement_raw')):
+        return False
+    raw = message.get('raw_text') or ''
+    if not re.search(r'[押压]|评级|(?:改|换)(?:成|为)?(?:利率债|信用债|存单|国债|政金债)', raw):
+        return False
+    terms = globals().get('qc_pledge_terms')
+    if terms is None:
+        from huaxia.quote_conditions import qc_pledge_terms as terms
+    kinds, ratings = terms(raw)
+    if not (kinds or ratings or re.search(r'不(?:能|再|想|可|用)?[押压]|改押|换押', raw)):
+        return False
+    mid = message['message_id']
+    inquiry['pledge_message_id'] = mid
+    source = inquiry.setdefault('field_sources', {})
+    fields = inquiry['fields']
+    negative = bool(re.search(r'不(?:能|再|想|可|用)?[押压]|不收|不接受|不含|除外|不要|或者|不再用|不能用|拒绝', raw))
+    for key, value in (('collateral_types', kinds), ('rating_requirement_raw', ratings[0] if len(ratings)==1 else None)):
+        if value and not negative:
+            fields[key] = value
+            source[key] = {'kind': 'explicit', 'message_ids': [mid], 'evidence_complete': True}
+        else:
+            fields.pop(key, None)
+            source.pop(key, None)
+    return True
+
+
+def _quote_price_eligible(quote,inquiry,state,message=None):
     fields=inquiry['fields']
-    return (quote.get('source_text_complete') is not False and all(_proof_complete(quote['field_sources'].get(k,{}),state) for k in ('funding_direction','tenor','rate_pct')) and _quote_amount_eligible(quote,fields.get('amount_wan')) and
+    evidence = _pledge_evidence(inquiry, state, message)
+    return (quote.get('source_text_complete') is not False and all(_proof_complete(quote['field_sources'].get(k,{}),state) for k in ('funding_direction','tenor','rate_pct')) and _quote_amount_eligible(quote,fields.get('amount_wan'),evidence) and
             quote['fields'].get('tenor')==fields.get('tenor') and quote['fields'].get('funding_direction')==fields.get('funding_direction') and
             _quote_side_eligible(quote,inquiry,state) and
             (not inquiry.get('counterparty_sender_id') or quote['message_direction']=='sent' or quote['sender_id']==inquiry['counterparty_sender_id']))
@@ -257,7 +449,7 @@ def _number(value,key):
         raise ContextError(key.upper()+'_NOT_NUMBER')
     try:finite=math.isfinite(value)
     except OverflowError:finite=False
-    if (not finite or value < 0 or (key == 'amount_wan' and value == 0)
+    if (not finite or value < 0 or (key == 'amount_wan' and value < 1)
             or (key == 'rate_pct' and value > 100)):
         raise ContextError(key.upper() + '_OUT_OF_RANGE')
 
@@ -271,9 +463,17 @@ _RELATIVE_VALUE = re.compile(
 
 
 def _exact_money_terms(raw, amounts=(), rates=()):
-    """校验报价提议或清单行。区间、门槛和带符号的量价不能当作精确值。"""
+    """校验报价提议或清单行。区间、门槛、带符号以及低于 1 万元的量价不能当作精确值。"""
     if _RELATIVE_VALUE.search(SETTLEMENT_SPAN.sub(' ', raw)):
         return False
+    raw_nc = re.sub(r'(?<=\d),(?=\d{3}(?:\D|$))', '', str(raw or ''))
+    _, rejected_sums = _amount_sum_spans(raw)
+    if rejected_sums:
+        return False
+    s = _financial_source(raw_nc, 'amount_wan')
+    for m in re.finditer(r'(?<![\d.])(' + NUM + r')\s*(?:(kw|k|w|e)(?![A-Za-z0-9])|(亿元|万元|亿|万|元))', s, re.I):
+        if float(Decimal(m[1]) * UNITS[(m[2] or m[3]).lower()]) < 1.0:
+            return False
     try:
         for value in amounts:
             _number(value, 'amount_wan')
@@ -333,7 +533,7 @@ def _explicit_quote_reprice(raw):
 
 
 def _direction_from_source(source,subject):
-    s=_norm(source['raw_text'])
+    s=_NEGATED_DIR_PHRASE_RE.sub(lambda m: ' ' * len(m.group(0)), _norm(source['raw_text']))
     # A direct receiver-directed question ("出不/借吗/出不出/借不借/有老板出.../你们出...吗/能出吗") addresses the receiver, not its sender.
     if subject in (None,'sender'):
         asked_lender=re.search(r'(?<!不)(?<!没)(?<!未)(?:有老板|谁|求)(?:能|可(?:以)?)?出出?',s)
@@ -465,17 +665,41 @@ def _interrupted_quote_refs(state, message):
     negated = globals().get('CG_NEGATED')
     if negated is None:
         from huaxia.context_guards import CG_NEGATED as negated
+    ordinal = globals().get('CG_ORDINAL')
+    if ordinal is None:
+        from huaxia.context_guards import CG_ORDINAL as ordinal
     order = state.get('seen_message_ids') or []
     sources = state.get('sources') or {}
     # 正反问和询问剩余额度不等于停报。在某一期限停报不影响其他期限。
     halted_at = {}
+    halted_origins = set()
     for index, mid in enumerate(order):
-        text = (sources.get(mid) or {}).get('raw_text') or ''
+        source = sources.get(mid) or {}
+        if source.get('collateral_only'):
+            continue
+        if source.get('halted_offer_message_id'):
+            halted_origins.add(source['halted_offer_message_id'])
+            continue
+        # 定位到档位的撤销已按 quote_id 记账。未通过归属校验的请求也不能变成整组停报。
+        if source.get('quote_withdrawal_checked'):
+            continue
+        text = source.get('raw_text') or ''
         if not (interrupted.search(text) or negated.search(text)
                 or re.search(r'先不|不做|不融|不放|已停|停止|结束|撤销|取消|作废|无效|已满|不用了|另议', text)):
             continue
+        # 单档拒绝、撤单或待核不能扩展成同一消息下其他报价的停报事实。
+        if (source.get('target_quote_id') or source.get('target_ordinal') is not None
+                or ordinal.search(text) or re.search(r'[这那]档', text)):
+            continue
+        if re.search(r'撤|取消|作废', text):
+            reply = source.get('reply_reference')
+            ref = source.get('reply_to_message_id') or (reply.get('message_id') if isinstance(reply, dict) else None)
+            linked = (state.get('message_quote_links') or {}).get(ref) if isinstance(ref, str) else []
+            if any((state.get('business_quotes') or {}).get(k, {}).get('entity_type') == 'inquiry'
+                   for k in linked or []):
+                continue
         for clause in re.split(r'[\n，,；;。！!]', text):
-            if re.search(r'(?:吗|么|呢|[?？])\s*[~～]*\s*$', clause):
+            if re.search(r'(?:吗|么|呢|[?？])\s*[~～]*\s*$|(?:撤销|作废|取消)\s*成交|成交\s*(?:撤销|作废|取消)', clause):
                 continue
             plain = re.sub(r'有没有|借不借|出不出|放不放|做不做|收不收|要不要|能不能|是不是', '', clause)
             if not (interrupted.search(plain) or negated.search(plain)
@@ -483,7 +707,7 @@ def _interrupted_quote_refs(state, message):
                 continue
             for term in _source_tenors(plain) or (None,):
                 halted_at[term] = index
-    if not halted_at:
+    if not halted_at and not halted_origins:
         return set()
     ranks = {mid: i for i, mid in enumerate(order)}
     closed = set()
@@ -491,7 +715,7 @@ def _interrupted_quote_refs(state, message):
         source = quote.get('source_message_id')
         term = (quote.get('fields') or {}).get('tenor')
         threshold = max(halted_at.get(term, -1), halted_at.get(None, -1))
-        if threshold >= 0 and ranks.get(source, -1) <= threshold:
+        if source in halted_origins or (threshold >= 0 and ranks.get(source, -1) <= threshold):
             closed.update(x for x in (quote.get('quote_id'), quote.get('business_quote_id'), source) if x)
     return closed
 
@@ -508,6 +732,27 @@ def _quote_inheritance(state,inquiry,message):
     # 引用一档后，后续报量、调整量也只能沿用该档。不能转去最近一张同期限行情取价。
     quote_id = inquiry.get('source_quote_id')
     if quote_id:
+        # 原报价同组明确列了不同期限。接量方紧接着表明“某期限吧”时，只能选同组唯一有效的该期限档。
+        # 普通改量、换押品和另起报价一律不能借此换档。
+        if (inquiry.get('status') == 'draft' and not inquiry.get('issues')
+                and inquiry.get('created_message_id') == state.get('last_message_id')
+                and not any(message.get(k) for k in ('reply_to_message_id', 'reply_reference', 'target_quote_id',
+                                                     'target_ordinal', 'reply_snapshot'))
+                and re.fullmatch(r'\s*(?:隔夜|O/N|ON|[1-9]\d{0,2}\s*(?:[DM天日]|个月))\s*吧[~～。!！\s]*',
+                                 message.get('raw_text') or '', re.I)):
+            origin = next((q for q in state['quotes'] if q.get('quote_id') == quote_id), None)
+            request = state.get('sources', {}).get(inquiry['created_message_id']) or {}
+            if (origin and origin['fields'].get('tenor') != f['tenor'] and not origin.get('independent_offer')
+                    and origin.get('version', 1) == inquiry.get('source_quote_version', 1)
+                    and quote_id not in closed and origin.get('status') not in ('cancelled','withdrawn')
+                    and not origin.get('superseded_by_quote_id') and not origin.get('condition_evaluation_required')
+                    and request.get('sender_id') == message['sender_id']
+                    and request.get('message_direction') == message['message_direction'] != origin.get('message_direction')):
+                peers = [q for q in quotes if q.get('source_message_id') == origin.get('source_message_id')
+                         and not q.get('independent_offer') and q.get('sender_id') == origin.get('sender_id')
+                         and _quote_amount_eligible(q, f.get('amount_wan'), _pledge_evidence(inquiry, state, message))]
+                if len(peers) == 1 and all(_instant(q) <= _instant(peers[0]) for q in quotes):
+                    quote_id = peers[0]['quote_id']
         quotes = [q for q in quotes if q.get('quote_id') == quote_id]
     elif inquiry.get('created_message_id') == message.get('message_id'):
         reference = globals().get('am_reference')
@@ -521,8 +766,9 @@ def _quote_inheritance(state,inquiry,message):
             qids = {message['target_quote_id']}
         if qids and any(q['quote_id'] in qids for q in state['quotes']):
             quotes = [q for q in quotes if q['quote_id'] in qids]
-    eligible=[q for q in quotes if _quote_amount_eligible(q,f.get('amount_wan'))]
-    if quotes and not eligible:
+    evidence = _pledge_evidence(inquiry, state, message)
+    eligible=[q for q in quotes if _quote_amount_eligible(q,f.get('amount_wan'),evidence)]
+    if (quote_id or quotes) and not eligible:
         if 'QUOTE_CONDITIONS_UNMET' not in inquiry.setdefault('issues',[]):inquiry['issues'].append('QUOTE_CONDITIONS_UNMET')
     if eligible:inquiry['issues']=[x for x in inquiry.get('issues',[]) if x!='QUOTE_CONDITIONS_UNMET']
     quotes=eligible
@@ -535,8 +781,12 @@ def _quote_inheritance(state,inquiry,message):
     if len({q['fields']['rate_pct'] for q in recent})!=1:
         inquiry.setdefault('issues',[]).append('AMBIGUOUS_QUOTE_PRICE');return
     q=recent[-1]
+    inquiry.update(source_quote_id=q['quote_id'], source_quote_version=q.get('version', 1))
+    if q.get('independent_offer'):
+        _update_quote_pledge(inquiry, q, message)
     f['rate_pct']=q['fields']['rate_pct']
-    inquiry['field_sources']['rate_pct']={'message_ids':[q['source_message_id']],'kind':'matched_quote','quote_id':q['quote_id']}
+    inquiry['field_sources']['rate_pct']={'message_ids':[q['source_message_id']],'kind':'matched_quote',
+                                          'quote_id':q['quote_id'],'quote_version':q.get('version', 1)}
     if q['message_direction']=='received' and not inquiry.get('counterparty_sender_id'):
         inquiry['counterparty_sender_id']=q['sender_id']
 
@@ -730,7 +980,6 @@ def _patch(state,inquiry,fields,sources,event,message):
             changed['amount_wan']={'old':inquiry['fields']['amount_wan'],'new':None}
             inquiry['fields']['amount_wan']=None;inquiry['field_sources'].pop('amount_wan',None)
     if inquiry.get('inquiry_id')=='quote':
-        if re.search(NUM+r'\s*\+\s*'+NUM,message['raw_text']):fields.pop('amount_wan',None)
         if fields.get('rate_pct') is not None and fields['rate_pct'] not in _rates(message['raw_text']):fields.pop('rate_pct',None)
     if re.search(r'^\s*\d{2,3}\s*(?:来|给我)',message['raw_text']):
         # A two-digit counteroffer question is not a grounded decimal price.
@@ -749,14 +998,14 @@ def _patch(state,inquiry,fields,sources,event,message):
     delta=event.get('amount_delta_wan')
     computed_total=None
     if delta is not None:
-        if isinstance(delta,bool) or not isinstance(delta,(int,float)) or not math.isfinite(delta) or not old_amount:
+        if isinstance(delta,bool) or not isinstance(delta,(int,float)) or not math.isfinite(delta) or not old_amount or abs(delta) < 1:
             raise ContextError('AMOUNT_DELTA_INVALID')
         raw=message['raw_text']
         if delta>0 and not re.search(r'加|增|多发',raw):raise ContextError('INCREASE_WITHOUT_EVIDENCE')
         if delta<0 and not re.search(r'减|少发|少借',raw):raise ContextError('DECREASE_WITHOUT_EVIDENCE')
         amounts=_amounts(raw)
         if not amounts:
-            amounts=[float(m) for m in re.findall(r'(?:加|增|多发|减|少发|少借)\s*('+NUM+r')',raw)]
+            amounts=[float(m) for m in re.findall(r'(?:加|增|多发|减|少发|少借)\s*('+NUM+r')',raw) if float(m) >= 1.0]
         if not any(abs(abs(delta)-a)<1e-8 for a in amounts):raise ContextError('DELTA_NOT_IN_SOURCE')
         computed_total=float(Decimal(str(old_amount))+Decimal(str(delta)));_number(computed_total,'amount_wan')
         if fields.get('amount_wan') is not None and abs(fields['amount_wan']-computed_total)>1e-8:raise ContextError('TOTAL_DELTA_CONFLICT')
@@ -885,10 +1134,17 @@ def _patch(state,inquiry,fields,sources,event,message):
                     raise ContextError('TARGET_AMBIGUOUS')
         if unchanged and event.get('resolve_issues'):evidence=[message]
         if key=='rate_pct' and not shorthand_basis and value not in _rates(message['raw_text']):
-            related_quotes=[q for q in state.get('quotes',[]) if q['source_message_id'] in ids and q['fields'].get('rate_pct')==value]
+            related_quotes=[q for q in state.get('quotes',[]) if q['fields'].get('rate_pct')==value
+                            and set((q.get('field_sources', {}).get(key) or {}).get('message_ids')
+                                    or [q['source_message_id']]).intersection(ids)]
             if related_quotes:
                 amount=fields.get('amount_wan',inquiry['fields'].get('amount_wan'))
-                eligible=[q for q in related_quotes if _quote_amount_eligible(q,amount)]
+                eligible=[q for q in related_quotes if _quote_amount_eligible(q,amount,message['raw_text'])]
+                # 多期限共用一条价格证据，不能因来源时间相同而绑定到第一档。
+                tenor = fields.get('tenor') or inquiry['fields'].get('tenor')
+                if tenor and len(related_quotes) > 1:
+                    period = _tenor(tenor)
+                    eligible = [q for q in eligible if q['fields'].get('tenor') == period]
                 if not eligible:
                     if 'QUOTE_CONDITIONS_UNMET' not in inquiry.setdefault('issues',[]):inquiry['issues'].append('QUOTE_CONDITIONS_UNMET')
                     continue
@@ -921,6 +1177,15 @@ def _patch(state,inquiry,fields,sources,event,message):
         changed[key]={'old':inquiry['fields'].get(key),'new':value}
         if unchanged:changed[key]['evidence_strengthened']=True
         inquiry['fields'][key]=value
+        if key=='amount_wan':
+            ev_text='\n'.join(s['raw_text'] for s in evidence)
+            matched_sum=next((parts for _,_,total,parts in _amount_sums(ev_text) if abs(total-value)<1e-8), None)
+            if event.get('amount_parts_wan') and event['amount_parts_wan'] != matched_sum:
+                raise ContextError('AMOUNT_PARTS_SOURCE_CONFLICT')
+            if matched_sum:
+                inquiry['fields']['amount_parts_wan']=list(matched_sum)
+            elif not unchanged and 'amount_parts_wan' in inquiry['fields']:
+                inquiry['fields']['amount_parts_wan'] = []
         if key=='rate_pct':inquiry['price_under_negotiation']=False
         inquiry['field_sources'][key]={'message_ids':ids,'kind':'explicit_delta' if key=='amount_wan' and computed_total is not None else ('explicit' if ids==[message['message_id']] else 'same_inquiry_context')}
         proof=inquiry['field_sources'][key]
@@ -930,7 +1195,9 @@ def _patch(state,inquiry,fields,sources,event,message):
             proof['base_inquiry_version']=inquiry.get('version')
         if shorthand_basis:proof.update(kind='contextual_rate_shorthand',base_message_id=shorthand_basis[1])
         if rate_quote:
-            inquiry['field_sources'][key].update(kind='matched_quote',quote_id=rate_quote['quote_id'])
+            inquiry.update(source_quote_id=rate_quote['quote_id'], source_quote_version=rate_quote.get('version', 1))
+            inquiry['field_sources'][key].update(kind='matched_quote',quote_id=rate_quote['quote_id'],
+                                                 quote_version=rate_quote.get('version', 1))
         if key=='rate_pct' and value in _rates(message['raw_text']):inquiry['issues']=[x for x in inquiry.get('issues',[]) if x!='QUOTE_CONDITIONS_UNMET']
     clear=event.get('clear_fields') or []
     if not isinstance(clear,list) or any(k not in CONTEXT_FIELDS for k in clear):raise ContextError('CLEAR_FIELDS_INVALID')
@@ -951,6 +1218,16 @@ def _p5_fill_tenor_siblings(state,message):
     if len(tenors)<2 or len(set(_rates(raw)))!=1 or len(_amounts(raw))>1:return
     mine=[q for q in state['quotes'] if q.get('source_message_id')==message['message_id'] and not q.get('superseded_by_quote_id')]
     priced=[q for q in mine if q['fields'].get('rate_pct') is not None and q['fields'].get('funding_direction')]
+    if len(priced)>1 and len(priced)<len(mine):
+        # 仅单行前置共用利率可排除已从首档承价的分档，金额、门槛及独立行仍逐档核对。
+        shared = globals().get('_FB_SHARED_RATE')
+        if shared is None:
+            from huaxia.funding_blocks import _FB_SHARED_RATE as shared
+        strip = globals().get('cg_strip_broker')
+        if strip is None:
+            from huaxia.context_guards import cg_strip_broker as strip
+        if shared.fullmatch(strip(raw).strip()):
+            priced=[q for q in priced if not q.get('split_from_quote_id')]
     if len(priced)!=1:return
     base=priced[0]
     for q in mine:
@@ -980,17 +1257,58 @@ def _state_output(state,changes,message,status='ok'):
             'source_text_complete':message.get('source_text_complete',True)}
 
 
-def _structured_quote_events(message,state):
+def _structured_quote_events(message,state, *, independent_only=False):
     handler=globals().get('structured_quote_events')
     if handler is None:
         from huaxia.quote_conditions import structured_quote_events as handler
-    return handler(message,globals(),state)
+    return handler(message,globals(),state,independent_only=independent_only)
+
+
+def _split_conflict(original, message):
+    out = _state_output(original, [], message, 'needs_clarification')
+    out['issues'].append({'message_id':message['message_id'], 'code':'SPLIT_PAYMENT_CONFLICT'})
+    return out
+
+
+def _split_conserved(state, message, amounts):
+    # 即使模型已给 update，也须检查最终写入的逐户分量，不能在原总量之外再加一笔。
+    split = state['explicit_split']
+    rows = [i for i in state['inquiries'] if i.get('status') != 'cancelled']
+    if len(rows) != len(amounts) or not all(i['fields'].get('amount_wan') for i in rows):
+        return False
+    if sorted(i['fields']['amount_wan'] for i in rows) != sorted(amounts):
+        return False
+    names = set()
+    for item in rows:
+        fields = item['fields']
+        if item.get('field_sources', {}).get('amount_wan', {}).get('message_ids') != [message['message_id']]:
+            return False
+        for slot in ('our_account_raw', 'counterparty_account_raw'):
+            name = fields.get(slot)
+            if not name:
+                continue
+            if (item['inquiry_id'] == split['parent_id'] and split['fields'].get(slot)
+                    and name != split['fields'][slot]):
+                return False
+            matches = [line for line in message['raw_text'].splitlines() if name in line]
+            if len(matches) != 1 or _amounts(matches[0]) != [fields['amount_wan']] or (slot, name) in names:
+                return False
+            names.add((slot, name))
+    return True
 
 
 def apply_events(message,state,events):
     message=validate_message(copy.deepcopy(message));state=load_state(state,message)
+    if _money_private_conflict(message, state, message.get('reply_to_message_id')):
+        out = _state_output(state, [], message, 'needs_clarification')
+        out['issues'].append({'message_id': message['message_id'], 'code': 'REFERENCE_PARTICIPANT_MISMATCH'})
+        out['message_analysis'] = {'intent': 'OTHER', 'observation_only': True, 'target_quote_id': None,
+                                   'target_resolution': 'REFERENCE_PARTICIPANT_MISMATCH'}
+        return out
     existing=state.get('sources',{}).get(message['message_id'])
-    tracked=message['message_id'] in state.get('seen_message_ids',[]) or message['message_id'] in state.get('message_quote_links',{}) or any(q.get('source_message_id')==message['message_id'] for q in state['quotes'])
+    tracked=(message['message_id'] in state.get('seen_message_ids',[]) or message['message_id'] in state.get('message_quote_links',{})
+             or message['message_id'] in state.get('collateral_seen_ids',[])
+             or any(q.get('source_message_id')==message['message_id'] for q in state['quotes']))
     if existing and tracked:
         old_raw=existing.get('source_raw_text') if existing.get('source_raw_text') is not None else existing.get('raw_text')
         new_raw=message.get('source_raw_text') if message.get('source_raw_text') is not None else message.get('raw_text')
@@ -999,15 +1317,27 @@ def apply_events(message,state,events):
             raw_same=(hashlib.sha256(str(new_raw or '').encode('utf-8')).hexdigest()==digest)
         else:
             raw_same=(old_raw==new_raw)
-        if (not raw_same) or any(existing.get(k)!=message.get(k) for k in ('sender_id','message_direction','message_time','reply_to_message_id','reply_reference','target_quote_id')):
+        signature = (hashlib.sha256(json.dumps(message['reply_snapshot'], ensure_ascii=False, sort_keys=True).encode()).hexdigest()
+                     if message.get('reply_snapshot') else None)
+        if (not raw_same or signature != existing.get('snapshot_digest') or any(existing.get(k)!=message.get(k) for k in (
+                'sender_id','message_direction','message_time','reply_to_message_id','reply_reference','target_quote_id',
+                'target_ordinal','target_record_id','collateral_record_id','list_revision','historical_reference_id',
+                'reference_conversation_id','reference_source_account_id'))):
             out=_state_output(state,[],message,'needs_clarification')
             out['issues'].append({'message_id':message['message_id'],'code':'MESSAGE_ID_CONTENT_CONFLICT'})
             return out
         return _state_output(state,[],message,'duplicate')
     if message['message_id'] in state.get('seen_message_ids',[]):return _state_output(state,[],message,'duplicate')
     if state.get('last_message_time') and _instant(message)<_instant({'message_time':state['last_message_time']}):
-        state.setdefault('blocked_inquiries',{}).update({i['inquiry_id']:message['message_id'] for i in state['inquiries'] if i['status']!='cancelled'})
-        out=_state_output(state,[],message,'needs_clarification');out['final_results']=[]
+        collateral = bool(events and all(isinstance(ev, dict) and ev.get('event_type') == 'collateral' for ev in events))
+        if not collateral:
+            state.setdefault('blocked_inquiries',{}).update({i['inquiry_id']:message['message_id'] for i in state['inquiries'] if i['status']!='cancelled'})
+        out=_state_output(state,[],message,'needs_clarification')
+        if collateral:
+            out['message_analysis'] = {'intent':'OTHER', 'collateral_only':True,
+                                       'target_resolution':'LATE_MESSAGE_REPLAY_REQUIRED'}
+        else:
+            out['final_results']=[]
         out['issues']=out['issues']+[{'message_id':message['message_id'],'code':'LATE_MESSAGE_REPLAY_REQUIRED'}]
         return out
     if not isinstance(events,list) or len(events)>40:raise ContextError('EVENTS_INVALID')
@@ -1039,8 +1369,12 @@ def apply_events(message,state,events):
                 and ev.get('reason') == 'CONFLICTING_AMOUNT_REQUIRES_CLARIFICATION')) for ev in events)
             and sum(ev['event_type'] == 'open' for ev in events) == 1):
         events.sort(key=lambda ev: ev['event_type'] != 'open')
-    follow_on=re.fullmatch(r'\s*(?:再来|再要|另来)\s*'+NUM+r'\s*(?:kw|k|w|e|亿元|万元|亿|万)\s*(?:可以不|可以吗|行吗|吧)?[?？!！。~～]?\s*',message['raw_text'],re.I)
-    if follow_on and len(active)==1 and len(_amounts(message['raw_text']))==1 and (message.get('conversation_type')!='group' or active[0].get('counterparty_sender_id')==message['sender_id']):
+    strip_broker = globals().get('cg_strip_broker')
+    if strip_broker is None:
+        from huaxia.context_guards import cg_strip_broker as strip_broker
+    follow_raw = strip_broker(message['raw_text'])
+    follow_on=re.fullmatch(r'\s*(?:再来|再要|另来)\s*'+NUM+r'\s*(?:kw|k|w|e|亿元|万元|亿|万)\s*(?:可以不|可以吗|行吗|吧)?[?？!！。~～]?\s*',follow_raw,re.I)
+    if follow_on and len(active)==1 and len(_amounts(follow_raw))==1 and (message.get('conversation_type')!='group' or active[0].get('counterparty_sender_id')==message['sender_id']):
         parent=active[0]
         state['explicit_follow_on']={'message_id':message['message_id'],'parent_id':parent['inquiry_id'],'fields':copy.deepcopy(parent['fields']),'field_sources':copy.deepcopy(parent['field_sources']),'counterparty_sender_id':parent.get('counterparty_sender_id')}
         # The entire message is one new amount request, so no extra model event
@@ -1050,7 +1384,7 @@ def apply_events(message,state,events):
             if isinstance(event,dict) and event.get('event_type') in ('open','update'):
                 event['event_type']='open';event.pop('target_id',None)
                 event['fields']={k:v for k,v in event.get('fields',{}).items() if k not in ('our_account_raw','counterparty_account_raw','our_trader_raw','counterparty_trader_raw')}
-                event['fields']['amount_wan']=_amounts(message['raw_text'])[0]
+                event['fields']['amount_wan']=_amounts(follow_raw)[0]
                 event.setdefault('field_sources',{})['amount_wan']=[message['message_id']]
                 for key in ('funding_direction','tenor','rate_pct'):
                     if parent['fields'].get(key) is not None:
@@ -1059,15 +1393,36 @@ def apply_events(message,state,events):
                 break
     split_text=re.sub(r'(?:合计|总计|总量)\s*'+NUM+r'\s*(?:kw|k|w|e|亿元|万元|亿|万)', '', message['raw_text'],flags=re.I)
     split_amounts=_amounts(split_text)
-    split_agreed=any(re.search(r'拆\s*[一二三四五六七八九两0-9]+\s*笔',state['sources'].get(mid,{}).get('raw_text','')) for mid in state.get('seen_message_ids',[])[-10:])
-    split_agreed=split_agreed or bool(re.search(r'(?:拆成|分为|分成)\s*[一二三四五六七八九两0-9]+\s*笔',message['raw_text']))
-    if len(active)==1 and len(split_amounts)>=2 and '\n' in message['raw_text'] and split_agreed and active[0]['fields'].get('amount_wan') is not None and abs(sum(split_amounts)-active[0]['fields']['amount_wan'])<1e-8:
-        parent=active[0]
-        state['explicit_split']={'message_id':message['message_id'],'parent_id':parent['inquiry_id'],'fields':copy.deepcopy(parent['fields']),'field_sources':copy.deepcopy(parent['field_sources']),'counterparty_sender_id':parent.get('counterparty_sender_id')}
-        if not any(e.get('event_type')=='update' and e.get('target_id')==parent['inquiry_id'] for e in events):
-            for event in events:
-                if event.get('event_type')=='open' and event.get('fields',{}).get('amount_wan') in split_amounts:
-                    event['event_type']='update';event['target_id']=parent['inquiry_id'];break
+    split_parent = None
+    if (active and '\n' in message['raw_text']
+            and any(isinstance(x, dict) and x.get('event_type') in ('open', 'update') for x in events)):
+        plan = globals().get('fb_split_plan')
+        if plan is None:
+            from huaxia.funding_blocks import fb_split_plan as plan
+        count, split = plan(message, state, globals(), active, updates_parent=any(
+            isinstance(ev, dict) and ev.get('event_type') == 'update' for ev in events))
+        if split == []:
+            return _split_conflict(original, message)
+        if split:
+            events = split
+        if count and (len(split_amounts) >= 2 or len(events) > 1 and any(
+                isinstance(ev, dict) and ev.get('event_type') == 'open' for ev in events)):
+            parent = active[0]
+            total = sum(Decimal(str(n)) for n in split_amounts)
+            if (count != len(split_amounts) or not parent['fields'].get('amount_wan')
+                    or total != Decimal(str(parent['fields']['amount_wan']))
+                    or any(not isinstance(ev, dict) or ev.get('event_type') not in ('open', 'update')
+                           or ev.get('target_id') not in (None, parent['inquiry_id']) for ev in events)):
+                return _split_conflict(original, message)
+            split_parent = parent['inquiry_id']
+            state['explicit_split'] = {'message_id':message['message_id'], 'parent_id':split_parent,
+                'fields':copy.deepcopy(parent['fields']), 'field_sources':copy.deepcopy(parent['field_sources']),
+                'counterparty_sender_id':parent.get('counterparty_sender_id')}
+            if not any(ev.get('event_type') == 'update' for ev in events):
+                for event in events:
+                    if event.get('event_type') == 'open' and isinstance(event.get('fields'), dict) and event['fields'].get('amount_wan') in split_amounts:
+                        event.update(event_type='update', target_id=split_parent)
+                        break
     try:
         canonical_quotes=_structured_quote_events(message,state) if any(isinstance(e,dict) and 'structured_quote_index' in e for e in events) else None
         offer_lines = []
@@ -1136,6 +1491,8 @@ def apply_events(message,state,events):
                         'condition_evaluation_required':bool(fields['pricing_conditions']),
                         'condition_schema_version':'quote-conditions-1.0',
                         'extraction_status':'needs_review' if not complete or missing_basis else 'parsed'})
+                    if canonical.get('independent_offer'):
+                        state['quotes'][-1].update(independent_offer=True, publication=True)
                     if base:
                         base['superseded_by_quote_id']=state['quotes'][-1]['quote_id']
                         state['quotes'][-1]['replaces_quote_id']=base['quote_id']
@@ -1254,7 +1611,7 @@ def apply_events(message,state,events):
             if inquiry['status']=='cancelled' and kind=='update':raise ContextError('CANCELLED_INQUIRY_REQUIRES_NEW_OPEN')
             before=copy.deepcopy(inquiry)
             if kind=='cancel':
-                if not re.search(r'不借|不出|不要|不加|取消|撤单|撤了|作废|不用了|算了|撤回|withdraw',message['raw_text'],re.I):raise ContextError('CANCEL_WITHOUT_EVIDENCE')
+                if not re.search(r'不借|不出|不要|不加|取消|撤销|撤单|撤了|(?<!不)撤|不做|作废|不用了|算了|撤回|withdraw',message['raw_text'],re.I):raise ContextError('CANCEL_WITHOUT_EVIDENCE')
                 inquiry['status']='cancelled';changed={'status':{'old':before['status'],'new':'cancelled'}}
             elif kind=='ambiguous':
                 reason = event.get('reason') or 'REFERENCE_AMBIGUOUS'
@@ -1273,15 +1630,40 @@ def apply_events(message,state,events):
                 patch_fields=event.get('fields',{})
                 if keep_resolution:patch_fields={k:v for k,v in patch_fields.items() if before['fields'].get(k)!=v}
                 changed=_patch(state,inquiry,patch_fields,event.get('field_sources'),event,message)
+                if kind=='open' and not inquiry['fields'].get('settlement_speed'):
+                    open_src = _multi_row_source(message, patch_fields, event)
+                    src_raw = open_src.get('raw_text', '')
+                    if not any(not SETTLEMENT_TERM.fullmatch(sm[0]) for sm in SETTLEMENT_SPAN.finditer(src_raw)):
+                        settle_triple = extract_settlement_triple(src_raw, message)
+                        if settle_triple:
+                            for sk, sv in settle_triple.items():
+                                inquiry['fields'][sk] = sv
+                                inquiry['field_sources'][sk] = {
+                                    'message_ids': [message['message_id']], 'kind': 'explicit',
+                                    'evidence_complete': message.get('source_text_complete') is not False,
+                                }
+                                changed[sk] = {'old': None, 'new': sv}
                 if keep_resolution and not changed:changed={'issues':{'old':before.get('issues',[]),'new':[],'source_message_id':message['message_id']}}
                 # A tenor/direction change invalidates a price inherited for the old terms.
                 if any(k in changed for k in ('tenor','funding_direction')) and before['field_sources'].get('rate_pct',{}).get('kind')=='matched_quote' and 'rate_pct' not in changed:
                     old_price=inquiry['fields']['rate_pct'];inquiry['fields']['rate_pct']=None;inquiry['field_sources'].pop('rate_pct',None)
                     changed['rate_pct']={'old':old_price,'new':None}
                 price_proof=inquiry['field_sources'].get('rate_pct',{})
+                source_qid = price_proof.get('quote_id') or inquiry.get('source_quote_id')
+                source_quote = (next((q for q in state['quotes'] if q['quote_id'] == source_qid), None)
+                                if source_qid else None)
+                pledge_changed = _update_quote_pledge(inquiry, source_quote, message)
+                if pledge_changed:
+                    for key in ('collateral_types', 'rating_requirement_raw'):
+                        if before['fields'].get(key) != inquiry['fields'].get(key):
+                            changed[key] = {'old': before['fields'].get(key), 'new': inquiry['fields'].get(key)}
                 if price_proof.get('kind')=='matched_quote':
-                    quote=next((q for q in state['quotes'] if q['quote_id']==price_proof.get('quote_id')),None)
-                    quote_ok=bool(quote and _quote_price_eligible(quote,inquiry,state))
+                    quote=source_quote
+                    # 撤销行情只阻止新的承接。已选中的在谈条款仅在改量、改期限或押品时重验。
+                    carry = (quote and quote.get('status') in ('cancelled', 'withdrawn')
+                             and before['field_sources'].get('rate_pct', {}).get('quote_id') == source_qid
+                             and not pledge_changed and not {'amount_wan', 'tenor', 'funding_direction'}.intersection(changed))
+                    quote_ok=bool(quote and (carry or _quote_price_eligible(quote,inquiry,state,message)))
                     if quote and (quote.get('source_text_complete') is False or any(not _proof_complete(quote['field_sources'].get(k,{}),state) for k in ('funding_direction','tenor','rate_pct'))) and 'SOURCE_TEXT_PARTIAL' not in inquiry['issues']:
                         inquiry['issues'].append('SOURCE_TEXT_PARTIAL')
                     if quote_ok and message.get('conversation_type')=='group' and not inquiry.get('counterparty_sender_id'):
@@ -1323,6 +1705,8 @@ def apply_events(message,state,events):
                     except ContextError:pass
                 if kind=='open' or (pending.get('target_id') in (None,target) and answered):
                     state['pending_question']=None
+        if split_parent and not _split_conserved(state, message, split_amounts):
+            return _split_conflict(original, message)
         state['version']+=1;state['last_message_id']=message['message_id'];state['last_message_time']=message['message_time']
         state['seen_message_ids']=(state.get('seen_message_ids',[])+[message['message_id']])[-200:]
         # Keep evidence referenced by current fields and offers plus recent context.
@@ -1396,7 +1780,7 @@ def model_prompt_payload(message, state, history=None):
     for idx, old in enumerate(history):
         if idx < tail_hist_start and (not reply_mid or old.get('message_id') != reply_mid):
             continue
-        if _privacy_filtered(old):
+        if _privacy_filtered(old) or ((state.get('sources') or {}).get(old.get('message_id')) or {}).get('diagnostic_only'):
             continue
         if old.get('conversation_id') == message['conversation_id'] and old.get('source_account_id') == message['source_account_id'] and (_date(old) in (state['business_date'], _date(message))) and (_instant(old) <= _instant(message)):
             item = {k: old.get(k) for k in ('message_id', 'sender_id', 'message_direction', 'message_time', 'raw_text')}

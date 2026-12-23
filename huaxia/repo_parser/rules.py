@@ -7,8 +7,8 @@ import json
 import re
 from typing import Any
 
-if 'SETTLEMENT_TERM' not in globals():
-    from huaxia.context_engine import SETTLEMENT_TERM, _amounts, _rates, _source_tenors
+if 'SETTLEMENT_TERM' not in globals() or 'extract_settlement_triple' not in globals():
+    from huaxia.context_engine import SETTLEMENT_TERM, _amounts, _rates, _source_tenors, extract_settlement_triple, validate_deal_condition_rule
 if 'CG_NONASSERTIVE' not in globals() or 'CG_CONDITIONAL' not in globals():
     from huaxia.context_guards import CG_CONDITIONAL, CG_NONASSERTIVE, CG_REPO_ORAL, cg_action_clauses, cg_nonassertive_instruction, cg_strip_broker
 if 'prepare_context' not in globals():
@@ -20,6 +20,8 @@ if 'prepare_context' not in globals():
             from huaxia.context_workflow import prepare_context
         except ImportError:
             prepare_context = None  # type: ignore[assignment]
+if 'message_counterparty_org' not in globals():
+    from huaxia.identity import message_counterparty_org
 if 'inquiry_targets' not in globals():
     from huaxia.repo_parser.targets import inquiry_targets, money_effect_blocked, pending_amendment
 if 'collateral_inquiry_id' not in globals():
@@ -48,7 +50,7 @@ def _eval_repo_deal_condition(
     rule_mode: str | None = None,
 ) -> bool:
     """沙箱内与宿主共用的成交判定条件，支持经消息/选项或环境变量切换。"""
-    mode = (rule_mode or _read_deal_condition_env() or 'confirmed_or_oral').strip().lower()
+    mode = validate_deal_condition_rule(rule_mode) or validate_deal_condition_rule(_read_deal_condition_env()) or 'confirmed_or_oral'
     inf = inq.get('fields') or {}
     has_four = all(inf.get(k) not in (None, '') for k in ('funding_direction', 'tenor', 'amount_wan', 'rate_pct'))
     if not has_four:
@@ -67,14 +69,16 @@ _ORAL_REPO_DEAL_RE = re.compile(
 _REPO_DEAL_NEG_GUARD_RE = re.compile(CG_NONASSERTIVE.pattern + r'|撤回|撤销|取消|作废', re.I)
 # 整组成交词只能由整组门闩（_am_collective：提议方、私聊、版本）授予，账本不得凭文本兜底。
 _REPO_COLLECTIVE_ORAL_RE = re.compile(
-    r'(?:全部|全都|所有|都|均|一起|(?<![a-z])all(?![a-z])|全)\s*(?:的|这几|这|两|[一二三四五六七八九十\d]{1,3})?\s*'
-    r'(?:笔|档)?\s*(?:' + CG_REPO_ORAL.pattern + r')', re.I)
+    r'(?:全部|全都|所有|都|均|一起|(?<![a-z])all(?![a-z])|全)'
+    r'(?:[ \t]*(?:的|这几|这|两|[一二三四五六七八九十\d]{1,3}))?'
+    r'(?:[ \t]*(?:笔|档))?[ \t]*(?:' + CG_REPO_ORAL.pattern + r')', re.I)
 _REPO_CHAT_WITHDRAW_RE = re.compile(r'^\s*\[withdraw msg\]\s*', re.I)
 _REPO_WITHDRAW_DEAL_RE = re.compile(r'(?:撤销|作废|取消)\s*成交|成交\s*(?:撤销|作废|取消)', re.I)
 _INLINE_COLLATERAL_REQ_RE = re.compile(
-    r'(?:押券|质押券|押|压|质押)(?:\s*(?:改(?:成|为)?|换(?:成|为)?|调整为|用))?\s*[:：]?\s*'
-    r'((?:AAA|AA\+|AA)?\s*(?:上清|中债|银行间)?(?:利率债?|信用债?|同业存单|存单|CD|商金债?|地方债?|国开债?|国债)'
-    r'(?:\s*[/、或及+]\s*(?:AAA|AA\+|AA)?\s*(?:上清|中债|银行间)?(?:利率债?|信用债?|同业存单|存单|CD|商金债?|地方债?|国开债?|国债))*)',
+    r'(?:押券|质押券|押|压|质押)(?:[ \t]*(?:改(?:成|为)?|换(?:成|为)?|调整为|用))?'
+    r'(?:[ \t]*[:：])?[ \t]*'
+    r'((?:(?:AAA|AA\+|AA)[ \t]*)?(?:上清|中债|银行间)?(?:利率债?|信用债?|同业存单|存单|CD|商金债?|地方债?|国开债?|国债)'
+    r'(?:[ \t]*[/、或及+][ \t]*(?:(?:AAA|AA\+|AA)[ \t]*)?(?:上清|中债|银行间)?(?:利率债?|信用债?|同业存单|存单|CD|商金债?|地方债?|国开债?|国债))*)',
     re.I,
 )
 
@@ -83,6 +87,7 @@ _DEAL_COMPARE_KEYS: tuple[str, ...] = (
     'tenor',
     'rate_pct',
     'amount_wan',
+    'amount_parts_wan',
     'our_account_raw',
     'counterparty_account_raw',
     'settlement_speed',
@@ -167,7 +172,7 @@ def _build_deal_collateral_summary(
 ) -> str:
     inf = inq.get('fields') or {}
     mid = str(message.get('message_id') or '')
-    raw_text = ' '.join(cg_action_clauses(message.get('raw_text'))) if targeted else ''
+    raw_text = '，'.join(cg_action_clauses(message.get('raw_text'))) if targeted else ''
 
     base_parts: list[str] = []
     col_types = inf.get('collateral_types') or []
@@ -304,6 +309,9 @@ def sync_repo_deals(
     force: bool = False,
 ) -> list[dict[str, Any]]:
     """在保持询价单 `i-...` 原生契约不变的前提下，维护独立成交账本 `state['deals']` 与本轮 `result['deal_results']`。"""
+    deal_condition_rule = (validate_deal_condition_rule(message.get('deal_condition_rule'))
+                           or validate_deal_condition_rule(deal_condition_rule)
+                           or validate_deal_condition_rule(_read_deal_condition_env()))
     if isinstance(result, dict) and result.get('deals_synced') and not force:
         return list(result.get('deal_results') or [])
     evaluate_repo_deal_condition = globals().get('evaluate_repo_deal_condition')
@@ -346,6 +354,28 @@ def sync_repo_deals(
     }
     deal_results: list[dict[str, Any]] = []
     ref_mid = _extract_reply_mid(message)
+    patch = analysis.get('deal_amendment')
+    if patch:
+        matching = [d for d in deals if d.get('deal_id') == patch['deal_id'] and d.get('status') == 'confirmed'
+                    and d.get('inquiry_id') == patch['inquiry_id'] and d.get('version') == patch['base_version']]
+        if len(matching) != 1:
+            result['processing_status'] = 'needs_clarification'
+            result.setdefault('issues', []).append(dict(message_id=mid, code='DEAL_VERSION_CONFLICT'))
+            result['deal_results'] = []
+            return []
+        deal = matching[0]
+        fields = deal['fields']
+        parts = patch['amount_parts_wan']
+        if fields.get('amount_wan') != patch['amount_wan'] or parts and parts != fields.get('amount_parts_wan'):
+            fields['amount_wan'] = patch['amount_wan']
+            if parts:
+                fields['amount_parts_wan'] = list(parts)
+            else:
+                fields.pop('amount_parts_wan', None)
+            deal.update(version=deal['version'] + 1, updated_message_id=mid, is_modified=True, amount_revision_message_id=mid)
+            deal_results.append(copy.deepcopy(deal))
+        result.update(deals_synced=True, deal_results=deal_results)
+        return deal_results
 
     # 0. 聊天撤回 [withdraw msg] 严格与显式「撤销成交」隔离：
     #    - 裸 "[withdraw msg]" 保持纯空操作（不撤成交、更不重签新成交）；
@@ -435,7 +465,7 @@ def sync_repo_deals(
     orig_raw_text = raw_text
     has_conditional = bool(CG_CONDITIONAL.search(orig_raw_text))
     non_assertive = cg_nonassertive_instruction(orig_raw_text)
-    raw_text = ' '.join(cg_action_clauses(orig_raw_text))
+    raw_text = '，'.join(cg_action_clauses(orig_raw_text))
     is_explicit_withdraw = bool(_REPO_WITHDRAW_DEAL_RE.search(raw_text) and not non_assertive and not has_conditional)
     # 保持某个要素的分句可能同时含有整笔交易的前提、否定或问句。
     # 先在原句核对口头确认，再从有效动作分句中找成交词，避免裁剪后丢失前提。
@@ -477,7 +507,14 @@ def sync_repo_deals(
         if oral_iid:
             targets = {oral_iid}
         is_oral_deal = bool(targets)
-    explicit_speed = None if non_assertive else (analysis.get('settlement_speed') or _extract_explicit_settlement_speed(raw_text))
+    explicit_settle: dict[str, Any] = {}
+    explicit_settle_from_text = False
+    if not non_assertive:
+        explicit_settle = extract_settlement_triple(raw_text, message)
+        if explicit_settle:
+            explicit_settle_from_text = True
+        elif analysis.get('settlement_speed'):
+            explicit_settle = {'settlement_speed': analysis['settlement_speed']}
 
     # 1. 显式「撤销成交」指令：严格限定目标，找不到对应活跃成交时绝不回退误撤另一笔无关活跃成交！
     if is_explicit_withdraw:
@@ -592,8 +629,18 @@ def sync_repo_deals(
         targeted = iid in targets and not non_assertive
         if pending_amendment(inq, state) or iid in (state.get('blocked_inquiries') or {}):
             continue
-        if targeted and explicit_speed:
-            inf['settlement_speed'] = explicit_speed
+        if targeted and explicit_settle:
+            inq_fs = inq.get('field_sources') or {}
+            settle_updated_this_turn = any(
+                mid and mid in ((inq_fs.get(sk) or {}).get('message_ids') or [])
+                for sk in ('settlement_raw', 'settlement_base_date')
+            )
+            if not settle_updated_this_turn:
+                for sk in ('settlement_speed', 'settlement_raw', 'settlement_base_date'):
+                    if sk in explicit_settle:
+                        inf[sk] = explicit_settle[sk]
+                    elif explicit_settle_from_text and 'settlement_speed' in explicit_settle and sk in inf:
+                        inf.pop(sk, None)
 
         if st == 'cancelled':
             if existing_deal is not None:
@@ -624,7 +671,17 @@ def sync_repo_deals(
             f_dir = inf.get('funding_direction')
             r_dir = inf.get('huaxia_repo_direction') or ('正回购' if f_dir == '借' else ('逆回购' if f_dir == '出' else None))
             old_f = existing_deal.get('fields') or {}
-            eff_speed = str(inf.get('settlement_speed') or old_f.get('settlement_speed') or 'T+0')
+            if existing_deal.get('amount_revision_message_id'):
+                # 补户、清算、确认等后续动作不能把父询价原量重新灌入已经改量的成交。
+                amount_ids = ((inq.get('field_sources') or {}).get('amount_wan') or {}).get('message_ids') or []
+                if mid not in amount_ids:
+                    inf = dict(inf, amount_wan=old_f['amount_wan'], amount_parts_wan=old_f.get('amount_parts_wan'))
+            # 账本的缺省速度不代表发言人明确给出清算，展示与证据需区分。
+            explicit_speed = inf.get('settlement_speed') or old_f.get('settlement_speed')
+            if targeted and explicit_settle:
+                settle_extra = {k: inf[k] for k in ('settlement_raw', 'settlement_base_date') if k in inf}
+            else:
+                settle_extra = {k: inf.get(k, old_f.get(k)) for k in ('settlement_raw', 'settlement_base_date') if k in inf or k in old_f}
             new_fields = {
                 'funding_direction': f_dir,
                 'huaxia_repo_direction': r_dir,
@@ -633,11 +690,13 @@ def sync_repo_deals(
                 'amount_wan': inf.get('amount_wan'),
                 'our_account_raw': inf.get('our_account_raw'),
                 'counterparty_account_raw': inf.get('counterparty_account_raw'),
-                'counterparty_institution_raw': inf.get('counterparty_institution_raw') or old_f.get('counterparty_institution_raw') or message.get('counterparty_name'),
+                'counterparty_institution_raw': inf.get('counterparty_institution_raw') or old_f.get('counterparty_institution_raw') or message_counterparty_org(message) or None,
                 'our_trader_raw': inf.get('our_trader_raw') or old_f.get('our_trader_raw') or message.get('our_trader_name'),
                 'counterparty_trader_raw': inf.get('counterparty_trader_raw') or old_f.get('counterparty_trader_raw'),
-                'settlement_speed': eff_speed,
-                **{k: inf.get(k, old_f.get(k)) for k in ('settlement_raw', 'settlement_base_date') if k in inf or k in old_f},
+                'settlement_speed': explicit_speed,
+                'effective_settlement_speed': explicit_speed or 'T+0',
+                **({'amount_parts_wan': list(inf['amount_parts_wan'])} if inf.get('amount_parts_wan') else {}),
+                **settle_extra,
                 'collateral_summary': col_sum,
             }
             changed = any(not _num_same(old_f.get(k), new_fields.get(k)) for k in _DEAL_COMPARE_KEYS)
@@ -652,12 +711,14 @@ def sync_repo_deals(
                 existing_deal['updated_message_id'] = mid
                 deal_results.append(copy.deepcopy(existing_deal))
         elif existing_deal is None and iid not in withdrawn_map:
+            if analysis.get('confirmed_terms_only'):
+                continue
             # 应答语仅确认待定提议/要素修改（proposal_applied）时，绝不顺带新开成交单（遵循应答语语义口径）；
             # 但当提议本身是整笔成交确认（effect == 'deal_confirmed'）时，应正常落账生成成交单。
             ack_res = (result.get('message_analysis') or {}).get('ack_resolution')
             if isinstance(ack_res, dict) and ack_res.get('effect') != 'deal_confirmed' and (
-                ack_res.get('kind') in ('proposal', 'amendment')
-                or ack_res.get('effect') == 'proposal_applied'
+                ack_res.get('kind') in ('proposal', 'amendment', 'modification')
+                or ack_res.get('effect') in ('proposal_applied', 'modification_applied', 'already_applied')
             ):
                 continue
             # 先核对本轮是否指向该笔，再与 MQ 共用要素和确认条件。满足条件后才分配成交号。
@@ -683,10 +744,12 @@ def sync_repo_deals(
                     'amount_wan': inf.get('amount_wan'),
                     'our_account_raw': inf.get('our_account_raw'),
                     'counterparty_account_raw': inf.get('counterparty_account_raw'),
-                    'counterparty_institution_raw': inf.get('counterparty_institution_raw') or message.get('counterparty_name'),
+                    'counterparty_institution_raw': inf.get('counterparty_institution_raw') or message_counterparty_org(message) or None,
                     'our_trader_raw': inf.get('our_trader_raw') or message.get('our_trader_name'),
                     'counterparty_trader_raw': inf.get('counterparty_trader_raw'),
-                    'settlement_speed': str(inf.get('settlement_speed') or 'T+0'),
+                    'settlement_speed': inf.get('settlement_speed'),
+                    'effective_settlement_speed': inf.get('settlement_speed') or 'T+0',
+                    **({'amount_parts_wan': list(inf['amount_parts_wan'])} if inf.get('amount_parts_wan') else {}),
                     **{k: inf[k] for k in ('settlement_raw', 'settlement_base_date') if k in inf},
                     'collateral_summary': col_sum,
                 }
@@ -724,23 +787,44 @@ def sync_repo_deals(
 import dataclasses
 from pathlib import Path
 
-from huaxia.workflow_wire import loads_workflow_object, workflow_state_input
+from huaxia.workflow_wire import (
+    load_workflow_side_list,
+    loads_workflow_object,
+    restore_workflow_side_outputs,
+    workflow_state_input,
+)
 
 ROOT = Path(__file__).resolve().parents[2] if '__file__' in globals() else Path('.')
 
 
+def repo_workflow_state(state):
+    """工作流只接收业务快照。被引日和当日的报文账本分别留在宿主。"""
+    clean = {k: v for k, v in (state or {}).items() if k != '_repo_mq_ledger'}
+    if isinstance(clean.get('_reference_state'), dict):
+        clean['_reference_state'] = {k: v for k, v in clean['_reference_state'].items() if k != '_repo_mq_ledger'}
+    return clean
+
+
+def repo_selected_before(message, before, after):
+    if not before or not any(k in before for k in ('_reference_state', '_reference_error')):
+        return before or {}
+    from huaxia.conversation_storage import clean_money_state, money_write_day
+    day = money_write_day(message, before, after)
+    return clean_money_state(before) if day == before.get('business_date') else before['_reference_state']
+
+
 def _restore_pre_side_outputs(res_obj: dict[str, Any], packed_out: dict[str, Any]) -> dict[str, Any]:
-    """与 DifyDslExecutor 的 _restore_side_outputs 同口径：结果里缺失时从 *_json 侧路输出回填。"""
+    """统一还原侧路输出：无损解包 `_hx_archive_v1` 并剔除 `_side_truncated` 伪字典。"""
+    restore_workflow_side_outputs(res_obj, packed_out)
     for field_k, json_k in (
-        ('entity_lookup_requests', 'entity_lookup_requests_json'),
-        ('deal_results', 'deal_results_json'),
+        ('collateral_results', 'collateral_results_json'),
+        ('quote_results', 'quote_results_json'),
+        ('business_records', 'business_records_json'),
+        ('amendment_results', 'amendment_results_json'),
     ):
         if field_k not in res_obj and packed_out.get(json_k):
-            try:
-                parsed_v = json.loads(packed_out[json_k])
-            except (TypeError, ValueError):
-                continue
-            if isinstance(parsed_v, list):
+            parsed_v = load_workflow_side_list(packed_out[json_k])
+            if parsed_v is not None:
                 res_obj[field_k] = parsed_v
     return res_obj
 
@@ -778,9 +862,7 @@ class RepoRuleEngine:
         ocr_output: str = '',
     ) -> RepoRuleOutcome:
         msg = copy.deepcopy(message)
-        pre_state = copy.deepcopy(state) if isinstance(state, dict) else {}
-        prev_deals = copy.deepcopy(pre_state.get('deals') or [])
-        prev_deal_seq = int(pre_state.get('deal_seq') or 0)
+        pre_state = copy.deepcopy(repo_workflow_state(state)) if isinstance(state, dict) else {}
         hist = list(history or [])[-16:]
 
         msg_json = json.dumps(msg, ensure_ascii=False)
@@ -810,7 +892,7 @@ class RepoRuleEngine:
             st_after = loads_workflow_object(prep['state_json'], 'state')
             res['state'] = st_after
             from huaxia.repo_parser.targets import reconcile_money_target  # noqa: PLC0415
-            res = reconcile_money_target(msg, pre_state or None, res)
+            res = reconcile_money_target(msg, repo_selected_before(msg, pre_state, st_after) or None, res)
             st_after = res.get('state') if isinstance(res.get('state'), dict) else st_after
             dsl_tag = f'dify-dsl:{self._dsl_path.name}#pre'
         else:
@@ -830,12 +912,13 @@ class RepoRuleEngine:
                 is_fast_pre = True
 
         # 3. 同步独立资金成交单（若工作流内已同步则幂等复用）
+        pre_state = repo_selected_before(msg, pre_state, st_after)
         sync_repo_deals(
             st_after,
             res,
             msg,
-            prev_deals=prev_deals,
-            prev_deal_seq=prev_deal_seq,
+            prev_deals=pre_state.get('deals') or [],
+            prev_deal_seq=int(pre_state.get('deal_seq') or 0),
             deal_condition_rule=msg.get('deal_condition_rule'),
         )
         res['state'] = st_after

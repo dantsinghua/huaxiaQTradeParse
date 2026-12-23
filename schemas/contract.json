@@ -39,7 +39,7 @@
   "bond_defaults": {"bond_code": null, "market": null, "bond_name_raw": null, "eligibility": null, "discount_raw": null, "discount_ratio": null, "face_amount_wan": null, "quantity": null, "quantity_unit": null, "discounted_amount_wan": null, "rating": null, "perpetual_flag": null, "reason_raw": null},
   "pricing_condition_fields": {"amount_lt_wan": "optional strict upper amount threshold", "amount_gte_wan": "optional inclusive lower amount threshold", "add_bp": "optional basis point adjustment", "rate_pct": "optional absolute rate in percent", "collateral_types": "optional eligible bond types", "condition_raw": "optional exact original condition"},
   "rules": {
-    "unit_wan": {"k": 0.1, "kw": 1000, "w": 1, "e": 10000, "万": 1, "亿": 10000, "元": 0.0001},
+    "unit_wan": {"k": 1000, "kw": 1000, "w": 1, "e": 10000, "万": 1, "亿": 10000, "元": 0.0001},
     "numeric_only": "CHAT (integer or decimal without unit)",
     "unqualified_integer_amount": "wan",
     "unqualified_decimal": "rate_pct unless explicit field or unit",

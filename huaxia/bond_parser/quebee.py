@@ -449,7 +449,7 @@ def enrich_spot_result_with_quebee_fields(
                 inf.setdefault(f'quebee_{ck}', '')
 
         side_code = extract_quebee_side(
-            inf.get('our_direction'),
+            None if inf.get('our_direction_source') == 'default_bid' else inf.get('our_direction'),
             src_text,
             intents=intents if is_touched else (),
             message_direction=msg_dir,
@@ -678,7 +678,7 @@ def build_quebee_mq_messages(
             side_code = str(inf.get('side_code') or '')
             our_price_str = str(inf.get('our_price_str') or '')
             # 规范铁律：“我方还没有自己的价格时不发这条，不用行情价充我方价。”
-            if not side_code or not our_price_str:
+            if not side_code or not our_price_str or inf.get('our_direction_source') == 'default_bid' or inf.get('invalid_volume'):
                 continue
             sec_id = str(inf.get('security_id') or '').strip()
             if not sec_id:
@@ -766,7 +766,7 @@ def build_quebee_mq_messages(
     # =========================================================================
     quote_split_idx = 0
     for q in enriched_result.get('quote_results') or []:
-        if (not isinstance(q, dict) or message.get('message_direction') == 'sent'
+        if (not isinstance(q, dict) or q.get('reference_only') or message.get('message_direction') == 'sent'
                 or q.get('message_direction') == 'sent'):
             continue
         qf = q.get('fields') or {}

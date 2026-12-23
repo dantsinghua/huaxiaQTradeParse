@@ -57,7 +57,7 @@ from huaxia.bond_parser import (
     build_bond_parser_driver,
 )
 from huaxia.bond_parser.business_sheets import SpotBusinessSheetBuilder, reported_quotes
-from huaxia.bond_parser.pipeline import parse_spot_workflow
+from huaxia.bond_parser.pipeline import _overlay_es_onto_workflow_rows, parse_spot_workflow
 from huaxia.context_client import (
     DIFY_QUOTA_EXHAUSTED,
     DifyContextClient,
@@ -71,6 +71,7 @@ from huaxia.terminal_messages import history_message
 from huaxia.session_dispatcher import (
     SessionParallelDispatcher, bind_session_scope, derive_session_key, make_spot_bond_step_handler,
 )
+from huaxia.workflow_candidates import effective_ocr_message
 from huaxia.workflow_wire import validate_workflow_identity
 from scripts.batch_checkpoint import (
     BatchWorkflowVersion, ReportRows, append_row, bind_checkpoint_version, digest, exclusive_batch_output, iter_rows, parser_identity,
@@ -1532,6 +1533,7 @@ def run_batch(
                 validate_workflow_identity(message, res, res.get('state') or {})
                 workflow_version.check(proof)
                 is_blocked = res.get('processing_status') == 'security_blocked'
+                eff_msg = effective_ocr_message(wire_msg, res)
                 if is_blocked:
                     next_st = prev_state_json or '{}'
                 else:
@@ -1541,6 +1543,119 @@ def run_batch(
                         arr.append(history_message(wire_msg, legacy=True))
                         if len(arr) > 16:
                             del arr[:-16]
+                    has_ocr_rows = bool(
+                        res.get('business_rows') or res.get('quote_results')
+                        or res.get('current_results') or res.get('deal_results')
+                    )
+                    if (
+                        eff_msg is not wire_msg
+                        and has_ocr_rows
+                        and es_fuzzy_svc is not None
+                        and not getattr(es_fuzzy_svc, 'business_disabled', False)
+                        and callable(getattr(es_fuzzy_svc, 'resolve_corpus_entities', None))
+                        and not (res.get('message_analysis') or {}).get('ignored_reason')
+                    ):
+                        try:
+                            es_resolved = es_fuzzy_svc.resolve_corpus_entities('spot_bond', eff_msg, res)
+                            if isinstance(es_resolved, dict):
+                                res['es_entity_recognitions'] = {
+                                    k: v for k, v in es_resolved.items() if k not in ('bond_lookup', '_bond_id_cache')
+                                }
+                                if isinstance(res.get('business_rows'), list) and res['business_rows']:
+                                    from huaxia.bond_identity import bound_bond_entity
+
+                                    prev_rows = res['business_rows']
+                                    old_review_flags = list(res.get('review_flags') or [])
+                                    overlaid = _overlay_es_onto_workflow_rows(
+                                        prev_rows,
+                                        es_resolved=es_resolved,
+                                        review_flags=old_review_flags,
+                                        trace={},
+                                        fuzzy_service=es_fuzzy_svc,
+                                        state=res.get('state') if isinstance(res.get('state'), dict) else None,
+                                    )
+                                    bond_lookup = es_resolved.get('bond_lookup') if isinstance(es_resolved.get('bond_lookup'), dict) else {}
+                                    new_bond_risk_refs = {
+                                        str(rf.get('target_ref') or '').strip()
+                                        for rf in (es_resolved.get('risk_flags') or [])
+                                        if isinstance(rf, dict)
+                                        and rf.get('code') in ('BOND_IDENTITY_UNRESOLVED', 'BOND_IDENTITY_CONFLICT', 'BOND_MULTIPLE_MATCHES')
+                                    }
+                                    resolved_idx = set()
+                                    resolved_refs = set()
+                                    for idx, (prev_r, new_r) in enumerate(zip(prev_rows, overlaid)):
+                                        if not isinstance(prev_r, dict) or not isinstance(new_r, dict):
+                                            continue
+                                        prev_code = str(prev_r.get('bond_code') or '').strip()
+                                        new_code = str(new_r.get('bond_code') or '').strip()
+                                        row_refs = {
+                                            str(new_r.get(k) or '').strip()
+                                            for k in ('deal_id', 'inquiry_id', 'quote_id')
+                                            if new_r.get(k)
+                                        }
+                                        if not new_code or (row_refs and (row_refs & new_bond_risk_refs)):
+                                            continue
+                                        matched_now = (new_code != prev_code) or bool(bond_lookup and bound_bond_entity(new_r, bond_lookup))
+                                        if not matched_now:
+                                            continue
+                                        resolved_idx.add(idx)
+                                        resolved_refs.update(row_refs)
+                                        stale_labels = {'BOND_IDENTITY_UNRESOLVED'}
+                                        for flag in old_review_flags:
+                                            if not isinstance(flag, dict):
+                                                continue
+                                            fcode = str(flag.get('code') or flag.get('flag') or '').strip()
+                                            if fcode != 'BOND_IDENTITY_UNRESOLVED':
+                                                continue
+                                            tref = str(flag.get('target_ref') or '').strip()
+                                            qref = str(flag.get('related_quote_id') or '').strip()
+                                            if (not tref and not qref) or tref in row_refs or qref in row_refs:
+                                                fld = str(flag.get('field') or '').strip()
+                                                if fld:
+                                                    stale_labels.add(f'{fcode}({fld})')
+                                                reason = str(flag.get('reason') or '').strip()
+                                                if reason:
+                                                    stale_labels.add(reason)
+                                        if 'risk_flags' in new_r or 'risk_flags_text' in new_r:
+                                            cur_flags = [
+                                                str(x) for x in (new_r.get('risk_flags') or [])
+                                                if x
+                                                and str(x) not in stale_labels
+                                                and not str(x).startswith('BOND_IDENTITY_UNRESOLVED(')
+                                            ]
+                                            new_r['risk_flags'] = cur_flags
+                                            new_r['risk_flags_text'] = ' / '.join(cur_flags)
+                                    res['business_rows'] = overlaid
+                                    if isinstance(res.get('review_flags'), list) and resolved_idx:
+                                        all_resolved = len(resolved_idx) == len(overlaid)
+                                        kept_flags = []
+                                        for flag in res['review_flags']:
+                                            if isinstance(flag, dict):
+                                                fcode = str(flag.get('code') or flag.get('flag') or '').strip()
+                                                if fcode == 'BOND_IDENTITY_UNRESOLVED':
+                                                    tref = str(flag.get('target_ref') or '').strip()
+                                                    qref = str(flag.get('related_quote_id') or '').strip()
+                                                    if (
+                                                        (tref and tref in resolved_refs)
+                                                        or (qref and qref in resolved_refs)
+                                                        or (not tref and not qref and all_resolved)
+                                                    ):
+                                                        continue
+                                            elif isinstance(flag, str):
+                                                sflag = flag.strip()
+                                                if all_resolved and (
+                                                    sflag == 'BOND_IDENTITY_UNRESOLVED'
+                                                    or sflag.startswith('BOND_IDENTITY_UNRESOLVED(')
+                                                ):
+                                                    continue
+                                            kept_flags.append(flag)
+                                        res['review_flags'] = kept_flags
+                        except Exception as exc:  # noqa: BLE001 - OCR 后置 ES 回填异常不得打断已成功解析轮次
+                            logging.getLogger(__name__).warning(
+                                '[SPOT_BATCH] ocr_es_overlay_failed mid=%s exception=%s',
+                                str(message.get('message_id') or ''),
+                                type(exc).__name__,
+                            )
                 clean_res = {k: v for k, v in res.items() if k != 'state'}
                 clean_res['_dify_proof'] = {
                     'workflow_run_id': proof.get('workflow_run_id'),

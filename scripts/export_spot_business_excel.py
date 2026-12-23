@@ -239,18 +239,60 @@ def rebuild_from_runs(
         default_fast = (not bool(used_llm_val)) if used_llm_val is not None else ((execution_mode or 'local') != 'dify')
         p_trace = parser_meta.get('parser_trace') or {'fast_path': default_fast}
         r_flags = parser_meta.get('review_flags') or []
+        is_sec_blocked = result.get('processing_status') == 'security_blocked'
         inq_map: dict[str, dict[str, Any]] = {}
-        for it in [*(result.get('final_results') or []), *(result.get('current_results') or [])]:
-            if isinstance(it, dict) and it.get('inquiry_id'):
-                inq_map[str(it['inquiry_id'])] = it
-        # 结果里不再出现的旧询价：引擎已从活跃结果移除（撤销），state 里仍保留，按撤销快照继续保留
+        if not is_sec_blocked:
+            for it in [*(result.get('final_results') or []), *(result.get('current_results') or [])]:
+                if isinstance(it, dict) and it.get('inquiry_id'):
+                    inq_map[str(it['inquiry_id'])] = it
         carried = session_inqs[skey]
-        if result.get('message_analysis') is not None:
+        if not is_sec_blocked and result.get('message_analysis') is not None:
+            cancelled_ids: set[str] = set()
+            intents = result.get('message_intents') or []
+            has_cancel_intent = any(str(x).upper() in ('CANCEL', 'CANCEL_INQUIRY') for x in intents)
+            if has_cancel_intent:
+                analysis = result.get('message_analysis') or {}
+                for tid in (analysis.get('target_inquiry_ids') or []):
+                    if tid:
+                        cancelled_ids.add(str(tid))
+            for ch in (result.get('changes') or []):
+                if not isinstance(ch, dict):
+                    continue
+                act = str(ch.get('action') or ch.get('type') or ch.get('change_type') or '').upper()
+                st = str(ch.get('status') or ch.get('new_status') or '').lower()
+                if act in ('CANCEL', 'CANCEL_INQUIRY', 'WITHDRAW') or st == 'cancelled':
+                    cid = ch.get('inquiry_id') or ch.get('target_id') or ch.get('entity_id')
+                    if cid:
+                        cancelled_ids.add(str(cid))
+            for am in (result.get('amendment_results') or []):
+                if not isinstance(am, dict):
+                    continue
+                act = str(am.get('action') or am.get('amendment_type') or '').upper()
+                st = str(am.get('status') or '').lower()
+                ops = am.get('operations') or []
+                op_cancel = any(
+                    isinstance(op, dict)
+                    and str(op.get('field') or '').lower() == 'status'
+                    and str(op.get('new_value') or '').lower() == 'cancelled'
+                    for op in ops
+                )
+                if act in ('CANCEL', 'CANCEL_INQUIRY', 'WITHDRAW') or st == 'cancelled' or op_cancel:
+                    aid = am.get('inquiry_id') or am.get('target_id')
+                    if aid:
+                        cancelled_ids.add(str(aid))
             for iid, old in list(carried.items()):
-                if iid not in inq_map:
+                if iid not in inq_map and (
+                    iid in cancelled_ids
+                    or (
+                        has_cancel_intent
+                        and not cancelled_ids
+                        and old.get('status') not in ('filled', 'matched', 'deal_locked', 'expired', 'cancelled')
+                    )
+                ):
                     carried[iid] = {**old, 'status': 'cancelled'} if old.get('status') != 'cancelled' else old
             carried.update(inq_map)
-        session_quotes[skey].extend(q for q in (result.get('quote_results') or []) if isinstance(q, dict))
+        if not is_sec_blocked:
+            session_quotes[skey].extend(q for q in (result.get('quote_results') or []) if isinstance(q, dict))
         pseudo_state = {'inquiries': list(carried.values()), 'market_quotes': list(session_quotes[skey])}
         builder.fuzzy_service = projection_service(fuzzy_service, result)
         builder.add_message(

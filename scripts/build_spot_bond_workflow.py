@@ -2,23 +2,34 @@
 """构建华夏理财现券（Spot Bond）多券上下文 Dify Workflow DSL（0.1.5 标准版 + 1.18 兼容版）。"""
 from __future__ import annotations
 
+import ast
+import builtins
 import copy
 import hashlib
+import io
 import json
 from pathlib import Path
 import re
+import symtable
 import sys
+import tokenize
 import uuid
 import yaml
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
 from scripts.build_workflow import (
+    amount_and_repo_sources,
     DIFY_118_DSL_VERSION,
     DIFY_118_PROVIDER,
+    assert_no_unresolved_globals,
+    compact_code_ast_identical,
     inject_sandbox_marker,
+    lazy_compile_regexes,
     mark_sandbox_code_nodes,
     minify_sandbox_code,
+    shorten_sandbox_locals,
+    compact_sandbox_field_keys,
     node,
     prune_unused_top_level,
     selector,
@@ -45,17 +56,59 @@ def _strip_future(code: str) -> str:
     return re.sub(r'^\s*from __future__ import annotations\s*$', '', code, flags=re.M)
 
 
-def _assemble_code(*paths: Path, tail: str, prune_roots: tuple[str, ...] = ()) -> str:
-    sources = (ROOT / 'huaxia/workflow_wire.py', ROOT / 'huaxia/message_scope.py', *paths)
-    body = '\n\n'.join(_strip_future(p.read_text(encoding='utf-8')) for p in sources)
+def _dynamic_spot_engine_roots(*paths: Path) -> tuple[str, ...]:
+    """静态收集 spot_bond_workflow 等模块经 _spot_engine()/globals() 动态查表的顶层符号，避免裁剪丢符号。"""
+    roots: set[str] = set()
+    for p in paths:
+        tree = ast.parse(p.read_text(encoding='utf-8'))
+        for sub in ast.walk(tree):
+            if isinstance(sub, ast.Subscript) and isinstance(sub.slice, ast.Constant) and isinstance(sub.slice.value, str):
+                if isinstance(sub.value, ast.Name) and sub.value.id in ('e', 'engine', 'eng') and sub.slice.value.isidentifier():
+                    roots.add(sub.slice.value)
+            elif isinstance(sub, ast.Call) and isinstance(sub.func, ast.Attribute) and sub.func.attr == 'get':
+                target = sub.func.value
+                is_eng = isinstance(target, ast.Name) and target.id in ('e', 'engine', 'eng')
+                is_glob = isinstance(target, ast.Call) and isinstance(target.func, ast.Name) and target.func.id == 'globals'
+                if (is_eng or is_glob) and sub.args and isinstance(sub.args[0], ast.Constant) and isinstance(sub.args[0].value, str):
+                    if sub.args[0].value.isidentifier():
+                        roots.add(sub.args[0].value)
+    return tuple(sorted(roots))
+
+
+_compact_spot_code_ast_identical = compact_code_ast_identical
+
+# BondIdentityResolver.__init__ 中仅宿主路径可达的死分支（沙箱下 'load_spot_state' in globals() 恒早退）
+_SPOT_HOST_ONLY_GUARDED: set[tuple[str, str]] = {
+    ('__init__', 'Path'),
+    ('__init__', 'ROOT'),
+    ('__init__', 'threading'),
+}
+
+
+def _assert_no_unresolved_globals(compiled_src: str, label: str = 'spot') -> None:
+    """构建期符号表自检：杜绝 prune_roots 裁掉动态/跨模块引用导致沙箱 NameError。"""
+    assert_no_unresolved_globals(compiled_src, label=label, host_only_guarded=_SPOT_HOST_ONLY_GUARDED)
+
+
+def _assemble_code(*paths: Path, tail: str, prune_roots: tuple[str, ...] = (), label: str = 'spot') -> str:
+    sources = (ROOT / 'huaxia/workflow_wire.py', ROOT / 'huaxia/message_scope.py',
+               ROOT / 'huaxia/utterance.py', ROOT / 'huaxia/conversation_state.py', ROOT / 'huaxia/spot_turn.py', *paths)
+    body = amount_and_repo_sources()[0] + '\n\n' + '\n\n'.join(_strip_future(p.read_text(encoding='utf-8')) for p in sources)
     compiled_src = 'from __future__ import annotations\n\n' + body + '\n\n' + tail.strip() + '\n'
     if prune_roots:
         compiled_src = prune_unused_top_level(compiled_src, prune_roots)
     compiled_src = minify_sandbox_code(compiled_src)
-    # Dify 沙箱约定：from __future__ 之后注入 _DIFY_SANDBOX = True 与 DeprecationWarning 过滤
+    compiled_src = lazy_compile_regexes(compiled_src)
+    compiled_src = compact_code_ast_identical(compiled_src)
+    # 提示词节点也会内联状态和回执处理。所有节点在最终行号上缩名并校验字节码。
     compiled_src = inject_sandbox_marker(compiled_src)
-    # 编译期静态语法检查，确保内嵌 Dify Python3 节点 100% 可编译运行
+    compiled_src = shorten_sandbox_locals(compiled_src)
+    if len(compiled_src.encode('utf-8')) > 500_000:
+        compiled_src = compact_sandbox_field_keys(compiled_src)
+    # 编译期静态语法与 Python 3.8 兼容 + 符号表全量自检，确保内嵌 Dify Python3 节点零未解析符号
+    ast.parse(compiled_src, feature_version=(3, 8))
     compile(compiled_src, '<dify-spot-bond-code-node>', 'exec')
+    _assert_no_unresolved_globals(compiled_src, label=label)
     return compiled_src
 
 
@@ -144,17 +197,7 @@ def build_015() -> dict:
     view_path = ROOT / 'huaxia/bond_parser/business_view.py'
     ocr_norm_path = ROOT / 'huaxia/ocr_normalize.py'
 
-    pre_tail = (
-        'def _spot_pre_main(message_json, state_json, history_json, default_img, images_present, master_data_json):\n'
-        '    if isinstance(images_present, str) and images_present.lstrip().startswith(("[", "{")):\n'
-        '        master_data_json, images_present = images_present, None\n'
-        '    if images_present is None:\n'
-        '        has_img = default_img\n'
-        '    else:\n'
-        '        has_img = images_present in (True, "yes", "true", "1") if not isinstance(images_present, list) else bool(images_present)\n'
-        '    return prepare_spot_context(message_json, state_json, history_json, has_img, master_data_json)\n'
-    )
-    pre_code = _assemble_code(
+    engine_bundle_paths = (
         security_path,
         brokers_path,
         identity_path,
@@ -165,29 +208,49 @@ def build_015() -> dict:
         reference_path,
         view_path,
         adapter_path,
+    )
+    dynamic_roots = _dynamic_spot_engine_roots(*engine_bundle_paths)
+    shared_engine_roots = (
+        'main',
+        'scan_prompt_input',
+        'classify_institution_tier',
+        '_strip_conditional_clauses_with_spans',
+        'build_bond_business_rows',
+        'bound_bond_entity',
+        'prepare_reference',
+        '_norm_short_name',
+        *dynamic_roots,
+    )
+    # business_view.py 的沙箱别名在 if/else 宿主导入回退块内，裁剪前在尾部显式声明以确保可达
+    alias_header = '_norm_short_name = bond_name_key\n'
+    pre_tail = (
+        alias_header
+        + 'def _spot_pre_main(message_json, state_json, history_json, default_img, images_present, master_data_json):\n'
+        + '    if isinstance(images_present, str) and images_present.lstrip().startswith(("[", "{")):\n'
+        + '        master_data_json, images_present = images_present, None\n'
+        + '    if images_present is None:\n'
+        + '        has_img = default_img\n'
+        + '    else:\n'
+        + '        has_img = images_present in (True, "yes", "true", "1") if not isinstance(images_present, list) else bool(images_present)\n'
+        + '    return prepare_spot_context(message_json, state_json, history_json, has_img, master_data_json)\n'
+    )
+    pre_code = _assemble_code(
+        *engine_bundle_paths,
         tail=(
             pre_tail
             + 'def main(message_json, state_json="{}", history_json="[]", images_present=None, master_data_json="[]"):\n'
             + '    return _spot_pre_main(message_json, state_json, history_json, False, images_present, master_data_json)'
         ),
+        prune_roots=('prepare_spot_context', '_spot_pre_main', *shared_engine_roots),
+        label='spot-pre',
     )
-    preimg_code = _assemble_code(
-        security_path,
-        brokers_path,
-        identity_path,
-        parser_path,
-        extractors_path,
-        context_path,
-        bond_identity_path,
-        reference_path,
-        view_path,
-        adapter_path,
-        tail=(
-            pre_tail
-            + 'def main(message_json, state_json="{}", history_json="[]", images_present=None, master_data_json="[]"):\n'
-            + '    return _spot_pre_main(message_json, state_json, history_json, True, images_present, master_data_json)'
-        ),
-    )
+    _spot_call_false = 'return _spot_pre_main(message_json,state_json,history_json,False,images_present,master_data_json)'
+    _spot_call_true = 'return _spot_pre_main(message_json,state_json,history_json,True,images_present,master_data_json)'
+    if pre_code.count(_spot_call_false) != 1:
+        raise RuntimeError('spot-preimg: failed to derive from pre_code')
+    preimg_code = pre_code.replace(_spot_call_false, _spot_call_true, 1)
+    ast.parse(preimg_code, feature_version=(3, 8))
+    compile(preimg_code, '<dify-spot-preimg>', 'exec')
     prompt_code = _assemble_code(
         security_path,
         brokers_path,
@@ -215,22 +278,17 @@ def build_015() -> dict:
             '_ignore_spot_turn',
             '_expire_stale_inquiries',
         ),
+        label='spot-prompt',
     )
     finish_code = _assemble_code(
-        security_path,
-        brokers_path,
-        identity_path,
-        parser_path,
-        extractors_path,
-        context_path,
-        bond_identity_path,
-        reference_path,
-        view_path,
-        adapter_path,
+        *engine_bundle_paths,
         tail=(
-            'def main(model_output, message_json, state_json, master_data_json="[]", security_base_state_json=""):\n'
-            '    return finalize_spot_context(model_output, message_json, state_json, master_data_json, security_base_state_json)'
+            alias_header
+            + 'def main(model_output, message_json, state_json, master_data_json="[]", security_base_state_json=""):\n'
+            + '    return finalize_spot_context(model_output, message_json, state_json, master_data_json, security_base_state_json)'
         ),
+        prune_roots=('finalize_spot_context', *shared_engine_roots),
+        label='spot-finish',
     )
 
     prompt = (ROOT / 'prompts/spot-bond-context.txt').read_text(encoding='utf-8')
@@ -852,8 +910,14 @@ def main() -> None:
     tracked = [
         dsl_015_path,
         dsl_118_path,
+        ROOT / 'huaxia/amount_expression.py',
+        ROOT / 'huaxia/repo_rules.py',
+        ROOT / 'scripts/build_spot_bond_workflow.py',
+        ROOT / 'scripts/build_workflow.py',
         ROOT / 'huaxia/workflow_wire.py',
         ROOT / 'huaxia/message_scope.py',
+        ROOT / 'huaxia/utterance.py', ROOT / 'huaxia/conversation_state.py',
+        ROOT / 'huaxia/spot_turn.py',
         ROOT / 'huaxia/prompt_injection.py',
         ROOT / 'huaxia/money_brokers.py',
         ROOT / 'huaxia/identity.py',

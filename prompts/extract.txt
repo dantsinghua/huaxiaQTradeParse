@@ -33,8 +33,8 @@ CHAT: 好/发我/收到/表情/纯数字(整数、小数，不带任何单位)�
 方向为硬规则：funding_direction仅"借"或"出"或null。明确借、融入、收资金为借，出资金、融出为出。"借钱，有老板出出吗"主体方向是借。"发xx户"本身不说明借/出。direction_subject默认sender；只有原文明示华夏主体才huaxia，明确在描述对手主体才counterparty，不能从缺失的历史推断。发送/接收元数据提供本次说话人视角。sender+sent：借=正回购，出=逆回购；sender+received：借=逆回购，出=正回购。subject=huaxia：借正出逆；subject=counterparty：借逆出正。
 原文有明确方向时funding_direction必须有，direction_evidence是原文中的依据片段，华夏方向由Code节点计算；原文没有方向则funding_direction为null，不能猜方向。每项evidence_text必须是当前原文连续子串，覆盖其字段依据；公共"出"位于多行列表首行时，direction_evidence可引用同条消息的公共前缀。多条方向相反时分别输出。
 
-单位：amount_wan/所有资金或券面金额单位为万元；k=千元=.1万元，kw=千万=1000万元，w/万=1万元，e/亿=10000万元，无单位明确金额整数默认万。显式金额单位或列标题优先；其他无单位小数默认利率，rate_pct=1.5表示1.5%，不是0.015。不要把券码、评级、日期、期限、折扣识别为资金金额。"5k起"min_ticket_wan=.5。"3000+1+3亿"这类混合表达不支持，可返回{"processing_status":"unsupported","intents":[],"items":[]}。未明确单位的小数金额清单不能擅自按亿归一。
-同一金额的备选期限使用tenor_options，不能重复累计。明确2e+1.3e用amount_parts_wan=[20000,13000]且总量amount_wan=null，保留分笔不擅自合并；未知整量不能当0。amount_wan是明确单一金额，总量/门槛/区间分开。金额相同但独立报价的分项仍保留。
+单位：amount_wan/所有资金或券面金额单位为万元；k/K=kw=千万=1000万元（3K=3000万元），w/万=1万元，e/亿=10000万元，无单位明确金额整数默认万，非零金额/面额不低于1万元。显式金额单位或列标题优先；其他无单位小数默认利率，rate_pct=1.5表示1.5%，不是0.015。不要把券码、评级、日期、期限、折扣识别为资金金额。"5k起"min_ticket_wan=5000。"3000+1+3亿"这类混合表达不支持，可返回{"processing_status":"unsupported","intents":[],"items":[]}。未明确单位的小数金额清单不能擅自按亿归一。
+同一金额的备选期限使用tenor_options，不能重复累计。明确加总金额表达式（如2e+1.3e或5.24+1.25+10亿、兼容多余+号）用amount_parts_wan记录各分项（如[20000,13000]）并按精确加总和写入amount_wan（如33000）；未知整量不能当0。amount_wan是明确单一金额或加总金额，总量/门槛/区间分开。金额相同但独立报价的分项仍保留。
 tenor: 隔夜=1D；7天=7D；1m/1M/1个月=1M；不可把1M换28D/30D。期限通常不超过1M，较长期限如3M仍保留原文表达。范围使用tenor_min/tenor_max；"隔夜或7D"使用tenor_options=["1D","7D"]。"1年内AAA"是债券条件不是回购期限。
 rate_pct是明确价格，缺失则null；pricing_conditions格式[{"amount_lt_wan":3000,"add_bp":2}]或[{"amount_gte_wan":20000,"rate_pct":1.67}]，不要把档位创建成重复资金总量。若利率和券/期限条件不同可拆独立报价。
 collateral_types规范词：利率债、地方债、存单、信用债、商业银行金融债、二级资本债、永续债、PPN、资产支持证券；国股/大行属issuer_requirements_raw；AA+/AAA属rating_requirement_raw。只列明确允许的券种，禁止类/复杂条件保留对应raw字段，不把"非PPN"写成允许PPN。"二永"=二级资本债+永续债。raw字段均直接摘取原文，不改写。tags保留原文"整量"等短语，勿补主观标签。

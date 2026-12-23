@@ -692,7 +692,7 @@ async function playMessagesSequentially(rawMessages, { domain, resetBefore = tru
         mSid = capSessionId(mSid);
       }
       const roleStr = String(item.role || item.message_direction || '我方').trim().toLowerCase();
-      const dir = ['对方', '对手', '对手方', 'received', 'peer'].includes(roleStr) ? 'received' : 'sent';
+      const dir = ['对方', '对手', '对手方', '接收', '收', '收到', '对方发送', 'received', 'receive', 'peer', 'broker', '中介'].includes(roleStr) ? 'received' : 'sent';
       const key = `${currentDomain}::${mSid}`;
       const firstVisit = !histories.has(key);
       if (firstVisit && resetBefore) {
@@ -773,6 +773,11 @@ async function playMessagesSequentially(rawMessages, { domain, resetBefore = tru
     if (currentDomain === 'spot_bond') {
       refreshDeliveries(false);
     }
+  } catch (err) {
+    renderChatList();
+    const errMsg = (err && err.message) ? err.message : String(err || '逐条播放异常');
+    document.getElementById('send-hint').textContent = errMsg;
+    alert(errMsg);
   } finally {
     document.getElementById('message-time').value = '';
     playback.running = false;
@@ -993,16 +998,18 @@ function renderSpotBusinessCard(turn) {
   document.getElementById('spot-biz-tbody').innerHTML = rows.map((r) => {
     const ourPx = r.our_price != null ? `${r.our_price}${r.our_price_form && r.our_price_form !== '收益率' ? '(' + r.our_price_form + ')' : '%'}` : '--';
     const cntPx = r.counter_price != null ? `${r.counter_price}${r.counter_price_form && r.counter_price_form !== '收益率' ? '(' + r.counter_price_form + ')' : '%'}` : '--';
+    const referenceOnly = r.reference_only === true;
+    const marketRow = r.intent_category === '行情' || referenceOnly;
     const market = ['bid', 'ofr'].map(side => {
-      const price = r['counter_market_' + side + '_price'];
-      const form = r['counter_market_' + side + '_type'];
-      const amount = r['counter_market_' + side + '_volume_wan'];
+      const price = marketRow ? r[side + '_price'] : r['counter_market_' + side + '_price'];
+      const form = marketRow ? r[side + '_price_form'] : r['counter_market_' + side + '_type'];
+      const amount = marketRow ? r[side + '_volume_wan'] : r['counter_market_' + side + '_volume_wan'];
       if (price == null && amount == null) return '';
       const label = side === 'bid' ? '买盘' : '卖盘';
       const cash = form === '净价' || form === '全价';
       const px = price == null ? '—' : (cash ? escapeHtml(form) + ' ' : '') + escapeHtml(price) + (cash ? '元' : '%');
       const qty = amount == null ? '—' : escapeHtml(fmtNum(amount, ' 万'));
-      return '<div class="market-cash">市场' + label + px + ' / ' + qty + '</div>';
+      return '<div class="market-cash">' + (referenceOnly ? '参考' : '市场') + label + px + ' / ' + qty + '</div>';
     }).join('');
     const idCol = r.deal_id
       ? `<span style="color:#6EE7B7;font-weight:700;">${escapeHtml(r.deal_id)}</span>${r.inquiry_id ? '<br><span style="font-size:10px;color:var(--text-muted);">源:' + escapeHtml(r.inquiry_id) + '</span>' : ''}`
@@ -1214,6 +1221,7 @@ function renderChatList(opts = {}) {
 }
 
 function clearResultPane() {
+  for (const id of ['spot-conversation-change','mm-conversation-change']) document.getElementById(id)?.remove();
   for (const panel of document.querySelectorAll('#result-pane .turn-workflow, #result-pane .turn-notices')) {
     panel.replaceChildren();
   }
@@ -1326,6 +1334,11 @@ function renderTurnNotices(turn, prefix, root) {
   if (ignored) {
     const reasons = {MEDIA_CAPTION:'图片附件文案', WITHDRAWN_COPY:'撤回消息', CD_CALENDAR:'存单到期日历',
       MARKET_REVIEW:'市场资讯', MARKET_SCREEN:'对手制式行情', PUBLIC_OPERATIONS:'公开市场统计', PROMOTION:'推广信息'};
+    const copies = result?.message_analysis?.withdrawn_receipt_count;
+    if (ignored === 'WITHDRAWN_COPY' && copies) {
+      box.textContent = '成交单已撤回 · ' + copies + ' 笔。仅显示原消息意图，未建单、未核量。';
+      return;
+    }
     box.textContent = '已忽略 · ' + (reasons[ignored] || '非业务信息') + '。原文保留，本轮未生成业务记录。';
     return;
   }
@@ -1379,10 +1392,71 @@ function renderTurnNotices(turn, prefix, root) {
   box.append(title, ...lines);
 }
 
+function renderConversationChange(turn, prefix, root) {
+  const anchor = root.getElementById(prefix + '-workflow');
+  const id = prefix + '-conversation-change';
+  root.getElementById(id)?.remove();
+  const delta = turn?.engine_result?.message_analysis?.context_delta;
+  if (!anchor?.parentElement || !delta || !Array.isArray(delta.objects)) return;
+  const labels = { quote:'行情', inquiry:'询价', deal:'成交', collateral:'验券', reference:'参考资料' };
+  const fields = {
+    bond_name:'券名', bond_code:'券码', our_direction:'本方方向', volume_wan:'量（万）',
+    filled_volume_wan:'已成交量（万）', counter_volume_wan:'对手量（万）',
+    yield_pct:'收益率（%）', net_price:'净价', full_price:'全价', counter_yield_pct:'对手收益率（%）',
+    our_account_raw:'本方产品', counterparty_account_raw:'对手产品', settlement_raw:'清算',
+    exercise_flag:'行权', tenor:'期限', funding_direction:'资金方向', rate_pct:'利率（%）',
+    amount_wan:'本金（万）', bid_volume_wan:'买量（万）', ofr_volume_wan:'卖量（万）',
+    bid_yield_pct:'买价（%）', ofr_yield_pct:'卖价（%）', status:'状态'
+  };
+  const panel = document.createElement('details');
+  panel.id = id;
+  panel.style.cssText = 'padding:9px 13px;border:1px solid rgba(119,198,214,.28);border-radius:10px;line-height:1.7;font-size:13px;overflow-wrap:anywhere';
+  const summary = document.createElement('summary');
+  const focus = delta.focus || {};
+  const stage = labels[focus.stage] || '未定';
+  const changed = new Set(delta.objects.map(row => row.id)).size;
+  summary.style.cssText = 'cursor:pointer;color:#87dfd3;font-weight:600';
+  summary.textContent = '本轮变化 · ' + (changed ? changed+' 个对象' : '无业务写入') + '　当前阶段 · ' + stage;
+  panel.appendChild(summary);
+  function append(text, detail) {
+    const line = document.createElement('div');
+    if (detail) line.style.cssText = 'padding-left:12px;opacity:.84';
+    else line.style.marginTop = '5px';
+    line.textContent = text;
+    panel.appendChild(line);
+  }
+  if (Array.isArray(focus.ids) && focus.ids.length) append('当前对象　' + focus.ids.join('、'));
+  for (const row of delta.objects) {
+    const versions = row.previous_version == null ? 'v' + row.version : 'v' + row.previous_version + ' → v' + row.version;
+    append((labels[row.kind] || '记录') + '　' + row.id + '　' + versions);
+    if (row.root_quote_key) append('报价关联　'+row.root_quote_key, true);
+    for (const [field, pair] of Object.entries(row.values || {})) {
+      if (!Object.prototype.hasOwnProperty.call(fields,field) || !Array.isArray(pair)) continue;
+      append(fields[field]+'　'+(pair[0] ?? '—')+' → '+(pair[1] ?? '—'), true);
+    }
+  }
+  const parts = Array.isArray(delta.segments) ? delta.segments : [];
+  const actionName = { quote:'报价', inquiry:'询价', take:'承接', ticket:'回单', amend:'修改',
+    cancel:'撤销', collateral:'验券', keep:'明确不改', hold:'明确不改', ack:'应答', other:'附句',
+    volume_wan:'改量', settlement_raw:'改清算', update:'更新' };
+  const outcome = { applied:'已生效', unchanged:'未变动', review:'待核对' };
+  for (const part of parts) {
+    if (parts.length < 2 && part.action !== 'keep') continue;
+    const title = actionName[part.action] || '业务动作';
+    const ids = Array.isArray(part.target_ids) ? part.target_ids.join('、') : '';
+    const position = '第 ' + part.segment_id + ' 句';
+    append([position, title, outcome[part.status], ids].filter(Boolean).join('　'));
+  }
+  panel.open = (delta.objects.some(row => Object.keys(row.values || {}).length > 0)
+    || parts.some(p => p.status && parts.length > 1)) && changed <= 4 && parts.length <= 5;
+  anchor.after(panel);
+}
+
 function renderTurnResult(turn) {
   if (!turn) return;
   const prefix = turn.domain === 'money_market' ? 'mm' : 'spot';
   renderTurnNotices(turn, prefix, document);
+  renderConversationChange(turn, prefix, document);
   const evidence = document.getElementById(prefix + '-workflow');
   if (evidence) evidence.textContent = [
     turn.workflow_id && '工作流编号 ' + turn.workflow_id,
@@ -2160,13 +2234,16 @@ function renderMoneyPanels(turn, focused) {
           const esSub = esb
             ? `<div style="margin-top:2px;font-size:10.5px;color:#6EE7B7;" title="${escapeHtml(esb.full_name)}">ES标准全称: ${escapeHtml(esb.full_name)}</div>`
             : '';
+          const ratio = b.discount_ratio;
+          const discDisp = ratio != null && ratio !== '' && Number.isFinite(Number(ratio))
+            ? `${Number((Number(ratio) * 100).toFixed(4))}%` : (b.discount_raw || '—');
           rows.push(`
             <tr>
               <td>${escapeHtml(c.kind_cn)}</td>
               <td class="mono">${escapeHtml(codeDisp)}${esb ? ' <span class="ent-badge bond" style="padding:1px 6px;font-size:10px;">ES已匹配</span>' : ''}</td>
               <td><strong>${escapeHtml(shortDisp)}</strong>${esSub}</td>
               <td><span class="mini-badge ${eligCls}">${escapeHtml(elig)}</span></td>
-              <td class="mono" style="color:#FCD34D;">${escapeHtml(b.discount_raw || '—')}</td>
+              <td class="mono" style="color:#FCD34D;" title="${escapeHtml(b.discount_raw || '')}">${escapeHtml(discDisp)}</td>
               <td style="color:var(--text-secondary);font-size:11.5px;">${escapeHtml(partyNote || b.reason_raw || c.evidence_text.slice(0, 36))}</td>
             </tr>
           `);

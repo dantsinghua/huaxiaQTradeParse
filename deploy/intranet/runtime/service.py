@@ -1,6 +1,7 @@
 """Run the intranet QiDian -> MySQL -> published Dify workflow consumer."""
 import argparse
 from contextlib import nullcontext
+import copy
 import http.client
 import inspect
 import json
@@ -24,7 +25,10 @@ from huaxia.context_client import (
     is_dify_quota_exhausted,
 )
 from huaxia.entity_resolution import prepare_master
+from huaxia.context_engine import validate_deal_condition_rule
+from huaxia.context_store import response_scope
 from huaxia.es_sync_fuzzy import BusinessEsReader, business_es_override
+from huaxia.identity import build_identity_profile_from_env
 from huaxia.integrations import PARSE_LEASE_SECONDS, maintain_parse_lease
 from huaxia.terminal_messages import history_message
 from huaxia.workflow_candidates import effective_ocr_message, workflow_candidates
@@ -169,8 +173,24 @@ def original_images(message):
     return originals
 
 
-def _parse_workflow(client, claim, master):
+def load_identity_profile(env=None):
+    return build_identity_profile_from_env(os.environ if env is None else env, production_default_masks=True)
+
+
+def load_deal_condition_rule(env=None):
+    source = os.environ if env is None else env
+    return validate_deal_condition_rule(source.get('REPO_DEAL_CONDITION_RULE'))
+
+
+def _parse_workflow(client, claim, master, *, identity_profile=None, deal_condition_rule=None):
     message = project(claim['message'])
+    eff_identity = load_identity_profile() if identity_profile is None else identity_profile
+    eff_deal_rule = validate_deal_condition_rule(message.get('deal_condition_rule')) or (
+        load_deal_condition_rule() if deal_condition_rule is None else validate_deal_condition_rule(deal_condition_rule))
+    if eff_identity is not None and message.get('identity_profile') is None:
+        message['identity_profile'] = eff_identity
+    if eff_deal_rule:
+        message['deal_condition_rule'] = eff_deal_rule
     state = claim['state']
     images = original_images(claim['message'])
     reader = master if isinstance(master, BusinessEsReader) else None
@@ -196,9 +216,22 @@ def _parse_workflow(client, claim, master):
     if money_effect_blocked(result):
         return result, proof
     previous_flags = result.get('review_flags') or []
+    prev_state = state if isinstance(state, dict) else {}
+    if claim.get('reference_scope_key') and response_scope(claim, result) != claim['scope_key']:
+        prev_state = state['_reference_state']
+    prev_deals = copy.deepcopy(prev_state.get('deals')) if isinstance(prev_state.get('deals'), list) else None
+    raw_deal_seq = prev_state.get('deal_seq')
+    try:
+        prev_deal_seq = 0 if isinstance(raw_deal_seq, bool) or raw_deal_seq in (None, '') else int(raw_deal_seq)
+    except (TypeError, ValueError):
+        prev_deal_seq = 0
+    eff_ocr_rule = str(effective.get('deal_condition_rule') or eff_deal_rule or '').strip() or None
     result, resolved = enrich_authoritative_ocr_result(
         result, message=effective, fuzzy_service=reader,
-        previous_collaterals=(state or {}).get('collateral_records'),
+        previous_collaterals=prev_state.get('collateral_records'),
+        prev_deals=prev_deals,
+        prev_deal_seq=prev_deal_seq,
+        deal_condition_rule=eff_ocr_rule,
     )
     complete_ocr_rows(result, resolved, previous_flags=previous_flags)
     return result, proof
@@ -206,6 +239,7 @@ def _parse_workflow(client, claim, master):
 
 RESULT_ERRORS = {
     'RESPONSE_MESSAGE_MISMATCH', 'RESPONSE_SCOPE_MISMATCH', 'RESPONSE_DATE_MISMATCH',
+    'RESPONSE_REFERENCE_NOT_CONSUMED', 'DEAL_CONDITION_RULE_INVALID',
     'SECURITY_BLOCK_STATE_CHANGED', 'STATE_VERSION_INVALID', 'ELAPSED_SECONDS_INVALID',
 }
 
@@ -415,7 +449,8 @@ def _parse_heartbeat(store, claim, coordinator):
     return maintain_parse_lease(heartbeat)
 
 
-def drain(store, client, master_data, limit, stopping, coordinator=None):
+def drain(store, client, master_data, limit, stopping, coordinator=None, *,
+          identity_profile=None, deal_condition_rule=None):
     handled = 0
     failed = 0
     max_attempts = integer('PARSE_MAX_ATTEMPTS', 8, 1, 100)
@@ -501,7 +536,11 @@ def drain(store, client, master_data, limit, stopping, coordinator=None):
         try:
             try:
                 with _parse_heartbeat(store, claim, coordinator):
-                    result, proof = _parse_workflow(client, claim, master_data)
+                    result, proof = _parse_workflow(
+                        client, claim, master_data,
+                        identity_profile=identity_profile,
+                        deal_condition_rule=deal_condition_rule,
+                    )
                 if not isinstance(result.get('state'), dict) or result.get('processing_status') not in (
                         'ok', 'duplicate', 'needs_clarification', 'security_blocked'):
                     raise ContractError('DIFY_RESULT_SHAPE_INVALID')
@@ -684,7 +723,8 @@ def deliver(store, destination, limit, stopping, coordinator=None):
     return sent, failed
 
 
-def work_once(lane, store_factory, client, master, destination, limit, stopping, coordinator=None, store_pool=None):
+def work_once(lane, store_factory, client, master, destination, limit, stopping, coordinator=None, store_pool=None, *,
+              identity_profile=None, deal_condition_rule=None):
     if lane == 'parse' and coordinator is not None and coordinator.parse_pause_remaining() > 0:
         return False
     try:
@@ -708,7 +748,10 @@ def work_once(lane, store_factory, client, master, destination, limit, stopping,
                         if not pending_now:
                             return True
                     client.check_name()
-                    count, failed = drain(store, client, master, limit, stopping, coordinator=coordinator)
+                    count, failed = drain(
+                        store, client, master, limit, stopping, coordinator=coordinator,
+                        identity_profile=identity_profile, deal_condition_rule=deal_condition_rule,
+                    )
                 else:
                     count, failed = deliver(store, destination, limit, stopping, coordinator=coordinator)
                 break
@@ -746,14 +789,15 @@ def _run_telemetry_loop(stopping, coordinator, redis_client, interval_seconds=60
 
 
 def run_lane_parallel(lane, worker_count, store_factory, client_factory, master, destination_factory, limit, stopping,
-                      coordinator, store_pool=None):
+                      coordinator, store_pool=None, *, identity_profile=None, deal_condition_rule=None):
     results = [True] * worker_count
 
     def _target(index):
         thread_client = client_factory() if lane == 'parse' else None
         thread_dest = destination_factory() if lane == 'deliver' else None
         results[index] = work_once(lane, store_factory, thread_client, master, thread_dest, limit, stopping,
-                                   coordinator=coordinator, store_pool=store_pool)
+                                   coordinator=coordinator, store_pool=store_pool,
+                                   identity_profile=identity_profile, deal_condition_rule=deal_condition_rule)
 
     if worker_count <= 1:
         _target(0)
@@ -817,6 +861,8 @@ def main(argv=None):
         receiver = feed.ReceiverConfig()
         destination = Downstream(opener)
         master = load_master()
+        identity_profile = load_identity_profile()
+        deal_condition_rule = load_deal_condition_rule()
         es = load_es(opener)
         redis_client = load_redis(log_when_disabled=True)
         interval = integer('POLL_INTERVAL_SECONDS', 5, 1, 3600)
@@ -839,6 +885,9 @@ def main(argv=None):
             redis=redis_client.display_url if redis_client is not None else "disabled",
             master_snapshot=isinstance(master, dict),
             business_es=isinstance(master, BusinessEsReader) and not master.business_disabled,
+            own_test_mask_aliases=bool(identity_profile.get('enable_test_mask_aliases')),
+            own_trader_uins=len(identity_profile.get('own_trader_uins') or ()),
+            deal_condition_rule=deal_condition_rule or 'default',
             parse_workers=parse_workers,
             deliver_workers=deliver_workers,
             poll_interval_s=interval,
@@ -882,6 +931,7 @@ def main(argv=None):
                     lambda: BankClient(make_opener(), circuit_breaker=shared_dify_cb),
                     master, lambda: Downstream(make_opener()), limit, stopping, coordinator,
                     store_pool=once_pool,
+                    identity_profile=identity_profile, deal_condition_rule=deal_condition_rule,
                 )
                 delivered = run_lane_parallel(
                     'deliver', deliver_workers, MySQLStore.from_env,
@@ -914,7 +964,8 @@ def main(argv=None):
                         continue
                 seen = wakeup.snapshot()
                 work_once(lane, MySQLStore.from_env, active_client, master, active_dest, limit, stopping,
-                          coordinator=coordinator, store_pool=worker_store_pool)
+                          coordinator=coordinator, store_pool=worker_store_pool,
+                          identity_profile=identity_profile, deal_condition_rule=deal_condition_rule)
                 if lane == 'parse':
                     pause_rem = coordinator.parse_pause_remaining()
                     if pause_rem > 0:

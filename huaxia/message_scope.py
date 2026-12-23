@@ -6,12 +6,28 @@ import re
 _SCOPE_WITHDRAWN = re.compile(
     r'^\s*(?:\[\s*withdraw(?:n)?\s+msg\s*\]|(?:\[|【)?(?:你|对方|对手|系统|.{1,24}?)?'
     r'撤回了(?:一条|一则|此条)(?:聊天)?消息(?:\]|】)?[。.!！]?\s*$)', re.I)
+_MEDIA_EXT = r'(?:jpe?g|png|bmp|webp|gif|pic)'
+_MEDIA_SEP_L = r'[\s<>【】"\'\[\]:：，,；;。！!？?、()（）]'
+_MEDIA_SEP_R = r'[\s<>【】"\'\[\]?#,，;；。!！?？、()（）]'
 _SCOPE_MEDIA = re.compile(
-    r'\[\s*[/\\]?(?:pic|image|png|jpe?g|bmp|gif|webp)(?:[/\\:][^\]\r\n]*)?\]|\[(?:图片|图片文件)\]|'
-    # 独立的文件名或路径须由空白、括号或冒号隔开，不跨中文标点吞掉正文；紧贴正文时只认 ASCII 文件名。
-    r'(?:(?<![^\s<>【】"\'\[\]:：])[^\s<>【】"\'\[\]，,；;。！!？?、：]{1,400}'
-    r'|(?<![A-Za-z0-9_.\-/\\:])[A-Za-z0-9_\-~%+()]{1,200})\.(?:jpe?g|png|bmp|webp|gif|pic)'
-    r'(?=$|[\s<>【】"\'\[\]?#,，;；。!！])', re.I)
+    # 1) 方括号占位符
+    r'\[\s*[/\\]?(?:pic|image|png|jpe?g|bmp|gif|webp)(?:[/\\:][^\]\r\n]*)?\]|\[(?:图片|图片文件)\]'
+    # 2) http(s) 图片 URL
+    rf'|(?<![A-Za-z0-9_])https?://[^\s<>【】"\'\[\]，,；;。！!？?、()（）]{{1,400}}\.{_MEDIA_EXT}'
+    r'(?:[?#][^\s<>【】"\'\[\]，,；;。！!？?、()（）]{0,200})?(?=$|[\s<>【】"\'\[\]，,；;。！!？?、()（）])'
+    # 3) Windows 盘符路径与 Unix / 相对斜杠路径
+    rf'|(?:(?<![A-Za-z0-9_])[A-Za-z]:[/\\]|(?:^|(?<={_MEDIA_SEP_L}))[/\\])'
+    rf'[^\s<>【】"\'\[\]，,；;。！!？?、()（）:：]{{1,350}}\.{_MEDIA_EXT}(?=$|{_MEDIA_SEP_R})'
+    rf'|(?:^|(?<={_MEDIA_SEP_L}))[A-Za-z0-9_\-\u4e00-\u9fff]{{1,40}}'
+    rf'(?:[/\\][^/\s<>【】"\'\[\]，,；;。！!？?、()（）:：.%*]{{1,80}})+\.{_MEDIA_EXT}(?=$|{_MEDIA_SEP_R})'
+    # 4) 独立文件名：ASCII 文件名（含紧贴中文后）、边界分隔的中文文件名（不含价量交易片段）及紧贴数字的常见截图后缀
+    rf'|(?<![A-Za-z0-9_.\-/\\:])[A-Za-z0-9_\-~%+]{{1,120}}\.{_MEDIA_EXT}(?=$|{_MEDIA_SEP_R})'
+    rf'|(?:^|(?<={_MEDIA_SEP_L}))'
+    r'(?!(?:[^\s<>【】"\'\[\]，,；;。！!？?、()（）]{0,40}?(?:(?:要|收|出|买|卖|借|给|bid|ofr)\s*\d|\d+\s*(?:kw|k|ed|e|w|千万|亿|万|%|bp))))'
+    rf'[^\s<>【】"\'\[\]，,；;。！!？?、()（）:：.%*/\\]{{1,80}}\.{_MEDIA_EXT}(?=$|{_MEDIA_SEP_R})'
+    rf'|(?:截图|图片|照片|附件|报价单?|成交单?|回单|确认单|明细)[A-Za-z0-9_\-]{{0,30}}\.{_MEDIA_EXT}(?=$|{_MEDIA_SEP_R})',
+    re.I,
+)
 _SCOPE_DAILY = re.compile(
     r'(?:资金|存单|债市|债券|货币市场|利率|信用债|银行间|现券|固收).{0,28}'
     r'(?:日报|日评|周评|早评|早报|午评|收盘综述|收盘点评|市场回顾|市场综述|行情回顾|每日简报)|'
@@ -108,6 +124,7 @@ _BOARD_COLUMNS = (
 )
 _BOARD_ADDRESS = re.compile(r'老板|请示|给你|给您|问下|能收|能出|帮忙|麻烦|成交单|约定号|买入方|卖出方|改量|撤单')
 _BOARD_REQUEST = re.compile(
+    r'(?:^|\n)\s*我(?:们|方|这边)?\s*(?:bid|ofr|offer)\s*[:：]?\s*\d+\.\d+\s*%?\s*[!！。.~]*\s*$|'
     r'(?:你|您|贵司|贵方|贵行|老板)(?:们|这边|那边|还|要不|有没|能不能|能|可以|愿意|再|想|是否|\s){0,9}'
     r'(?:要|拿|收|出|买|卖|给|接|看|报|有兴趣|有需求|bid|ofr|offer)', re.I)
 
@@ -136,6 +153,17 @@ def _board_ranges(message, text, state):
     skipped = offset = 0
     rows = text.splitlines(keepends=True)
     single = sum(bool(r.strip()) for r in rows) == 1
+    # 终端粘贴可能把多只券挤在一行。每一只都要有自己的代码和盘口，
+    # 不把同一只券重复发送、估值列表或新闻里的多个代码当作批量报价。
+    priced = set()
+    for row in rows:
+        matches = list(_BOARD_CODE.finditer(row)) if _terminal_board_line(row) else []
+        for i, token in enumerate(matches):
+            end = matches[i+1].start() if i+1 < len(matches) else len(row)
+            if _BOARD_PRICE.search(row, token.end(), end):
+                priced.add((token[1], token[2].upper()))
+    if len(priced) > 1:
+        return None
     for line in rows:
         code = _BOARD_CODE.search(line)
         board = code and _terminal_board_line(line)
@@ -166,6 +194,21 @@ def has_media_placeholder(text):
     return bool(_SCOPE_MEDIA.search(str(text or '')))
 
 
+def withdrawn_receipt_body(message):
+    """只给现券出具历史意图，不将副本作为新文或引用证据。"""
+    text = str(message.get('source_raw_text') or '')
+    if (not text or len(text)>24000 or has_media_placeholder(text)
+            or message.get('content_type') not in (None,'text')):
+        return ''
+    match = _SCOPE_WITHDRAWN.match(text)
+    if not match:
+        return ''
+    body = text[match.end():].strip()
+    if not body or _scope_news(body) or _SCOPE_WITHDRAWN.match(body):
+        return ''
+    return body
+
+
 def strip_media_placeholders(text):
     return _SCOPE_MEDIA.sub(' ', str(text or '')).strip()
 
@@ -174,7 +217,9 @@ def media_business_text(message, *, images_present=False):
     """聊天路径只标示附件。先保存可读正文，图片不可用时不把剩余文字当作独立指令。"""
     text = str(message.get('raw_text') or '')
     tagged = has_media_placeholder(text)
-    if not tagged and message.get('content_type') != 'mixed':
+    # 部分上游把有说明文字的图文也标为 image。无可信转录时二者同样不能单用说明落账。
+    captioned = message.get('content_type') == 'image' and bool(text.strip())
+    if not tagged and message.get('content_type') != 'mixed' and not captioned:
         return message, ''
     transcript = message.get('ocr_text_normalized') or message.get('transcription')
     # 转录是图中文字，可能本身带文件名或“[图片]”。只从正文部分去占位符，转录原样保留。
@@ -243,14 +288,29 @@ def scope_history(history, domain, state=None):
 
 
 def _transcribed_history(old, domain, state):
-    """历史图文已在当轮转录并进入业务时保留：可用未失败的转录，或会话已登记、不含占位符的业务正文。"""
+    """历史图文已在当轮转录并进入业务时保留：可用未失败的转录，或会话已登记的业务正文/转录。"""
     if old.get('ocr_status') in (None, '', 'ok'):
         item, reason = message_scope(dict(old, ocr_status='ok'), domain, state=state)
         if not reason:
             return item, ''
     src = ((state or {}).get('sources') or {}).get(str(old.get('message_id'))) or {}
+    if src.get('ignored_reason') or src.get('ocr_status') == 'failed':
+        return old, 'MEDIA_CAPTION'
+    src_transcript = src.get('ocr_text_normalized') or src.get('transcription')
     raw = src.get('raw_text')
-    if isinstance(raw, str) and raw.strip() and not src.get('ignored_reason') and not has_media_placeholder(raw):
+    if isinstance(src_transcript, str) and strip_media_placeholders(src_transcript):
+        use_raw = raw if (isinstance(raw, str) and raw.strip() and raw.endswith(src_transcript)) else src_transcript
+        merged = dict(
+            old,
+            raw_text=use_raw,
+            ocr_status='ok',
+            transcription=src.get('transcription') or src_transcript,
+            ocr_text_normalized=src.get('ocr_text_normalized') or src_transcript,
+        )
+        item, reason = message_scope(merged, domain, state=state)
+        if not reason:
+            return item, ''
+    if isinstance(raw, str) and raw.strip() and not has_media_placeholder(raw):
         return message_scope(dict(old, raw_text=raw, content_type='text'), domain, state=state)
     return old, 'MEDIA_CAPTION'
 

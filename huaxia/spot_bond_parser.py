@@ -21,16 +21,21 @@ import unicodedata
 if 'classify_institution_tier' not in globals():
     from huaxia.identity import classify_institution_tier, is_own_trader_name, matches_own_org_alias
 
+if 'parse_amount_expression' not in globals():
+    from huaxia.amount_expression import (
+        AMOUNT_NUMBER_PATTERN, AMOUNT_UNIT_PATTERN, amount_expression_spans, chinese_amount_view, parse_amount_expression,
+    )
+
 FULLWIDTH_MAP = str.maketrans('０１２３４５６７８９．％＋－−：，；（）～', '0123456789.%+--:,;()~')
 
 BOND_CODE_FULL_RE = re.compile(
     r'(?<![0-9A-Za-z])(\d{6,9})\.(IB|SH|SZ|BJ)(?:\([^()\s]{1,6}\))?(?![A-Za-z])',
     re.I,
 )
-BOND_NAME_NO_YEAR_PAT = r'[\u4e00-\u9fff]{2,6}(?:KV|KY|YK|\d{0,3}优先?)\d{0,3}'
+BOND_NAME_NO_YEAR_PAT = r'[\u4e00-\u9fff]{2,6}(?:KV|KY|YK|\d{0,3}(?:优先?[A-Z]{0,2}|次级?[A-Z]{0,2}|夹层[A-Z]{0,2}))\d{0,3}'
 # 完整的期次、分层和品种括注必须优先于短形。无年份的中文主体需要额外的层级证据。
-_BOND_LAYER = r'(?:[A-Z]{1,2}\d{0,2}|优先?|次)'
-_BOND_SERIES = rf'(?:\d{{1,4}}{_BOND_LAYER}?|优先?|次)'
+_BOND_LAYER = r'(?:优先?[A-Z]{0,2}\d{0,2}|次级?[A-Z]{0,2}\d{0,2}|夹层[A-Z]{0,2}\d{0,2}|[A-Z]{1,2}\d{0,2})'
+_BOND_SERIES = rf'(?:\d{{1,4}}{_BOND_LAYER}?|优先?[A-Z]{{0,2}}\d{{0,2}}|次级?[A-Z]{{0,2}}\d{{0,2}}|夹层[A-Z]{{0,2}}\d{{0,2}})'
 _BOND_NOTE = r'(?:\((?!\d{6,9}\))[^()\s]{1,8}\)){0,2}'
 # 两个价位间的选择、范围或条件，不构成“年份 + 主体 + 期次”。
 PRICE_CHOICE_PAT = (
@@ -43,7 +48,7 @@ BOND_STRUCTURED_NAME_PAT = (
     r'(?<![0-9A-Za-z.])(?:'
     r'(?:\d{2}[\u4e00-\u9fffA-Za-z]{1,18}|[A-Z]{1,3}\d{0,2}[\u4e00-\u9fff]{2,12}[A-Z]{0,5})'
     + _BOND_SERIES +
-    r'|(?<![\u4e00-\u9fff])[\u4e00-\u9fff]{2,8}\d{1,4}' + _BOND_LAYER +
+    r'|(?<![\u4e00-\u9fff])[\u4e00-\u9fff]{2,8}\d{1,4}(?!(?:KW?|ED?|W|BP)(?![A-Za-z0-9]))' + _BOND_LAYER +
     r')(?![A-Za-z0-9.%万亿年月日号])' + _BOND_NOTE
 )
 BOND_NAME_QUOTE_RE = re.compile(
@@ -53,6 +58,10 @@ BOND_NAME_QUOTE_RE = re.compile(
     r'|G[A-Z]?\d{0,2}[\u4e00-\u9fffA-Za-z0-9]{2,10}'
     r'|新建元\d+[A-Z]?)'
 )
+_COMPLETE_BOND_NAME = re.compile(BOND_STRUCTURED_NAME_PAT)
+_DIALOG_NUMBER_PAIR = re.compile(
+    r'^\d{2}(?:万|亿|万元|亿元|kw?|w|e)?(?:还有|再|先|就|可以|能)?'
+    r'(?:给[你我]?|出|要|拿|来|收|点|卖出?|买入?|还有|改|改为|改成|改到|换成|调整为|更正为|现在|到|加|减|涨|降|报|bid|ofr|offer)\d', re.I)
 
 
 def _bond_name_matches(text: str, pattern=BOND_NAME_QUOTE_RE):
@@ -66,9 +75,11 @@ def _bond_name_matches(text: str, pattern=BOND_NAME_QUOTE_RE):
         if choice and match.start() >= choice.start():
             continue
         value = match[0]
-        if (re.match(r'^\d{2}(?:[日月年万亿千元天](?:\d+日?)?$|行权|到期|净价|全价|收益率)', value)
+        if (_DIALOG_NUMBER_PAIR.match(value)
+                or re.match(r'^\d{2}(?:[日月年万亿千元天](?:\d+日?)?$|行权|到期|净价|全价|收益率)', value)
                 or re.fullmatch(r'\d{2}(?:分钟|小时|个?[万亿]元?|收盘|开盘|日报|日评)', value)
                 or re.fullmatch(r'\d+(?:Y|D|M|BP|KW?|W|ED?)|[0-9a-f]{6,}', value, re.I)
+                or re.fullmatch(r'[\u4e00-\u9fff]{2,8}\d+(?:KW?|W|ED?|BP)', value, re.I)
                 or re.search(r'(?:QT号?|席位号?|约定号)\s*[:：]?\s*$', text[max(0, match.start()-10):match.start()], re.I)):
             continue
         if (not re.search(r'[\u4e00-\u9fff]', value)
@@ -77,12 +88,20 @@ def _bond_name_matches(text: str, pattern=BOND_NAME_QUOTE_RE):
         yield match
 
 
+def _instrument_spans(text):
+    """明确券码和完整期次优先占位，短称、价格缩写与账号不能靠外形占据数字。"""
+    spans = [m.span() for m in BOND_CODE_FULL_RE.finditer(text)]
+    spans.extend(m.span() for m in _bond_name_matches(text, _COMPLETE_BOND_NAME)
+                 if not re.search(r'清算|交割|现改|改成|约定号|账户|户名|^(\d{2})?(?:今天|明天|票面|估值)', m[0]))
+    return spans
+
+
 def _bond_name_extension(short: str | None, full: str | None) -> bool:
     """只接受未落期次的简称补齐。已有期次或层级不是另一笔更长简称的前缀。"""
     old, new = (re.sub(r'\([^()]*\)|\s+', '', str(name or '')).upper() for name in (short, full))
     if not old or not new.startswith(old) or old == new:
         return False
-    if re.search(r'\d+[A-Z]{0,2}\d*$|优先?$|次$', re.sub(r'^\d{2}', '', old)):
+    if re.search(r'\d+[A-Z]{0,2}\d*$|优先?[A-Z]{0,2}\d{0,2}$|次级?[A-Z]{0,2}\d{0,2}$|夹层[A-Z]{0,2}\d{0,2}$', re.sub(r'^\d{2}', '', old)):
         return False
     return bool(re.fullmatch(r'(?:[A-Z]{1,5})?' + _BOND_SERIES, new[len(old):]))
 
@@ -93,13 +112,17 @@ TENOR_TOKEN_RE = re.compile(
 RATING_TOKEN_RE = re.compile(
     r'(?<![A-Za-z0-9])(?:AAA|AA\+|AA-|AA|A\+|A-1|A)(?:\s*/\s*(?:AAA|AA\+|AA-|AA|A\+|A-1|--|-))?(?![A-Za-z0-9])'
 )
-_BOOK_UNIT = r'(?:kw|k|ed|e|w|千万|亿元|万元|亿|万)'
-# 单位是数量的明确证据。不能把 3000/1.2亿 的前半截识别成日期，盖掉后面的真实清算。
+_BOOK_UNIT = r'(?:kw|k|ed|e|w|[百千]万元?|个亿|亿元|万元|亿|万)'
+# 年月日不能混用“/”和“.”，交错双边盘口的买量/卖价不能被当成清算日期。
 _SETTLEMENT_YMD = (
-    rf'(?!\d{{4}}/\d+\.\d+\s*(?i:{_BOOK_UNIT}))'
+    r'(?!\d{4}/\d+\.\d+)'
     r'\d{4}[-/.](?:1[0-2]|0?[1-9])[-/.](?:3[01]|[12]\d|0?[1-9])(?:\s*\+\s*\d+)?'
 )
-_SETTLEMENT_MMDD = r'(?:0[1-9]|1[0-2])(?:0[1-9]|[12]\d|3[01])\s*\+\s*[0-9]'
+_SETTLEMENT_MMDD = r'(?:0?[1-9]|1[0-2])(?:0[1-9]|[12]\d|3[01])\s*\+\s*[0-9](?!\s*(?i:万|亿|kw?|w|e))'
+_SETTLEMENT_CN = (
+    r'(?:1[0-2]|0?[1-9])月(?:3[01]|[12]\d|0?[1-9])'
+    r'(?:[日号]?(?:\s*\+\s*\d+|\s*交易所)|[日号])'
+)
 _SETTLEMENT_MONTH_DAY = (
     r'(?:1[0-2]|0?[1-9])(?:\.(?:3[01]|[12]\d|0?[1-9])\s*(?:\+\s*\d+|交易所)'
     r'|/(?:3[01]|[12]\d|0?[1-9])\s*\+\s*[01](?!\s*[万亿]))'
@@ -110,7 +133,7 @@ SETTLEMENT_DATE_TOKEN_RE = re.compile(
     rf'{_SETTLEMENT_YMD}'
     rf'|{_SETTLEMENT_MMDD}'
     rf'|{_SETTLEMENT_MONTH_DAY}'
-    r'|(?:1[0-2]|0?[1-9])月(?:3[01]|[12]\d|0?[1-9])日(?:\s*(?:\+\s*\d+|交易所))?'
+    rf'|{_SETTLEMENT_CN}'
     r')'
     r'(?![0-9A-Za-z.%])'
 )
@@ -120,14 +143,14 @@ SETTLEMENT_TOKEN_RE = re.compile(
     rf'{_SETTLEMENT_YMD}'
     rf'|{_SETTLEMENT_MMDD}'
     rf'|{_SETTLEMENT_MONTH_DAY}'
-    r'|(?:1[0-2]|0?[1-9])月(?:3[01]|[12]\d|0?[1-9])日(?:\s*(?:\+\s*\d+|交易所))?'
+    rf'|{_SETTLEMENT_CN}'
     r'|(?:(?:交割|清算|结算)\s*[:：]?\s*)(?:1[0-2]|0?[1-9])\.(?:3[01]|[12]\d|0?[1-9])'
     r'|(?:1[0-2]|0?[1-9])\.(?:3[01]|[12]\d|0?[1-9])(?=\s*(?:交割|清算|结算))'
-    r'|(?:今天|明天)\s*\+\s*\d+'
+    r'|(?:今天|今日|明天|明日)\s*\+\s*\d+'
     r'|[Tt]\s*\+\s*\d+'
     r')'
     r'(?![0-9A-Za-z.%])'
-    rf'|(?<!估值)(?<!估值\s)(?<![0-9A-Za-z.+\-*])\+\d{{1,2}}(?![0-9.]|bp|BP|\s*(?i:{_BOOK_UNIT}))'
+    rf'|(?<!估值)(?<!估值\s)(?<![0-9A-Za-z.+\-*万亿])\+\d{{1,2}}(?![0-9.]|,\d|bp|BP|\s*(?i:{_BOOK_UNIT}))'
 )
 EXPLICIT_INTEGER_YIELD_RE = re.compile(
     r'(?<![0-9A-Za-z.+\-])([1-9]|1[0-2])(?![0-9.])\s*(?:%\s*(行权|到期)?|(行权|到期))'
@@ -137,9 +160,10 @@ BROKER_NAMES = ('平安利顺', '国利', '平安', '上田八木', '上田', '�
 # 只剥独立出现的名称（前后不紧邻汉字/字母）和【】标签，避免误伤「中诚汇鑫15」这类以中介同名词开头的账户名。
 _BROKER_NAME_ALT = '平安利顺|上田八木|上田|国利|国际|中诚|平安|利顺|信唐|tullett'
 BROKER_DECOR_RE = re.compile(
-    r'【\s*(?:' + _BROKER_NAME_ALT + r')\s*】'
+    r'[【\[]\s*(?:' + _BROKER_NAME_ALT + r')\s*[】\]]'
+    r'|^\s*(?:' + _BROKER_NAME_ALT + r')\s*[:：]'
     r'|(?<![0-9A-Za-z\u4e00-\u9fff])(?:' + _BROKER_NAME_ALT + r')(?![A-Za-z\u4e00-\u9fff])',
-    re.I,
+    re.I | re.M,
 )
 _LEADING_LEG_NO_RE = re.compile(r'^(\s*)\d{1,2}\s*[)）]')
 
@@ -159,21 +183,6 @@ def strip_broker_decor(text: str, *, drop_leg_no: bool = True) -> str:
             line2 = _LEADING_LEG_NO_RE.sub(lambda m: m.group(1) + ' ' * (len(m.group(0)) - len(m.group(1))), line2)
         out_lines.append(line2)
     return '\n'.join(out_lines)
-
-SPOT_VOL_UNITS = {
-    'k': Decimal('1000'),
-    'kw': Decimal('1000'),
-    '千万': Decimal('1000'),
-    'e': Decimal('10000'),
-    'ed': Decimal('10000'),
-    '亿': Decimal('10000'),
-    '亿元': Decimal('10000'),
-    'w': Decimal('1'),
-    '万': Decimal('1'),
-    '万元': Decimal('1'),
-    '元': Decimal('0.0001'),
-}
-
 
 PLACEHOLDER_NOISE_RE = re.compile(
     r'\[/(?:face|pic|file|image|audio|video)/[^\]]+\]|\[(?:图片|表情|文件|语音|视频|image|pic|emoji)\]',
@@ -424,60 +433,18 @@ def _parse_repo_pledge_quotes(s: str) -> list[dict] | None:
 
 
 def parse_volume_expr(expr: str) -> tuple[float | None, list[float]]:
-    """解析现券数量表达式（如 '2000', '2k', '1e', '1000*+4000*', '--*+3000*+5000(*,换券)'），返回(总万元, 分笔列表)。"""
-    s = norm_spot_text(expr).strip()
-    if not s or re.fullmatch(r'[-*+\s()（）,，行权到期换券今天明天ocoOCO0-1]+', s) and not re.search(r'[1-9]\d*', s):
-        if re.fullmatch(r'0', s):
-            return 0.0, [0.0]
-        return None, []
-
-    # 剥离括号附注如 (*,行权)、(*,换券)、(*,今天+1)
-    cleaned = re.sub(r'\(\s*\*?[^()]*\)', '', s)
-    cleaned = cleaned.replace('*', '').strip()
-    if '+' in cleaned and not re.search(r'[T今明后]\s*\+\s*[01]', s):
-        raw_parts = [p.strip() for p in cleaned.split('+') if p.strip()]
-        parts = []
-        for p in raw_parts:
-            if p in ('-', '--', ''):
-                continue
-            val = parse_single_volume(p)
-            if val is None and re.fullmatch(r'[1-9]\d?', p):
-                val = float(p)
-            if val is not None and val > 0:
-                parts.append(val)
-        if parts:
-            # 处理简写如 "2+2" / "2+1" / "3+5"（每份代表1000万）
-            if all(p < 50 for p in parts) and all(p.isdigit() for p in raw_parts):
-                parts = [p * 1000.0 for p in parts]
-            return float(sum(parts)), parts
-        return None, []
-
-    val = parse_single_volume(cleaned)
-    if val is None:
-        return None, []
-    return val, [val]
+    """先去掉盘口空档与注记，剩余完整分项共用金额换算，不可跳过非法分项。"""
+    cleaned = re.sub(r'\(\s*\*?[^()]*\)', '', norm_spot_text(expr)).replace('*', '').strip()
+    if '-' in cleaned:
+        # 「--*+3000*」表示第一个盘口为空。负的交易量不是空档。
+        cleaned = '+'.join(p for p in cleaned.split('+') if p.strip() not in ('--', '-'))
+    return parse_amount_expression(cleaned, domain='spot', allow_zero=True)
 
 
 def parse_single_volume(token: str) -> float | None:
-    s = token.strip().replace(',', '')
-    if not s or s in ('-', '--'):
+    if '+' in token or '＋' in token:
         return None
-    m = re.fullmatch(r'(\d+(?:\.\d+)?)\s*(kw|k|ed|e|w|千万|亿元|万元|亿|万|元)?\+?', s, re.I)
-    if not m:
-        return None
-    num = Decimal(m.group(1))
-    unit = (m.group(2) or '').lower()
-    if unit:
-        factor = SPOT_VOL_UNITS.get(unit, Decimal('1'))
-        return float(num * factor)
-    # 无单位纯数字：现券默认万元（常见 500 ~ 500000，或 0 表示撤单）
-    if num == 0:
-        return 0.0
-    if '.' in m.group(1) and not m.group(1).endswith('.00'):
-        return None
-    if num >= 50:
-        return float(num)
-    return None
+    return parse_amount_expression(token, domain='spot', allow_zero=True)[0]
 
 
 def resolve_shorthand_yield(
@@ -644,10 +611,11 @@ def extract_price_form_token(
             return float(min(cands, key=lambda c: abs(c - anc_d)))
         return float(Decimal(100) + frac)
 
-    bond_spans = [bm.span() for bm in BOND_NAME_QUOTE_RE.finditer(text)]
+    bond_spans = _instrument_spans(text)
     m = None
     for cand in _SPOT_MARKED_CASH_RE.finditer(text):
-        if cand['val'] is not None and any(a < cand.start('val') < b for a, b in bond_spans):
+        price_span = cand.span('val' if cand['val'] is not None else 'num')
+        if any(a < price_span[1] and b > price_span[0] for a, b in bond_spans):
             continue
         m = cand
         break
@@ -669,9 +637,10 @@ def extract_price_form_token(
     hits = _price_candidates(text)
     if len(hits) == 1:
         a, b, price = hits[0]
-        if price['kind'] == 'N':
+        val = price.get('value')
+        if price['kind'] == 'N' and isinstance(val, (int, float)) and 10.0 <= float(val) <= 500.0:
             return {
-                'price_form': '净价', 'value': price['value'], 'raw_token': text[a:b].strip(),
+                'price_form': '净价', 'value': val, 'raw_token': text[a:b].strip(),
                 'span': (a, b), 'is_shorthand': False,
             }
     return None
@@ -724,13 +693,13 @@ def classify_settlement_form(settlement_raw: str | None) -> str | None:
     tok = re.sub(r'^(?:交割|清算|结算)[:：]?', '', re.sub(r'\s+', '', str(settlement_raw)).strip())
     if not tok:
         return None
-    if re.fullmatch(_SETTLEMENT_MMDD, tok) or re.match(r'^(?:\d{4}[-/.]\d{1,2}[-/.]\d{1,2}|\d{1,2}[./]\d{1,2}|\d{1,2}月\d{1,2}日)\+\d+$', tok):
+    if re.fullmatch(_SETTLEMENT_MMDD, tok) or re.match(r'^(?:\d{4}[-/.]\d{1,2}[-/.]\d{1,2}|\d{1,2}[./]\d{1,2}|\d{1,2}月\d{1,2}[日号]?)\+\d+$', tok):
         return '日期+x'
     if re.match(r'^[Tt]\+\d+$', tok):
         return 'T+x'
-    if re.match(r'^(?:今天|明天)?\+\d+$', tok):
+    if re.match(r'^(?:今天|今日|明天|明日)?\+\d+$', tok):
         return '+x'
-    if re.match(r'^(?:\d{4}[-/.]\d{1,2}[-/.]\d{1,2}|\d{1,2}\.\d{1,2}(?:交易所)?|\d{1,2}月\d{1,2}日(?:交易所)?)$', tok):
+    if re.match(r'^(?:今天|今日|明天|明日|\d{4}[-/.]\d{1,2}[-/.]\d{1,2}|\d{1,2}\.\d{1,2}(?:交易所)?|\d{1,2}月\d{1,2}日(?:交易所)?)$', tok):
         return '纯日期'
     return '其他'
 
@@ -769,8 +738,8 @@ def resolve_delivery_date(settlement_raw: str | None, message_time: str | None =
         }
 
     md_m = re.match(
-        r'^(?:(1[0-2]|0?[1-9])[./](3[01]|[12]\d|0?[1-9])|(1[0-2]|0?[1-9])月(3[01]|[12]\d|0?[1-9])日)(?:\+(\d{1,3})|交易所)?$',
-        tok[:2] + '.' + tok[2:] if re.fullmatch(_SETTLEMENT_MMDD, tok) else tok,
+        r'^(?:(1[0-2]|0?[1-9])[./](3[01]|[12]\d|0?[1-9])|(1[0-2]|0?[1-9])月(3[01]|[12]\d|0?[1-9])(?:[日号]|(?=\+)))(?:\+(\d{1,3})|交易所)?$',
+        re.sub(r'^(\d{1,2})(\d{2})(?=\+)', r'\1.\2', tok) if re.fullmatch(_SETTLEMENT_MMDD, tok) else tok,
     )
     if md_m:
         month = int(md_m.group(1) or md_m.group(3))
@@ -806,10 +775,12 @@ def resolve_delivery_date(settlement_raw: str | None, message_time: str | None =
             'delivery_date_full_cn': f'{delivery_dt.year}年{delivery_dt.month}月{delivery_dt.day}日',
         }
 
-    rel_m = re.match(r'^(今天|明天|[Tt])?\+(\d{1,3})$', tok)
+    plain = tok in ('今天','今日','明天','明日','后天','后日')
+    rel_m = re.match(r'^(今天|今日|明天|明日|后天|后日|[Tt])?\+(\d{1,3})$', tok+'+0' if plain else tok)
     if rel_m:
-        head = (rel_m.group(1) or '').upper()
-        base_shift = 1 if head == '明天' else 0
+        head = (rel_m.group(1) or '').replace('今日', '今天').replace('明日', '明天').upper()
+        base_shift = 2 if head in ('后天','后日') else (1 if head == '明天' else 0)
+        norm_tok = tok.replace('今日', '今天').replace('明日', '明天')
         offset_days = int(rel_m.group(2))
         if not (0 <= offset_days <= 366):
             return None
@@ -821,11 +792,11 @@ def resolve_delivery_date(settlement_raw: str | None, message_time: str | None =
             else f'{delivery_dt.year}年{delivery_dt.month}月{delivery_dt.day}日'
         )
         return {
-            'settlement_raw': tok,
+            'settlement_raw': norm_tok,
             'settlement_form': s_form,
             'settlement_date_short': f'{delivery_dt.month}.{delivery_dt.day:02d}',
             'settlement_date_display': f'{delivery_dt.month}月{delivery_dt.day}日',
-            'clearing_offset_days': offset_days,
+            'clearing_offset_days': None if plain else offset_days,
             'delivery_date': delivery_dt.isoformat(),
             'delivery_date_cn': rel_cn,
             'delivery_date_full_cn': f'{delivery_dt.year}年{delivery_dt.month}月{delivery_dt.day}日',
@@ -961,15 +932,17 @@ def _match_tkn_gvn_parties(line: str):
     return None
 
 
-_TICKET_PART = r'(?:-\s*)?(?:\d{1,3}(?:,\d{3})+|\d+)(?:\.\d+)?(?:\s*(?:kw?|ed?|w|千万|亿元?|万元?|元))?\*?'
-_TICKET_QUANTITY = re.compile(rf'(?<![0-9A-Za-z.]){_TICKET_PART}(?:\s*[+/]\s*{_TICKET_PART})*(?![A-Za-z0-9.%])', re.I)
+_TICKET_PART = rf'(?:-\s*)?{AMOUNT_NUMBER_PATTERN}(?:\s*{AMOUNT_UNIT_PATTERN})?\*?'
+_TICKET_QUANTITY = re.compile(rf'(?<![0-9A-Za-z.]){_TICKET_PART}(?:(?:\s*[+/])+\s*{_TICKET_PART})*(?![A-Za-z0-9.%])', re.I)
 _TICKET_CODE = re.compile(r'(?<![\dA-Za-z.])\d{6,9}(?:\.(?:IB|SH|SZ|BJ))?(?![\dA-Za-z.])', re.I)
 _TICKET_SETTLEMENTS = re.compile(
     rf'(?:{SETTLEMENT_TOKEN_RE.pattern})(?:\s*/\s*(?:{SETTLEMENT_TOKEN_RE.pattern}))?'
 )
 _TICKET_TRADE_DATE = re.compile(r'^\s*(?:0[1-9]|1[0-2])(?:0[1-9]|[12]\d|3[01])\s*(?:交易|成交)')
 _TICKET_TENOR = re.compile(rf'{TENOR_TOKEN_RE.pattern}|(?<![0-9A-Za-z.])\d+(?:\.\d+)?\s*\+\s*NY?(?![A-Za-z0-9])')
-_TICKET_PARTY_LABEL = re.compile(r'(卖出方|买入方|卖方|买方)\s*[:：]\s*')
+# 空格、制表符也可分隔标签和主体，不能跨行把下一条消息当成该侧户名。
+_TICKET_PARTY_LABEL = re.compile(r'(卖出方|买入方|卖方|买方)(?:[ \t]*[:：][ \t]*|[ \t]+(?=[^\s:：]))')
+_TICKET_CONFIRM_HEADING = re.compile(r'\s*[【\[]?(?:交易|成交)确认(?:单)?[】\]]?[\s:：。!]*')
 _TICKET_ACCOUNT_LABEL = re.compile(r'(?:^|[,，;；、\s])(?:产品(?:名(?:称)?|户名)?|户名|账户(?:名称|名)?)\s*[:：]\s*')
 _TRANSFER_ACCOUNT_LABEL = re.compile(
     r'(?:^|[,，;；、+＋\s])(?P<pside>卖方|卖出方|买方|买入方|本方|我方|对方|对手方?)?(?:的)?'
@@ -999,7 +972,7 @@ _TICKET_NEGATIVE = re.compile(
     r'(?:^|[\s,:;。]|成交|交易)(?:暂缓|待确认|待定)|'
     r'不(?:变更|修改|改|更正)|没(?:有)?(?:改|更正)|无需(?:改|更正)|不要(?:改|更正)|'
     r'如果|要是|假如|假设|假定|倘若|万一|除非|只要|一旦|前提|的话|(?:^|[\s,;。])若|'
-    r'能否|是否|可以吗|行不行|[?？]|(?:请|能|能否)(?:给|发)?报价|询价(?!留痕)|意向|'
+    r'能否|是否|可以吗|行不行|吗(?=[\s,;。!~]|$)|[?？]|(?:请|能|能否)(?:给|发)?报价|询价(?!留痕)|意向|'
     r'市场(?:报价|行情|参考)|仅供参考|模拟交易|拟成交|预成交|报价参考|'
     r'(?:请|麻烦|烦请|帮|需要|待)[^。!\n]{0,16}(?:补(?:充|齐)?|填(?:写)?)(?:一下|下)?(?:交易|成交)?要素|'
     r'(?:请求|请发|申请)(?:交易|成交)?(?:信息|要素)|(?:补充|补齐)(?:交易|成交)?要素'
@@ -1125,7 +1098,67 @@ def _ticket_direction(seller, buyer, profile, counterparty_institution, our_inst
     return None
 
 
-def _ticket_parties(line: str, accounts: dict | None = None):
+def _resolve_transfer_label_roles(
+    labels: list,
+    text: str,
+    *,
+    end_limit: int | None = None,
+    right_side: str = '买',
+    message_direction: str | None = None,
+    identity_profile: dict | None = None,
+    parties: tuple[str | None, str | None] = (None, None),
+) -> list[tuple[re.Match, int, str, str]]:
+    """按发言人视角解析转让单右侧标签归属：收件时我方/本方归对手、对方归我方；
+    若仅本方/我方命中本方品牌（对方未命中）或单侧对方产品且转让主段已显式带本方产品，则按经纪商/本方模板视角保留。"""
+    limit = len(text) if end_limit is None else end_limit
+    entries: list[tuple[re.Match, int, str, str]] = []
+    for index, prod_m in enumerate(labels):
+        end = labels[index + 1].start() if index + 1 < len(labels) else limit
+        acct = _ticket_party(text[prod_m.end():end].rstrip(' +＋'))
+        if acct and acct not in ('【】', '待定', '待补'):
+            entries.append((prod_m, end, prod_m.group('pside') or '', acct))
+    if not entries:
+        return []
+    flip_relative = False
+    if message_direction == 'received':
+        self_accts = [acct for _, _, ps, acct in entries if ps in ('本方', '我方')]
+        peer_accts = [acct for _, _, ps, acct in entries if ps.startswith('对')]
+        self_own = any(classify_institution_tier(a, identity_profile) >= 1 for a in self_accts)
+        peer_own = any(classify_institution_tier(a, identity_profile) >= 1 for a in peer_accts)
+        # 仅出现对方产品标签、且转让双方已显式携带本方产品时，按经纪商回单视角归属对方。
+        only_peer_broker = bool(
+            peer_accts and not self_accts and not peer_own
+            and any(
+                classify_institution_tier(p, identity_profile) >= 1
+                and re.search(r'\d+\s*号|产品|专户|计划', p or '')
+                for p in parties if p
+            )
+        )
+        our_template_view = bool((self_own and not peer_own) or only_peer_broker)
+        flip_relative = not our_template_view
+    resolved: list[tuple[re.Match, int, str, str]] = []
+    for prod_m, end, pside, acct in entries:
+        if not pside:
+            target_side = right_side
+        elif pside[0] in ('买', '卖'):
+            target_side = pside[0]
+        elif pside in ('本方', '我方'):
+            target_side = '对' if flip_relative else '本'
+        elif pside.startswith('对'):
+            target_side = '本' if flip_relative else '对'
+        else:
+            target_side = pside[0]
+        resolved.append((prod_m, end, target_side, acct))
+    return resolved
+
+
+def _ticket_parties(
+    line: str,
+    accounts: dict | None = None,
+    *,
+    message_direction: str | None = None,
+    identity_profile: dict | None = None,
+):
     """返回卖方、买方和去除双方后的价量段。"""
     labels = list(_TICKET_PARTY_LABEL.finditer(line))
     if labels:
@@ -1186,13 +1219,15 @@ def _ticket_parties(line: str, accounts: dict | None = None):
                 right_side = '卖' if transfer[2] == '买自' else '买'
                 right_tail = line[transfer.end():].split('\n', 1)[0]
                 labels = list(_TRANSFER_ACCOUNT_LABEL.finditer(right_tail))
-                for index, prod_m in enumerate(labels):
-                    end = labels[index + 1].start() if index + 1 < len(labels) else len(right_tail)
-                    acct = _ticket_party(right_tail[prod_m.end():end].rstrip(' +＋'))
-                    if acct and acct not in ('【】', '待定', '待补'):
-                        pside = prod_m.group('pside') or ''
-                        target_side = '本' if pside in ('本方', '我方') else pside[0] if pside else right_side
-                        accounts[target_side] = acct
+                for _, _, target_side, acct in _resolve_transfer_label_roles(
+                    labels,
+                    right_tail,
+                    right_side=right_side,
+                    message_direction=message_direction,
+                    identity_profile=identity_profile,
+                    parties=(left, right),
+                ):
+                    accounts[target_side] = acct
             # 席位、QT 号和请求编号留在对手段，只带回明确的后置净全价、清算。
             tail = line[transfer.start(3):]
             cash_terms = [m[0] for m in _SPOT_MARKED_CASH_RE.finditer(tail)]
@@ -1243,7 +1278,7 @@ def _ticket_settlement(head: str) -> str | None:
     dates = list(SETTLEMENT_DATE_TOKEN_RE.finditer(head))
     if not dates:
         match = SETTLEMENT_TOKEN_RE.search(head)
-        return re.sub(r'\s+', '', match[0]).upper() if match else None
+        return re.sub(r'\s+', '', match[0]).replace('今日', '今天').replace('明日', '明天').upper() if match else None
     raw = re.sub(r'\s+', '', dates[0][0])
     if '+' not in raw:
         speed = re.match(r'[\s,;]*[Tt]?\s*\+\s*(\d)', head[dates[0].end():])
@@ -1268,12 +1303,12 @@ def _ticket_bond_name(head: str) -> str | None:
     return first[0] if first else None
 
 
-def _ticket_price_volume(terms: str):
+def _ticket_price_volume(terms: str, *, size_parts=None):
     """两种价量次序共用一条路径。先隔离现金价，再提取收益率，最后还原完整数量表达式。"""
-    if re.search(r'\d(?:\.\d+)?\s*%?\s*(?:至|~|～|—|–|-|或|/)\s*\d+(?:\.\d+)?\s*%?', terms):
+    terms = chinese_amount_view(terms)
+    if re.search(rf'\d\s*(?:%|{AMOUNT_UNIT_PATTERN})?\s*(?:至|~|～|—|–|-|或|/)\s*\d', terms, re.I):
         return None
-    # 千分位是一个数量，日期、期限及编号里的孤立数字都不能作为第二个收益率。
-    terms = re.sub(r'(?<![0-9.])\d{1,3}(?:,\d{3})+(?![0-9.])', lambda m: m[0].replace(',', ''), terms)
+    # 千分位只在完整数量位解释，先去逗号会把带小数的多组金额截成两个字段。
     terms = re.sub(r'(?<![.\d])\d{1,2}\s*(?:天|日|月|年)(?![期债])', ' ', terms)
     marks = {}
     for m in _SPOT_MARKED_CASH_RE.finditer(terms):
@@ -1294,9 +1329,25 @@ def _ticket_price_volume(terms: str):
             return '冲突现金价'
         marks['净价'] = number
         return ' '
-    terms = re.sub(r'(?<![0-9.])(\d{1,3}(?:\.\d+)?)\s*元(?![万亿])', unlabelled, terms)
+    terms = re.sub(r'(?<![0-9.])(?<!\d,)(\d{1,3}(?:\.\d+)?)\s*元(?![万亿])', unlabelled, terms)
     if re.search(r'冲突现金价|净价|全价|USD|HKD|美元|港元|[$€]', terms, re.I):
         return None
+    # 加总末项和千分位中的小数也属于数量，不能在下方作为另一个收益率。
+    sized = []
+    for token in _TICKET_QUANTITY.finditer(terms):
+        raw = token[0]
+        if not re.search(r'[+,]|' + AMOUNT_UNIT_PATTERN, raw, re.I):
+            continue
+        quantity, parts = parse_volume_expr(raw)
+        # “面值3000万,2.18%”有明确的单位终止符；千分组只存在于同一个无单位数字内部。
+        suffix = terms[token.end():]
+        separate_rate = (re.search(AMOUNT_UNIT_PATTERN + r'\s*$', raw, re.I)
+                         and re.match(r',\d{1,2}(?:\.\d+)?\s*(?:%|行权|到期)', suffix))
+        if (not quantity or re.search(r'\d,\s*$', terms[:token.start()])
+                or (not separate_rate and re.match(r'(?:,\d|\s*[+/—~至]|-\s*\d)', suffix))):
+            return None
+        sized.append((raw, quantity, None))
+        terms = terms[:token.start()] + ' ' * len(raw) + terms[token.end():]
     # 无百分号且未标价型的小数须在收益率取值区间。单位、期限、价格后缀不可被切开。
     rates = re.finditer(
         rf'(?<![\dA-Za-z.+-])(?:(?:行权|到期|收益率)\s*)?(\d{{1,2}}(?:\.\d+)?)(?![\d.]|\s*(?:{_BOOK_UNIT}|\+))'
@@ -1309,14 +1360,11 @@ def _ticket_price_volume(terms: str):
     y = float(rate[1]) if rate else None
     if y is not None:
         terms = terms[:rate.start()] + ' ' + terms[rate.end():]
-    qty = []
+    qty = sized
     for token in _TICKET_QUANTITY.finditer(terms):
         raw = token[0].strip()
         # 有歧义的复合数量不能只取首个数字。
-        pieces = re.split(r'\s*\+\s*', raw)
-        if ('-' in raw or '/' in raw or re.match(r'\s*(?:[+/—~至]|-\s*\d)', terms[token.end():])
-                or (len(pieces) > 1 and not all(p.strip('* ').isdigit() for p in pieces)
-                    and any(not parse_single_volume(p.strip('* ')) for p in pieces))):
+        if '-' in raw or '/' in raw or re.match(r'\s*(?:[+/—~至]|-\s*\d)', terms[token.end():]):
             return None
         if re.search(r'面值|金额|数量|报量', terms[max(0, token.start() - 4):token.start()]):
             cash = None
@@ -1338,6 +1386,8 @@ def _ticket_price_volume(terms: str):
             qty.pop(idx)
     if (not marks and y is None) or len(qty) != 1 or not qty[0][1]:
         return None
+    if size_parts is not None and '+' in qty[0][0]:
+        size_parts.extend(parse_volume_expr(qty[0][0])[1])
     return y, marks.get('净价'), marks.get('全价'), qty[0][1]
 
 
@@ -1558,9 +1608,15 @@ def parse_deal_tickets(
             end = a + len(line)
         elif _ticket_has_code(line) or BOND_NAME_QUOTE_RE.search(line):
             # 明确的买卖方标签或独立转让关系可另起一行，遇到另一只券或其他对话即止。
-            for following in lines[index + 1:index + 3]:
+            for following in lines[index + 1:index + 4]:
                 next_line = following[0].lstrip()
+                if _TICKET_AGREEMENT.fullmatch(next_line.strip(' \t】])）')) and (
+                        _TICKET_TRANSFER.search(s[a:end]) or _TICKET_PARTY_LABEL.search(s[a:end])):
+                    end = following.end()
+                    break
                 if _TICKET_PARTY_LABEL.match(next_line):
+                    if _SIDE_WORD_RE.search(next_line) and (_ticket_has_code(next_line) or _ticket_bond_name(next_line)):
+                        break
                     end = following.end()
                     continue
                 if (end == row.end() and not _TICKET_TRANSFER.search(line)
@@ -1569,6 +1625,7 @@ def parse_deal_tickets(
                         and (_SPOT_MARKED_CASH_RE.search(line) or SETTLEMENT_TOKEN_RE.search(line)
                              or (prior and SETTLEMENT_TOKEN_RE.search(prior)))):
                     end = following.end()
+                    continue
                 break
             line = s[a:end]
             # 同一条消息内独占一行的清算标题只并入紧随的明细，不跨对话继承。
@@ -1585,7 +1642,9 @@ def parse_deal_tickets(
             # 先保留整句完成否定判断。交易标签中的序号不能成为第二个收益率。
             cleaned = _TICKET_NUMBERED_HEADING.sub('', cleaned)
         accounts = {}
-        seller, buyer, head = _ticket_parties(cleaned, accounts)
+        seller, buyer, head = _ticket_parties(
+            cleaned, accounts, message_direction=message_direction, identity_profile=identity_profile,
+        )
         transfer = bool(seller and buyer)
         directional = re.match(r'^\s*(?:[【\[]?(?:更正|订正|修正)[】\]]?\s*[:：]?\s*)?(买入|卖出)(?!方)', cleaned)
         if not transfer and not directional:
@@ -1617,7 +1676,8 @@ def parse_deal_tickets(
             if pure_md and re.search(r'\d+\.\d+|净价|全价|\d+%', head[:pure_md.start()]):
                 settlement = pure_md[1]
                 head = head[:pure_md.start()]
-        pv = _ticket_price_volume(head)
+        size_parts = []
+        pv = _ticket_price_volume(head, size_parts=size_parts)
         if not pv or (require_full and not (settlement and transfer)):
             continue
         # 补要素本身没有交易含义。只有后续独立的完整单据能解除该提示，约定号可缺省。
@@ -1661,6 +1721,7 @@ def parse_deal_tickets(
             'exercise_flag': exercise,
             'is_exercise': exercise == '行权' if exercise else None,
             'volume_wan': volume,
+            **({'volume_parts_wan': size_parts} if len(size_parts) > 1 else {}),
             'settlement_raw': settlement, 'clearing_time': settlement,
             'seller_raw': seller, 'buyer_raw': buyer,
             **({'seller_account_raw': accounts['卖']} if '卖' in accounts else {}),
@@ -1672,7 +1733,9 @@ def parse_deal_tickets(
             'our_direction_cn': '买入(收券)' if side == 'bid' else ('卖出(出券)' if side == 'ofr' else None),
             'evidence_text': line.strip(),
         })
-        if re.fullmatch(r'[^\d\n]{0,18}(?:今天|今日|当天)(?:的)?(?:成交|交易)[哈啦哦~!。,:\s]*', prior):
+        # 只在明细自身成立后移除独立标题。引用位置仍指向明细首行，后续询价保持原位。
+        if (_TICKET_CONFIRM_HEADING.fullmatch(strip_broker_decor(prior))
+                or re.fullmatch(r'[^\d\n]{0,18}(?:今天|今日|当天)(?:的)?(?:成交|交易)[哈啦哦~!。,:\s]*', prior)):
             a = lines[index - 1].start()
         consumed_spans.append((a, end))
         until = end
@@ -1801,9 +1864,9 @@ def _price_candidates(text, header=''):
         rf'(?<![\w.])(?:\d+(?:\.\d+)?\s*{_BOOK_UNIT}|\d{{4,6}}(?:\.00)?)(?![0-9A-Za-z.])', s, re.I,
     ))
     integer_par = bool(re.fullmatch(r'(?:\s*(?:bid|ofr|offer|收|出|买|卖))?\s*100\s*(?:(?:bid|ofr|offer|收|出|买|卖)\s*)?', s, re.I))
-    bond_spans = [bm.span() for bm in BOND_NAME_QUOTE_RE.finditer(s)]
+    bond_spans = _instrument_spans(s)
     for m in _PRICE_CLASS_RE.finditer(s):
-        if not m['pre'] and any(a < m.start('amount') < b for a, b in bond_spans):
+        if any(a < m.end('amount') and b > m.start('amount') for a, b in bond_spans):
             continue
         value = float(m['amount'])
         pre = (m['pre'] or '') + (m['label'] or '')
@@ -1816,6 +1879,12 @@ def _price_candidates(text, header=''):
         tags = {w[0] for w in _PRICE_FORM_MARK.findall(pre + notes)}
         tags.update(w[0] for w in _PRICE_FORM_MARK.findall(header))
         has_money = bool(re.search(_PRICE_MONEY, pre + header, re.I))
+        # 无显式净/全价标签及价格前缀的裸「N元」，仅在合理债价区间 [10, 500] 内按现金价识别，避免把 10000元 等面额误判为净价。
+        if (not tags and not header and not (m['pre'] or '').strip()
+                and not ('%' in (m['notes'] or ''))
+                and re.fullmatch(r'\s*元\s*', m['label'] or '')
+                and not (10.0 <= value <= 500.0)):
+            continue
         # 量在前收益率在后是正常报量，不按小括号内的收益率解释。
         explicit = bool(tags or has_money or ('%' in (m['notes'] or '')) or re.search('价格|报价', pre))
         if not explicit:
@@ -1932,6 +2001,60 @@ def _put_market_prices(q, legs):
 _BOOK_NUMBER = r'(?:\d{1,3}(?:,\d{3})+|\d+)'
 _BOOK_SIZE_PART = rf'(?:--|{_BOOK_NUMBER}(?:\.\d+)?\s*{_BOOK_UNIT}|{_BOOK_NUMBER}(?:\.00)?)\*{{0,2}}'
 _BOOK_SIZE = rf'{_BOOK_SIZE_PART}(?:\+{_BOOK_SIZE_PART})*(?![A-Za-z0-9.%+*])'
+_BOOK_LOT = re.compile(
+    rf'(?<![\d.A-Za-z])({_BOOK_NUMBER}(?:\.\d+)?(?:[ \t]*{AMOUNT_UNIT_PATTERN})?)'
+    r'\*{0,2}(?:[ \t]*(\([^()\n]{1,32}\)|行权(?!日)|到期(?!日)|净价|全价|收益率))?\*{0,2}(?![\d.%A-Za-z])', re.I,
+)
+
+
+def _book_lot_terms(text):
+    """先将同侧每项的批注绑定到数量，再让盘口语法按原先顺序拆左右两侧。"""
+    if '+' not in text or not re.search(r'行权|到期|净价|全价|收益率|换券|\*', text):
+        return text, []
+    tokens = list(_BOOK_LOT.finditer(text))
+    groups = []
+    start = 0
+    for i, token in enumerate(tokens):
+        if i + 1 < len(tokens) and text[token.end():tokens[i + 1].start()].strip() == '+':
+            continue
+        group = tokens[start:i + 1]
+        start = i + 1
+        if len(group) < 2:
+            continue
+        terms = []
+        for m in group:
+            note = m[2] or ''
+            terms.append({key: hit[0] for key, pattern in (
+                ('exercise_flag', r'行权(?!日)|到期(?!日)'), ('price_form', r'净价|全价|收益率')
+            ) if (hit := re.search(pattern, note))})
+        expression = '+'.join(re.sub(r'\s+', '', m[1]) for m in group)
+        total, parts = parse_volume_expr(expression)
+        if total and len(parts) == len(terms):
+            groups.append((group[0].start(), token.end(), expression, parts, terms))
+    for a, b, expression, _, _ in reversed(groups):
+        text = text[:a] + expression + text[b:]
+    return text, groups
+
+
+def _apply_book_lots(quote, raw, groups):
+    for _, end, _, parts, terms in groups:
+        if all(term == terms[0] for term in terms):
+            continue
+        candidates = [s for s in ('bid', 'ofr') if quote.get(s + '_volume_parts_wan') == parts]
+        if not candidates:
+            continue
+        side = candidates[0] if len(candidates) == 1 or '/' in raw[end:] else candidates[1]
+        lots = [dict(term, volume_wan=size) for size, term in zip(parts, terms)]
+        quote.setdefault('volume_lots', {})[side] = lots
+        quote[side + '_volume_wan'] = parts[0]
+        if side == 'ofr' or quote.get('ofr_volume_wan') is None:
+            quote['volume_wan'] = parts[0]
+            quote['exercise_flag'] = lots[0].get('exercise_flag')
+        form = lots[0].get('price_form')
+        leg = (quote.get('market_prices') or {}).get(side)
+        if form in ('净价', '全价') and leg and leg.get('kind') in ('N', 'F'):
+            leg['kind'] = 'N' if form == '净价' else 'F'
+            _put_market_prices(quote, quote['market_prices'])
 
 
 def _market_leg_plan(text, side_hint=None):
@@ -2223,12 +2346,15 @@ def _mask_quote_metadata(segment: str) -> tuple[str, dict]:
     # 在遮罩完到期日/行权日之后再提取真实清算交割表达式，防止将到期日(如 2035-04-25)误提取为清算日
     settle_m = SETTLEMENT_TOKEN_RE.search(work)
     if settle_m:
-        meta['settlement_raw'] = re.sub(r'\s+', '', settle_m.group(0)).upper()
+        meta['settlement_raw'] = re.sub(r'\s+', '', settle_m.group(0)).replace('今日', '今天').replace('明日', '明天').upper()
         # 括注中并列的清算选项不能擅自确定为第一个日期。
         options = re.search(r'\([^()]*?(?<![\d.])(\+[01])(?:\s*[/或、,]\s*|\s+)(\+[01])(?!\d)[^()]*\)', work)
         if options and options[1] != options[2] and options.start() <= settle_m.start() < options.end():
             meta['settlement_raw'] = options[1] + '/' + options[2]
     work = SETTLEMENT_DATE_TOKEN_RE.sub(blank, work)
+    # 数量后的独立清算速度不参与分项加总。保留真正的数量串和估值加点。
+    if settle_m and re.fullmatch(r'\+[01]', settle_m[0]):
+        work = work[:settle_m.start()] + ' ' * len(settle_m[0]) + work[settle_m.end():]
 
     # 严格行权判定：仅当有效报价/有效报量数字本身含『行权』字样（排除空缺位 "--(* 行权)" 及估值说明）时才标为行权
     work_for_ex = re.sub(r'--\s*\(\s*\*?\s*[,，]?\s*(?:行权|到期)\s*\)', ' ', work)
@@ -2320,7 +2446,8 @@ def _quote_bond_name(text: str, core: str, code: re.Match | None, *, assume_mark
     for match in _bond_name_matches(text):
         name = match[0]
         if (re.fullmatch(r'[0-9a-f]{6,}|\d+(?:Y|D|M|亿|万|BP)', name, re.I)
-                or any(k in name for k in ('中债', '中证', '票面', '发行', '到期', '余额', '明天', '今天'))):
+                or any(k in name for k in ('票面', '发行', '到期', '余额', '明天', '今天'))
+                or (('中债' in name or '中证' in name) and not _COMPLETE_BOND_NAME.fullmatch(name))):
             continue
         # 长品种名可以超过通用八字括注上限，限紧贴、以债或债券结尾的完整中文括注。
         product = re.match(r'\([\u4e00-\u9fff]{7,30}债券?\)', text[match.end():])
@@ -2398,7 +2525,7 @@ def _parse_single_quote_segment(segment: str, inherited_side: str | None = None,
 
     # R5: 检查单句内嵌尾部动作（如 S14 "... 【国利】 Ofr好到1.75行权，你Bid1.82行权" 或 S09 "这个看么"），剥离并下放给口语层
     inline_tail_m = re.search(
-        r'((?:(?:Ofr|Bid)\s*(?:好到|退到|改到|给到|在)|你\s*(?:Bid|Ofr)|市场成交|这俩一家的|这个看[么吗?？]|这个还继续看)[^\n]*)$',
+        r'((?:(?:Ofr|Bid)\s*(?:好到|退到|改到|给到|在)|(?:你们?|您)\s*(?:Bid|Ofr)|市场成交|这俩一家的|这个看[么吗?？]|这个还继续看)[^\n]*)$',
         core_seg,
         re.I,
     )
@@ -2408,6 +2535,8 @@ def _parse_single_quote_segment(segment: str, inherited_side: str | None = None,
         if tail_txt:
             trailing_utterances.append(tail_txt)
 
+    lot_source = work
+    work, lot_groups = _book_lot_terms(work)
     price_plan = _market_leg_plan(work, inherited_side)
     bid_y, ofr_y = None, None
     bid_vol, ofr_vol = None, None
@@ -2512,7 +2641,8 @@ def _parse_single_quote_segment(segment: str, inherited_side: str | None = None,
         # 提取收益率与数量
         # 先找明确形式 "--1.80请示" 或 "1.72*出2200"
         out_combo = re.search(
-            rf'(\d+\.\d+|\d{{1,2}}(?=\s*(?:%|行权|到期)))\*?%?\s*(?:行权|到期)?\s*(?:成交价)?(?:出|给|卖)\s*(\d+(?:\.\d+)?\s*{unit_pat}?)(?![A-Za-z0-9])',
+            rf'(\d+\.\d+|\d{{1,2}}(?=\s*(?:%|行权|到期)))\*?%?\s*(?:行权|到期)?\s*(?:成交价)?(?:出|给|卖)\s*'
+            rf'({AMOUNT_NUMBER_PATTERN}\s*{unit_pat}?)(?![A-Za-z0-9.]|,\d|\s*\+)',
             clean_work,
             re.I,
         )
@@ -2532,15 +2662,18 @@ def _parse_single_quote_segment(segment: str, inherited_side: str | None = None,
             # 通用扫描片段内的小数收益率和数量
             yields_found = []
             masked_for_y = clean_work
-            # 先提取带单位数量如 1k, 4kw, 2000万, 5,000.00
-            explicit_vols = []
-            for vm in re.finditer(rf'(?<![0-9.])(\d{{1,3}}(?:,\d{{3}})+(?:\.\d+)?|\d+(?:\.\d+)?\s*{unit_pat})(?![A-Za-z0-9])', masked_for_y, re.I):
-                vv, vp = parse_volume_expr(vm.group(1))
-                if vv is not None and (vv >= 100 or (
-                    (inherited_side or assume_market) and vv > 0 and re.search(unit_pat, vm[1], re.I)
-                )):
+            # 同一数量串一次性提取，含单位的加总末项不能再读作报价。
+            sizes, rejected = amount_expression_spans(clean_work, domain='spot')
+            if not price_plan and any(re.search(unit_pat, clean_work[a:b], re.I) for a, b in rejected):
+                return None, ''
+            explicit_vols = [(vv, vp) for _, _, vv, vp in sizes]
+            for a, b, *_ in (*sizes, *rejected):
+                masked_for_y = masked_for_y[:a] + ' ' * (b - a) + masked_for_y[b:]
+            for vm in re.finditer(r'(?<![0-9.])\d{1,3}(?:,\d{3})+(?:\.\d+)?(?![\d.])', masked_for_y):
+                vv, vp = parse_volume_expr(vm[0])
+                if vv is not None:
                     explicit_vols.append((vv, vp))
-                    masked_for_y = masked_for_y[:vm.start()] + ' ' * (vm.end() - vm.start()) + masked_for_y[vm.end():]
+                    masked_for_y = masked_for_y[:vm.start()] + ' ' * len(vm[0]) + masked_for_y[vm.end():]
 
             for ym in re.finditer(r'(?<![0-9.])(\d+\.\d+)\*{0,2}%?', masked_for_y):
                 yv = float(ym.group(1))
@@ -2685,6 +2818,8 @@ def _parse_single_quote_segment(segment: str, inherited_side: str | None = None,
     if price_plan:
         quote['quote_side'] = 'bilateral' if len(price_plan) > 1 else next(iter(price_plan))
         _put_market_prices(quote, det)
+    if lot_groups:
+        _apply_book_lots(quote, lot_source, lot_groups)
     if single_tail_side:
         quote['_single_tail_side'] = single_tail_side
     if len(trailing_utterances) == 1:

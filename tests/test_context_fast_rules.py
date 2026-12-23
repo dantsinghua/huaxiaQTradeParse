@@ -41,7 +41,7 @@ class FastRulesTests(unittest.TestCase):
         return message, state, events
 
     def test_amount_units_and_delta_are_grounded_by_reducer(self):
-        for token, value in [('2000', 2000), ('3K', .3), ('2kw', 2000),
+        for token, value in [('2000', 2000), ('3K', 3000), ('2kw', 2000),
                              ('40w', 40), ('.5亿', None), ('0.5e', 5000)]:
             with self.subTest(token=token):
                 msg, state, events = self.run_fast('金额改成' + token, self.state())

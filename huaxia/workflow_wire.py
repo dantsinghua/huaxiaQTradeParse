@@ -5,6 +5,7 @@
 """
 import base64
 import json
+import math
 import zlib
 
 
@@ -80,6 +81,10 @@ def workflow_state_input(state):
     """传入下一轮前剥离宿主账本，按两份 DSL 的开始节点上限重新封装。"""
     full = restore_workflow_object(state, 'state') if isinstance(state, dict) else {}
     clean = {k: v for k, v in full.items() if k != '_repo_mq_ledger'}
+    if isinstance(clean.get('_reference_state'), dict):
+        earlier = restore_workflow_object(clean['_reference_state'], 'state')
+        clean['_reference_state'] = {k: v for k, v in earlier.items()
+                                     if k not in ('_repo_mq_ledger', '_reference_state', '_reference_history')}
     return pack_workflow_object(clean, 'state', 1_000_000)
 
 
@@ -94,6 +99,65 @@ def validate_workflow_identity(message, result, state):
             actual = obj.get(key)
             if expected not in (None, '') and actual not in (None, '') and str(expected) != str(actual):
                 raise ValueError('WORKFLOW_IDENTITY_MISMATCH')
+
+
+def money_deal_has_proof(deal, message_id):
+    """传输和投递共用的提交凭据，仅验证字段完整性，不推断任何成交要素。"""
+    if (not isinstance(deal, dict) or not message_id or deal.get('updated_message_id') != message_id
+            or type(deal.get('version')) is not int or deal['version'] < 1
+            or not all(isinstance(deal.get(k), str) and deal[k].strip() for k in ('inquiry_id', 'deal_id'))):
+        return False
+    fields = deal.get('fields')
+    if deal.get('status') in ('withdrawn', 'cancelled'):
+        return fields is None or isinstance(fields, dict)
+    if (deal.get('status') != 'confirmed' or not isinstance(fields, dict)
+            or fields.get('funding_direction') not in ('借', '出')
+            or not isinstance(fields.get('tenor'), str) or not fields['tenor'].strip()):
+        return False
+    try:
+        return all(type(fields.get(k)) in (int, float, str) and math.isfinite(float(fields[k]))
+                   for k in ('amount_wan', 'rate_pct'))
+    except (ValueError, OverflowError):
+        return False
+
+
+def validate_money_deal_changes(result, state, message_id):
+    """本轮提交的每笔成交须与账本同号同版本，不能以旧单或空壳当作成功回执。"""
+    changes = result.get('deal_results', [])
+    ledger = state.get('deals', []) if isinstance(state, dict) else []
+    invalid = 'MONEY_DEAL_PROOF_INVALID'
+    if not isinstance(changes, list) or not isinstance(ledger, list):
+        raise RuntimeError(invalid)
+    status = result.get('processing_status')
+    analysis = result.get('message_analysis')
+    # 同号异文重投被拒绝时，旧账本可能仍以这个消息号记录当时的合法成交。
+    # 仅接受已见消息的只读拒绝，拒绝分支不能夹带任何新提交。
+    held_repeat = (status == 'needs_clarification' and isinstance(analysis, dict)
+                   and analysis.get('money_effect_blocked') is True and analysis.get('observation_only') is True
+                   and isinstance(state, dict) and isinstance(state.get('seen_message_ids'), list)
+                   and message_id in state['seen_message_ids'])
+    if held_repeat or status in ('duplicate', 'security_blocked') or result.get('privacy_filtered'):
+        if changes:
+            raise RuntimeError(invalid)
+        return
+    by_order, by_deal = {}, set()
+    for deal in changes:
+        if (not money_deal_has_proof(deal, message_id) or deal['inquiry_id'] in by_order
+                or deal['deal_id'] in by_deal):
+            raise RuntimeError(invalid)
+        by_order[deal['inquiry_id']] = deal
+        by_deal.add(deal['deal_id'])
+    for saved in ledger:
+        if (not isinstance(saved, dict) or not isinstance(saved.get('inquiry_id'), str)
+                or not isinstance(saved.get('deal_id'), str)):
+            raise RuntimeError(invalid)
+        if (not (message_id and saved.get('updated_message_id') == message_id)
+                and saved.get('inquiry_id') not in by_order and saved.get('deal_id') not in by_deal):
+            continue
+        if not money_deal_has_proof(saved, message_id) or by_order.pop(saved['inquiry_id'], None) != saved:
+            raise RuntimeError(invalid)
+    if by_order:
+        raise RuntimeError(invalid)
 
 
 def _wire_record(row, level):
@@ -390,6 +454,70 @@ def _wire_compact_generic_list(items, limit):
             return candidate
     # 旁路与完整快照使用不同契约。返回的 JSON 类型必须保持 list。
     return _wire_truncate_list(last_slim, limit, total_orig=len(items))
+
+
+_SIDE_TRUNCATED_MARKER_KEYS = frozenset(('_side_truncated', 'total_items', 'kept_items', 'omitted_items'))
+
+
+def is_side_truncated_marker(item):
+    """识别 `_wire_truncate_list` 注入的纯截断摘要哨兵项（不含真实业务字段）。"""
+    return isinstance(item, dict) and item.get('_side_truncated') is True and set(item).issubset(_SIDE_TRUNCATED_MARKER_KEYS)
+
+
+def load_workflow_side_output(raw):
+    """解码 Dify 旁路 `*_json` 输出：超长字典由 `workflow_side_json` 归档为 `_hx_archive_v1`，此处无损还原。
+    损坏或跨对象归档返回 None；带 `_side_truncated` 的瘦身副本原样返回，由调用方决定是否采用。"""
+    try:
+        parsed = json.loads(raw) if isinstance(raw, (str, bytes, bytearray)) else raw
+    except (TypeError, ValueError):
+        return None
+    if isinstance(parsed, dict) and _WIRE_ARCHIVE in parsed:
+        try:
+            parsed = restore_workflow_object(parsed, 'side')
+        except ValueError:
+            return None
+    return parsed
+
+
+def load_workflow_side_list(raw):
+    """解码旁路列表输出，剔除 `_wire_truncate_list` 注入的 `_side_truncated` 摘要标记项。"""
+    parsed = load_workflow_side_output(raw)
+    if not isinstance(parsed, list):
+        return None
+    return [item for item in parsed if not is_side_truncated_marker(item)]
+
+
+def restore_message_analysis_side(res_obj, packed_out):
+    """结果缺少 message_analysis（或缺 OCR 归一正文、忽略原因）时，从旁路输出无损补齐；截断副本不当权威。"""
+    if not isinstance(res_obj, dict) or not isinstance(packed_out, dict) or not packed_out.get('message_analysis_json'):
+        return res_obj
+    side = load_workflow_side_output(packed_out['message_analysis_json'])
+    if not isinstance(side, dict) or not side or side.get('_side_truncated'):
+        return res_obj
+    current = res_obj.get('message_analysis')
+    if not isinstance(current, dict):
+        res_obj['message_analysis'] = side
+        return res_obj
+    for key in ('ocr_text_normalized', 'ignored_reason'):
+        if current.get(key) in (None, '') and side.get(key) not in (None, ''):
+            current[key] = side[key]
+    return res_obj
+
+
+def restore_workflow_side_outputs(res_obj, packed_out):
+    """统一还原 Dify 旁路输出（entity_lookup_requests / deal_results / message_analysis），
+    无损解包 `_hx_archive_v1` 并过滤 `_side_truncated` 列表标记项。"""
+    if not isinstance(res_obj, dict) or not isinstance(packed_out, dict):
+        return res_obj
+    for field_k, json_k in (
+        ('entity_lookup_requests', 'entity_lookup_requests_json'),
+        ('deal_results', 'deal_results_json'),
+    ):
+        if field_k not in res_obj and packed_out.get(json_k):
+            parsed_v = load_workflow_side_list(packed_out[json_k])
+            if parsed_v is not None:
+                res_obj[field_k] = parsed_v
+    return restore_message_analysis_side(res_obj, packed_out)
 
 
 def workflow_side_json(value, *, limit=74999):

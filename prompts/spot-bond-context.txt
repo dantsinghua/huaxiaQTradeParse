@@ -32,6 +32,7 @@
    - L5_TEMPORAL_FOCUS：紧邻上一轮焦点询价（focus_inquiry_id）。
 
 【严格输出格式】
+同一消息可有多个业务动作。先按谓语、动作对象和否定范围判断每个独立动作，按原文顺序提取。保留条件、例外和不执行的动作。句界由前置语言处理确定，禁止改变句界、补写、重排或拼接原文。不能按逗号拆千分位、按数字拆券名、拆条件与结论或把同一笔的原量和新量拆开。买卖双方、清算、价格和产品行保留在对应的同一张单内。多张成交单分别识别。同券新报不改原成交。已成交量不产生下一笔的余量。
 只输出一个合法 JSON 对象，不要输出任何解释文字、思考过程或 Markdown 代码块围栏：
 - 当 `message_direction == "sent"`（我方发言）时，我方价量写入 `yield_pct` / `volume_wan`（严禁填写 `counter_yield_pct` / `counter_volume_wan`）；
 - 当 `message_direction == "received"`（对手方发言）时，对手价量写入 `counter_yield_pct` / `counter_volume_wan`（严禁填写 `volume_wan` / `our_account_raw` / `settlement_raw`）；

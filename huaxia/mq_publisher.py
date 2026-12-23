@@ -31,7 +31,7 @@ import urllib.error
 import urllib.request
 import uuid
 
-from huaxia.kafka_wire import PureKafkaProducer
+from huaxia.kafka_wire import PureKafkaProducer, _ProduceOutcomeUnknown
 
 _LOG = logging.getLogger('huaxia.mq_publisher')
 
@@ -135,7 +135,7 @@ def build_mq_staging_envelope(
             'fields': q.get('fields') if isinstance(q.get('fields'), dict) else q,
         }
         for q in (engine_result.get('quote_results') or [])
-        if isinstance(q, dict)
+        if isinstance(q, dict) and not q.get('reference_only')
     ]
 
     return {
@@ -453,15 +453,16 @@ class MqQueuePublisher:
                         ('send_time_ms', str(int(send_time_ms)).encode('utf-8')),
                     ],
                 )
-                return (
-                    'published',
-                    attempts,
-                    None,
-                    _utc_now_iso(),
-                    0,
-                    int(k_res['partition']),
-                    int(k_res['offset']),
-                )
+                try:
+                    partition, offset = int(k_res['partition']), int(k_res['offset'])
+                except (TypeError, ValueError, KeyError, OverflowError):
+                    return 'outcome_unknown', attempts, 'KAFKA_ACK_INVALID', None, 0, None, None
+                if partition<0 or offset<0:
+                    return 'outcome_unknown', attempts, 'KAFKA_ACK_INVALID', None, 0, None, None
+                return 'published', attempts, None, _utc_now_iso(), 0, partition, offset
+            except (_ProduceOutcomeUnknown, TimeoutError) as exc:
+                # 已开始写入且无法确认结果。此状态不在首次、自动或手工补投的可领取集合内。
+                return 'outcome_unknown', attempts, f'Kafka:{exc}'[:240], None, 0, None, None
             except Exception as exc:  # noqa: BLE001
                 err = f'Kafka:{type(exc).__name__}:{exc}'[:240]
         elif callable(self.transport):
@@ -694,6 +695,9 @@ class MqQueuePublisher:
 
             # 2. 落库成功后再执行网络投递（Kafka / 自定义 Transport），并回写最终投递状态
             if has_active_transport:
+                if not self._begin_kafka_write(rec, claim_token):
+                    records.append(self._current_view(mq_id, rec))
+                    continue
                 status, attempts, last_error, published_at, next_retry_ms, k_part, k_off = self._deliver_raw_bytes(
                     mq_message_id=mq_id,
                     domain=domain,
@@ -817,6 +821,24 @@ class MqQueuePublisher:
                 work = {**copy.deepcopy(rec), **claim_patch}
         return work, token
 
+    def _begin_kafka_write(self, rec: dict[str, Any], claim_token: str | None) -> bool:
+        """领取不等于发送。只有进入写入窗口后才禁止过期接管。"""
+        if self.kafka_producer is None:
+            return True
+        mid = rec['mq_message_id']
+        if self.db_store is not None:
+            marker = getattr(self.db_store, 'mark_kafka_write_started', None)
+            # 未提供行租约接口的旧存储继续采用其自身的投递协议。
+            return bool(marker(mid, claim_token)) if callable(marker) else True
+        with self._lock:
+            existing = self._by_id.get(mid)
+            if not claim_token or (existing and existing.get('claim_token') != claim_token):
+                return False
+            if int(rec.get('lease_until_ms') or 0) <= _epoch_ms_now():
+                return False
+            self._by_id[mid] = {**rec,'status':'outcome_unknown','last_error':'KAFKA_ACK_PENDING'}
+            return True
+
     def _finish_delivery_state(self, rec: dict[str, Any], claim_token: str | None) -> None:
         db = self.db_store
         if db is None:
@@ -898,7 +920,7 @@ class MqQueuePublisher:
         force: bool,
         claimed: bool,
     ) -> tuple[dict[str, Any], bool]:
-        if rec.get('route') == 'staging':
+        if rec.get('route') == 'staging' or rec.get('status') == 'outcome_unknown':
             return copy.deepcopy(rec), False
         mq_id = str(rec.get('mq_message_id') or rec.get('event_id') or '')
         if claimed:
@@ -924,6 +946,8 @@ class MqQueuePublisher:
         else:
             if prior >= self.max_attempts:
                 prior = 0
+            if not self._begin_kafka_write(work, claim_token):
+                return self._current_view(mq_id, rec), False
             status, attempts, last_error, published_at, next_retry_ms, k_part, k_off = self._deliver_raw_bytes(
                 mq_message_id=mq_id,
                 domain=work['domain'],

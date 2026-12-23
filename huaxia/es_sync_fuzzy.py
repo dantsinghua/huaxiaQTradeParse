@@ -45,6 +45,7 @@ import urllib.request
 import zipfile
 
 from huaxia.bond_identity import (
+    _name_matches as bond_name_matches,
     bond_code_display,
     bond_code_parts,
     bond_lookup_key,
@@ -1644,12 +1645,48 @@ _CREDIT_RATING_TOKEN_RE = re.compile(
 )
 
 
-# 「地域/国名 + 单一机构类别（+ 法定后缀）」虽全由通用词拼成，但本身就是真实机构名（中国银行、上海银行、
-# 北京银行、上海证券、中国国际金融），不得当作模板噪声阻断 org 查询。
+# 「地域/国名 + 机构类别（+ 法定后缀）」虽全由通用词拼成，但本身就是真实大型机构名（如中国银行、
+# 上海银行、上海国际信托有限公司、北京国际信托有限公司、中国证券金融股份有限公司、中国投资有限责任公司、
+# 中国银行理财），不得当作模板噪声阻断 org 查询。
 _REAL_ORG_COMPOSITION_RE = re.compile(
-    r'(?:(?:中国|上海|北京|深圳|广东|浙江|江苏)(?:银行|证券|信托|保险|期货|基金)|中国国际金融)'
+    r'(?:(?:中国|上海|北京|深圳|广东|浙江|江苏)'
+    r'(?:国际信托|国际集团|证券资产管理|证券金融|银行理财|银行|证券|信托|保险|期货|基金|投资)'
+    r'|中国国际金融)'
     r'(?:股份有限公司|有限责任公司|有限公司|股份公司)?'
 )
+
+
+@functools.lru_cache(maxsize=32768)
+def _is_non_entity_noise_span(text: str) -> bool:
+    """Pass 1 精确匹配前置过滤：仅拦截纯寒暄应答、纯价格/数量/期限/评级、纯期次残片等绝不可能是主数据实体的噪声；
+    不按通用词拼接规则阻断真实机构/产品全称的精确匹配（通用模板过滤仅用于模糊召回阶段）。"""
+    raw_strip = text.strip()
+    if not raw_strip:
+        return True
+    if raw_strip.casefold() in CHAT_ACK_AND_QUOTE_NOISE_SPANS:
+        return True
+    norm = normalize_entity_name(text)
+    if not norm or norm in CHAT_ACK_AND_QUOTE_NOISE_SPANS:
+        return True
+    if BARE_SERIAL_OR_VARIETY_ONLY_RE.match(norm):
+        return True
+    stripped = strip_financial_noise_tags(text)
+    if not stripped:
+        return True
+    if (
+        _DECIMAL_PRICE_OR_YIELD_RE.fullmatch(stripped)
+        or _QUANTITY_OR_TENOR_TOKEN_RE.fullmatch(stripped)
+        or _CREDIT_RATING_TOKEN_RE.fullmatch(stripped)
+    ):
+        return True
+    s_norm = normalize_entity_name(stripped)
+    if (
+        not s_norm
+        or s_norm in CHAT_ACK_AND_QUOTE_NOISE_SPANS
+        or bool(BARE_SERIAL_OR_VARIETY_ONLY_RE.match(s_norm))
+    ):
+        return True
+    return False
 
 
 @functools.lru_cache(maxsize=32768)
@@ -2674,6 +2711,12 @@ def collapse_fuzzy_hits(found: list[dict], requested_types: list[str]) -> list[d
         return a['start'] < b['end'] and b['start'] < a['end']
 
     def _better(new: dict, old: dict) -> bool:
+        # 同债券重叠区间（如 code_token 与含代码的组合短语 space_phrase）：有代码命中优先保留代码命中，不被组合短语覆盖
+        if new.get('entity_type') == 'bond' and old.get('entity_type') == 'bond':
+            new_is_code = new.get('matched_on') == 'code'
+            old_is_code = old.get('matched_on') == 'code'
+            if new_is_code != old_is_code:
+                return new_is_code
         new_len = new['end'] - new['start']
         old_len = old['end'] - old['start']
         # 同一实体：完整包含内部非精确子片的长复合区间（如 [0,11) "中粮 福临 广盈 7号" ⊃ [3,11) "福临 广盈 7号"）始终优先保留全长
@@ -2780,6 +2823,52 @@ def collapse_fuzzy_hits(found: list[dict], requested_types: list[str]) -> list[d
         )
     )
     return cleaned
+
+
+_PAIRED_BOND_GAP_RE = re.compile(
+    r'^[\s/|｜:：()（）\[\]【】<>《》\-—–·•]*'
+    r'(?:(?:IB|SH|SZ|BJ|银行间|上交所|深交所|北交所|交易所|中债|上清)[\s/|｜:：()（）\[\]【】<>《》\-—–·•]*)?$',
+    re.IGNORECASE,
+)
+
+
+def _dedup_paired_bond_hits(text: str, hits: list[dict]) -> list[dict]:
+    """同行配对的 (bond_code, bond_name) 命中同一债券时优先保留代码命中，抑制相邻简称与 code+name 组合短语重复。"""
+    if len(hits) < 2:
+        return hits
+    code_hits = [h for h in hits if h.get('entity_type') == 'bond' and h.get('matched_on') == 'code']
+    if not code_hits:
+        return hits
+    from huaxia.workflow_candidates import find_paired_bond_spans
+
+    pairs = find_paired_bond_spans(text)
+    out: list[dict] = []
+    for h in hits:
+        if h.get('entity_type') == 'bond' and h.get('matched_on') != 'code':
+            hs, he = h['start'], h['end']
+            eid = h.get('entity_id')
+            suppressed = False
+            for ch in code_hits:
+                if ch.get('entity_id') != eid:
+                    continue
+                cs, ce = ch['start'], ch['end']
+                # 1) 重叠（如 code+name 组合短语覆盖代码）
+                if hs < ce and cs < he:
+                    suppressed = True
+                    break
+                # 2) 同行相邻配对（如 `102101540   21湖南发展MTN002` 或 `1 661111 IB 26甲研01`）
+                if any(pcs <= cs and ce <= pce and pns <= hs and he <= pne for (pcs, pce), (pns, pne) in pairs):
+                    suppressed = True
+                    break
+                gap_s, gap_e = (ce, hs) if ce <= hs else (he, cs)
+                gap = text[gap_s:gap_e]
+                if '\n' not in gap and len(gap) <= 24 and _PAIRED_BOND_GAP_RE.fullmatch(gap):
+                    suppressed = True
+                    break
+            if suppressed:
+                continue
+        out.append(h)
+    return out
 
 
 def parse_sync_schedule(schedule_raw: str | None) -> dict:
@@ -3507,7 +3596,13 @@ class EsFuzzyService:
         self._match_tls = threading.local()
         clean_es_url = validate_outbound_http_url(es_base_url, allow_empty=True).rstrip('/')
         self.es_base_url = clean_es_url
-        self.es_index = (es_index or 'huaxia_entity_master').strip()
+        raw_index = 'huaxia_entity_master' if es_index in (None, '') else es_index
+        if not isinstance(raw_index, str):
+            raise ValueError('ES_INDEX_INVALID')
+        clean_index = raw_index.strip()
+        if not valid_es_index_name(clean_index):
+            raise ValueError('ES_INDEX_INVALID')
+        self.es_index = clean_index
         raw_es_key = (es_api_key or '').strip()
         if not raw_es_key and use_env_credentials:
             es_user = (os.environ.get('ES_USERNAME') or os.environ.get('ES_USER') or '').strip()
@@ -5090,7 +5185,7 @@ class EsFuzzyService:
     ) -> dict:
         trimmed = _drop_issuer_prefix_of_numbered_mention(found, text)
         disambiguated = apply_contextual_nlp_disambiguation(text, trimmed, requested_types)
-        collapsed = collapse_fuzzy_hits(disambiguated, requested_types)[:top_k]
+        collapsed = _dedup_paired_bond_hits(text, collapse_fuzzy_hits(disambiguated, requested_types))[:top_k]
         grouped = {
             t: {
                 'entity_type': t,
@@ -5147,11 +5242,72 @@ class EsFuzzyService:
             self._ensure_db_direct_fresh()
 
         es_url, es_idx, _, _ = self._snapshot_remote_config()
+        bond_pairs: list[tuple[tuple[int, int], tuple[int, int]]] = []
+        if requested_types == ['bond']:
+            from huaxia.workflow_candidates import find_paired_bond_spans
+
+            bond_pairs = find_paired_bond_spans(text)
+
+        def _run_search(active_spans: list[dict]) -> list[dict]:
+            if not active_spans:
+                return []
+            if es_url:
+                return self._search_remote_es(active_spans, requested_types, size=min(max(top_k, 5), 20), full_text=text)
+            return self._search_local_index(active_spans, requested_types)
+
+        if bond_pairs:
+            # 债券单类查询：同行配对 (代码, 简称) 优先只按代码查询（避免给相邻简称与 code+name 组合短语发冗余查询）；
+            # 仅当某行代码零命中时，再回退查询该行的配对简称。
+            primary_spans = [
+                sp for sp in spans
+                if not any(ns < sp['end'] and sp['start'] < ne for _, (ns, ne) in bond_pairs)
+            ]
+            existing_keys = {(sp['start'], sp['end']) for sp in primary_spans}
+            for cs, ce in (p[0] for p in bond_pairs):
+                if (cs, ce) not in existing_keys:
+                    primary_spans.append({
+                        'start': cs,
+                        'end': ce,
+                        'text': text[cs:ce],
+                        'code_token': True,
+                        'source': 'code_token',
+                        'trailing_prod_mod': False,
+                    })
+                    existing_keys.add((cs, ce))
+            found = _run_search(primary_spans)
+            # 代码命中且与同行简称一致（正常配对）直接结束；代码未命中或码名冲突时回退补查简称，保留冲突检测
+            missed_names: list[tuple[int, int]] = []
+            for (cs, ce), (ns, ne) in bond_pairs:
+                code_hits = [
+                    h for h in found
+                    if h.get('entity_type') == 'bond' and h['start'] < ce and cs < h['end']
+                ]
+                if not code_hits or not any(bond_name_matches(text[ns:ne], h) for h in code_hits):
+                    missed_names.append((ns, ne))
+            if missed_names:
+                fb_spans = [
+                    sp for sp in spans
+                    if not sp.get('code_token') and any(ns <= sp['start'] and sp['end'] <= ne for ns, ne in missed_names)
+                ]
+                fb_keys = {(sp['start'], sp['end']) for sp in fb_spans}
+                for ns, ne in missed_names:
+                    if (ns, ne) not in fb_keys:
+                        fb_spans.append({
+                            'start': ns,
+                            'end': ne,
+                            'text': text[ns:ne],
+                            'code_token': False,
+                            'source': 'segment',
+                            'trailing_prod_mod': False,
+                        })
+                        fb_keys.add((ns, ne))
+                found.extend(_run_search(fb_spans))
+        else:
+            found = _run_search(spans)
+
         if es_url:
-            found = self._search_remote_es(spans, requested_types, size=min(max(top_k, 5), 20), full_text=text)
             driver_used = 'es-http'
         else:
-            found = self._search_local_index(spans, requested_types)
             driver_used = (
                 f'db-direct-{self.db_source.dialect}'
                 if (self.source_mode == 'db_direct' and self.db_source.is_configured())
@@ -5482,7 +5638,7 @@ class EsFuzzyService:
     ) -> dict | None:
         """只在指定类型内定位最优标准实体。本方产品与工作流共用 ES 原始分。"""
         mention = (raw_mention or '').strip()
-        if not mention or len(mention) < 2 or is_generic_boilerplate_span(mention):
+        if not mention or len(mention) < 2 or _is_non_entity_noise_span(mention):
             return None
         eff_types = tuple(dict.fromkeys(t for t in preferred_types if t in ENABLED_ENTITY_TYPES or t == 'org'))
         if not eff_types:
@@ -5529,6 +5685,7 @@ class EsFuzzyService:
         if eff_types == ('plan',) and best_key[0] < 0:
             return None
         tied: dict[tuple, dict] = {}
+        org_keys: dict[tuple, dict] = {}
         for m in matches:
             if _rank(m)[:3] == best_key:
                 # 文件同步(type-code)与DB同步(type:pk)在 preserve_existing 下指向同一标准实体时按业务三元组去重，避免误判 ambiguous
@@ -5541,6 +5698,12 @@ class EsFuzzyService:
                 if eff_types == ('plan',):
                     dedup_key = ('plan', m.get('primary_key') or m['entity_id'])
                 tied.setdefault(dedup_key, m)
+                if eff_types in (('org',), ('institution',)) and m.get('primary_key'):
+                    org_keys.setdefault(('institution', m['primary_key']), m)
+        # 机构单类查询中 org 与 institution 是同一类。明确异主键不得按同名同码合并。
+        # 缺主键的旧来源沿用业务三元组，不能覆盖已有的主键冲突。
+        if len(org_keys) > 1 or (org_keys and all(row.get('primary_key') for row in tied.values())):
+            tied = org_keys
         if len(tied) > 1:
             match_status = 'ambiguous'
             review_required = True
@@ -5680,7 +5843,7 @@ class EsFuzzyService:
             seen_cache_keys.add(cache_key)
             spans, truncated = segment_query_spans(text)
             raw_primary = [sp for sp in spans if sp.get('source') in primary_sources] or spans[:16]
-            primary_spans = [sp for sp in raw_primary if not is_generic_boilerplate_span(sp['text'])]
+            primary_spans = [sp for sp in raw_primary if not _is_non_entity_noise_span(sp['text'])]
             if not primary_spans:
                 empty_res = self._finalize_fuzzy_match_response(
                     text=text,
@@ -5826,7 +5989,7 @@ class EsFuzzyService:
                         if missing:
                             return False
                 else:
-                    if not any(a <= sp['start'] and sp['end'] <= b for a, b in covered):
+                    if not is_generic_boilerplate_span(sp['text']) and not any(a <= sp['start'] and sp['end'] <= b for a, b in covered):
                         return False
             return True
 
@@ -5952,7 +6115,7 @@ class EsFuzzyService:
                     q = bond_code_display(code, market) or name
                     if q:
                         pre_items.append((q, ('bond',), 100))
-                elif raw_text and len(raw_text) >= 2 and not broker_label_id(raw_text) and not is_generic_boilerplate_span(raw_text):
+                elif raw_text and len(raw_text) >= 2 and not broker_label_id(raw_text) and not _is_non_entity_noise_span(raw_text):
                     pre_items.append((raw_text, etypes, 20))
             if len(pre_items) >= 2:
                 self._prefetch_mentions_msearch(pre_items, deadline=deadline)
@@ -6237,9 +6400,63 @@ class EsFuzzyService:
             if isinstance(issue, dict)
         )
 
+        def _dedup_collateral_columns(col_list: list, item_list: list) -> tuple[list[dict], int]:
+            """合并 collateral_results 与 message_items 中的押券记录，去除同 record_id 或同消息同券列表的重复项。"""
+            mid_str = str(message.get('message_id') or '')
+
+            def _col_sig(rec: dict) -> tuple:
+                out_sig = []
+                for b in rec.get('bond_items') or []:
+                    if not isinstance(b, dict):
+                        continue
+                    d, s = bond_code_parts(b.get('bond_code'), b.get('market'))
+                    nm = str(b.get('bond_name_raw') or b.get('bond_name') or '').strip()
+                    out_sig.append((d, s, nm))
+                return tuple(out_sig)
+
+            deduped: list[dict] = []
+            seen_rids: set[str] = set()
+            seen_sigs: set[tuple[str, tuple]] = set()
+            for c in col_list or []:
+                if not isinstance(c, dict):
+                    continue
+                rid = str(c.get('record_id') or c.get('collateral_id') or '').strip()
+                if rid:
+                    if rid in seen_rids:
+                        continue
+                    seen_rids.add(rid)
+                sig = _col_sig(c)
+                if sig:
+                    srcs = {str(sm) for sm in (c.get('source_message_ids') or ()) if sm}
+                    if c.get('source_message_id'):
+                        srcs.add(str(c['source_message_id']))
+                    if not srcs and mid_str:
+                        srcs.add(mid_str)
+                    for sm in srcs:
+                        seen_sigs.add((sm, sig))
+                deduped.append(c)
+            primary_count = len(deduped)
+            for x in item_list or []:
+                if not isinstance(x, dict) or not x.get('bond_items'):
+                    continue
+                rid = str(x.get('record_id') or x.get('collateral_id') or '').strip()
+                if rid and rid in seen_rids:
+                    continue
+                sig = _col_sig(x)
+                xmid = str(x.get('source_message_id') or mid_str)
+                if sig and (xmid, sig) in seen_sigs:
+                    continue
+                if rid:
+                    seen_rids.add(rid)
+                if sig:
+                    seen_sigs.add((xmid, sig))
+                deduped.append(x)
+            return deduped, primary_count
+
         # 0. 远端 ES 批量预热：将本轮待查的唯一债券与实体词条合并为 1~2 次 `/_msearch`，消除 30~50 券 N+1 串行 RTT
         if isinstance(self, EsFuzzyService) and self._can_use_remote_prefetch():
             prefetch_items: list[tuple[str, tuple[str, ...], int]] = []
+            queued_bonds: set[tuple[str, str, str]] = set()
 
             def _queue_bond(fields: dict) -> None:
                 if not isinstance(fields, dict):
@@ -6247,15 +6464,18 @@ class EsFuzzyService:
                 c = str(fields.get('bond_code') or '').strip()
                 mk = str(fields.get('market') or '').strip()
                 nm = str(fields.get('bond_name_raw') or fields.get('bond_name') or '').strip()
-                if (c, mk, nm) in bond_cache:
+                digits, suffix = bond_code_parts(c, mk)
+                ckey = (digits, suffix, nm)
+                if (c, mk, nm) in bond_cache or ckey in bond_cache or ckey in queued_bonds:
                     return
+                queued_bonds.add(ckey)
                 q = bond_code_display(c, mk) or nm
                 if q:
                     prefetch_items.append((q, ('bond',), 100))
 
             def _queue_slot(val: str, role: str) -> None:
                 s = str(val or '').strip()
-                if not s or len(s) < 2 or broker_label_id(s) or is_generic_boilerplate_span(s):
+                if not s or len(s) < 2 or broker_label_id(s) or _is_non_entity_noise_span(s):
                     return
                 if kind := slot_entity_type(role):
                     prefetch_items.append((s, (kind,), 20))
@@ -6280,13 +6500,11 @@ class EsFuzzyService:
                     inf = inq.get('fields') or {}
                     _queue_slot(inf.get('our_account_raw'), 'our_account')
                     _queue_slot(counterparty_org_text(inf), 'counterparty_institution')
-                cols_pre = [
-                    *(engine_out.get('collateral_results') or []),
-                    *[x for x in (engine_out.get('message_items') or []) if isinstance(x, dict) and x.get('bond_items')],
-                ]
+                cols_pre, _ = _dedup_collateral_columns(
+                    engine_out.get('collateral_results') or [],
+                    engine_out.get('message_items') or [],
+                )
                 for col in cols_pre:
-                    if not isinstance(col, dict):
-                        continue
                     _queue_slot(collateral_own_account(col, [*cur_inqs_pre, *hist_inqs_pre]), 'our_account')
                     for b in col.get('bond_items') or []:
                         _queue_bond(b)
@@ -6365,7 +6583,8 @@ class EsFuzzyService:
                 _process_money_inquiry(inq, is_historical=True)
 
             # 2. 识别验券 / 对券与质押债券清单中的每一只债券（即使仅输入纯数字代码如 1105001 或简称如 11工行01 也能自动补齐 ES 全称/简称/代码.市场）
-            columns = [*collaterals, *[x for x in msg_items if isinstance(x, dict) and x.get('bond_items')]]
+            columns, primary_col_cnt = _dedup_collateral_columns(collaterals, msg_items)
+            seen_non_primary_bonds: set[tuple[str, str, str]] = set()
             for index, col in enumerate(columns, 1):
                 account = collateral_own_account(col, [*cur_inqs, *hist_inqs])
                 if account and slots['our_account'] is None:
@@ -6375,13 +6594,22 @@ class EsFuzzyService:
 
                 mid = message.get('message_id')
                 current = not col.get('source_message_id') or mid == col.get('source_message_id') or mid in (col.get('source_message_ids') or [])
+                is_primary_col = index <= primary_col_cnt or not primary_col_cnt
                 for number, b in enumerate(col.get('bond_items') or [], 1):
+                    if not isinstance(b, dict):
+                        continue
+                    bd, bs = bond_code_parts(b.get('bond_code'), b.get('market'))
+                    bnm = str(b.get('bond_name_raw') or b.get('bond_name') or '').strip()
+                    b_sig = (bd, bs, bnm)
+                    if not is_primary_col and b_sig in seen_non_primary_bonds:
+                        continue
+                    seen_non_primary_bonds.add(b_sig)
                     ref = f"{col.get('record_id') or 'collateral-' + str(index)}#{number}"
                     _register_bond(
                         b,
                         'collateral_bond',
                         '质押/验券债券',
-                        ref if current and (index <= len(collaterals) or not collaterals) else '',
+                        ref if current and is_primary_col else '',
                         allow_existing_entity=(not current),
                     )
         elif identity_only or conflicting_party:
@@ -7175,7 +7403,7 @@ class EsFuzzyService:
         raw_primary = [sp for sp in spans if sp.get('source') in primary_sources] or spans[:16]
         primary_spans = [
             sp for sp in raw_primary
-            if not is_generic_boilerplate_span(sp['text'])
+            if not _is_non_entity_noise_span(sp['text'])
         ]
         if not primary_spans:
             return []

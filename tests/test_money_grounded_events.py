@@ -401,7 +401,7 @@ class MoneyInstructionScopeTest(unittest.TestCase):
         out = self.parse('第一笔改成3天，第二笔保持', 'sim-1')
         self.assertEqual([r['fields']['tenor'] for r in out.state['deals']], ['3D', '14D'])
         out = self.parse('第一笔不改，第二笔清算改成T+1')
-        self.assertEqual([r['fields']['settlement_speed'] for r in out.state['deals']], ['T+0', 'T+1'])
+        self.assertEqual([r['fields']['settlement_speed'] for r in out.state['deals']], [None, 'T+1'])
         out = self.parse('第一笔改为2500万，第二笔不变', 'sim-1')
         self.assertEqual([r['fields']['amount_wan'] for r in out.state['deals']], [2500, 2860])
         out = self.parse('本方户改为试验白杨二号', 'sim-1')

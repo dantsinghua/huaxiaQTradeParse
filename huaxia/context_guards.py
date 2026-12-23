@@ -51,7 +51,10 @@ CG_CONDITION = _cg_re.compile(
     r'如果|假如|假设|假定|要是|一旦|若|倘若|前提|除非|暂缓|待定|禁止|考虑|打算|搁置|再(?:看|说|议|想)|'
     r'(?:尚?未|还?没(?:有)?|待)(?:决定|确定|确认|定下|执行)|(?<!行)不(?:行|合适|妥|执行|同意|允许)|'
     r'(?:^|[，,；;。\n])\s*(?:暂时|先|暂)?(?:不要|别动|不动|不改)\s*(?=[，,；;。\n]|$)')
-CG_INSTRUCTION_QUESTION = _cg_re.compile(r'[?？]|吗|是否|能否|可否|要不要|行不行|可以不|可不可以|行不$|好不好|(?:行|可以|合适)(?:么|吧)')
+CG_INSTRUCTION_QUESTION = _cg_re.compile(
+    r'[?？]|吗|是否|能否|可否|要不要|行不行|可以不|可不可以|行不$|好不好|'
+    r'(?:行|可以|合适)么|(?:可以|合适)吧|(?<!^)(?:(?<![，,；;。\s])行吧|行吧(?=[?？~～!！。\s]*$))'
+)
 CG_NEW_ORDER = _cg_re.compile(r'另起|另开|新开|另来一笔|另一笔|新询价|新报价')
 CG_INSTRUCTION = _cg_re.compile(
     r'取消|撤销|作废|撤单|改|换券|更正|调整|加量|减量|上调|下调|上浮|下浮|'
@@ -59,7 +62,7 @@ CG_INSTRUCTION = _cg_re.compile(
     r'(?:押|压)\s*(?:AAA|AA\+?)?\s*(?:券|利率|信用|存单|国债|地方债|同业存单|CD)', _cg_re.I)
 CG_ANY_INSTRUCTION = _cg_re.compile(CG_INSTRUCTION.pattern + '|' + CG_NEW_ORDER.pattern, _cg_re.I)
 CG_NEGATED = _cg_re.compile(
-    r'(?:不(?:要|用|能|想|必|许|需要|打算|考虑|是)?|别|勿|无需|没(?:有)?|未)'
+    r'(?:不(?:要|用|能|想|必|许|需要|打算|考虑|是)?|别|勿|无需|没(?!有?(?:问题|毛病|事|关系))有?|未)'
     r'[^，,；;。\n]{0,20}?(?:' + CG_ANY_INSTRUCTION.pattern + r'|成交|换|押|加|减|变更|替换|新增|done)', _cg_re.I)
 CG_NONASSERTIVE = _cg_re.compile('|'.join((CG_CONDITION.pattern, CG_INSTRUCTION_QUESTION.pattern, CG_NEGATED.pattern)), _cg_re.I)
 CG_KEEP = _cg_re.compile(r'保持|不变|不动|别动|原价|沿用')
@@ -112,8 +115,17 @@ def cg_action_clauses(raw):
     return [c.strip() for c in parts if c.strip() and not (CG_KEEP.search(c) or CG_NEGATED.search(c))]
 
 
-CG_EXCEPTION_CLAUSE = _cg_re.compile(r'除(?:了|开|去|掉)[^，,；;。\n]*')
-CG_EXCEPTION_MARK = _cg_re.compile(r'除(?:了|开|去|掉)?|以外|之外|其余|其他|其它|剩下|剩余|别的')
+_CG_EXCL_STOP = r'(?:都|全部|全都|所有|均|一起|其余|其他|其它|剩下|剩余|别的|(?<![a-zA-Z])all(?![a-zA-Z]))'
+CG_EXCEPTION_CLAUSE = _cg_re.compile(
+    r'(?<![扣解免排消去])除(?:了|开|去|掉)?[^，,；;。\n]*(?:以外|之外|外)'
+    r'|(?<![扣解免排消去])除(?:了|开|去|掉)(?:(?!' + _CG_EXCL_STOP + r')[^，,；;。\n])*'
+    r'|[^，,；;。\n]{1,20}(?:以外|之外)',
+    _cg_re.I,
+)
+CG_EXCEPTION_MARK = _cg_re.compile(r'(?<![扣解免排消去])除(?:了|开|去|掉)?|以外|之外|其余|其他|其它|剩下|剩余|别的')
+_CG_EXPLICIT_EXCL = _cg_re.compile(r'(?<![扣解免排消去])除(?:了|开|去|掉)?[^，,；;。\n]{1,30}(?:以外|之外|外)|(?<![扣解免排消去])除(?:了|开|去|掉)|以外|之外')
+_CG_REST_MARK = _cg_re.compile(r'其余|其他|其它|剩下|剩余|别的')
+_CG_THIRD_PARTY_OTHER = _cg_re.compile(r'(?:其他|其它|别的)\s*(?:机构|银行|券商|对手|家|市场|同业|交易方|资管|理财|基金)')
 CG_EXCEPTION_SOME = _cg_re.compile(r'其中\s*(?:[一二两三四五六七八九十]|\d{1,3})\s*(?:笔|档)')
 CG_COLLECTIVE_WORD = _cg_re.compile(
     r'全部|全都|所有|都|均|一起|(?<![a-z])all(?![a-z])|'
@@ -122,30 +134,49 @@ CG_COLLECTIVE_ACTION = _cg_re.compile(
     r'成交|done|敲定|发前台|改|调|换|更正|清算|结算|交收|T\s*\+|[今明][天日]|要|点|给|拿|收|撤|取消|作废|'
     r'可以|行|好|ok|确认|[0-9]', _cg_re.I)
 CG_EXCEPTION_KEEP = _cg_re.compile(r'原来|原先|之前|照旧|一样|同上|维持|按原')
+_CG_SUBSTANTIVE_CHANGE = _cg_re.compile(
+    r'改(?:回|成|为|到|用)?|调(?:整|到|至)?|换(?:成|为|券)?|更正|加量|减量|撤销?|取消|作废|成交|done|发前台|敲定|给|要|点|拿',
+    _cg_re.I,
+)
 
 
 def cg_partial_exception(raw):
-    """局部例外（“除了第一笔都成交”“其余都改…”“其中一笔…”）不是完整的整组指令，只能逐笔确认。"""
+    """局部例外（“除了第一笔都成交”“除第一笔外改1.9%”“第一笔不要，剩下改1.9%”“其余都改…”“其中一笔…”）不是完整的整组指令，只能逐笔确认。"""
     text = cg_strip_broker(raw)
     if not text or len(text) > 400:
         return False
-    if CG_EXCEPTION_SOME.search(text):
+    cleaned = _CG_THIRD_PARTY_OTHER.sub(lambda m: ' ' * len(m[0]), text)
+    if CG_EXCEPTION_SOME.search(cleaned):
         return True
-    if not CG_EXCEPTION_MARK.search(text):
+    if not CG_EXCEPTION_MARK.search(cleaned):
         return False
-    for clause in CG_CLAUSE_BOUNDARY.split(text)[::2]:
-        if (CG_COLLECTIVE_WORD.search(clause) and CG_COLLECTIVE_ACTION.search(clause)
-                and not (CG_KEEP.search(clause) or CG_NEGATED.search(clause) or CG_EXCEPTION_KEEP.search(clause))):
+    has_explicit_excl = bool(_CG_EXPLICIT_EXCL.search(cleaned))
+    for clause in CG_CLAUSE_BOUNDARY.split(cleaned)[::2]:
+        body = CG_EXCEPTION_CLAUSE.sub(' ', clause).strip()
+        if not body:
+            continue
+        is_change = bool(_CG_SUBSTANTIVE_CHANGE.search(body))
+        is_keep_only = bool((CG_KEEP.search(body) or CG_EXCEPTION_KEEP.search(body)) and not is_change)
+        is_negated = bool(CG_NEGATED.search(body))
+        if is_negated or is_keep_only:
+            continue
+        if CG_COLLECTIVE_WORD.search(body) and CG_COLLECTIVE_ACTION.search(body):
+            return True
+        if is_change and (has_explicit_excl or _CG_REST_MARK.search(body)):
             return True
     return False
 
 
 def cg_target_selector(text):
     """只用动作之前的既有要素定位，修改后的账户或期限是新值。"""
-    # “除了第一笔”里的序数和户名是被排除的对象，不能作为目标。
+    # “除了第一笔”/“除第一笔外”里的序数和户名是被排除的对象，不能作为目标。
     text = CG_EXCEPTION_CLAUSE.sub(lambda m: ' ' * len(m[0]), text or '')
-    # “只改甲户那笔”中的甲户是目标。“改为甲户”中的甲户是新值。
-    text = _cg_re.sub(r'^(?:只|仅)?改(?!\s*(?:[成为到至\d]|隔夜|O/N|ON|(?:本方|我方|对手)?(?:户|户名|账户)[为成]))', '', text)
+    # “只改甲户那笔”/“刚才只改第一笔X”/“调整第二笔利率为1.85%”中的甲户/第二笔是目标。“改为甲户”中的甲户是新值。
+    text = _cg_re.sub(
+        r'^\s*(?:(?:刚才|刚刚|前面|上面|麻烦|请|那|先|还是|把|将)[ \t]*)*'
+        r'(?:只|仅)?(?:改|调整|更正|修改)(?!\s*(?:[成为到至\d]|隔夜|O/N|ON|(?:本方|我方|对手)?(?:户|户名|账户)[为成]))',
+        '', text,
+    )
     return _cg_re.split(r'改|更正|调整|换成|减至|降至|加到|变为|增加|减少|合计|总计', text, maxsplit=1)[0]
 
 
@@ -235,11 +266,22 @@ def cg_known_accounts(state):
     return known
 
 
+def cg_non_account_reply(value):
+    """日历、纯编号、否定和过程性话语都不是对手报出的产品名。"""
+    text = str(value or '').strip().rstrip('。!！~～ ')
+    return bool(
+        _cg_re.fullmatch(r'(?:[今明昨后前][天日]?|[本下上]周|本月|下月|周[一二三四五六日天])?'
+                         r'(?:\d+|[零一二三四五六七八九十]+)(?:(?:年|月)[\d一二三四五六七八九十]+){0,2}[日号]', text)
+        or _cg_re.fullmatch(r'(?:我|我们|对方|你|您|这边)?(?:再|先|还|暂时|暂)?'
+                            r'(?:不要|不是|不用|不走|不做|不发|还没|没定|没确定|未定|未确认|取消|撤销|否认|拒绝|等我|稍等|稍后|待定|等待|问问|问下|问一下|看看|看下|看一下|核实|确认一下|考虑)'
+                            r'(?!\d)(?:[\w（）()—－-]{0,48})(?:号|宝|专户|产品|计划|组合|年金|理财|基金|证券|银行|户)', text))
+
+
 def cg_account_shape_ok(value, state):
     """G10: an account value must look like an account: a known account, or a name carrying a product /
     account feature word; never a question, an acknowledgement or a bare direction / tenor / asset word."""
     value = str(value or '').strip()
-    if not value:
+    if not value or cg_non_account_reply(value):
         return False
     bare = _cg_re.sub(r'[\s~～。，,.!！]+', '', value)
     if (CG_ACCOUNT_QUESTION.search(value) or CG_DEAL_DOCUMENT.search(value)
@@ -533,6 +575,48 @@ def cg_is_decoration(raw):
     return (not text) or bool(CG_DECORATION_ONLY.fullmatch(text))
 
 
+def cg_negotiated_focus(message, before):
+    """区分已由双方核齐要素的一笔和仍停在首轮的单方报价。焦点本身不构成成交依据。"""
+    if (message.get('conversation_type') == 'group' or message.get('source_text_complete') is False
+            or before.get('pending_question') or before.get('blocked_inquiries')
+            or any(message.get(k) for k in ('reply_to_message_id', 'reply_reference', 'reply_snapshot',
+                                             'target_quote_id', 'target_ordinal'))
+            or not _cg_re.fullmatch(r'(?:成交(?:了)?|done)[!！。\s]*',
+                                    cg_strip_broker(message.get('raw_text') or '').strip(), _cg_re.I)):
+        return None
+    live = [x for x in before.get('inquiries', []) if x.get('status') not in ('cancelled', 'withdrawn')]
+    candidates = [x for x in live if x.get('status') == 'confirmed']
+    if len(live) < 2 or len(candidates) != 1:
+        return None
+    item = candidates[0]
+    iid = item.get('inquiry_id')
+    fields = item.get('fields') or {}
+    if (not iid or iid != before.get('focus_id') or not item.get('business_quote_id')
+            or any(fields.get(k) in (None, '') for k in (*CG_CORE, 'our_account_raw', 'counterparty_account_raw'))
+            or not cg_bound_participant(item, message) or item.get('issues')
+            or any(x.get('inquiry_id') == iid for x in before.get('deals', []))):
+        return None
+    previous = before.get('last_content') or {}
+    if previous.get('kind') in ('modification', 'proposal', 'deal_intent'):
+        return None
+    sources = before.get('sources') or {}
+    for other in live:
+        proof_ids = {mid for proof in (other.get('field_sources') or {}).values()
+                     if isinstance(proof, dict) for mid in proof.get('message_ids') or []}
+        if other is item:
+            sides = {sources.get(mid, {}).get('message_direction') for mid in proof_ids}
+            if not {'sent', 'received'} <= sides:
+                return None
+        else:
+            cf = other.get('fields') or {}
+            if (other.get('status') != 'draft' or other.get('issues') or cf.get('our_account_raw')
+                    or cf.get('counterparty_account_raw') or cf.get('tenor') in (None, fields['tenor'])
+                    or proof_ids != {other.get('created_message_id')}
+                    or other.get('updated_message_id') not in (None, other.get('created_message_id'))):
+                return None
+    return item
+
+
 def cg_deal_intent(raw):
     """疑问式意向须等到下一句应答才生效。否定和条件句没有成交意向。"""
     text = cg_strip_broker(raw)
@@ -687,7 +771,11 @@ def cg_question_offer_text(message, state, engine):
         return None
     if not [i for i in (state or {}).get('inquiries', []) if i.get('status') != 'cancelled']:
         return None
-    stripped = _cg_re.sub(r'[，,\s]*(?:可以吗|行吗|好吗|可以不|行不行|要不要|好不好|可不可以|行不|成不成|ok不|OK不|ok吗|OK吗|吗)?\s*[？?]*\s*[~～。.!！]*\s*$', '', raw).strip()
+    base = raw.rstrip(' \t\r\n~～。.!！?？')
+    stripped = _cg_re.sub(
+        r'(?:可以吗|行吗|好吗|可以不|行不行|要不要|好不好|可不可以|行不|成不成|ok不|ok吗|吗)$',
+        '', base, flags=_cg_re.I,
+    ).rstrip(' \t,，').strip()
     if not stripped or stripped == raw.strip() or not CG_NUMERIC.search(stripped):
         return None
     try:
@@ -787,6 +875,10 @@ def cg_detect_proposal(message, state, engine):
     if target.get('inquiry_id') in state.get('blocked_inquiries', {}):
         return {'blocked': 'TARGET_UNRESOLVED'}
     fields = target.get('fields') or {}
+    # 期限不同的询价问句不是旧单的要素提议。只有明确要求改期限时才允许更换。
+    if (tenors and fields.get('tenor') not in (None, tenors[0]) and not _cg_re.search(
+            r'改|换|更正|调(?:整|到|为)|期限.{0,5}(?:变|延长|缩短)', raw)):
+        return {'blocked': 'REFERENCE_TARGET_CONFLICT'}
     terms = {}
     if rates:
         terms['rate_pct'] = float(rates[0])

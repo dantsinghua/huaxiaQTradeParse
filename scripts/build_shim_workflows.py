@@ -13,6 +13,7 @@ ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
 
 from scripts.build_workflow import inject_sandbox_marker, node, selector, verify_sandbox_code
+from scripts.compact_dify_graph import compact_graph
 
 MODEL = 'dify-test-proxy'
 FILES = {'spot': 'huaxia-spot-bond-context.yml', 'money': 'huaxia-context.yml'}
@@ -157,7 +158,7 @@ def _with_retry(graph, nodes, origin, domain, y):
         edges.append(_edge(*path, kinds))
 
 
-def build(domain, *, profile='shim'):
+def build(domain, *, profile='shim', compact=False):
     if profile not in ('shim', 'bank'):
         raise ValueError('MODEL_PROFILE_INVALID')
     path = ROOT / 'dify' / FILES[domain]
@@ -179,7 +180,8 @@ def build(domain, *, profile='shim'):
             _with_retry(graph, nodes, n, domain, y)
     _place(nodes['join'], 4850, 355)
     _place(nodes['outlet'], 5170, 355)
-    return doc
+    # 在校验、纠错和模型配置完毕后收敛互斥路径。标准源图仍可原样重建。
+    return compact_graph(doc) if compact else doc
 
 
 def main():
@@ -187,8 +189,10 @@ def main():
     parser.add_argument('--output-dir', type=Path, required=True)
     parser.add_argument('--profile', choices=('shim', 'bank'), default='shim',
                         help='bank 保留正式流程的模型名，两个配置均在工作流中校验事件')
+    parser.add_argument('--compact', action='store_true',
+                        help='发布到 Dify 1.18 时合并内容相同的图文预处理和事件归约节点')
     args = parser.parse_args()
-    docs = {k: build(k, profile=args.profile) for k in FILES}
+    docs = {k: build(k, profile=args.profile, compact=args.compact) for k in FILES}
     args.output_dir.mkdir(parents=True, exist_ok=True)
     paths = {k: args.output_dir / name for k, name in FILES.items()}
     if any(p.exists() for p in paths.values()):

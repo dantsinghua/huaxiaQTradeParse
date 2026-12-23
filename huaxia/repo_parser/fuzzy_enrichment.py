@@ -31,7 +31,11 @@ from huaxia.repo_parser.collateral_binding import (
 from huaxia.repo_parser.rules import supplement_pledge_list, sync_repo_deals
 from huaxia.repo_parser.targets import money_effect_blocked, pending_amendment
 
-_NEGATED_PREFIX_RE = re.compile(r'(?:不给|不出给|不借给|不发给|不发|不用|不是|取消|撤回)\s*(?:[\u4e00-\u9fffA-Za-z0-9\-]{0,12}的)?\s*$')
+_NEGATED_PREFIX_RE = re.compile(
+    r'(?:不给|不出给|不借给|不发给|不发|不用|不是|取消|撤回|清空)'
+    r'(?:\s*(?:(?:本方|我方|对方|对手方?|借入方?|出借方?|融资方?|出资方?)?(?:的)?(?:产品(?:户|账户|名)?|账户|帐户|户名|户)\s*[:：]?))?'
+    r'\s*(?:[\u4e00-\u9fffA-Za-z0-9\-]{0,12}的)?\s*$'
+)
 _FA_LENDER_PREFIX_RE = re.compile(
     r'(?:(?<!不)发给|(?<!不)发到|(?<!不)发(?!行|票|布|单号))'
     r'\s*(?:[\u4e00-\u9fffA-Za-z0-9\-]{1,16}的)?\s*$'
@@ -232,13 +236,18 @@ def _collateral_mentions(
                 or re.match(r'^[ \t]*(?:万|亿|元|张|手)', after)):
             continue
         adjacent = {(a, b) for a, b in names if
-                    (b <= token.start() and not text[b:token.start()].strip(' \t')) or
-                    (a >= token.end() and not text[token.end():a].strip(' \t'))}
+                    (b <= token.start() and not text[b:token.start()].strip(' \t\u3000(（')) or
+                    (a >= token.end() and not text[token.end():a].strip(' \t\u3000(（'))}
         if _COLLATERAL_DOC_HEADER_RE.search(before) or _COLLATERAL_SUFFIX_RE.search(after) or spans & adjacent:
             # 全文检索有时只返回数字部分，显式市场后缀属于同一只券。
             spans = {(a, b) for a, b in spans if not (token.start() <= a and b <= token.end())}
             spans.add(token.span())
             spans.update(adjacent)
+    # 过滤严格嵌套在其他命中内部的子 span（如 21湖南发展MTN002 内的 湖南发展MTN002），避免同券拆出重复条。
+    spans = {
+        (a, b) for a, b in spans
+        if not any(a2 <= a and b <= b2 and (a2, b2) != (a, b) for a2, b2 in spans)
+    }
     ordered = sorted(spans)
     result = []
     i = 0
@@ -252,9 +261,10 @@ def _collateral_mentions(
         if i < len(ordered):
             other_start, other_end = ordered[i]
             other = text[other_start:other_end]
-            if (end <= other_start and re.fullmatch(r'[ \t、/]*', text[end:other_start])
+            sep = text[end:other_start]
+            if (end <= other_start and re.fullmatch(r'[ \t\u3000(（、/,，|]*', sep)
                     and is_code != bool(_COLLATERAL_CODE.fullmatch(other))):
-                if text[end:other_start].strip():
+                if sep.strip(' \t\u3000(（'):
                     split_at = end
                 code, name = (token, other) if is_code else (other, token)
                 i += 1
@@ -297,7 +307,21 @@ def _collateral_mentions(
                            'unresolved': not hit and not risk})
         elif hit:
             result.append({**hit, 'start': start, 'end': end})
-    return result
+    # 同一原文行内若仍因边界相邻产出同一券的重复记录，合并保留首条完整配对。
+    deduped = []
+    seen_same_line = set()
+    for item in result:
+        line_no = text.count('\n', 0, int(item.get('start') or 0))
+        c_digits, _ = bond_code_parts(item.get('code'))
+        n_key = bond_name_key(item.get('short_name'))
+        eid = str(item.get('entity_id') or '').strip()
+        key = (line_no, eid or c_digits or n_key)
+        if key[1] and key in seen_same_line:
+            continue
+        if key[1]:
+            seen_same_line.add(key)
+        deduped.append(item)
+    return deduped
 
 
 def _party_name_matches(item: dict, raw: str) -> bool:
@@ -599,7 +623,13 @@ def enrich_repo_result_with_fuzzy_entities(
         fuzzy_resp['matches'] = fuzzy_service.matches
         es_warnings = fuzzy_service.warnings
     elif raw_text and not is_generic_boilerplate_span(raw_text):
-        candidates = workflow_candidates(fuzzy_service, 'money_market', message, []) or {}
+        # 旧版 OCR 后置调用传入的 raw_text 已是转录正文，不能当成缺图的图注再过滤一次。
+        # 仅在明确的后置入口兼容，无效转录、占位符及普通预查询仍执行图文完整性检查。
+        lookup_message = message
+        if (authoritative_ocr_only and message.get('content_type') == 'image'
+                and message.get('ocr_status') != 'failed' and 'source_raw_text' not in message):
+            lookup_message = dict(message, content_type='text')
+        candidates = workflow_candidates(fuzzy_service, 'money_market', lookup_message, []) or {}
         fuzzy_resp['matches'] = candidates.get('fuzzy_matches') or []
         es_warnings.extend(candidates.get('es_warnings') or [])
 
@@ -736,6 +766,38 @@ def enrich_repo_result_with_fuzzy_entities(
     def _display_entity_name(ent: dict[str, Any]) -> str:
         return str(ent.get('short_name') or ent.get('full_name') or ent.get('text') or '').strip()
 
+    # 记录本轮已显式清空的槽位（changes / amendment_results / history），禁止 _backfill_inquiry 复活被清空的旧户或旧主键。
+    cleared_by_inq: dict[str, set[str]] = {}
+    for ch in (res.get('changes') or []):
+        if not isinstance(ch, dict):
+            continue
+        ciid = str(ch.get('inquiry_id') or ch.get('target_id') or '')
+        cf = ch.get('changed_fields')
+        if not isinstance(cf, dict) and isinstance(ch.get('revision'), dict):
+            cf = ch['revision'].get('changed_fields')
+        if isinstance(cf, dict):
+            for fk, fv in cf.items():
+                if isinstance(fv, dict) and fv.get('new') is None and fv.get('old') not in (None, ''):
+                    cleared_by_inq.setdefault(ciid, set()).add(fk)
+    for prop in (res.get('amendment_results') or []):
+        if not isinstance(prop, dict) or prop.get('processing_status') != 'applied':
+            continue
+        qid = prop.get('quote_id')
+        rec = (state.get('business_quotes') or {}).get(qid) if qid else None
+        piid = str((rec or {}).get('entity_id') or '')
+        for op in (prop.get('operations') or []):
+            if isinstance(op, dict) and op.get('operation') == 'clear' and op.get('field'):
+                cleared_by_inq.setdefault(piid, set()).add(str(op['field']))
+    for inq in (state.get('inquiries') or []):
+        if not isinstance(inq, dict):
+            continue
+        iid_h = str(inq.get('inquiry_id') or '')
+        for rev in (inq.get('history') or []):
+            if isinstance(rev, dict) and str(rev.get('message_id') or '') == mid:
+                for fk, fv in (rev.get('changed_fields') or {}).items():
+                    if isinstance(fv, dict) and fv.get('new') is None and fv.get('old') not in (None, ''):
+                        cleared_by_inq.setdefault(iid_h, set()).add(fk)
+
     def _backfill_inquiry(inq: dict[str, Any]) -> bool:
         changed = False
         if (inq.get('status') == 'cancelled' or pending_amendment(inq, state)
@@ -748,6 +810,8 @@ def enrich_repo_result_with_fuzzy_entities(
         )
         if not touched:
             return False
+        iid_cur = str(inq.get('inquiry_id') or '')
+        cleared_here = cleared_by_inq.get(iid_cur, set()) | cleared_by_inq.get('', set())
         inf = inq.setdefault('fields', {})
         original = dict(inf)
         inq_fdir = inf.get('funding_direction')
@@ -759,7 +823,9 @@ def enrich_repo_result_with_fuzzy_entities(
             or (inq_fdir == '借' and re.search(r'借入户|融资户', raw_text) and has_ref_cue)
             or (inq_fdir == '出' and re.search(r'借出户|出借户|出资户', raw_text) and has_ref_cue)
         )
-        if (not inf.get('our_account_raw') or explicit_our_acct_change) and our_acc_cand is not None:
+        if ('our_account_raw' not in cleared_here
+                and (not inf.get('our_account_raw') or explicit_our_acct_change)
+                and our_acc_cand is not None):
             val = _display_entity_name(our_acc_cand)
             current_our = str(inf.get('our_account_raw') or '').strip()
             # 改户句的原文同时含旧户与新户。工作流已写入新户时只接受与新户一致的候选，
@@ -770,7 +836,9 @@ def enrich_repo_result_with_fuzzy_entities(
                     and not _party_name_matches(our_acc_cand, inf.get('counterparty_account_raw'))):
                 inf['our_account_raw'] = val
                 changed = True
-        if not inf.get('counterparty_institution_raw') and cp_inst_cand is not None:
+        if ('counterparty_institution_raw' not in cleared_here
+                and not inf.get('counterparty_institution_raw')
+                and cp_inst_cand is not None):
             val = _display_entity_name(cp_inst_cand)
             if val:
                 inf['counterparty_institution_raw'] = val
@@ -1001,7 +1069,8 @@ def enrich_repo_result_with_fuzzy_entities(
             res['_supplement_pledge'] = True
         else:
             supplement_pledge_list(state, res, message)
-    # 句法角色仅可补空。双方明示的账户名称优先，不能将一侧的产品代码贴在另一侧的户名上。
+    # 句法角色仅可补空。双方明示的账户名称优先，不能将一侧的产品代码贴在另一侧的户名上；本轮已清空的槽位禁止复活。
+    all_cleared_fields = set().union(*cleared_by_inq.values()) if cleared_by_inq else set()
     for role, candidate, opposite in (
         ('our_account', our_acc_cand, 'counterparty_account'),
         ('counterparty_institution', cp_inst_cand, None),
@@ -1009,6 +1078,8 @@ def enrich_repo_result_with_fuzzy_entities(
         if slots.get(role) or not candidate:
             continue
         names = {f[role + '_raw'] for f in party_fields if f.get(role + '_raw')}
+        if not names and (role + '_raw') in all_cleared_fields:
+            continue
         if names and (len(names) != 1 or not _party_name_matches(candidate, next(iter(names)))):
             continue
         if opposite and not names and any(

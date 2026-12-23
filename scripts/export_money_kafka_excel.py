@@ -248,24 +248,45 @@ def retain_batch_bond_lookup(result: dict, resolved: dict | None) -> None:
 
 
 def _rebuild_turn_messages(turn: dict, sess: dict, fuzzy_service: Any | None = None) -> list[dict]:
-    """按会话顺序重放：账本放在伪 state 里跨轮传递；state.inquiries / state.deals 用此前各轮公开结果累积。"""
+    """按会话重建报文。先还原本轮已提交的询价、成交和券单，再与上轮报文账本比较。"""
     res = turn.get('result') or {}
     authoritative = (turn.get('evidence') or {}).get('workflow_authoritative') is True
     state = sess['state']
+    for inq in res.get('current_results') or []:
+        if isinstance(inq, dict) and inq.get('inquiry_id'):
+            sess['inqs'][str(inq['inquiry_id'])] = copy.deepcopy(inq)
+    for d in res.get('deal_results') or []:
+        if not isinstance(d, dict):
+            continue
+        dk = str(d.get('deal_id') or d.get('inquiry_id') or '')
+        if dk:
+            sess['deals'][dk] = copy.deepcopy(d)
+        inquiry = sess['inqs'].get(str(d.get('inquiry_id'))) or {}
+        qid = inquiry.get('business_quote_id')
+        for ref in (d.get('source_message_id'), d.get('updated_message_id')):
+            if qid and ref:
+                group = state.setdefault('message_quote_links', {}).setdefault(ref, [])
+                if qid not in group:
+                    group.append(qid)
     state['inquiries'] = copy.deepcopy(list(sess['inqs'].values()))
     state['deals'] = copy.deepcopy(list(sess['deals'].values()))
+    state['collateral_records'] = copy.deepcopy([r for r in res.get('collateral_results') or []
+                                                 if not r.get('diagnostic_only')])
     enriched = {
         'processing_status': res.get('processing_status'),
+        'deals_synced': res.get('deals_synced', False),
         'quote_results': copy.deepcopy(res.get('quote_results') or []),
         'current_results': copy.deepcopy(res.get('current_results') or []),
         'deal_results': copy.deepcopy(res.get('deal_results') or []),
         'collateral_results': copy.deepcopy(res.get('collateral_results') or []),
         'state': state,
     }
-    if authoritative:
+    if authoritative or enriched['deals_synced']:
         enriched['message_analysis'] = copy.deepcopy(res.get('message_analysis') or {})
         enriched['privacy_filtered'] = res.get('privacy_filtered')
-    msg = normalize_message(effective_ocr_message(turn.get('message') or {}, res))
+    raw_msg = turn.get('message') or {}
+    msg = normalize_message(effective_ocr_message(raw_msg, res))
+    deal_rule = str(msg.get('deal_condition_rule') or raw_msg.get('deal_condition_rule') or '').strip() or None
     es_info = res.get('es_entity_recognitions') if isinstance(res.get('es_entity_recognitions'), dict) else None
     items = build_repo_mq_messages(
         enriched,
@@ -274,16 +295,9 @@ def _rebuild_turn_messages(turn: dict, sess: dict, fuzzy_service: Any | None = N
         es_resolved=es_info,
         # 有本轮主数据快照时尊重原始未命中、歧义及来源，不能改用重建机器的主数据。
         fuzzy_service=None if authoritative or es_info is not None else fuzzy_service,
+        deal_condition_rule=deal_rule,
         workflow_authoritative=authoritative,
     )
-    for inq in res.get('current_results') or []:
-        if isinstance(inq, dict) and inq.get('inquiry_id'):
-            sess['inqs'][str(inq['inquiry_id'])] = copy.deepcopy(inq)
-    for d in res.get('deal_results') or []:
-        if isinstance(d, dict):
-            dk = str(d.get('deal_id') or d.get('inquiry_id') or '')
-            if dk:
-                sess['deals'][dk] = copy.deepcopy(d)
     return [copy.deepcopy(it['payload']) for it in items]
 
 
@@ -306,7 +320,7 @@ def build_local_fuzzy_service(*, offline: bool = False) -> Any | None:
 
 
 def attach_runtime_repo_mq(result: dict, message: dict, prev_state: dict | None, fuzzy_service: Any | None = None,
-                           *, workflow_authoritative: bool = False) -> int:
+                           *, workflow_authoritative: bool = False, deal_condition_rule: str | None = None) -> int:
     """跑批实时构造资金四路业务报文并写入 result['repo_mq_messages']（Dify / 本地 DSL 模式用；repo_parser 已自带则跳过）。
 
     账本 `_repo_mq_ledger` 放在 result['state'] 里跨轮传递；若引擎返回的 state 没带账本，沿用上一轮的。返回报文条数。
@@ -320,12 +334,16 @@ def attach_runtime_repo_mq(result: dict, message: dict, prev_state: dict | None,
     if prev_ledger and '_repo_mq_ledger' not in st:
         st['_repo_mq_ledger'] = copy.deepcopy(prev_ledger)
     es_info = result.get('es_entity_recognitions') if isinstance(result.get('es_entity_recognitions'), dict) else None
+    eff_deal_rule = str(
+        deal_condition_rule if deal_condition_rule is not None else (message or {}).get('deal_condition_rule') or ''
+    ).strip() or None
     items = build_repo_mq_messages(
         result,
         message=normalize_message(message),
         session_id=str((message or {}).get('conversation_id') or ''),
         es_resolved=es_info,
         fuzzy_service=None if workflow_authoritative else fuzzy_service,
+        deal_condition_rule=eff_deal_rule,
         workflow_authoritative=workflow_authoritative,
     )
     result['repo_mq_messages'] = [copy.deepcopy(it['payload']) for it in items]

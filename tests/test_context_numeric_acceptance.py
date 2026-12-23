@@ -41,17 +41,18 @@ class ContextNumericAcceptance(unittest.TestCase):
         self.assertEqual(out["final_results"][0]["fields"]["tenor"], "7D")
 
     def test_03_three_k_means_point_three_wan(self):
+        # 按 2026-12-22 业务新规：1k = 1kw = 1000 万，3K = 3000 万，且金额不低于 1 万元。
         msg = message("three-k", "青禾19号出隔夜3K，1.51%。")
-        fields = dict(our_account_raw="青禾19号", funding_direction="出", tenor="1D", amount_wan=0.3, rate_pct=1.51)
+        fields = dict(our_account_raw="青禾19号", funding_direction="出", tenor="1D", amount_wan=3000, rate_pct=1.51)
         out = apply_events(msg, None, [event("open", fields)])
         self.assert_ok(out)
-        self.assertEqual(out["final_results"][0]["fields"]["amount_wan"], 0.3)
-        wrong = apply_events(msg, None, [event("open", dict(fields, amount_wan=3000))])
-        # 单位口径约束实际结果；允许拒绝错误事件或依据原文纠正，但不得保留3000。
+        self.assertEqual(out["final_results"][0]["fields"]["amount_wan"], 3000)
+        wrong = apply_events(msg, None, [event("open", dict(fields, amount_wan=0.3))])
+        # 单位口径与最低 1 万元底线约束实际结果：不得保留 0.3。
         for record in wrong["current_results"]:
-            self.assertIn(record["fields"]["amount_wan"], (None, 0.3))
+            self.assertIn(record["fields"]["amount_wan"], (None, 3000))
         for record in wrong["final_results"]:
-            self.assertEqual(record["fields"]["amount_wan"], 0.3)
+            self.assertEqual(record["fields"]["amount_wan"], 3000)
 
     def test_04_bare_terms_without_direction_remain_draft(self):
         fields = dict(tenor="7D", amount_wan=6200, rate_pct=1.57)

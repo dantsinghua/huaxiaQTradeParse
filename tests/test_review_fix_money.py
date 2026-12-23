@@ -218,22 +218,32 @@ class TenorSiblingTests(unittest.TestCase):
 
 class MoneyCompactionTests(unittest.TestCase):
     def test_active_draft_survives_among_confirmed(self):
-        filler = 'x' * 3000
+        import hashlib
+        # P1-31 优先无损压缩；使用不可压缩的确定性伪随机载荷触发有损裁剪降级路径，验证活跃 draft 仍存活。
+        def _incompressible(seed: int, length: int = 3000) -> str:
+            chunks = []
+            idx = 0
+            while sum(len(c) for c in chunks) < length:
+                chunks.append(hashlib.sha256(f'{seed}:{idx}'.encode()).hexdigest())
+                idx += 1
+            return ''.join(chunks)[:length]
+
         inqs = [{'inquiry_id': 'i-draft', 'status': 'draft', 'created_message_id': 'm-draft',
                  'fields': {'tenor': '7D'}, 'field_sources': {'tenor': {'message_ids': ['m-draft']}}, 'history': []}]
         inqs += [{'inquiry_id': f'i-c{n}', 'status': 'confirmed', 'created_message_id': f'm-c{n}',
-                  'fields': {'tenor': '1D', 'note': filler}, 'field_sources': {}, 'history': []} for n in range(21)]
+                  'fields': {'tenor': '1D', 'note': _incompressible(n)}, 'field_sources': {}, 'history': []} for n in range(21)]
         sources = {'m-draft': {'raw_text': '借7D'}}
-        sources.update({f'm-s{n}': {'raw_text': 'y' * 200} for n in range(60)})
+        sources.update({f'm-s{n}': {'raw_text': _incompressible(1000 + n, 200)} for n in range(60)})
         sources['m-cur'] = {'raw_text': 'cur'}
         state = {'inquiries': inqs, 'quotes': [], 'sources': sources, 'seen_message_ids': [f'm-s{n}' for n in range(60)]}
-        out = json.loads(_compact_money_state(copy.deepcopy(state), current_mid='m-cur', max_chars=30000))
+        compacted = _compact_money_state(copy.deepcopy(state), current_mid='m-cur', max_chars=30000)
+        out = json.loads(compacted)
         ids = [i['inquiry_id'] for i in out['inquiries']]
         self.assertIn('i-draft', ids)
         self.assertLess(len(ids), len(inqs))
         self.assertIn('m-draft', out['sources'])
         self.assertIn('m-cur', out['sources'])
-        self.assertLessEqual(len(_compact_money_state(copy.deepcopy(state), current_mid='m-cur', max_chars=30000)), 30000)
+        self.assertLessEqual(len(compacted), 30000)
 
 
 if __name__ == '__main__':

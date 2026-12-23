@@ -53,7 +53,7 @@ class PipelineAccuracyContractTests(unittest.TestCase):
                 self.assertEqual(len({json.dumps(r['expected'], sort_keys=True) for r in group}), 1)
 
     def test_new_values_units_and_transport_four_cells(self):
-        for literal, amount in [('23k', 2.3), ('23K', 2.3), ('3.7kw', 3700),
+        for literal, amount in [('23k', 23000), ('23K', 23000), ('3.7kw', 3700),
                                 ('3.7KW', 3700), ('731w', 731), ('731W', 731),
                                 ('0.47e', 4700), ('0.47E', 4700), ('731万元', 731),
                                 ('7310000元', 731)]:
@@ -108,14 +108,14 @@ class PipelineAccuracyContractTests(unittest.TestCase):
         self.assertEqual(item['rate_pct'], 1.83)
 
     def test_explicit_decimal_amount_and_rate(self):
-        item = self.parsed('方向：出；期限：11D；金额(万元)：0.73；利率(%)：1.83')['items'][0]
-        self.assertEqual(item['amount_wan'], 0.73)
+        item = self.parsed('方向：出；期限：11D；金额(万元)：1.73；利率(%)：1.83')['items'][0]
+        self.assertEqual(item['amount_wan'], 1.73)
         self.assertEqual(item['rate_pct'], 1.83)
 
     def test_parts_conditions_and_no_price_inheritance(self):
         item = self.parsed('出11D 0.47e+0.23e 1.83%')['items'][0]
         self.assertEqual(item['amount_parts_wan'], [4700, 2300])
-        self.assertIsNone(item['amount_wan'])
+        self.assertEqual(item['amount_wan'], 7000.0)
         item = self.parsed('出11D 731万 1.83%，单笔低于947万+3bp')['items'][0]
         self.assertEqual(item['rate_pct'], 1.83)
         self.assertEqual(item['pricing_conditions'], [{'amount_lt_wan': 947, 'add_bp': 3}])

@@ -5,6 +5,8 @@ import copy
 import dataclasses
 from typing import Any
 
+from huaxia.identity import resolve_sender_party
+
 REPO_PARSER_SCHEMA_VERSION = 'repo-parser-2.0-fuzzy-mq'
 
 
@@ -92,7 +94,15 @@ def parse_repo_request(payload: Any) -> RepoParseRequest:
     for req_k in ('message_id', 'raw_text'):
         if req_k not in msg or msg[req_k] is None:
             raise RepoContractError(f'{req_k.upper()}_REQUIRED', f'message.{req_k} is required')
-    direction = str(msg.get('message_direction') or 'sent').strip().lower()
+    direction = str(msg.get('message_direction') or '').strip().lower()
+    if 'role' in msg:
+        explicit, _ = resolve_sender_party(raw_role=msg['role'], our_party=msg.get('our_party') or msg.get('our_trader_name'),
+                                           counterparty=msg.get('counterparty_name') or msg.get('counterparty'))
+        if explicit == 'unknown' or (direction and direction != explicit):
+            raise RepoContractError('INVALID_DIRECTION', 'invalid or conflicting role')
+        direction = explicit
+    elif 'message_direction' not in msg:
+        direction = 'sent'
     if direction not in ('sent', 'received'):
         raise RepoContractError('INVALID_DIRECTION', 'message_direction must be sent or received')
     raw_txt = msg.get('raw_text')
@@ -118,6 +128,9 @@ def parse_repo_request(payload: Any) -> RepoParseRequest:
     norm_msg.setdefault('our_trader_name', our_party)
     norm_msg.setdefault('counterparty_name', peer_party)
     norm_msg.setdefault('conversation_type', 'single')
+    if not str(norm_msg.get('sender_id') or '').strip() and norm_msg['conversation_type'] != 'group':
+        norm_msg['sender_id_is_display_name'] = True
+        norm_msg['sender_id'] = our_party if direction == 'sent' else peer_party
     norm_msg.setdefault('sender_id', our_party if direction == 'sent' else peer_party)
     norm_msg.setdefault('sender_name', our_party if direction == 'sent' else peer_party)
     norm_msg.setdefault('message_time', '2026-12-10T09:00:00+08:00')

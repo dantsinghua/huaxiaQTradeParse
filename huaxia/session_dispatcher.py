@@ -8,12 +8,15 @@
 from __future__ import annotations
 
 from collections import OrderedDict, deque
-from concurrent.futures import Future, ThreadPoolExecutor
+from concurrent.futures import CancelledError, Future, ThreadPoolExecutor, as_completed
+from copy import deepcopy
+import hashlib
 import json
 import threading
 import time
 from typing import Callable
 
+from huaxia.parser_images import MAX_ATTACHMENTS, available_images, decode_images
 from huaxia.workflow_wire import loads_workflow_object, validate_workflow_identity
 
 
@@ -125,7 +128,7 @@ class SessionParallelDispatcher:
         self._local = threading.local()
         self._session_locks: dict[str, threading.Lock] = {}
         self._session_scopes: dict[str, tuple[str, str]] = {}
-        self._session_queues: dict[str, deque[tuple[dict, Future]]] = {}
+        self._session_queues: dict[str, deque[tuple[dict, Future, object | None]]] = {}
         self._session_active: set[str] = set()
         self._states: dict[str, str] = dict(initial_states or {})
         self._faulted_sessions: dict[str, str] = {}
@@ -176,7 +179,7 @@ class SessionParallelDispatcher:
     def _reject_queued(self, session_keys: list[str], exc: BaseException) -> None:
         # 首投或重投期间，其他调用方可能已向同一队列追加消息并拿到 Future。
         with self._drained:
-            pending = [fut for key in session_keys for _, fut in self._session_queues.pop(key, ())]
+            pending = [item[1] for key in session_keys for item in self._session_queues.pop(key, ())]
             self._session_active.difference_update(session_keys)
             self._rejecting += 1
         # Future 回调可能查询状态或投递新任务，不能在协调锁内调用。
@@ -258,7 +261,7 @@ class SessionParallelDispatcher:
             q = self._session_queues.setdefault(skey, deque())
             if skey not in self._session_locks:
                 self._session_locks[skey] = threading.Lock()
-            q.append((message, fut))
+            q.append((message, fut, None))
             should_schedule = skey not in self._session_active
             if should_schedule:
                 self._session_active.add(skey)
@@ -278,6 +281,7 @@ class SessionParallelDispatcher:
             while processed_in_quantum < self._quantum:
                 message = None
                 fut: Future | None = None
+                batch_tag: object | None = None
                 session_lock: threading.Lock | None = None
                 while True:
                     with self._coord_lock:
@@ -287,7 +291,7 @@ class SessionParallelDispatcher:
                             owns_active = False
                             return
                         session_lock = self._session_locks.get(session_key)
-                        message, fut = q.popleft()
+                        message, fut, batch_tag = q.popleft()
                     if fut.set_running_or_notify_cancel():
                         break
 
@@ -317,6 +321,8 @@ class SessionParallelDispatcher:
                         if cur_in_flight > 1:
                             raise RuntimeError(f'INTRA_SESSION_SERIAL_VIOLATION:{session_key}')
                         next_state = prev_state
+                        commit_history = None
+                        duplicate = False
                         if already_faulted:
                             execution = 'blocked_after_failed_message'
                             error = 'BLOCKED_AFTER_PREVIOUS_ERROR'
@@ -324,7 +330,11 @@ class SessionParallelDispatcher:
                             elapsed_ms = 0.0
                         else:
                             try:
-                                result_obj, next_state = self._step_handler(message, prev_state)
+                                prepare = getattr(self._step_handler, '_prepare_for_commit', None)
+                                if prepare is None:
+                                    result_obj, next_state = self._step_handler(message, prev_state)
+                                else:
+                                    result_obj, next_state, commit_history, duplicate = prepare(message, prev_state)
                                 execution, error = 'succeeded', None
                             except Exception as exc:
                                 if not self._halt_session_on_error or str(exc).startswith('INTRA_SESSION_SERIAL_VIOLATION:'):
@@ -353,7 +363,7 @@ class SessionParallelDispatcher:
                         # 回调负责必要持久化。失败时让 Future 抛出原异常，不重入回调或提交新状态。
                         persisted = False
                         try:
-                            if self._on_step_done is not None:
+                            if self._on_step_done is not None and not duplicate:
                                 self._on_step_done(step_payload)
                             persisted = True
                         finally:
@@ -362,6 +372,8 @@ class SessionParallelDispatcher:
                                     self._failed_messages += 1
                                     self._faulted_sessions[session_key] = 'ON_STEP_DONE_FAILED'
                                 elif execution == 'succeeded':
+                                    if commit_history is not None:
+                                        commit_history()
                                     self._states[session_key] = next_state
                                 elif execution == 'failed':
                                     self._faulted_sessions[session_key] = error
@@ -386,14 +398,30 @@ class SessionParallelDispatcher:
                 processed_in_quantum += 1
                 need_resubmit = False
                 is_last_in_quantum = processed_in_quantum >= self._quantum
+                cancelled_same_session: list[Future] = []
                 with self._coord_lock:
                     q = self._session_queues.get(session_key)
+                    if outcome_exc is not None and batch_tag is not None and q:
+                        # 同批次单条失败时立即取消同会话后续未执行 Future，防止在脏状态上继续写库或外推
+                        kept: deque[tuple[dict, Future, object | None]] = deque()
+                        while q:
+                            entry = q.popleft()
+                            if entry[2] is batch_tag:
+                                cancelled_same_session.append(entry[1])
+                            else:
+                                kept.append(entry)
+                        if kept:
+                            q.extend(kept)
                     if not q:
                         # 队空时先释放 _session_active 再唤醒 Future，保证 fut.result() 后立即 evict_session 零自旋成功
                         self._release_session_locked(session_key)
                         owns_active = False
                     elif is_last_in_quantum:
                         need_resubmit = True
+
+                for cf in cancelled_same_session:
+                    if cf.cancel():
+                        cf.set_running_or_notify_cancel()
 
                 if need_resubmit:
                     # 公平跨会话调度：时间片用尽且队非空时重新入线程池队尾，避免突发会话长期独占工作线程
@@ -426,6 +454,7 @@ class SessionParallelDispatcher:
             fut: Future = Future()
             futures.append(fut)
             prepared_pairs.append((skey, msg, fut))
+        batch_tag = object()
         with self._coord_lock:
             if self._closed:
                 raise RuntimeError('DISPATCHER_CLOSED')
@@ -440,22 +469,102 @@ class SessionParallelDispatcher:
                 q = self._session_queues.setdefault(skey, deque())
                 if skey not in self._session_locks:
                     self._session_locks[skey] = threading.Lock()
-                q.append((msg, fut))
+                q.append((msg, fut, batch_tag))
                 if skey not in self._session_active:
                     self._session_active.add(skey)
                     to_schedule.append(skey)
+        def _cancel_remaining_batch() -> None:
+            cancelled: list[Future] = []
+            with self._coord_lock:
+                for skey in list(self._session_queues):
+                    q = self._session_queues.get(skey)
+                    if not q:
+                        continue
+                    kept: deque[tuple[dict, Future, object | None]] = deque()
+                    while q:
+                        entry = q.popleft()
+                        if entry[2] is batch_tag:
+                            cancelled.append(entry[1])
+                        else:
+                            kept.append(entry)
+                    if kept:
+                        q.extend(kept)
+            for cf in cancelled:
+                if cf.cancel():
+                    cf.set_running_or_notify_cancel()
+
         for idx, skey in enumerate(to_schedule):
             try:
                 self._schedule(skey)
             except BaseException as exc:
                 self._reject_queued(to_schedule[idx:], exc)
+                _cancel_remaining_batch()
+                for rem_fut in futures:
+                    if not rem_fut.done():
+                        try:
+                            rem_fut.result()
+                        except BaseException:
+                            pass
                 raise
+        failed_exc: BaseException | None = None
+        for done_fut in as_completed(futures):
+            try:
+                done_fut.result()
+            except CancelledError:
+                pass
+            except BaseException as exc:
+                if failed_exc is None:
+                    failed_exc = exc
+                    _cancel_remaining_batch()
+        if failed_exc is not None:
+            for fut in futures:
+                if fut.cancelled():
+                    continue
+                exc = fut.exception()
+                if exc is not None:
+                    raise exc
+            raise failed_exc
         return [f.result() for f in futures]
 
 
 def _workflow_state_json(value) -> str:
     state = loads_workflow_object(value, 'state')
     return json.dumps(state, ensure_ascii=False, allow_nan=False, separators=(',', ':'))
+
+
+def _extract_step_images(message: dict) -> list[dict]:
+    """提取可用于 Dify 上传的原图列表；缺件时不采用子集，兼容 base64、内存 bytes 及混合形态。"""
+    originals = message.get('original_images')
+    if not isinstance(originals, list) or not originals:
+        return []
+    for item in originals:
+        if not isinstance(item, dict):
+            return []
+        has_bytes = 'bytes' in item and item.get('bytes') is not None
+        status = item.get('status')
+        if has_bytes:
+            if status is not None and status != 'available':
+                return []
+        elif status != 'available':
+            return []
+    if len(originals) > MAX_ATTACHMENTS:
+        raise ValueError('IMAGE_LIST_INVALID')
+    out: list[dict] = []
+    for item in originals:
+        if 'bytes' in item and item.get('bytes') is not None:
+            raw = item['bytes']
+            if not isinstance(raw, bytes) or not raw:
+                raise ValueError('IMAGE_BYTES_INVALID')
+            digest = hashlib.sha256(raw).hexdigest()
+            if (
+                item.get('sha256') not in (None, '', digest)
+                or ('size_bytes' in item and (type(item['size_bytes']) is not int or item['size_bytes'] != len(raw)))
+            ):
+                raise ValueError('IMAGE_IDENTITY_MISMATCH')
+            out.append({'bytes': raw, 'sha256': digest})
+        else:
+            out.append(decode_images([item])[0])
+    return out
 
 
 def make_spot_bond_step_handler(
@@ -486,12 +595,13 @@ def make_spot_bond_step_handler(
                 else:
                     history_slice = []
             prev_state = json.loads(prev_state_json) if prev_state_json and prev_state_json != '{}' else {}
+            image_paths = _extract_step_images(message)
             wire_msg = {k: v for k, v in message.items() if k != 'original_images'}
             res, proof = dify_client.parse(
                 wire_msg,
                 prev_state,
                 history_slice,
-                [],
+                image_paths,
                 master_data=master_obj,
             )
             validate_workflow_identity(message, res, res.get('state') or {})
@@ -560,56 +670,100 @@ def make_money_market_step_handler(
     max_history_sessions: int = 2048,
 ) -> StepHandler:
     """构建华夏资金（Money Market）单步会话状态归约处理器（支持本地完整工作流管线或线上 DifyContextClient）。"""
-    from huaxia.context_engine import _scope_date
+    from huaxia.context_engine import _scope_date, validate_deal_condition_rule
+    from huaxia.conversation_storage import money_turn_input, money_write_day, rejected_reference
+    from huaxia.persistence import MessageIdConflictError, compute_immutable_message_sha256
+    from huaxia.terminal_messages import history_message
 
-    def _resolve_prev_state_for_date(message: dict, prev_state_json: str) -> str:
-        if not prev_state_json or prev_state_json == '{}':
-            return '{}'
-        if message.get('reply_to_message_id') or message.get('reply_reference'):
-            return prev_state_json
-        try:
-            st = json.loads(prev_state_json)
-        except Exception:
-            return prev_state_json
-        if isinstance(st, dict) and st.get('business_date') and st.get('business_date') != _scope_date(message):
-            return '{}'
-        return prev_state_json
+    max_hist = max(1, int(max_history_sessions))
+    money_histories = OrderedDict()
+    hist_lock = threading.Lock()
+
+    def _prepare_for_commit(message: dict, prev_state_json: str):
+        validate_deal_condition_rule(message.get('deal_condition_rule'))
+        conv_key = (derive_session_key(message), *_message_scope(message))
+        undated = not message.get('message_time')
+        mid = message.get('message_id')
+        digest = compute_immutable_message_sha256(message) if mid else None
+        with hist_lock:
+            cached = money_histories.get(conv_key)
+        # 仅读取已提交的快照。工作副本由本轮持有，失败时不替换原日或触碰 LRU。
+        if cached and cached[0] == prev_state_json:
+            states, histories = dict(cached[1]), dict(cached[2])
+            receipts = cached[3]
+            if mid and mid in receipts:
+                saved_digest, result = receipts[mid]
+                if digest != saved_digest:
+                    raise MessageIdConflictError('MESSAGE_ID_CONTENT_CONFLICT')
+                return deepcopy(result), prev_state_json, None, True
+        else:
+            states, histories, receipts = {}, {}, {}
+            if prev_state_json and prev_state_json != '{}':
+                previous = loads_workflow_object(prev_state_json, 'state')
+                states[previous.get('business_date') or ('' if undated else _scope_date(message))] = previous
+        if undated:
+            # 旧的无日期适配器只能延续无日期状态，不能借用任何交易日或跨日引用。
+            if message.get('reply_to_message_id') or message.get('reply_reference') or message.get('reply_snapshot'):
+                raise ValueError('MESSAGE_TIME_INVALID')
+            before = deepcopy(states.get(''))
+            history = deepcopy(histories.get('', []))
+        else:
+            _, before, history = money_turn_input(message, states, histories)
+        if dify_client is not None:
+            result, after = _live_step(message, before, history)
+        else:
+            result, after = _step(message, before, history)
+        if result.get('processing_status') == 'security_blocked':
+            return result, prev_state_json, None, False
+        if undated and after.get('business_date'):
+            raise ValueError('RESPONSE_DATE_MISMATCH')
+        day = '' if undated else money_write_day(message, before, after)
+        if rejected_reference(result):
+            next_st = prev_state_json
+        else:
+            next_st = _workflow_state_json(after)
+            states[day] = after
+            histories[day] = [*histories.get(day, ())[-15:], history_message(message, legacy=True)]
+        while len(states) > 7:
+            oldest = next(iter(states))
+            states.pop(oldest)
+            histories.pop(oldest, None)
+        saved_result = deepcopy(result) if mid else None
+
+        def commit_history():
+            with hist_lock:
+                if mid:
+                    receipts[mid] = (digest, saved_result)
+                money_histories[conv_key] = (next_st, states, histories, receipts)
+                money_histories.move_to_end(conv_key)
+                while len(money_histories) > max_hist:
+                    money_histories.popitem(last=False)
+
+        return result, next_st, commit_history, False
+
+    def _dated_step(message: dict, prev_state_json: str) -> tuple[dict, str]:
+        # 直接调用没有外部持久化回调，沿用原有二元返回接口。
+        result, next_st, commit_history, _ = _prepare_for_commit(message, prev_state_json)
+        if commit_history is not None:
+            commit_history()
+        return result, next_st
+
+    def _evict_money_history(session_key: str) -> None:
+        with hist_lock:
+            for ck in [k for k in money_histories if k[0] == session_key]:
+                money_histories.pop(ck, None)
+
+    _dated_step.evict_session = _evict_money_history  # type: ignore[attr-defined]
+    _dated_step._money_histories = money_histories  # type: ignore[attr-defined]
+    _dated_step._prepare_for_commit = _prepare_for_commit  # type: ignore[attr-defined]
 
     if dify_client is not None:
         master_obj = json.loads(master_data_json) if isinstance(master_data_json, str) and master_data_json != '[]' else None
-        max_hist = max(1, int(max_history_sessions))
-        money_histories: OrderedDict[tuple, list[dict]] = OrderedDict()
-        hist_lock = threading.Lock()
-
-        def _live_step(message: dict, prev_state_json: str) -> tuple[dict, str]:
-            conv_key = (derive_session_key(message), *_message_scope(message))
-            eff_state_json = _resolve_prev_state_for_date(message, prev_state_json)
-            prev_state = json.loads(eff_state_json) if eff_state_json != '{}' else None
-            with hist_lock:
-                if conv_key in money_histories:
-                    money_histories.move_to_end(conv_key)
-                    hist_slice = list(money_histories[conv_key])
-                else:
-                    hist_slice = []
-            res, proof = dify_client.parse(message, prev_state, hist_slice, [], master_data=master_obj)
+        def _live_step(message, prev_state, hist_slice):
+            image_paths = _extract_step_images(message)
+            wire_msg = {k: v for k, v in message.items() if k != 'original_images'}
+            res, proof = dify_client.parse(wire_msg, prev_state, hist_slice, image_paths, master_data=master_obj)
             validate_workflow_identity(message, res, res.get('state') or {})
-            is_blocked = res.get('processing_status') == 'security_blocked'
-            if is_blocked:
-                next_st = eff_state_json
-            else:
-                next_st = json.dumps(res.get('state', {}), ensure_ascii=False)
-                with hist_lock:
-                    arr = money_histories.get(conv_key)
-                    if arr is None:
-                        arr = []
-                        money_histories[conv_key] = arr
-                    else:
-                        money_histories.move_to_end(conv_key)
-                    arr.append({k: v for k, v in message.items() if k != 'original_images'})
-                    if len(arr) > 16:
-                        del arr[:-16]
-                    while len(money_histories) > max_hist:
-                        money_histories.popitem(last=False)
             clean_res = {k: v for k, v in res.items() if k != 'state'}
             if isinstance(proof, dict):
                 clean_res['_dify_proof'] = {
@@ -620,16 +774,9 @@ def make_money_market_step_handler(
                     'used_llm': proof.get('used_llm'),
                     'attempts': len(proof.get('attempts') or ()),
                 }
-            return clean_res, next_st
+            return clean_res, res.get('state', {})
 
-        def _evict_money_history(session_key: str) -> None:
-            with hist_lock:
-                for ck in [k for k in money_histories if k[0] == session_key]:
-                    money_histories.pop(ck, None)
-
-        _live_step.evict_session = _evict_money_history  # type: ignore[attr-defined]
-        _live_step._money_histories = money_histories  # type: ignore[attr-defined]
-        return _live_step
+        return _dated_step
 
     if dsl_pre_fn is None:
         from huaxia.context_workflow import contextual_result, prepare_context as handler_fn, prepare_money_model_prompt
@@ -637,21 +784,18 @@ def make_money_market_step_handler(
         handler_fn = dsl_pre_fn
         from huaxia.context_workflow import contextual_result, prepare_money_model_prompt
 
-    def _step(message: dict, prev_state_json: str) -> tuple[dict, str]:
-        eff_state_json = _resolve_prev_state_for_date(message, prev_state_json)
+    def _step(message, before, history):
         msg_str = json.dumps(message, ensure_ascii=False)
         out = handler_fn(
             msg_str,
-            eff_state_json,
-            '[]',
+            _workflow_state_json(before or {}),
+            json.dumps(history, ensure_ascii=False),
             False,
             master_data_json,
         )
         if out.get('fast') == 'yes':
             res_obj = loads_workflow_object(out['result_json'], 'result')
-            if res_obj.get('processing_status') == 'security_blocked':
-                return res_obj, eff_state_json
-            return res_obj, _workflow_state_json(out['state_json'])
+            return res_obj, loads_workflow_object(out['state_json'], 'state')
 
         # 慢路径：完整经过 prepare_prompt -> llm_fn（未配置时默认返回空事件列表）-> contextual_result
         state_json = _workflow_state_json(out['state_json'])
@@ -666,7 +810,7 @@ def make_money_market_step_handler(
             security_base,
         )
         if prompt_out.get('security_blocked') == 'yes':
-            return loads_workflow_object(prompt_out['result_json'], 'result'), eff_state_json
+            return loads_workflow_object(prompt_out['result_json'], 'result'), None
         model_text = llm_fn(prompt_out['payload_json']) if llm_fn is not None else '{"events": []}'
         fin_out = contextual_result(
             model_text,
@@ -676,9 +820,9 @@ def make_money_market_step_handler(
             security_base,
             model_refs_json=prompt_out['model_refs_json'],
         )
-        return loads_workflow_object(fin_out['result_json'], 'result'), _workflow_state_json(fin_out['state_json'])
+        return loads_workflow_object(fin_out['result_json'], 'result'), loads_workflow_object(fin_out['state_json'], 'state')
 
-    return _step
+    return _dated_step
 
 
 def run_spot_bond_sessions(

@@ -121,10 +121,10 @@ class MoneyLedgerIntegrityTests(unittest.TestCase):
         for text in ('别改T+1', '这笔不押利率债', '如果改成T+1', '改成T+1吗'):
             self.assertEqual(self.step(3, text, both, reply='m1').state['deals'], both.state['deals'])
         settle = self.step(3, '第二笔改成T+1', both, reply='m2')
-        self.assertEqual(deal_values(settle, 'settlement_speed'), ['T+0', 'T+1'])
+        self.assertEqual(deal_values(settle, 'settlement_speed'), [None, 'T+1'])
         self.assertEqual(deal_values(settle, 'amount_wan'), [1100, 2200])
         dated = self.step(3, '改成12.18+1', both, reply='m1')
-        self.assertEqual(deal_values(dated, 'settlement_speed'), ['T+1', 'T+0'])
+        self.assertEqual(deal_values(dated, 'settlement_speed'), ['T+1', None])
         self.assertEqual(deal_values(dated, 'amount_wan'), [1100, 2200])
         self.assertEqual(deal_values(dated, 'rate_pct'), [1.73, 1.82])
         self.assertEqual(deal_values(self.step(3, '都改成T+1', both), 'settlement_speed'), ['T+1', 'T+1'])

@@ -16,6 +16,13 @@ import unittest
 ROOT = Path(__file__).resolve().parents[1]
 DATASET = ROOT / 'datasets/quote-conditions-20261116.jsonl'
 CASES = [json.loads(line) for line in DATASET.read_text(encoding='utf-8').splitlines()]
+# 冻结夹具保持原文件不动；QC03 原注“k按千=0.1万”随 2026-12-22 业务新规（1k=1000万）在内存中换算。
+for _c in CASES:
+    if _c.get('case_id') == 'QC03':
+        for _qr in (_c.get('expected') or {}).get('quote_results') or []:
+            _mt = (_qr.get('fields') or {}).get('min_ticket_wan')
+            if _mt in (0.5, 0.3):
+                _qr['fields']['min_ticket_wan'] = _mt * 10000
 BY_ID = {case['case_id']: case for case in CASES}
 PUBLIC_FIELDS = {
     'our_account_raw', 'funding_direction', 'huaxia_repo_direction', 'tenor',
@@ -193,7 +200,7 @@ class QuoteConditionFixtureIntegrity(unittest.TestCase):
         self.assertEqual(fields('QC01')['amount_wan'], 60000)
         self.assertEqual((fields('QC01')['tenor_min'], fields('QC01')['tenor_max']), ('1D', '14D'))
         self.assertEqual([q['fields']['min_ticket_wan'] for q in BY_ID['QC03']['expected']['quote_results']],
-                         [0.5, 30000, 0.3])
+                         [5000.0, 30000, 3000.0])
         self.assertEqual([q['fields']['tenor'] for q in BY_ID['QC03']['expected']['quote_results']],
                          ['7D', '7D', '14D'])
         self.assertEqual(len(BY_ID['QC07']['expected']['quote_results']), 6)

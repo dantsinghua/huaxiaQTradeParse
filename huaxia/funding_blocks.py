@@ -3,13 +3,24 @@ import math
 import re
 from decimal import Decimal
 
-if 'has_explicit_own_institution_evidence' not in globals():
-    from huaxia.identity import extract_identity_profile, has_explicit_own_institution_evidence, is_external_lookalike
+if 'classify_institution_tier' not in globals() or 'has_explicit_own_institution_evidence' not in globals():
+    from huaxia.identity import (
+        classify_institution_tier,
+        extract_identity_profile,
+        has_explicit_own_institution_evidence,
+        is_external_lookalike,
+    )
 
 
+_FB_NEGATED_DIR_RE = re.compile(
+    r'(?:不(?:能|再|要|会|愿|想|做|用|可|敢|打算|准备)|没(?:法|办法|有办法|能力)|无法|别|无需|拒绝|禁止|暂不|先不|停止|取消)\s*'
+    r'(?:正回购|逆回购|出借|借出|融入|融出|借|出|收)|'
+    r'(?:出借|借出|融入|融出|借|出)\s*不(?:到|了|出去|去|成|下来|出来|动|行|着)|'
+    r'(?:借不出|融不出|收不到|收不了)'
+)
 _FB_DIR_VERB_RE = re.compile(
     r'(?<!不)(?<!没)(?<!未)(?:借出|出借|融入|融出|正回购|逆回购|(?<!出)借(?!出|期)|'
-    r'(?<!发)(?<!借)出(?=$|\s|给|隔夜|O/N|ON(?![A-Za-z])|资金|宽松|整量|存单|信用|利率|上清|中债|在账|在库|国股|地方|二级|社保|货币|早还|CD|\d))|'
+    r'(?<!发)(?<!借)(?<!融)出(?=$|\s|给|隔夜|O/N|ON(?![A-Za-z])|资金|宽松|整量|存单|信用|利率|上清|中债|在账|在库|国股|地方|二级|社保|货币|早还|CD|\d))|'
     r'(?<![固增应净丰创])(?<!不)(?<!没)(?<!未)收(?=$|\s|资金|隔夜|O/N|ON(?![A-Za-z])|国股|信用|大?整量|\d(?!\d*号))',
     re.I,
 )
@@ -46,6 +57,7 @@ def _fb_dir_subject(seg, message, state=None):
         from huaxia.context_guards import cg_strip_broker as strip_broker
     if callable(strip_broker):
         text = strip_broker(text)
+    text = _FB_NEGATED_DIR_RE.sub(lambda m: ' ' * len(m.group(0)), text)
     m = _FB_DIR_VERB_RE.search(text)
     if not m:
         return 'sender'
@@ -87,7 +99,9 @@ FB_GRADE = re.compile(r'(?<![A-Z])(?:AAA|AA[+＋\-]?|A[+＋-])(?=$|[^A-Z])', re.
 FB_ACCOUNT_TIME_PREFIX = re.compile(r'^(?:今天|今日|昨天|昨日|明天|明日|上午|下午)[:：，,\s]*')
 FB_ACCOUNT = re.compile(r'^\s*([\w（）()—－-]{2,48}?)\s*(?=借出|出借|借|出|融入|融出)')
 FB_PAYEE = re.compile(r'(?:发给|发到|发(?!行|票|布|单号)|给)\s*(?:账户|户名)?[：:]?\s*([^\s，,。；;：:]{2,60})')
-FB_AMOUNT = re.compile(r'(?<![\d.])(\d+(?:\.\d+)?)\s*(?:kw|[kwe]|亿元|万元|亿|万|元)', re.I)
+if 'MONEY_UNIT_PATTERN' not in globals():
+    from huaxia.amount_expression import AMOUNT_NUMBER_PATTERN, MONEY_UNIT_PATTERN, chinese_amount_view
+FB_AMOUNT = re.compile(r'(?<![\d.])(' + AMOUNT_NUMBER_PATTERN + r')\s*' + MONEY_UNIT_PATTERN, re.I)
 FB_ACTION = re.compile(r'撤销|取消|作废|修改|调整|改成|改为|更正|不借|不出|不再|另起|第[一二三四五六七八九十\d]+笔')
 FB_BROADCAST = re.compile(r'行情|报价表|库存|供给|各位|全场|广播')
 FB_PUBLICATION = re.compile(FB_BROADCAST.pattern + r'|今日|可出|散量|整量')
@@ -166,7 +180,11 @@ def fb_check_payment(message, state, e, guard, events):
         return fb_fact(message, state, e, 'PAYMENT_UNCLEAR', warning='发户指令尚未确认，请核对账户与金额')
     body = line.replace(account, ' ', 1)
     amounts = e['_amounts'](body)
-    if not amounts or original.get(slot) or target.get('status') != 'draft':
+    if original.get(slot) or target.get('status') != 'draft':
+        return None
+    if not amounts:
+        if FB_AMOUNT.search(body):
+            return fb_fact(message, state, e, 'PAYMENT_UNCLEAR', warning='发户金额不明确，请核对本笔资金量')
         return None
     if (len(amounts) != 1 or not e['_exact_money_terms'](body, amounts)
             or re.search(r'面额|押券|折算|追加|增量|减少|另发|分笔|剩余', body)):
@@ -181,6 +199,233 @@ def fb_check_payment(message, state, e, guard, events):
     fields['amount_wan'] = amounts[0]
     event.setdefault('field_sources', {})['amount_wan'] = [message['message_id']]
     return None
+
+
+_FB_SPLIT_COUNT = re.compile(r'(?:拆(?:成|为)?|分成|分为)\s*([一二三四五六七八九两]|[1-9]\d?)\s*笔')
+_FB_SPLIT_DENY = re.compile(r'(?:不|未|没|别|取消|暂缓|无需|拒绝).{0,5}(?:拆|分笔)|(?:拆分?|分笔).{0,4}(?:取消|作废|不行)|合为一笔|合成一笔')
+
+
+def _fb_split_reference(message, state, targets, origin=None):
+    """单笔拆分必须指向唯一父单，整组回执只能引用覆盖全组的原发户消息。"""
+    if message.get('target_ordinal') is not None:
+        return False
+    named = message.get('target_quote_id')
+    keys = [{i['inquiry_id'], i.get('business_quote_id')} - {None, ''} for i in targets]
+    if named is not None and (not isinstance(named, str) or len(keys) != 1 or named not in keys[0]):
+        return False
+    if not any(message.get(k) is not None for k in ('reply_to_message_id', 'reply_reference', 'reply_snapshot')):
+        return True
+    check = globals().get('_reference_ids')
+    if check is None:
+        from huaxia.repo_parser.targets import _reference_ids as check
+    ids, error = check(message, state)
+    if error or not ids or len(ids) != len(keys) or not all(k.intersection(ids) for k in keys):
+        return False
+    ref = (message.get('reply_to_message_id') or (message.get('reply_reference') or {}).get('message_id')
+           or (message.get('reply_snapshot') or {}).get('message_id'))
+    return not origin or origin == ref
+
+
+def _fb_split_count(message, state, parent, guard):
+    """只承认当前单据的拆分指令或双方议定的笔数。负值表示有拆分线索但存在冲突。"""
+    current = message['raw_text']
+    count, proposed, agreed = 0, None, False
+    actors = {message['message_direction']:message['sender_id']}
+    for mid in [*state.get('seen_message_ids', [])[-10:], message['message_id']]:
+        src = message if mid == message['message_id'] else state['sources'].get(mid) or {}
+        if mid == parent.get('updated_message_id'):
+            count, proposed, agreed = 0, None, False
+            actors = {message['message_direction']:message['sender_id']}
+        line = src.get('raw_text', '')
+        if _FB_SPLIT_DENY.search(line) or (proposed and re.fullmatch(r'\s*(?:不行|不可以|算了|取消|撤销|不要了)[。！! ]*', line)):
+            count, proposed, agreed = -1, None, False
+            continue
+        matches = _FB_SPLIT_COUNT.findall(line)
+        if not matches and not (proposed and guard('cg_is_ack')(line)):
+            # 委托、等待及其他有内容的消息会截断待确认提议。邀请对方考虑仍可回溯。
+            if proposed and line.strip() and not guard('cg_is_invitation')(line):
+                proposed = None
+            continue
+        side = src.get('message_direction')
+        if (side not in ('sent', 'received') or not src.get('sender_id')
+                or actors.setdefault(side, src['sender_id']) != src['sender_id']
+                or src.get('source_text_complete') is False or src.get('ignored_reason') or src.get('privacy_filtered')
+                or guard('CG_CONDITION').search(line) or guard('CG_NEGATED').search(line)
+                or (side == 'received' and parent.get('counterparty_sender_id') not in (None, src.get('sender_id')))):
+            return -1
+        if matches:
+            numbers = {guard('cg_ordinal')(x, 40) for x in matches}
+            if len(numbers) != 1 or (count > 0 and count not in numbers):
+                return -1
+            count = numbers.pop()
+            if not guard('CG_NONASSERTIVE').search(line):
+                if (proposed and proposed != side) or mid == message['message_id']:
+                    agreed = True
+                proposed = side
+        elif proposed != side:
+            agreed = True
+    if not count:
+        return 0
+    if (not agreed or not 2 <= count <= 40 or message.get('conversation_type') == 'group'
+            or message.get('source_text_complete') is False or state.get('focus_id') != parent['inquiry_id']
+            or parent.get('status') != 'draft' or parent.get('issues') or parent.get('price_under_negotiation')
+            or parent['inquiry_id'] in state.get('blocked_inquiries', {})
+            or any(d.get('inquiry_id') == parent['inquiry_id'] for d in state.get('deals') or [])
+            or not _fb_split_reference(message, state, [parent])
+            or guard('CG_NONASSERTIVE').search(current) or guard('CG_NEGATED').search(current) or guard('CG_ACCOUNT_QUESTION').search(current)):
+        return -1
+    return count
+
+
+def _fb_split_payment_events(message, state, e, parent, count, guard):
+    """每行独立报量、期限及发户。普通分配说明仍交由 fb_allocation 处理。"""
+    fields = parent['fields']
+    lines = [line.strip() for line in message['raw_text'].splitlines() if line.strip()]
+    payees = [FB_PAYEE.search(line) for line in lines]
+    if len(lines) < 2 or not all(payees):
+        return None
+    slot = guard('cg_lender_slot')(fields.get('funding_direction'))
+    if (len(lines) != count or not slot or parent.get('source_quote_id')
+            or message['message_direction'] == 'received' and parent.get('counterparty_sender_id') not in (None, message['sender_id'])
+            or fields.get('our_account_raw') or fields.get('counterparty_account_raw')
+            or state.get('business_date') != e['_date'](message)
+            or not all(fields.get(k) and e['_proof_complete'](parent['field_sources'].get(k), state)
+                       for k in ('funding_direction', 'tenor', 'amount_wan', 'rate_pct'))):
+        return []
+    events, names, total = [], set(), Decimal(0)
+    profile = extract_identity_profile(message, state)
+    for line, transfer in zip(lines, payees):
+        head = chinese_amount_view(line[:transfer.start()].strip())
+        amount = FB_AMOUNT.match(head)
+        amounts = e['_amounts'](line)
+        if (not amount or len(FB_PAYEE.findall(line)) != 1 or not FB_TENOR.fullmatch(head[amount.end():].strip())
+                or e['_source_tenors'](line) != {fields['tenor']} or e['_rates'](line)
+                or len(amounts) != 1 or not e['_exact_money_terms'](line, amounts)
+                or not fb_valid_payee(transfer) or not guard('cg_account_shape_ok')(transfer[1], state)
+                or guard('cg_account_slot')(transfer[1], dict(message, raw_text=line), fields['funding_direction']) != slot):
+            return []
+        name = transfer[1]
+        if slot == 'our_account_raw' and _fb_is_blocked_our_account(name, profile):
+            return []
+        trader = line[transfer.end():].strip(' ，,。!！')
+        names.add(e['_norm'](name).casefold())
+        total += Decimal(str(amounts[0]))
+        terms = {slot: name, 'amount_wan': amounts[0], 'tenor': fields['tenor']}
+        if trader:
+            trader_key = guard('CG_TRADER_OF')[slot]
+            if (not re.fullmatch(r'[\u4e00-\u9fff]{2,4}', trader) or _FB_TRADER_FORBID_RE.search(trader)
+                    or guard('cg_is_ack')(trader) or guard('cg_is_decoration')(trader) or not _fb_terms_identity(line, name, trader)
+                    or fields.get(trader_key) not in (None, '', trader)):
+                return []
+            terms[trader_key] = trader
+        event = {'event_type': 'open', 'fields': terms,
+                 'field_sources': {k: [message['message_id']] for k in terms}}
+        if not events:
+            event.update(event_type='update', target_id=parent['inquiry_id'])
+        events.append(event)
+    if len(names) != len(lines) or total != Decimal(str(fields['amount_wan'])):
+        return []
+    return events
+
+
+def _fb_split_receipt(message, state, e, active, guard):
+    """同一分户消息上的逐笔回执，只补同一行有证据的借款户。"""
+    if not 2 <= len(active) <= 40 or message.get('conversation_type') == 'group':
+        return None
+    slot = guard('cg_lender_slot')(active[0]['fields'].get('funding_direction'))
+    if not slot:
+        return None
+    peer = 'counterparty_account_raw' if slot == 'our_account_raw' else 'our_account_raw'
+    by_name, origins = {}, set()
+    for item in active:
+        f, proof = item['fields'], item['field_sources']
+        if not f.get(slot) or guard('cg_lender_slot')(f.get('funding_direction')) != slot:
+            return None
+        ids = proof.get(slot, {}).get('message_ids') or []
+        if len(ids) != 1 or proof.get('amount_wan', {}).get('message_ids') != ids:
+            return None
+        origins.add(ids[0])
+        by_name[f[slot]] = item
+    if len(origins) != 1 or len(by_name) != len(active):
+        return None
+    origin = origins.pop()
+    source = state['sources'].get(origin) or {}
+    if set(FB_PAYEE.findall(source.get('raw_text', ''))) != set(by_name):
+        return None
+    raw = message['raw_text']
+    if not any(t in by_name for t in FB_PAYEE.findall(raw)):
+        return None
+    if (message.get('source_text_complete') is False or source.get('source_text_complete') is False
+            or not _fb_split_reference(message, state, active, origin)
+            or any(i.get('issues') or i['inquiry_id'] in state.get('blocked_inquiries', {}) for i in active)
+            or source.get('message_direction') == message['message_direction']
+            or (slot == 'our_account_raw') != (message['message_direction'] == 'received')
+            or message['message_direction'] == 'received' and any(
+                i.get('counterparty_sender_id') not in (None, message['sender_id']) for i in active)
+            or guard('CG_NEGATED').search(raw) or guard('CG_CONDITION').search(raw) or guard('CG_NONASSERTIVE').search(raw)):
+        return []
+    tokenize = globals().get('tokenize_financial')
+    if tokenize is None:
+        from huaxia.source_evidence import tokenize_financial as tokenize
+    events, seen = [], set()
+    for line in raw.splitlines():
+        line = line.strip()
+        if not line:
+            continue
+        payee = FB_PAYEE.search(line)
+        borrower = fb_account(line, state, guard)
+        if not payee and not borrower:
+            # 附随编号行不能当作另一笔或用其中的小数改价。
+            if (not any(t['type'] == 'identifier' for t in tokenize(line))
+                    or e['_amounts'](line) or e['_source_tenors'](line) or re.search(r'价格|利率|押|券|改|撤|成交', line)):
+                return None
+            continue
+        if (not payee or not borrower or payee[1] not in by_name or len(FB_PAYEE.findall(line)) != 1):
+            return []
+        body = line.replace(borrower, ' ' * len(borrower), 1).replace(payee[1], ' ' * len(payee[1]), 1)
+        parent = by_name[payee[1]]
+        f = parent['fields']
+        if (payee[1] in seen or borrower == payee[1] or f.get(peer) not in (None, '', borrower)
+                or guard('CG_NONASSERTIVE').search(line)
+                or FB_ACTION.search(line) or e['_rates'](line)
+                or e['_amounts'](body) != [f['amount_wan']] or e['_source_tenors'](body) != {f['tenor']}
+                or e['_direction_from_source'](dict(message, raw_text=line), 'sender') != f['funding_direction']):
+            return []
+        seen.add(payee[1])
+        events.append({'event_type':'update', 'target_id':parent['inquiry_id'], 'fields':{peer:borrower},
+                       'field_sources':{peer:[message['message_id']]}})
+    return events if len(events) == len(active) else []
+
+
+def fb_split_plan(message, state, e, active, *, updates_parent=False):
+    """返回约定笔数与逐行事件。None 留给通用规则，空列表明确拒收。"""
+    if not active:
+        return 0, None
+    guard = globals().get('_guard_handler')
+    if guard is None:
+        from huaxia import context_guards
+        guard = vars(context_guards).__getitem__
+    raw = message['raw_text']
+    if len(active) > 1:
+        return 0, _fb_split_receipt(message, state, e, active, guard) if FB_PAYEE.search(raw) else None
+    count = _fb_split_count(message, state, active[0], guard)
+    if not count:
+        return 0, None
+    if count < 0 and (message.get('source_text_complete') is False or any(
+            message.get(k) is not None for k in ('reply_to_message_id', 'reply_reference', 'reply_snapshot',
+                                                'target_quote_id', 'target_ordinal'))):
+        return count, []
+    # 独立行情无需继承旧拆分意见。已约定且与父单同期限同总量的明细，仍要过提交校验。
+    if not _FB_SPLIT_COUNT.search(raw) and not updates_parent:
+        lines = [line for line in raw.splitlines() if line.strip()]
+        if guard('CG_NEW_ORDER').search(raw):
+            return 0, None
+        if all(_FB_DIR_VERB_RE.search(line) and e['_source_tenors'](line) for line in lines):
+            old = active[0]['fields']
+            if (count < 0 or e['_source_tenors'](raw) != {old.get('tenor')}
+                    or sum(Decimal(str(n)) for n in e['_amounts'](raw)) != Decimal(str(old.get('amount_wan') or 0))):
+                return 0, None
+    return count, _fb_split_payment_events(message, state, e, active[0], count, guard)
 
 
 def fb_allocation(message, state, e, guard, lines):
@@ -510,13 +755,16 @@ def fb_direct_inquiry(message, state, e, guard, raw):
             account_text = lead + account_text[verb.start():]
     accounts = list(re.finditer(
         r'(?:^|[\s，,：:；;。])([\w（）()—－-]{2,48}?(?:号|户|计划|产品))\s*(?=正回购|逆回购|借出|出借|借|出|融入|融出)', account_text))
-    if len(accounts) != 1 or not rates or not guard('cg_account_shape_ok')(accounts[0][1], state):
+    if len(accounts) != 1 or not guard('cg_account_shape_ok')(accounts[0][1], state):
+        return None
+    if not rates and not amounts and state.get('inquiries'):
         return None
     account = accounts[0]
     own = message['message_direction'] == 'sent' or subject == 'local'
     slot = 'our_account_raw' if own else 'counterparty_account_raw'
     fields[slot] = account[1]
-    fields['rate_pct'] = rates[0]
+    if rates:
+        fields['rate_pct'] = rates[0]
     if amounts:
         fields['amount_wan'] = amounts[0]
     remainder = account_text[account.end():]
@@ -541,10 +789,15 @@ def fb_direct_inquiry(message, state, e, guard, raw):
         fields[other] = peer[1]
         remainder = remainder[:peer.start()] + ' ' + remainder[peer.end():]
     remainder = re.sub(r'正回购|逆回购|借入|借出|出借|融入|融出|借|出', ' ', remainder)
+    remainder = e['SETTLEMENT_TERM'].sub(' ', remainder)
     remainder = FB_TENOR.sub(' ', remainder)
-    remainder = FB_AMOUNT.sub(' ', remainder)
-    remainder = re.sub(r'资金|金额|年化利率|年化|利率|价格|期限|报价|本金|总量|询价|回购|利息|报量|总额', ' ', remainder)
-    if re.sub(r'[\s\d.,，。%％：:！!（）()、]+', '', remainder):
+    if '_AMOUNT_SUM_RE' in e:
+        remainder = e['_AMOUNT_SUM_RE'].sub(' ', remainder)
+    remainder = FB_AMOUNT.sub(' ', chinese_amount_view(remainder) if amounts else remainder)
+    remainder = re.sub(r'资金|金额|年化?利率|年化|利率|价格|期限|报价|本金|总量|询价|回购|利息|报量|总额', ' ', remainder)
+    if not rates and re.search(r'\d', remainder):
+        return None
+    if re.sub(r'[\s\d.,，。%％：:！!（）()、+＋]+', '', remainder):
         return None
     event = {'event_type': 'open', 'fields': fields, 'direction_subject': subject,
              'field_sources': {key: [message['message_id']] for key in fields}}
@@ -906,6 +1159,13 @@ def fb_quote_reply(message, state, e, guard, raw):
     return out
 
 
+# 单行领价后，每个期限须独立复述同一方向。量型标签不提供可承接的本金。
+_FB_SHARED_RATE = re.compile(
+    r'\d{1,2}(?:\.\d+)?[ \t]*[%％][ \t]*(?P<side>出借|借出|融出|融入|出|借)[ \t]*(?:'
+    + FB_TENOR.pattern + r')(?:(?:[ \t]*[、,，][ \t]*|[ \t]+)(?P=side)[ \t]*(?:'
+    + FB_TENOR.pattern + r'))+[ \t]*(?:整量|散量)?[ \t。!！~～]*', re.I)
+
+
 def fb_market_terms(message, state, e, guard, raw):
     """无在谈询价时区分完整的多期限共用报价和无法归档的后续报息。"""
     if (message.get('reply_snapshot') is not None or any(i.get('status') != 'cancelled' for i in state.get('inquiries', []))
@@ -928,14 +1188,17 @@ def fb_market_terms(message, state, e, guard, raw):
         return None
     direction = e['_direction_from_source'](message, 'sender')
     if len(tenors) >= 2:
-        # 共用同一金额和价格，按出现顺序拆档。区间、分配及附条件报价仍由原流程核验。
-        if (not direction or len(tenors) > 40 or len(rates) != 1 or len(amounts) != 1
-                or len(tenors) != len(FB_TENOR.findall(raw)) or len(FB_AMOUNT.findall(raw)) != 1
-                or not FB_PUBLICATION.search(raw) or FB_GRADE.search(raw)
+        # 先核完整的无量同价报盘。其余多期限行情仍须有一笔明确的共用金额。
+        rate_only = not amounts and _FB_SHARED_RATE.fullmatch(raw)
+        shared_amount = len(amounts) == 1 and len(FB_AMOUNT.findall(raw)) == 1 and FB_PUBLICATION.search(raw)
+        if (not direction or len(tenors) > 40 or len(rates) != 1 or FB_GRADE.search(raw)
+                or len(tenors) != len(FB_TENOR.findall(raw)) or not (rate_only or shared_amount)
                 or re.search(r'各自|分别|分配|合计|区间|至|以下|以上|含费|另计|各\s*\d|[~～—-]\s*\d', raw)
                 or e['_structured_quote_events'](message, state)):
             return None
-        fields = {'funding_direction': direction, 'amount_wan': amounts[0], 'rate_pct': rates[0]}
+        fields = {'funding_direction': direction, 'rate_pct': rates[0]}
+        if amounts:
+            fields['amount_wan'] = amounts[0]
         events = [{'event_type': 'quote', 'fields': dict(fields, tenor=t)} for t in tenors]
         out = e['apply_events'](message, state, events)
         if out.get('processing_status') != 'ok' or len(out['quote_results']) != len(tenors):
@@ -1282,11 +1545,93 @@ def _fb_terms_identity(raw, account, trader):
     return re.search(r'\w', left) is None
 
 
+_FB_NON_TRUST_EXTERNAL_KW = ('财务公司', '金融租赁', '农商行', '城商行', '农信社', '消费金融', '投行')
+_FB_TRUST_CHANNEL_PRODUCT_RE = re.compile(r'信托.+?(?:[0-9一二三四五六七八九十]+(?:号|期)|计划|专户|集合|单一|组合)')
+_FB_TRADER_FORBID_RE = re.compile(
+    r'隔夜|借|出|融|回购|押|压|券|债|利率|价格|金额|期限|本金|整量|散量|今天|明天|发|户|号|计划|产品|信托|银行|证券|基金|理财|'
+    r'对户|还钱|置顶|通过|打折|折算|宽松|早还|上清|中债|存单|非银|谢谢|麻烦|好的|好滴|好哒|好嘞|可以|行吗|行吧|行不|辛苦|感谢|多谢|'
+    r'信用|到期|续作|续做|滚动|平价|加点|减点|换券|限制|左右|上下|以上|以下|起量|单笔|可拆|质押|买断|匿名|直连|线上|线下|'
+    r'后台|前台|收到|明白|取整|清算|结算|交割|交收|成交|确认|撤销|撤单|取消|作废|国股|城投|二永|次永|永续|公募|私募|自营|资管|专户|'
+    r'保险|财务|期货|租赁|机构|对手|对方|本方|我方|贵司|贵行|你们|我们|老板|老师|经理|朋友|没问题|没毛病|不要|不用|不能|不行|没法|'
+    r'待定|暂缓|合计|总计|一共|总共|全部|所有|其余|其他|剩下|剩余|同上|照旧|不变|原价|沿用|稍等|等下|等等|劳驾|拜托'
+)
+
+
+def _fb_is_blocked_our_account(account, profile):
+    """Tier-0 外部同业机构/近邻/持牌外部主体及裸信托公司禁止写入 our_account_raw。"""
+    tier = classify_institution_tier(account, profile)
+    if tier >= 1:
+        return False
+    ext_fn = globals().get('am_explicitly_external')
+    if ext_fn is None:
+        from huaxia.context_amendments import am_explicitly_external as ext_fn
+    if not ext_fn(account, profile):
+        return False
+    # 本方发出的逆回购受托通道产品（如“中粮信托未央5号”“中粮信托智睿6号”）允许作为本方户，
+    # 但外部同业理财/银行/券商/基金/近邻/裸信托公司一律禁止。
+    if (_fb_is_explicit_external_subject(account, profile)
+            or any(tok in account for tok in _FB_NON_TRUST_EXTERNAL_KW)
+            or not _FB_TRUST_CHANNEL_PRODUCT_RE.search(account)):
+        return True
+    return False
+
+
+def _fb_lender_answer(raw, message, state, item, e, guard):
+    """对手明确回复待答的出资户。联系人必须独立出现，附带金额已由调用者核成原值。"""
+    pending = state.get('pending_question') or {}
+    if (pending.get('target_id') != item['inquiry_id'] or pending.get('question_field') != 'counterparty_account_raw'
+            or pending.get('asked_by') != 'sent' or guard('cg_deal_intent')(raw)
+            or guard('CG_NEGATED').search(raw) or guard('CG_CONDITION').search(raw)
+            or re.search(r'改|换|增|减|追加|撤|清空|取消|再发|另发|不要|不发|先别|成交|确认成交|分笔|分户|余额|剩余|面额|押券|折扣|定金|合计', raw)):
+        return None
+    body = FB_AMOUNT.sub(' ', raw)
+    payees = list(FB_PAYEE.finditer(body))
+    if len(payees) != 1 or not fb_valid_payee(payees[0]):
+        return None
+    account = payees[0][1]
+    if (guard('cg_account_slot')(account, message, item['fields']['funding_direction']) != 'counterparty_account_raw'
+            or raw.count(account) != 1 or not e['_exact_money_terms'](raw, [item['fields']['amount_wan']], [])):
+        return None
+    rest = body[:payees[0].start()] + ' ' + body[payees[0].end():]
+    if (re.search(r'银行|券商|理财|信托|基金|资管|证券|产品|计划|专户|开户|付款|收款|借入|出借|融入|融出|回购', rest)
+            or any(name in rest for name in guard('cg_known_accounts')(state))):
+        return None
+    words = re.split(r'[\s，,；;：:、。/()（）\-]+', rest)
+    traders = [word for word in words if re.fullmatch(r'[\u4e00-\u9fff]{2,4}', word)
+               and not _FB_TRADER_FORBID_RE.search(word) and not guard('cg_is_ack')(word)
+               and not guard('cg_is_decoration')(word)
+               and word not in ('帮忙', '交易员', '经办', '经办人', '联系人', '劳烦', '请问', '待定', '转告', '先发')]
+    if len(traders) != 1 or traders[0] in account or raw.count(traders[0]) != 1:
+        return None
+    return account, traders[0]
+
+
 def fb_account_terms(message, state, e, guard, raw, item, active, amounts, tenors):
-    """本方报出已知账户、交易员及唯一档完整要素时，补上对方刚指定账户的同一在谈询价。"""
+    """本方报出账户、交易员及唯一档完整要素时，补上同一在谈草稿询价（与 fb_restated_draft 同口径）。"""
     fields = item['fields']
+    if (message.get('message_direction') == 'received' and fields.get('our_account_raw')
+            and fields.get('funding_direction') == '借' and not fields.get('counterparty_account_raw')
+            and not fields.get('counterparty_trader_raw') and fields.get('tenor') and fields.get('rate_pct') is not None
+            and len(amounts) == 1 and fields.get('amount_wan') in amounts and not tenors and not e['_rates'](raw)
+            and guard('cg_bound_participant')(item, message)
+            and not re.search(r'调整|改|加|减|另|继续|撤|换|如果|要是|[?？]|[+＋－]|(?:暂|不|没|再|新)(?:发|要|借|出)', raw)):
+        # 非相邻补户只能复述原金额，来方为出资人，剩余两个身份词独立且没有其他业务动作。
+        body, n = FB_AMOUNT.subn(' ', raw)
+        pair = re.fullmatch(r'[\s，,；;]*(?:金额|本金)?[\s，,；;：:]*(?:发给?|出资方|户名|账户|产品户)?'
+                            r'[\s：:]*([\w（）()—－-]{2,60})[\s，,；;]+(?:交易员|经办人?)?[\s：:]*'
+                            r'([\u4e00-\u9fff]{2,4})[\s。！!，,；;]*', body)
+        names = pair.groups() if pair else _fb_lender_answer(raw, message, state, item, e, guard)
+        if names and n == 1:
+            account, trader = names
+            if (account != fields['our_account_raw'] and guard('cg_account_shape_ok')(account, state)
+                    and classify_institution_tier(account, extract_identity_profile(message, state)) == 0
+                    and not _FB_TRADER_FORBID_RE.search(trader) and not guard('cg_is_ack')(trader)
+                    and not re.search(r'借|融入|我方|本方|利率|期限|成交|要|等|转告|其中|仅限|账户编号', account)
+                    and re.search(r'基金|信托|理财|银行|资管|证券|保险|专户|计划|组合|\d+号', account)
+                    and all(i is item or (i.get('fields') or {}).get('counterparty_account_raw') != account for i in active)):
+                return {'counterparty_account_raw': account, 'counterparty_trader_raw': trader}
     if (message.get('message_direction') != 'sent' or fields.get('our_account_raw')
-            or not fields.get('counterparty_account_raw') or not fields.get('funding_direction')
+            or not fields.get('funding_direction')
             or guard('CG_ANY_INSTRUCTION').search(raw) or guard('CG_ACCOUNT_QUESTION').search(raw)
             or re.search(r'改|另|再(?:来|借|出)|增加|续做|新单|成交|撤回|作废|取消', raw)
             or len(amounts) != 1 or len(tenors) != 1 or fields.get('tenor') not in tenors):
@@ -1296,28 +1641,53 @@ def fb_account_terms(message, state, e, guard, raw, item, active, amounts, tenor
     if ((direction and direction != fields['funding_direction']) or len(rates) != 1
             or fields.get('rate_pct') not in rates or not e['_exact_money_terms'](raw, amounts, rates)):
         return None
-    names = set()
     amount = next(iter(amounts))
-    for row in active:
-        known = row.get('fields') or {}
-        account = known.get('our_account_raw')
-        trader = known.get('our_trader_raw')
-        if not account or not trader or account not in raw or trader not in raw:
-            continue
-        if all(known.get(k) == fields.get(k) for k in ('funding_direction', 'tenor', 'rate_pct')) and known.get('amount_wan') == amount:
+    names = set()
+    if fields.get('counterparty_account_raw'):
+        for row in active:
+            known = row.get('fields') or {}
+            account = known.get('our_account_raw')
+            trader = known.get('our_trader_raw')
+            if not account or not trader or account not in raw or trader not in raw:
+                continue
+            if all(known.get(k) == fields.get(k) for k in ('funding_direction', 'tenor', 'rate_pct')) and known.get('amount_wan') == amount:
+                return None
+            names.add((account, trader))
+    restated_mode = False
+    if len(names) == 1:
+        account, trader = names.pop()
+    elif (not names and len(active) == 1 and not item.get('price_under_negotiation')
+            and guard('cg_lender_slot')(fields.get('funding_direction')) == 'our_account_raw'):
+        payees = FB_PAYEE.findall(raw)
+        if len(payees) != 1 or not guard('cg_account_shape_ok')(payees[0], state):
             return None
-        names.add((account, trader))
-    if len(names) != 1:
+        account = payees[0]
+        profile = extract_identity_profile(message, state)
+        if _fb_is_blocked_our_account(account, profile):
+            return None
+        pos = raw.find(account)
+        m_tr = re.match(r'\s+([\u4e00-\u9fff]{2,4})(?=$|[\s，,。；;\d])', raw[pos + len(account):]) if pos >= 0 else None
+        if not m_tr:
+            return None
+        trader = m_tr.group(1)
+        if _FB_TRADER_FORBID_RE.search(trader) or guard('cg_is_ack')(trader) or guard('cg_is_decoration')(trader):
+            return None
+        restated_mode = True
+    else:
         return None
-    account, trader = names.pop()
-    if (fields.get('our_trader_raw') not in (None, '', trader) or account == fields['counterparty_account_raw']
-            or any(other in raw and other not in (account, fields['counterparty_account_raw'])
+    if (fields.get('our_trader_raw') not in (None, '', trader) or account == fields.get('counterparty_account_raw')
+            or any(other in raw and other not in (account, fields.get('counterparty_account_raw'))
                    and other not in account for other in guard('cg_known_accounts')(state))):
         return None
     if not _fb_terms_identity(raw, account, trader):
         return None
     if fields.get('amount_wan') not in (None, amount) and not _fb_open_amount_request(item, state, e, guard):
         return {}
+    if restated_mode:
+        return {
+            'our_account_raw': account, 'our_trader_raw': trader,
+            'tenor': fields['tenor'], 'amount_wan': amount, 'rate_pct': fields['rate_pct'],
+        }
     return {'amount_wan': amount, 'our_account_raw': account, 'our_trader_raw': trader}
 
 
@@ -1474,6 +1844,11 @@ def fb_draft_supplement(message, state, e, guard, raw):
         return None
     f = item['fields']
     rates, amounts, tenors = e['_rates'](raw), e['_amounts'](raw), e['_source_tenors'](raw)
+    if (message.get('message_direction') == 'received' and f.get('our_account_raw')
+            and f['our_account_raw'] in raw and not f.get('counterparty_account_raw')
+            and re.search(r'交易员|经办人?', raw) and not re.search(r'借|出|改|转|回购|本方|对方', raw)
+            and len(amounts) == 1 and f.get('amount_wan') in amounts and not rates and not tenors):
+        return fb_fact(message, state, e, 'ACCOUNT_ROLE_CONFLICT', warning='来方补户与本方户名相同，请核对产品归属')
     if amounts or tenors:
         patch = fb_account_terms(message, state, e, guard, raw, item, active, amounts, tenors)
         if patch is None:
@@ -1482,8 +1857,13 @@ def fb_draft_supplement(message, state, e, guard, raw):
             return fb_fact(message, state, e, 'DRAFT_QUANTITY_CONFLICT', warning='原询价已有金额，请明确改量或另开询价')
     elif rates:
         field = guard('CG_FIELD').search(raw)
+        plain_rate_decl = bool(re.fullmatch(
+            r'(?:(?:今天|今日)?(?:这笔|本笔|那笔)?\s*)?(?:年化?利率|利率|价格|报价)\s*(?:为|是|[:：])?\s*\d+(?:\.\d+)?\s*[%％]?[。！!~～]*',
+            raw,
+        ))
         if (len(active) != 1 or len(rates) != 1 or f.get('rate_pct') is not None
-                or not field or field.lastgroup != 'rate' or not guard('CG_INSTRUCTION').search(raw)
+                or not field or field.lastgroup != 'rate'
+                or not (guard('CG_INSTRUCTION').search(raw) or plain_rate_decl)
                 or not e['_exact_money_terms'](raw, (), rates)
                 or re.search(r'上调|下调|上浮|下浮|加|减|升|涨|降|[+\-＋－]|bp|撤|取消|换券|作废', raw, re.I)):
             return None
@@ -1505,7 +1885,10 @@ def fb_draft_supplement(message, state, e, guard, raw):
         if not re.fullmatch(r'\s*(?:借出|出借|融出|融入|借|出)(?:的|哈|哦|呀|吧|了)?[\s，。!！~～]*', tail):
             return None
         patch = {slot: account}
-    proposal = e['apply_events'](message, state, [{'event_type': 'update', 'target_id': iid, 'fields': patch}])
+    proposal = e['apply_events'](message, state, [{
+        'event_type': 'update', 'target_id': iid, 'fields': patch,
+        'field_sources': {k: [message['message_id']] for k in patch},
+    }])
     return proposal if proposal.get('processing_status') == 'ok' else None
 
 
@@ -1539,13 +1922,352 @@ def fb_composite_rate(message, state, e, guard, raw):
     return out
 
 
+def fb_summed_inquiry(message, state, e, guard, raw):
+    """加总金额表达式（如“出隔夜 5.24+1.25+10亿”、“1.48出隔夜 1.878++0.861+1.538”）合并为一笔询价。"""
+    if ('\n' in raw or not any(ch in raw for ch in ('+', '＋'))
+            or guard('CG_NONASSERTIVE').search(raw) or guard('CG_DEAL_NEGATION').search(raw)
+            or guard('CG_THIRD_PARTY').search(raw)
+            or re.search(r'撤|改|取消|换券|不借|不出|另起|另开|分别|或者|报价表|库存|全场|广播|成交|done|单笔|以上|以下|起量|bp', raw, re.I)):
+        return None
+    sums = e['_amount_sums'](raw) if '_amount_sums' in e else []
+    if len(sums) != 1:
+        return None
+    _, _, total_wan, parts_wan = sums[0]
+    tenors = e['_source_tenors'](raw)
+    amounts = e['_amounts'](raw)
+    rates = e['_rates'](raw)
+    if len(tenors) != 1 or len(amounts) != 1 or abs(amounts[0] - total_wan) > 1e-8 or len(rates) > 1:
+        return None
+    if not e['_exact_money_terms'](raw, amounts, rates):
+        return None
+    subject = _fb_dir_subject(raw, message, state)
+    direction = e['_direction_from_source'](message, subject)
+    if not direction:
+        return None
+    tenor = next(iter(tenors))
+    fields = {'funding_direction': direction, 'tenor': tenor, 'amount_wan': total_wan}
+    if rates:
+        fields['rate_pct'] = rates[0]
+    account_text = FB_ACCOUNT_TIME_PREFIX.sub('', raw)
+    work = account_text
+    account = fb_account(account_text, state, guard)
+    acct_from_transfer = False
+    if not account:
+        m_lead = re.match(
+            r'^\s*([\w（）()—－-]{2,48}?)[\s，,：:]+(?=(?:\d+(?:\.\d+)?\s*[%％]?\s*)?(?:正回购|逆回购|借出|出借|借|出|融入|融出|收))',
+            work,
+        )
+        if (m_lead and guard('cg_account_shape_ok')(m_lead[1], state)
+                and not e['_collateral_label'](m_lead[1]) and not guard('cg_asset_class_only')(m_lead[1])
+                and not FB_TENOR.search(m_lead[1]) and not FB_AMOUNT.search(m_lead[1])):
+            account = m_lead[1]
+            work = work[:m_lead.start(1)] + ' ' + work[m_lead.end(1):]
+    else:
+        work = work.replace(account, ' ', 1)
+    if not account:
+        m_tail = re.search(
+            r'(?:^|[\s，,；;])(?:(发(?:给|到)?)\s*)?([\w（）()—－-]{2,48}?(?:号|期|户|计划|产品|专户|组合|理财|资管|信托|银行|证券|基金|宝))\s*[。！!~～]*$',
+            work,
+        )
+        if (m_tail and guard('cg_account_shape_ok')(m_tail[2], state)
+                and not e['_collateral_label'](m_tail[2]) and not guard('cg_asset_class_only')(m_tail[2])
+                and not FB_TENOR.search(m_tail[2]) and not FB_AMOUNT.search(m_tail[2])):
+            account = m_tail[2]
+            acct_from_transfer = bool(m_tail[1])
+            work = work[:m_tail.start()] + ' '
+    if account:
+        profile = extract_identity_profile(message, state)
+        if acct_from_transfer:
+            slot = guard('cg_lender_slot')(direction)
+        else:
+            own = message['message_direction'] == 'sent' or subject == 'local'
+            slot = 'our_account_raw' if own else 'counterparty_account_raw'
+        if not slot or (slot == 'our_account_raw' and _fb_is_blocked_our_account(account, profile)):
+            return None
+        fields[slot] = account
+    work = e['SETTLEMENT_TERM'].sub(' ', work)
+    work = e['_AMOUNT_SUM_RE'].sub(' ', work)
+    work = FB_TENOR.sub(' ', work)
+    # 剥离常见押品/评级/市场修饰（如“押利率债”“押AAA信用债”“可押存单”），保留单笔询价。
+    work = re.sub(
+        r'(?:只|仅|可|限|全|不)?(?:质押品|抵押品|押品|质押券|押券|压券|质押|押|压)?'
+        r'(?:类型|要求|类别)?(?:\s*[:：])?(?:\s*(?:只限|仅限|限制为|限定为|要求|只收|仅收|限|为|用))?'
+        r'\s*(?:(?:AAA|AA[+＋\-]?|A[+＋\-]?|国债|国开债?|政金债|政策性金融债|金融债|利率债?|'
+        r'同业存单|国股存单|存单|CD|信用债?|地方政府债|地方债|商金债?|城投债?|企业债|公司债|'
+        r'二级资本债|二永债?|次永|永续债?|PPN|铁道债?|上清|中债|银行间|国企|央企|非银|宽松|早还|整量|散量|取整)[\s、/，,]*)+',
+        ' ',
+        work,
+        flags=re.I,
+    )
+    work = re.sub(r'正回购|逆回购|借入|借出|出借|融入|融出|借|出|收|资金|金额|年化?利率|年化|利率|价格|期限|报价|本金|总量|询价|回购|利息|报量|总额', ' ', work)
+    if re.sub(r'[\s\d.,，。%％：:！!（）()、~～+＋]+', '', work):
+        return None
+    event = {
+        'event_type': 'open',
+        'fields': fields,
+        'amount_parts_wan': parts_wan,
+        'field_sources': {k: [message['message_id']] for k in fields},
+    }
+    if subject != 'sender':
+        event['direction_subject'] = subject
+    return e['apply_events'](message, state, [event])
+
+
+def _fb_offer_scope(message, state):
+    links = globals().get('_reference_ids')
+    if links is None:
+        from huaxia.repo_parser.targets import _reference_ids as links
+    ids, error = links(message, state)
+    if error:
+        return [], error
+    if ids is not None and not ids:
+        return [], 'REFERENCE_NOT_FOUND'
+    named = message.get('target_quote_id')
+    if named:
+        if not isinstance(named, str) or named not in (state.get('business_quotes') or {}):
+            return [], 'TARGET_NOT_FOUND'
+        if ids is not None and named not in ids:
+            return [], 'REFERENCE_TARGET_CONFLICT'
+        ids = [named]
+    return ids, ''
+
+
+def _fb_new_tenor_or_reply(message, state, e, guard, raw):
+    """引用提供对话关系。新期限的独立报价不继承被引行情的业务编号、量价或产品。"""
+    if (message.get('target_ordinal')
+            or message.get('conversation_type') == 'group'
+            or message.get('source_text_complete') is False or '\n' in raw or len(raw) > 180):
+        return None
+    initial = not (state.get('quotes') or state.get('inquiries') or message.get('historical_reference_id'))
+    if initial and not re.search(r'^(?:另(?:出|借|融入|融出)|再报)|[+＋]|[，,]\d{3}(?:[.．]\d+)?', raw):
+        return None
+    text = e['_norm'](raw).strip().rstrip('。!！?？~～ ')
+    text = re.sub(r'(?:来不来|要不要|接不接|拿不拿|可以吗|行不行|行吗|可以不|可否|怎么样|如何)$', '', text).rstrip()
+    periods = list(FB_TENOR.finditer(text))
+    if len(periods) > 1 or (not periods and '+' not in text):
+        return None
+    # 只接管纯报价；改量、问句、成交、押券清单和多笔指令仍须走各自的目标核验。
+    if guard('CG_NEW_ORDER').search(text) or re.search(r'^(?:另开|另起|新开|新增)(?:一笔)?', text):
+        # 保留新单动词和主体，交给 am_special 判定是新行情还是新询价。
+        return None
+    body = re.sub(r'^(?:再报(?:一笔)?|另(?=出|借|融入|融出))\s*', '', text)
+    new_offer = body != text or bool(message.get('historical_reference_id'))
+    rest = FB_TENOR.sub(' ', body)
+    rest = re.sub(r'借出|出借|融出|融入|报价|利率|借|出', ' ', rest)
+    if re.search(r'[^\d.,%+eEwWkK亿元万千个\s]', rest):
+        return None
+    rates, amounts = e['_rates'](text), e['_amounts'](text)
+    if (len(rates) > 1 or len(amounts) > 1 or not e['_exact_money_terms'](text, amounts, rates)
+            or not (rates or amounts or FB_TENOR.fullmatch(body))):
+        return None
+    tenor = e['_tenor'](periods[0][0]) if periods else None
+    if not tenor and not (rates and amounts and e['_amount_sums'](text)):
+        return None
+    direction = e['_direction_from_source'](message, 'sender')
+    if initial:
+        # 独立的分户金额与利率可先记录报价，缺少期限或方向不能补造，也不能触发成交。
+        # 同时具备方向、期限的分户报价交给 fb_summed_inquiry 建立一笔询价。
+        grouped = e['_amount_sums'](text)
+        if (not amounts or not rates or (grouped and direction and tenor)
+                or (not grouped and not (direction and tenor))
+                or any(message.get(k) for k in ('reply_to_message_id', 'reply_reference', 'reply_snapshot', 'target_quote_id'))):
+            return None
+        fields = {'amount_wan': amounts[0], 'rate_pct': rates[0]}
+        if tenor:
+            fields['tenor'] = tenor
+        if direction:
+            fields['funding_direction'] = direction
+        result = e['apply_events'](message, state, [{'event_type': 'quote', 'fields': fields}])
+        if result.get('processing_status') == 'ok' and result.get('quote_results'):
+            result['independent_market'] = True
+            return result
+        return None
+    ids, error = _fb_offer_scope(message, state)
+    if error:
+        return fb_fact(message, state, e, error, warning='报价引用无法核实，未变更原单')
+    active = [q for q in [*state.get('quotes', []), *state.get('inquiries', [])]
+              if q.get('status') not in ('cancelled', 'withdrawn') and not q.get('superseded_by_quote_id')
+              and (ids is None or q.get('business_quote_id') in ids or q.get('quote_id') in ids)]
+    terms = {q['fields']['tenor'] for q in active if q['fields'].get('tenor')}
+    if tenor and (new_offer or (terms and tenor not in terms)):
+        if state.get('business_date') != e['_date'](message):
+            return fb_fact(message, state, e, 'CROSS_DAY_NEW_QUOTE', warning='跨日引用不能在旧交易日新增报价')
+        fields = {'tenor': tenor}
+        if rates:
+            fields['rate_pct'] = rates[0]
+        if amounts:
+            fields['amount_wan'] = amounts[0]
+        if direction:
+            fields['funding_direction'] = direction
+        result = e['apply_events'](message, state, [{'event_type': 'quote', 'fields': fields}])
+        if result.get('processing_status') == 'ok' and result.get('quote_results'):
+            result['independent_market'] = True
+            for q in result['quote_results'] + result['state']['quotes']:
+                if q.get('source_message_id') == message['message_id']:
+                    q.update(independent_offer=True, publication=True)
+        return result
+    if new_offer or not rates or not amounts or not e['_amount_sums'](text):
+        return None
+    # 已有明确在谈对象的对手复合报量。禁止改写已成交、待审或另一方向的单。
+    candidates = [q for q in active if q.get('inquiry_id') and q.get('status') == 'draft'
+                  and (not tenor or q['fields'].get('tenor') == tenor)
+                  and (not direction or q['fields'].get('funding_direction') == direction)]
+    if len(candidates) != 1:
+        return None
+    target = candidates[0]
+    origin = state.get('sources', {}).get(target.get('created_message_id')) or {}
+    if (not origin or origin.get('message_direction') == message['message_direction']
+            or not guard('cg_bound_participant')(target, message)
+            or target['inquiry_id'] in state.get('blocked_inquiries', {})
+            or any(d.get('inquiry_id') == target['inquiry_id'] for d in state.get('deals', []))):
+        return None
+    event = {'event_type': 'update', 'target_id': target['inquiry_id'],
+             'fields': {'amount_wan': amounts[0], 'rate_pct': rates[0]},
+             'field_sources': {k: [message['message_id']] for k in ('amount_wan', 'rate_pct')}}
+    result = e['apply_events'](message, state, [event])
+    result['targets_reconciled'] = True
+    return result
+
+
+_FB_INVENTORY_DAY = re.compile(
+    r'[(（]\s*(?:(?:今|明)[天日]|下?周[一二三四五六日天]|跨[月季年节]|'
+    r'(?:[12]?\d|3[01])[日号]|到期)(?:到期)?\s*[)）]')
+
+
+def _fb_inventory(message, state, e, raw):
+    """逐行只报方向、期限和余量。行情之间不串价，也不把总额拆成产品询价。"""
+    lines = [s.strip() for s in re.split(r'[\n;；]', raw) if s.strip()]
+    if not 2 <= len(lines) <= 40:
+        return None
+    events, tenors, directions = [], set(), set()
+    for line in lines:
+        if len(line) > 120:
+            return None
+        # 仅接受括号内的日历备注。价格、押品、早还、账户等限定需走原有规则。
+        body = _FB_INVENTORY_DAY.sub(' ', line)
+        terms = e['_source_tenors'](body)
+        amounts = e['_amounts'](body)
+        if len(terms) != 1 or len(amounts) != 1 or e['_rates'](body):
+            return None
+        if not e['_exact_money_terms'](body, amounts, ()):
+            return None
+        direction = e['_direction_from_source'](dict(message, raw_text=body), 'sender')
+        rest, count = re.subn(r'借出|出借|融出|融入|借|出', '', body)
+        if not direction or count != 1:
+            return None
+        amount, n = FB_TENOR.subn(' ', rest)
+        if n != 1 or not re.fullmatch(r'[\d.,，\s＋+kwe千万亿元]+', amount, re.I):
+            return None
+        term, = terms
+        tenors.add(term)
+        directions.add(direction)
+        events.append({'event_type': 'quote', 'fields': {
+            'funding_direction': direction, 'tenor': term, 'amount_wan': amounts[0]}})
+    if len(tenors) != len(lines) or len(directions) != 1:
+        return None
+    result = e['apply_events'](message, state, events)
+    if result.get('processing_status') == 'ok' and len(result.get('quote_results', [])) == len(lines):
+        result['independent_market'] = True
+        return result
+    return None
+
+
+def _fb_lender_name(message, state, e, guard, raw):
+    """对方单独发来出资产品。只补齐已在谈、已报本方户而缺出资户的唯一询价。"""
+    if (message['message_direction'] != 'received' or message.get('conversation_type') == 'group'
+            or not re.fullmatch(r'[\w（）()—－-]{3,48}', raw)
+            or not guard('cg_account_shape_ok')(raw, state)
+            or guard('CG_ANY_INSTRUCTION').search(raw) or guard('CG_ACCOUNT_QUESTION').search(raw)
+            or guard('CG_NONASSERTIVE').search(raw) or guard('CG_DEAL_NEGATION').search(raw)
+            or re.search(r'给|发|等我|等下|等待|稍等|收到|看看|谢谢|辛苦|老板|老师|宝宝|打款|开户|收款|还款|成交'
+                         r'|暂时|暂缓|先用|待定|取消|撤|拒绝|不用|稍后|不要|并非|不是|还没|不行', raw)
+            or not re.search(r'[a-zA-Z\u4e00-\u9fff]{2}', raw)
+            or has_explicit_own_institution_evidence(raw, extract_identity_profile(message, state))
+            or not re.search(r'(?:宝|年金|组合|专户|资产管理计划|信托计划|定向计划|[一二三四五六七八九十\d]+号)$', raw)):
+        return None
+    candidates = []
+    for item in state['inquiries']:
+        fields = item['fields']
+        if (item.get('status') == 'draft' and not fields.get('counterparty_account_raw')
+                and all(fields.get(k) not in ('', None) for k in ('our_account_raw', 'tenor', 'amount_wan', 'rate_pct'))
+                and guard('cg_account_slot')(raw, message, fields.get('funding_direction')) == 'counterparty_account_raw'):
+            candidates.append(item)
+    if len(candidates) != 1:
+        return None
+    item = candidates[0]
+    iid = item['inquiry_id']
+    if (item.get('issues') or item.get('review_status') == 'needs_clarification'
+            or state.get('focus_id') != iid or iid in state.get('blocked_inquiries', {})
+            or not guard('cg_bound_participant')(item, message)
+            or any(d.get('inquiry_id') == iid for d in state.get('deals') or [])
+            or any(raw == i['fields'].get(k) for i in state['inquiries']
+                   for k in ('our_account_raw', 'counterparty_account_raw'))):
+        return None
+    result = e['apply_events'](message, state, [{'event_type': 'update', 'target_id': iid,
+        'fields': {'counterparty_account_raw': raw},
+        'field_sources': {'counterparty_account_raw': [message['message_id']]}}])
+    return result if result.get('processing_status') == 'ok' else None
+
+
+def _fb_detached_followup(message, state, e, guard, raw):
+    """最新话题是独立行情时，不能把未点名的要素投给另一张旧询价。"""
+    if (not state.get('inquiries') or not state.get('quotes')
+            or any(message.get(k) for k in ('reply_to_message_id', 'reply_reference', 'reply_snapshot',
+                                            'target_quote_id', 'target_ordinal'))
+            or guard('CG_ORDINAL').search(raw) or e['_source_tenors'](raw)
+            or re.search(r'这[一二两三四五六七八九十\d]*笔|询价|成交单|[报行][价情]|全[部都]?|都|均|一起|all\b', raw, re.I)):
+        return False
+    group = state.get('active_offer_ids', [state.get('active_business_quote_id')])
+    instruction = re.search(r'改|更正|调量|调价|合计|总计|总共|共计|一共|成交|done\b', raw, re.I)
+    if group and not any(q.get('quote_id') in group and (q.get('independent_offer') or 'active_offer_ids' in state and instruction)
+               and any(q.get('fields', {}).get(k) is not None for k in ('tenor', 'funding_direction', 'amount_wan', 'rate_pct'))
+               and q.get('status') not in ('withdrawn', 'cancelled') and not q.get('superseded_by_quote_id')
+               for q in state['quotes']):
+        return False
+    if any(i['fields'].get(k) and i['fields'][k] in raw for i in state['inquiries']
+           for k in ('our_account_raw', 'counterparty_account_raw')):
+        return False
+    return bool(guard('cg_account_shape_ok')(raw, state) or instruction)
+
+
 def fb_structured_turn(message, state, e, guard):
     """仅处理能够独立确定的清单、分配、条件及价目表。普通对话仍由原有目标规则处理。"""
     raw = guard('cg_strip_broker')(message['raw_text']).strip()
+    if '\n' in raw and state.get('inquiries') and FB_PAYEE.search(raw):
+        active = [i for i in state['inquiries'] if i['status'] != 'cancelled']
+        _, split = fb_split_plan(message, state, e, active)
+        if split is not None:
+            if not split:
+                return fb_fact(message, state, e, 'SPLIT_PAYMENT_CONFLICT', warning='拆分的笔数、账户、期限或金额不一致，请核对')
+            return e['apply_events'](message, state, split)
+    if re.search(r'[\n；;]', raw) and message.get('source_text_complete') is not False:
+        events = e['_structured_quote_events'](message, state, independent_only=True)
+        if events:
+            _, issue = _fb_offer_scope(message, state)
+            if issue:
+                return fb_fact(message, state, e, issue, warning='报价引用无法核实，未变更原单')
+            if state.get('business_date') != e['_date'](message):
+                return fb_fact(message, state, e, 'CROSS_DAY_NEW_QUOTE', warning='跨日引用不能在旧交易日新增报价')
+            market = e['apply_events'](message, state, events)
+            if market.get('processing_status') == 'ok':
+                market['independent_market'] = True
+            return market
+        if not any(message.get(k) for k in ('reply_to_message_id', 'reply_reference', 'reply_snapshot',
+                                            'target_quote_id', 'target_ordinal')):
+            inventory = _fb_inventory(message, state, e, raw)
+            if inventory:
+                return inventory
     if any(symbol in raw for symbol in ('+', '＋', '-', '－')):
         observation = fb_composite_rate(message, state, e, guard, raw)
         if observation is not None:
             return observation
+    quote = _fb_new_tenor_or_reply(message, state, e, guard, raw)
+    if quote is not None:
+        return quote
+    if state.get('inquiries') and guard('cg_non_account_reply')(raw):
+        return fb_fact(message, state, e, 'NON_ACCOUNT_REPLY', ordinary_reply=True)
+    if _fb_detached_followup(message, state, e, guard, raw):
+        return fb_fact(message, state, e, 'TARGET_AMBIGUOUS', warning='新行情和旧询价同时存在，请指明操作对象')
     if raw and state.get('inquiries'):
         extra = fb_draft_supplement(message, state, e, guard, raw)
         if extra is not None:
@@ -1554,6 +2276,13 @@ def fb_structured_turn(message, state, e, guard):
             or re.search(r'如果|假如|要是|暂不|撤回|[不未没](?:要|能|可)?发|改量|改价|调量|调价|改户', raw)
             or any(message.get(k) for k in ('reply_to_message_id', 'reply_reference', 'target_quote_id', 'target_ordinal'))):
         return None
+    if state.get('inquiries') and not message.get('reply_snapshot'):
+        if re.fullmatch(r'(?:先|就)?给(?:了)?[。!！\s]*', raw):
+            # 没有受事的单独动词不提供新产品、交易员或成交证据。
+            return fb_fact(message, state, e, 'UNSPECIFIED_RECIPIENT', ordinary_reply=True)
+        lender = _fb_lender_name(message, state, e, guard, raw)
+        if lender is not None:
+            return lender
     selected = fb_counter_request(message, state, e, guard, raw)
     if selected is None:
         selected = fb_offer_selection(message, state, e, guard, raw)
@@ -1595,6 +2324,9 @@ def fb_structured_turn(message, state, e, guard):
     direct = fb_direct_inquiry(message, state, e, guard, raw)
     if direct is not None:
         return direct
+    summed = fb_summed_inquiry(message, state, e, guard, raw)
+    if summed is not None:
+        return summed
     amounts = e['_amounts'](raw)
     if len(amounts) == 2:
         resolved = fb_resolve_amount(message, state, e, guard, raw, amounts)
@@ -1716,8 +2448,14 @@ def fb_annotate_quotes(result, message, state, e):
             if q is None:
                 continue
             prior = q['fields'].get('rating_requirement_raw')
-            if prior and (not restriction.casefold().startswith(prior.casefold()) or not FB_AMOUNT.search(restriction)):
-                continue
+            if prior:
+                if not restriction.casefold().startswith(prior.casefold()) or not FB_AMOUNT.search(restriction):
+                    continue
+                if q.get('independent_offer'):
+                    # 展示保留本档完整评级与起量说明，匹配只用单独的评级和金额条件。
+                    if not q['fields'].get('collateral_types') and q['fields'].get('ticket_condition'):
+                        q['fields']['collateral_summary'] = restriction
+                    continue
             q['fields']['rating_requirement_raw'] = restriction
             q.setdefault('field_sources', {})['rating_requirement_raw'] = {
                 'kind': 'explicit', 'message_ids': [message['message_id']],

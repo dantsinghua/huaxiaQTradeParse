@@ -38,6 +38,19 @@ def slot_entity_matches(role: str, entity) -> bool:
     return bool(kind and (kind == actual or (kind == 'org' and actual == 'institution')))
 
 
+def message_counterparty_org(message):
+    """会话机构列优先。旧输入的交易方名称只有明确为机构时才可用于机构匹配。"""
+    side = 'sender_org' if message.get('message_direction') == 'received' else 'receiver_org'
+    explicit = str(message.get('counterparty_institution') or message.get(side) or '').strip()
+    if explicit:
+        return explicit
+    party = str(message.get('counterparty_name') or '').strip()
+    if (not party or party in (message.get('counterparty_trader_raw'), message.get('counterparty_account_raw'))
+            or re.search(r'产品|专户|计划|组合|[0-9一二三四五六七八九十]号', party)):
+        return ''
+    return party if re.search(r'银行|证券|基金|保险|信托|资管|资产管理|理财|财务公司|有限公司', party) else ''
+
+
 def counterparty_org_text(fields: dict) -> str:
     """联系人回落或对手产品占用买卖方原文时，不能把该段送去查机构。"""
     name = str(fields.get('counterparty_institution_raw') or '').strip()

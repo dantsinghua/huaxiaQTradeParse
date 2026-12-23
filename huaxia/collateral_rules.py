@@ -111,38 +111,54 @@ def _tenor(raw):
     return match[1] + ('M' if match[2] in ('M', '个月', '月') else 'D')
 
 
-def _amount(raw, unit=None):
+def _amount(raw, unit=None, *, min_wan=1):
     match = _AMOUNT.fullmatch(_norm(raw))
     if not match:
         raise ValueError('unknown amount')
-    units = {'k': '.1', 'kw': '1000', 'w': '1', '万': '1', '万元': '1',
+    units = {'k': '1000', 'kw': '1000', 'w': '1', '万': '1', '万元': '1',
              'e': '10000', '亿': '10000', '亿元': '10000', '元': '.0001'}
     value = Decimal(match[1]) * Decimal(units.get((match[2] or unit or '').lower(), '1'))
     result = float(value)
     if result == float('inf'):
         raise ValueError('amount overflow')
+    if min_wan is not None and Decimal('0') <= value < Decimal(str(min_wan)):
+        raise ValueError('amount below minimum 1 wan')
     return result
 
 
 def _discount(raw):
     # Labels are not discount_raw; preserve the exact numeric/discount substring.
     raw = re.sub(r'(?<=[\d%％折])[。；;，,、！!]\s*$|(?<=[%％折])\.\s*$', '', raw)
-    match = re.search(r'(?:打折|折扣)\s*-\s*' + _NUMBER + r'\s*$', raw)
+    label_ok = r'(?:折扣[价率]?|折算率|质押率|交易对手折扣|[^\s:：]+交易对手)\s*[:：]?'
+    match = re.search(r'(?:打折|折扣)\s*-\s*' + _NUMBER + r'\s*[%％]?\s*$', raw)
     if match:
+        prefix = raw[:match.start()].strip()
+        if prefix and not re.fullmatch(label_ok, prefix):
+            raise ValueError('unknown discount label')
         evidence = match[0].strip()
         value = Decimal(1) - Decimal(re.search(_NUMBER, _norm(evidence))[0]) / 100
     else:
-        match = re.search(r'(' + _NUMBER + r'\s*[%％折]?)\s*$', raw)
-        if not match:
-            raise ValueError('unknown discount')
-        prefix = raw[:match.start()].strip()
-        if prefix and not re.fullmatch(r'(?:折扣[价率]?|折算率|质押率|交易对手折扣|[^\s:：]+交易对手)\s*[:：]?', prefix):
-            raise ValueError('unknown discount label')
-        evidence = match[1].strip()
-        token = _norm(evidence).replace(' ', '')
-        n = Decimal(re.match(_NUMBER, token)[0])
-        value = n / (10 if n <= 10 else 100) if token.endswith('折') else (
-            n / 100 if token.endswith('%') or n > 1 else n)
+        hit = re.search(r'(?<!不)(打\s*' + _NUMBER + r'\s*折)\s*$', raw)
+        if hit:
+            prefix = raw[:hit.start()].strip()
+            if prefix and not re.fullmatch(label_ok, prefix):
+                raise ValueError('unknown discount label')
+            evidence = hit[1].strip()
+            token = _norm(evidence).replace(' ', '')
+            n = Decimal(re.search(_NUMBER, token)[0])
+            value = n / (10 if n <= 10 else 100)
+        else:
+            match = re.search(r'(' + _NUMBER + r'\s*[%％折]?)\s*$', raw)
+            if not match:
+                raise ValueError('unknown discount')
+            prefix = raw[:match.start()].strip()
+            if prefix and not re.fullmatch(label_ok, prefix):
+                raise ValueError('unknown discount label')
+            evidence = match[1].strip()
+            token = _norm(evidence).replace(' ', '')
+            n = Decimal(re.match(_NUMBER, token)[0])
+            value = n / (10 if n <= 10 else 100) if token.endswith('折') else (
+                n / 100 if token.endswith('%') or n > 1 else n)
     if not 0 <= value <= 1:
         raise ValueError('discount out of range')
     return {'discount_raw': evidence, 'discount_ratio': float(value)}
@@ -249,7 +265,7 @@ def _table_row(cells, columns):
         elif kind == 'quantity':
             if not re.fullmatch(_NUMBER, value):
                 raise ValueError('unknown quantity')
-            bond['quantity'] = _amount(raw)
+            bond['quantity'] = _amount(raw, min_wan=0)
             if unit:
                 bond['quantity_unit'] = unit
         elif kind == 'reason':
@@ -271,17 +287,67 @@ def _looks_name(token):
         _AMOUNT.fullmatch(_norm(token)) or _TENOR.fullmatch(_norm(token)))
 
 
+def _split_plain_cell(cell):
+    """拆分分隔行内合在同一格里的券名/结论/折扣（保护带 \\x00 的原始内部空格）。"""
+    parts = [cell]
+    changed = True
+    while changed:
+        changed = False
+        nxt = []
+        for tok in parts:
+            m_disc = re.match(
+                r'^(.+?)\s+((?:打折|折扣)\x00*-\x00*' + _NUMBER + r'\s*[%％]?'
+                r'|(?<!不)打\x00*' + _NUMBER + r'\x00*折'
+                r'|(?:折扣[价率]?|折算率|质押率)' + _NUMBER + r'\s*[%％折]?'
+                r'|' + _NUMBER + r'\s*[%％折])$',
+                tok,
+            )
+            if m_disc and not re.fullmatch(
+                r'(?:折扣[价率]?|折算率|质押率|交易对手折扣|[^\s:：]+交易对手)\s*[:：]?',
+                m_disc[1].strip(),
+            ):
+                nxt.extend([m_disc[1].strip(), m_disc[2].strip()])
+                changed = True
+                continue
+            m_tail_v = re.match(r'^(.+?)\s+(' + _VERDICT.pattern + r')$', tok)
+            if m_tail_v:
+                nxt.extend([m_tail_v[1].strip(), m_tail_v[2].strip()])
+                changed = True
+                continue
+            m_head_v = re.match(r'^(' + _VERDICT.pattern + r')\s+(.+)$', tok)
+            if m_head_v:
+                nxt.extend([m_head_v[1].strip(), m_head_v[2].strip()])
+                changed = True
+                continue
+            nxt.append(tok)
+        parts = nxt
+    return parts
+
+
 def _plain_cells(line):
     # 仅合并有明确标签的折扣，不能把独立数值当比例。
     line = re.sub(r'^(?:更正为|更正|纠正|修正|改为|改成)\s*[:：]?\s*', '', line)
     # 送券话术后只有裸码时，保留完整名单交给主数据核实，不能把第二个券码当第一只的面额。
     line = re.sub(r'^(?:请|麻烦|辛苦|帮我|帮忙|再|重新|一批|新一批|\s)*(?:[对兑验看]券|券清单|债券清单|押券)'
                   r'(?:结果)?\s*[:：]?\s*(?=\d{6,12}\.[A-Za-z]{2,4})', '', line)
-    line = re.sub(r'(?<=\d)\s*(?:改为|更正为|改成)\s*', ' ', line)
-    line = re.sub(r'(\d{6,12}(?:\.[a-zA-Z]{2,4})?)\s*[:：]?\s*(?:改为|更正为|改成)?(?='
-                  + _VERDICT.pattern + r'|折扣)', r'\1 ', line)
-    line = re.sub(r'((?:折扣[价率]?|折算率|质押率))\s*[:：]?\s*(?=\d)', r'\1', line)
-    cells = _cells(line.strip(' 。！!'))
+    line = re.sub(r'(?<=\d)[ ]*(?:改为|更正为|改成)[ ]*', ' ', line)
+    line = re.sub(r'(\d{6,12}(?:\.[a-zA-Z]{2,4})?)[ ]*[:：]?[ ]*(?:改为|更正为|改成)?(?='
+                  + _VERDICT.pattern + r'|折扣|打折|(?<!不)打[ ]*' + _NUMBER + r'[ ]*折)', r'\1 ', line)
+    line = re.sub(r'((?:折扣[价率]?|折算率|质押率))[ ]*[:：]?[ ]*(?=\d)', r'\1', line)
+    # 粘连写法（如 21湖南发展MTN002打折-5 / MTN002打95折）切分为独立单元；
+    # 同时保护 "打折 -5" / "打 9.5 折" 内部空格不被拆断且保留原样证据。
+    line = re.sub(r'(?<!\s)(?=(?:打折|折扣)[ ]*-[ ]*\d|(?<!不)打[ ]*' + _NUMBER + r'[ ]*折)', ' ', line)
+    line = re.sub(
+        r'(?:打折|折扣)[ ]*-[ ]*(?=\d)|(?<!不)打[ ]*' + _NUMBER + r'[ ]*折',
+        lambda m: m.group(0).replace(' ', '\x00'),
+        line,
+    )
+    raw_cells = _cells(line.strip(' 。！!'))
+    cells = [
+        tok.replace('\x00', ' ')
+        for cell in raw_cells
+        for tok in _split_plain_cell(cell)
+    ]
     # 先识别券码(简称)，使后续裸数的处理与用空格分隔的简称一致。
     expanded = []
     for cell in cells:
@@ -317,8 +383,9 @@ def _plain_row(cells, line, contextual=False):
         pos = positions[0]
         _code(cells[pos], bond)
         before, after = cells[:pos], cells[pos+1:]
-    elif contextual and len(cells) >= 2 and _looks_name(cells[0]) and (
-            _norm(cells[1]) in _STATUS or re.match(r'折扣|折算率|质押率|打折', cells[1])):
+    elif contextual and len(cells) >= 2 and _looks_name(cells[0]) and any(
+            _norm(c) in _STATUS or re.match(r'折扣|折算率|质押率|打折|(?<!不)打\s*\d+(?:\.\d+)?\s*折$|\d+(?:\.\d+)?[%％折]$', _norm(c))
+            for c in cells[1:]):
         _name(bond, cells[0])
         before, after = [], cells[1:]
     else:
@@ -350,6 +417,8 @@ def _plain_row(cells, line, contextual=False):
             _set(bond, 'rating', token)
         elif re.fullmatch(r'(?:非|不)?永续(?:债)?', token):
             _set(bond, 'perpetual_flag', _perpetual(token))
+        elif re.fullmatch(r'(?:票面利率|票息|票面)[:：]?' + _NUMBER + r'[%％]?', token):
+            continue
         elif re.fullmatch(r'(?:面额|面值|券面(?:金额)?)[:：]?' + _NUMBER + r'(?:kw|k|w|e|亿元|万元|亿|万|元)?', token, re.I):
             amount = re.sub(r'^(?:面额|面值|券面(?:金额)?)[:：]?', '', token)
             _set(bond, 'face_amount_wan', _amount(amount))
@@ -395,7 +464,7 @@ def _request_kind(text):
     return 'request'
 
 
-def parse_collateral(text: str, *, contextual=False, request_list=False) -> dict | None:
+def parse_collateral(text, *, contextual=False, request_list=False):
     """Return contract-shaped extraction, or None for an incomplete/uncertain parse."""
     if not isinstance(text, str) or not text.strip():
         return None

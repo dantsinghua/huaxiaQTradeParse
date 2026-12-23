@@ -4,24 +4,232 @@ Only lexical tokens and explicit clause relationships are interpreted. Unknown
 syntax returns None for the caller's model fallback. Transport perspective and
 the completed contract defaults belong to the guard, not this parser.
 """
+# --- AMOUNT_EXPRESSION_BEGIN ---
 import re
-from decimal import Decimal
+from decimal import Decimal, localcontext
+
+
+_AMT_CN_AFTER = re.compile(
+    r'(?:[ \t]+(?=\d|T\+)|[ \t]*(?:$|[\r\n,，。;；:：+＋、!?！？)）]|隔夜|\d+(?:[DM]|天|日|个月)|利率|收益率|'
+    r'净价|全价|价格?|出|借|收|买入?|卖出?|成交|给[我你]|明天|今天|清算|到期|行权|bid|ofr|offer|done|改为|改成|调整为))', re.I)
+_AMT_HUNDRED = r'百万元?(?=' + _AMT_CN_AFTER.pattern + r')'
+AMOUNT_NUMBER_PATTERN = r'(?:(?:\d{1,3}(?:[,，]\d{3})+|\d+)(?:[.．]\d+)?|[.．]\d+)'
+AMOUNT_UNIT_PATTERN = rf'(?:kw|ed|k|w|e|千万元?|{_AMT_HUNDRED}|个亿|亿元|万元|亿|万|元)'
+MONEY_UNIT_PATTERN = rf'(?:kw|k|w|e|千万元?|{_AMT_HUNDRED}|个亿|亿元|万元|亿|万|元)'
+_AMT_FACTORS = {
+    'e': Decimal(10000), 'ed': Decimal(10000), '亿': Decimal(10000), '亿元': Decimal(10000),
+    'k': Decimal(1000), 'kw': Decimal(1000), '千万': Decimal(1000),
+    '个亿': Decimal(10000), '千万元': Decimal(1000),
+    '百万': Decimal(100), '百万元': Decimal(100),
+    'w': Decimal(1), '万': Decimal(1), '万元': Decimal(1), '元': Decimal('0.0001'),
+}
+_AMT_ASCII = str.maketrans('０１２３４５６７８９ＥｅＤｄＫｋＷｗ，．＋－％　', '0123456789EeDdKkWw,.+-% ')
+_AMT_PART = re.compile(r'(' + AMOUNT_NUMBER_PATTERN + r')(?:[ \t]*(' + AMOUNT_UNIT_PATTERN + r'))?', re.I)
+_AMT_JOIN = re.compile(r'(?:[ \t]*\+)+[ \t]*')
+# 候选区间吃完整个分组串，合法性留给 fullmatch。英文单位后可紧接明确的百分比报价。
+_AMT_TOKEN = (r'(?:\d+(?:,+\d+)*(?:\.\d+)*|\.\d+)'
+              rf'(?:[ \t]*(?:千万元?|{_AMT_HUNDRED}|个亿|亿元|万元|亿|万|元|(?:kw|ed|k|w|e)'
+              r'(?:(?![A-Za-z0-9])|(?=\d+(?:\.\d+)?[ \t]*%))))?')
+_AMT_CANDIDATE = re.compile(r'(?<![\d.])' + _AMT_TOKEN + r'(?:(?:[ \t]*\+)+[ \t]*' + _AMT_TOKEN + r')*', re.I)
+_AMT_FIELD = re.compile(
+    r'(?:金额|规模|本金|总额|总量|数量|(?<![整散])量|合计|总计|总共|面额|面值|分户|多户|加总)'
+    r'(?:[（(]\s*(' + AMOUNT_UNIT_PATTERN + r')\s*[)）])?\s*'
+    r'(?:(?:更正|改|调整|增|减|加|追加|变)(?:为|成|到|至)?|为|是|从|[:：=])?\s*$', re.I)
+_AMT_OTHER_FIELD = re.compile(
+    r'(?:价格|报价|(?<!询)价|收益率|利率|折算率?|折扣率?|打折|质押率|票息|票面|押券面额|券面|面额|面值|'
+    r'天数|期限|清算日?|结算日?|交收日?|起息日?|到期日|日期|时间|尾号|账号|帐号|编号|约定号|代码|券码|'
+    r'手机号?|电话|产品号|产品代码|户号)\s*(?:(?:更正|改|调整|变)(?:为|成|到|至)?|为|是|[:：=])?\s*$')
+_AMT_NON_AMOUNT_SUFFIX = re.compile(r'[ \t]*(?:%|bp|[dmy]|天|日|周|月|年|个[月户]|时|分|号|笔|期|类|折|档)', re.I)
+_AMT_NEXT_FIELD = re.compile(
+    r'[ \t]*\+[ \t]*(?:国债|信用|押|质押|利率|银行|交易|资金|单笔|国股|宽松|整量|借|出|非银|存单|AA|上清|早还|隔夜|清算|结算|期限)', re.I)
+_AMT_RATE_SEPARATOR = re.compile(
+    r'((?:利率|收益率|价格|报价|(?<!询)价)\s*(?:更正为|改[为成到]?|调整为|为|[:：=])?\s*\d{1,3}),'
+    r'(?=' + AMOUNT_NUMBER_PATTERN + r'[ \t]*' + AMOUNT_UNIT_PATTERN + r')', re.I)
+
+
+# 仅接收完整的大额单位。数量和单位等长转写，证据、名称与操作对象仍取原文。
+AMOUNT_CN_PATTERN = r'[一二两三四五六七八九](?:千[一二两三四五六七八九]百万元?|[百千]万元?|个亿|亿元?)'
+_AMT_CN = re.compile(AMOUNT_CN_PATTERN)
+_AMT_CN_DIGIT = str.maketrans('一二三四五六七八九两', '1234567892')
+_AMT_CN_BEFORE = re.compile(
+    r'(?:^|[\r\n,，。;；:：+＋、=%％(（]|\d[ \t]+|(?:金额|数量|量|面额|面值|规模|本金|合计|总共|总额|分户)(?:从|由|是|为)?|'
+    r'出|借|收|买入?|卖出?|融入|要|拿|给[我你]?|来|成交|隔夜|\d+(?:[DM]|天|日|个月)|bid|ofr|offer|done|'
+    r'改[量为成到至]?|调整[为成到至]?|增加?|减少?|追加|更正[为成到至]?)[ \t]*$', re.I)
+_AMT_CN_PROTECTED = re.compile(
+    r'(?:账户名?|户名|产品(?:名称?)?|券名|简称|债券名称|机构|买方|卖方|买入方|卖出方|对手方?|代码|账号|约定号|'
+    r'日期|清算|交割|价格?|利率|收益率|利差|期限|折扣|票面|票息|(?:市场|昨日|今日|全天|累计|最新|前笔|上笔|统计)\s*成交量?)'
+    r'\s*(?:[:：=]|改[为成到]?|调整为)?\s*$|\d(?:[ \t]*[+＋])+[ \t]*$')
+
+
+def chinese_amount_view(text):
+    """只在独立数量位转写，不把券名、户名或不明单位改成数字。"""
+    if '万' not in text and '亿' not in text:
+        return text
+
+    def replace(match):
+        before = text[max(0, match.start() - 32):match.start()]
+        if (not _AMT_CN_BEFORE.search(before) or _AMT_CN_PROTECTED.search(before)
+                or not _AMT_CN_AFTER.match(text, match.end())):
+            return match[0]
+        value = match[0].translate(_AMT_CN_DIGIT)
+        if value[1] == '千' and value[2].isdigit():
+            # X千Y百万 → XY00万，单位和原始字符数均不变。
+            return value[0] + value[2] + '00' + value[4:]
+        return value
+
+    return _AMT_CN.sub(replace, text)
+
+
+def amount_token_view(text):
+    """逐字符转换，保留起止位置。明示整数利率后的分隔符不能并入紧随的千分位数量。"""
+    raw = chinese_amount_view(str(text or '').translate(_AMT_ASCII))
+    return _AMT_RATE_SEPARATOR.sub(r'\1、', raw)
+
+
+def parse_amount_expression(expr, *, domain='money', default_unit='', allow_zero=False):
+    """输入完整数量位，输出万元合计和按原顺序排列的分项，任何一项不明则整体拒绝。"""
+    text = chinese_amount_view(str(expr if expr is not None else '').translate(_AMT_ASCII).strip())
+    if not text or '\n' in text or '\r' in text:
+        return None, []
+    parsed = []
+    for part in _AMT_JOIN.split(text):
+        match = _AMT_PART.fullmatch(part)
+        if not match:
+            return None, []
+        number, unit = match[1], (match[2] or '').lower()
+        if (len(number) > 48 or len(number.replace(',', '').replace('.', '').strip('0')) > 17
+                or (domain != 'spot' and unit == 'ed')):
+            return None, []
+        parsed.append((number, Decimal(number.replace(',', '')), unit))
+    grouped = len(parsed) > 1
+    default_unit = default_unit.lower()
+    trailing = parsed[-1][2]
+    yi_anchor = any(u in ('e', 'ed', '亿', '个亿', '亿元') for _, _, u in parsed)
+    # 只有尾项标亿，前面同时存在大、小裸整数，无法判断小整数与哪项共用单位。
+    if (yi_anchor and not default_unit and all(not u for _, _, u in parsed[:-1])
+            and any(n.isdigit() and d >= 100 for n, d, _ in parsed[:-1])
+            and any(n.isdigit() and d < 100 for n, d, _ in parsed[:-1])):
+        return None, []
+    short_spot = (domain == 'spot' and grouped and not default_unit
+                  and all(not u and n.isdigit() and d < 50 for n, d, u in parsed))
+    parts = []
+    for number, value, unit in parsed:
+        if not unit:
+            if default_unit:
+                unit = default_unit
+            elif short_spot:
+                unit = 'k'
+            elif ',' in number or (grouped and value >= 100):
+                unit = 'w'
+            elif grouped and trailing:
+                unit = trailing
+            elif grouped and yi_anchor and '.' in number:
+                unit = '亿'
+            elif value == 0 and not grouped and allow_zero:
+                unit = 'w'
+            elif ((number.isdigit() or number.endswith('.00')) and value >= 50
+                  or (number.isdigit() and domain == 'money' and not grouped)):
+                unit = 'w'
+            else:
+                return None, []
+        if unit not in _AMT_FACTORS:
+            return None, []
+        wan = value * _AMT_FACTORS[unit]
+        if wan < 1 and not (allow_zero and not grouped and wan == 0):
+            return None, []
+        if Decimal(str(float(wan))) != wan:
+            return None, []
+        parts.append(wan)
+    with localcontext() as ctx:
+        ctx.prec = 64
+        total = sum(parts)
+    if Decimal(str(float(total))) != total:
+        return None, []
+    return float(total), [float(v) for v in parts]
+
+
+def _amt_implied_sum_unit(line, expr, parts, field):
+    if field or re.search(r'分户|多户|合计|总计|加总|金额|本金|总额', line):
+        return '亿' if '.' in expr else 'w'
+    if (re.search(r'出|借|融入|融出|收|隔夜|O/N|\d+\s*(?:[dDmM天日]|个月)', line)
+            and all(re.fullmatch(r'\d+(?:,\d{3})*', part) and Decimal(part.replace(',', '')) >= 50 for part in parts)):
+        return 'w'
+    # 无单位的独立分户模板须另有方向、期限和报价。单纯两项组合价不据此加总。
+    if (len(parts) >= 3 and re.search(r'出|借|融入|融出|收', line)
+            and re.search(r'隔夜|O/N|\d+\s*(?:[dDmM天日]|个月)', line)
+            and re.search(r'\d+\.\d+|\d+\s*%', line.replace(expr, '', 1))):
+        return '亿' if '.' in expr else 'w'
+    return ''
+
+
+def amount_expression_spans(text, *, domain='money'):
+    """返回原文坐标下的 (有效金额串, 非法或不明确区间)，不合并独立字段或跨行数字。"""
+    raw = amount_token_view(text)
+    valid, rejected = [], []
+    for match in _AMT_CANDIDATE.finditer(raw):
+        start, end = match.span()
+        expr = match[0]
+        before, after = raw[max(0, start - 40):start], raw[end:end + 30]
+        field = _AMT_FIELD.search(before)
+        if domain == 'money' and (_AMT_OTHER_FIELD.search(before) or re.search(r'\d(?:kw|[kwe])$', before, re.I)):
+            continue
+        if _AMT_NON_AMOUNT_SUFFIX.match(after) and not re.search(r'[a-zA-Z亿万元]$', expr):
+            # 价格条件的“单笔低于2亿+3bp”中，加点有独立单位，不能吞掉前面的金额门槛。
+            prefix = expr.rpartition('+')[0].rstrip()
+            if not (re.match(r'[ \t]*(?:bp|%)', after, re.I) and re.search(r'[a-zA-Z亿万元]', prefix)):
+                continue
+            expr = prefix
+            end = start + len(expr)
+        parts = _AMT_JOIN.split(expr)
+        explicit = bool(re.search(r'[a-zA-Z亿万元]', expr))
+        grouped = len(parts) > 1
+        default = (field[1] or '') if field else ''
+        if grouped and not explicit and not default and domain == 'money':
+            line_end = raw.find('\n', end)
+            line = raw[raw.rfind('\n', 0, start) + 1:line_end if line_end >= 0 else len(raw)]
+            default = _amt_implied_sum_unit(line, expr, parts, field)
+            if not default or re.search(r'[+-]\s*$', before) or re.match(r'\s*[+-]', after):
+                rejected.append((start, end))
+                continue
+        if not (explicit or grouped or field):
+            # 千分组和整万元的 .00 写法在资金量价列占金额位。普通小数和日期不能借此成为本金。
+            if (domain != 'money' or not (',' in expr or re.fullmatch(r'[1-9]\d{2,}\.00', expr))
+                    or not re.search(r'借|出|融入|融出|隔夜|O/N|[1-9]\d*\s*(?:[DdMm天日]|个月)',
+                                     before.rsplit('\n', 1)[-1] + ' ' + after.split('\n', 1)[0])):
+                continue
+        if ((re.match(r'[ \t]*\+', after) and not _AMT_NEXT_FIELD.match(after))
+                or re.match(r'[kwe亿万元]', after, re.I)
+                or re.search(r'\+[ \t]*-[ \t]*$', before)):
+            rejected.append((start, end))
+            continue
+        total, values = parse_amount_expression(expr, domain=domain, default_unit=default)
+        if total is None:
+            rejected.append((start, end))
+        else:
+            valid.append((start, end, total, values))
+    return valid, rejected
+# --- AMOUNT_EXPRESSION_END ---
 
 
 _N = r'(?:\d{1,3}(?:,\d{3})+|\d+)(?:\.\d+)?'
-_U = r'(?:kw|k|w|e|亿元|万元|亿|万|元)'
+_U = MONEY_UNIT_PATTERN
 _A = _N + r'\s*' + _U
 _T = r'(?:隔夜|O/N|[1-9]\d*\s*(?:个月|[dDmM天日月]))'
 _TENOR = re.compile(
     r'(?:隔夜|[1-9]\d*\s*(?:[dDmM天日月])?)\s*[-到至]\s*' + _T
     + r'|' + _T + r'(?:\s*(?:或|/)\s*' + _T + r')*', re.I)
 _AMOUNT = re.compile(_A, re.I)
-_PARTS = re.compile(r'(' + _N + r'\s*(?:' + _U + r')?)(?:\s*\+\s*' + _N + r'\s*(?:' + _U + r')?)+', re.I)
 _NUMBER = re.compile(_N + r'\s*%?')
+_NEGATED_DIR_PHRASE_RE = re.compile(
+    r'(?:不(?:能|再|要|会|愿|想|做|用|可|敢|打算|准备)|没(?:法|办法|有办法|能力)|无法|别|无需|拒绝|禁止|暂不|先不|停止|取消)\s*'
+    r'(?:正回购|逆回购|出借|借出|融入|融出|借|出|收)|'
+    r'(?:出借|借出|融入|融出|借|出)\s*不(?:到|了|出去|去|成|下来|出来|动|行|着)|'
+    r'(?:借不出|融不出|收不到|收不了)'
+)
 _DIRECTION = re.compile(
     r'(?<!不)(?<!没)(?<!未)(?<!非)(?:正回购|逆回购)|'
     r'(?<!不)(?<!没)(?<!未)(?:出借|借出|融入|融出|(?<!出)借(?!出|期))|'
-    r'(?<!发)(?<!不)(?<!没)(?<!未)(?<!借)出(?=$|[\s，,；;:：\d]|给|资金|隔夜|宽松|整量|信用|存单|利率|上清|中债|在账|国股|地方|二级|社保|货币|早还)|'
+    r'(?<!发)(?<!不)(?<!没)(?<!未)(?<!借)(?<!融)出(?=$|[\s，,；;:：\d]|给|资金|隔夜|宽松|整量|信用|存单|利率|上清|中债|在账|国股|地方|二级|社保|货币|早还)|'
     r'(?:^|(?<=\s))收(?=$|\s|资金|隔夜|整量|国股|信用|\d)')
 _OWN_SUBJECT_FALLBACK_RE = re.compile(
     r'(?<!给)(?<!对)(?<!向)(?<!@)'
@@ -51,9 +259,17 @@ def _blank(text, start, end):
 
 
 def _wan(number, unit='w'):
-    factors = {'k': '.1', 'kw': '1000', 'w': '1', 'e': '10000',
-               '元': '.0001', '万': '1', '万元': '1', '亿': '10000', '亿元': '10000'}
-    return float(Decimal(number.replace(',', '')) * Decimal(factors[unit.lower()]))
+    value, _ = parse_amount_expression(number, default_unit=unit)
+    if value is None:
+        raise ValueError('amount below minimum 1 wan')
+    return value
+
+
+def _repo_amount_lists(raw):
+    amounts, invalid = amount_expression_spans(raw)
+    if invalid:
+        raise ValueError('invalid or ambiguous amount')
+    return [span for span in amounts if len(span[3]) > 1]
 
 
 def _amount(raw):
@@ -90,6 +306,7 @@ def _tenor_fields(raw):
 
 
 def _direction(text):
+    text = _NEGATED_DIR_PHRASE_RE.sub(lambda m: ' ' * len(m.group(0)), text)
     text = re.sub(r'(?:有老板|谁|求)出出?(?:吗)?', '', text)
     matches = list(_DIRECTION.finditer(text))
     values = {'借' if m[0].strip() in ('借', '融入', '收', '正回购') else '出' for m in matches}
@@ -199,6 +416,7 @@ def _atom(text, evidence, inherited_direction=None, direction_evidence=None, for
         if m:
             item[field] = m[1].strip()
             work = _blank(work, m.start(), m.end())
+    work = chinese_amount_view(work)
     direction = _direction(work) or inherited_direction
     item['funding_direction'] = direction
     if direction:
@@ -226,6 +444,12 @@ def _atom(text, evidence, inherited_direction=None, direction_evidence=None, for
     conditions, work = _conditions(work)
     if conditions:
         item['pricing_conditions'] = conditions
+    for a, b, total, parts in _repo_amount_lists(work):
+        if 'amount_wan' in item:
+            raise ValueError('multiple amount lists')
+        item.update(amount_wan=total, amount_parts_wan=parts)
+        label = re.search(r'(?:金额|合计|总计|分户|多户)(?:[（(](?:万元|亿元|万|亿|元)[)）])?\s*[:：]?\s*$', work[:a])
+        work = _blank(work, label.start() if label else a, b)
     before_tenor = work
     tenors = list(_TENOR.finditer(work))
     if len(tenors) > 1:
@@ -240,29 +464,9 @@ def _atom(text, evidence, inherited_direction=None, direction_evidence=None, for
         if m:
             item[field] = _wan(m[2], m[3] or m[1] or 'w') if field == 'amount_wan' else float(m[1])
             work = _blank(work, m.start(), m.end())
-    before_metadata = work
     meta, work = _metadata(work)
     item.update(meta)
-    # Amount lists inherit only an explicit shared trailing unit. Do not sum.
-    for m in list(_PARTS.finditer(before_metadata)):
-        if 'amount_parts_wan' in item:
-            raise ValueError('multiple amount lists')
-        parts = re.split(r'\s*\+\s*', m[0].strip())
-        tail = re.fullmatch(r'(' + _N + r')\s*(' + _U + r')', parts[-1], re.I)
-        if not tail:
-            if not all(re.fullmatch(r'\d+(?:,\d{3})*', p.strip()) for p in parts):
-                raise ValueError('amount list without shared unit')
-            shared_unit = 'w'
-        else:
-            shared_unit = tail[2]
-        values = []
-        for part in parts:
-            token = re.fullmatch(r'(' + _N + r')\s*(' + _U + r')?', part.strip(), re.I)
-            if not token[2] and shared_unit.lower() in ('e', '亿', '亿元') and float(token[1].replace(',', '')) >= 100:
-                raise ValueError('ambiguous mixed amount scales')
-            values.append(_wan(token[1], token[2] or shared_unit))
-        item['amount_parts_wan'] = values
-        work = _blank(work, m.start(), m.end())
+
     range_pattern = re.compile(r'(' + _N + r')\s*(' + _U + r')?\s*(?:到|至|-)\s*(' + _N + r')\s*(' + _U + r')', re.I)
     for m in list(range_pattern.finditer(work)):
         if 'amount_min_wan' in item:
@@ -290,11 +494,16 @@ def _atom(text, evidence, inherited_direction=None, direction_evidence=None, for
     for m in list(_NUMBER.finditer(work)):
         raw = m[0].strip()
         field = 'rate_pct' if '.' in raw or raw.endswith('%') else 'amount_wan'
+        if field == 'rate_pct' and 'amount_parts_wan' in item and not (direction or tenors or raw.endswith('%')):
+            raise ValueError('unlabelled decimal following amount list')
         if field in item:
             raise ValueError('unpaired numbers')
-        item[field] = float(raw.rstrip('%').replace(',', ''))
+        num_val = float(raw.rstrip('%').replace(',', ''))
+        if field == 'amount_wan' and num_val < 1.0:
+            raise ValueError('amount below minimum 1 wan')
+        item[field] = num_val
         work = _blank(work, m.start(), m.end())
-    if 'amount_wan' in item and ('amount_parts_wan' in item or 'amount_min_wan' in item):
+    if 'amount_wan' in item and 'amount_min_wan' in item:
         raise ValueError('multiple amount representations')
     # The remaining vocabulary is structural or conversational, not silently
     # discarded business qualifiers. Unrecognised clauses must reach the model.
@@ -353,8 +562,8 @@ def _split_line(line):
 def _price_branches(text):
     # Conditions belong to one base quote, never become independent offers.
     _, price_work = _conditions(text)
-    for m in list(_PARTS.finditer(price_work)):
-        price_work = _blank(price_work, m.start(), m.end())
+    for a, b, _, _ in _repo_amount_lists(price_work):
+        price_work = _blank(price_work, a, b)
     for m in list(_AMOUNT.finditer(price_work)) + list(_TENOR.finditer(price_work)):
         price_work = _blank(price_work, m.start(), m.end())
     rates = list(_RATE.finditer(price_work))
@@ -372,7 +581,7 @@ def _price_branches(text):
     return branches
 
 
-def parse_repo(text: str, *, subject_for=None) -> dict | None:
+def parse_repo(text, *, subject_for=None):
     """Return grounded repo candidates, or None when the grammar is uncertain."""
     if not isinstance(text, str) or not text.strip():
         return None

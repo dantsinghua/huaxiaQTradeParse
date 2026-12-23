@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import argparse
 from datetime import datetime, time as dt_time, timedelta, timezone
+import hashlib
 import http.client
 import io
 import json
@@ -86,6 +87,30 @@ def _check_legacy_turn(row, turn, sessions):
             or type(message.get('source_sequence')) is not int or message['source_sequence'] != row['seq']
             or direction not in ('sent', 'received') or names != (row['sender'], row['receiver'])
             or message.get('raw_text') != row['text']
+            or expected_stamp is None or actual_stamp != expected_stamp):
+        raise BatchError('INVALID_LEGACY_EVIDENCE')
+    sessions[session] = (group, count + 1)
+
+
+def _check_legacy_evidence(row, ev, sessions):
+    session = ev.get('session_id')
+    if not isinstance(session, str) or not session or session != ev.get('conversation_id'):
+        raise BatchError('INVALID_LEGACY_EVIDENCE')
+    declared = row.get('group') or row.get('restored_session') or tuple(sorted((row['sender'], row['receiver'])))
+    group, count = sessions.get(session, (declared, 0))
+    direction = ev.get('message_direction')
+    names = (ev.get('our_trader_name'), ev.get('counterparty_name'))
+    if direction == 'received':
+        names = names[::-1]
+    raw_row_time = row['time']
+    time_only = isinstance(raw_row_time, str) and 'T' not in raw_row_time and ' ' not in raw_row_time.strip()
+    expected_stamp = _align_ms_timestamp(raw_row_time, time_only=time_only)
+    actual_stamp = _align_ms_timestamp(ev.get('message_time'), time_only=time_only)
+    expected_sha = hashlib.sha256(row['text'].encode('utf-8')).hexdigest()
+    if (not declared or group != declared or type(ev.get('turn_no')) is not int or ev['turn_no'] != count + 1
+            or type(ev.get('source_sequence')) is not int or ev['source_sequence'] != row['seq']
+            or direction not in ('sent', 'received') or names != (row['sender'], row['receiver'])
+            or ev.get('raw_text_sha256') != expected_sha
             or expected_stamp is None or actual_stamp != expected_stamp):
         raise BatchError('INVALID_LEGACY_EVIDENCE')
     sessions[session] = (group, count + 1)
@@ -266,19 +291,36 @@ class Tester:
             keys.add(key)
             detail = self.request(f'{batch_id}/rows/{key}', version=snapshot['version'])
             run_id = _identifier(detail.get('run_id'))
-            turn = detail.get('turn') or {}
-            message = turn.get('message') or {}
-            if (detail.get('error') or detail.get('row') != row or run_id in run_ids
-                    or detail.get('workflow_id') != workflow_id or turn.get('workflow_id') != workflow_id
-                    or turn.get('workflow_run_id') != run_id or turn.get('execution_engine') != 'dify-http:' + run_id
-                    or turn.get('domain') != self.domain
-                    or (row.get('terminal') and turn.get('session_id') != row.get('session'))
-                    or message.get('message_id') != batch_id + '-' + key
-                    or not isinstance(turn.get('business_rows'), list)
-                    or not all(isinstance(item, dict) for item in turn['business_rows'])):
+            turn = detail.get('turn')
+            if isinstance(turn, dict):
+                message = turn.get('message') or {}
+                if (detail.get('error') or detail.get('row') != row or run_id in run_ids
+                        or detail.get('workflow_id') != workflow_id or turn.get('workflow_id') != workflow_id
+                        or turn.get('workflow_run_id') != run_id or turn.get('execution_engine') != 'dify-http:' + run_id
+                        or turn.get('domain') != self.domain
+                        or (row.get('terminal') and turn.get('session_id') != row.get('session'))
+                        or message.get('message_id') != batch_id + '-' + key
+                        or not isinstance(turn.get('business_rows'), list)
+                        or not all(isinstance(item, dict) for item in turn['business_rows'])):
+                    raise BatchError('INVALID_WORKFLOW_EVIDENCE')
+                if not row.get('terminal'):
+                    _check_legacy_turn(row, turn, legacy_sessions)
+            elif detail.get('turn_evicted') is True and isinstance(detail.get('turn_evidence'), dict):
+                ev = detail['turn_evidence']
+                if (detail.get('error') or detail.get('row') != row or run_id in run_ids
+                        or detail.get('workflow_id') != workflow_id or ev.get('workflow_id') != workflow_id
+                        or ev.get('workflow_run_id') != run_id or ev.get('execution_engine') != 'dify-http:' + run_id
+                        or ev.get('domain') != self.domain
+                        or (row.get('terminal') and ev.get('session_id') != row.get('session'))
+                        or ev.get('message_id') != batch_id + '-' + key
+                        or ev.get('business_rows_valid') is not True
+                        or type(ev.get('business_row_count')) is not int
+                        or ev['business_row_count'] < 0):
+                    raise BatchError('INVALID_WORKFLOW_EVIDENCE')
+                if not row.get('terminal'):
+                    _check_legacy_evidence(row, ev, legacy_sessions)
+            else:
                 raise BatchError('INVALID_WORKFLOW_EVIDENCE')
-            if not row.get('terminal'):
-                _check_legacy_turn(row, turn, legacy_sessions)
             run_ids.add(run_id)
             _progress(row=ordinal, workflow_id=workflow_id, run_id=run_id)
         if legacy_sessions and len(legacy_sessions) != snapshot['metrics'].get('sessions'):

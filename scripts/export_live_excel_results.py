@@ -14,7 +14,7 @@ import zipfile
 ROOT = Path(__file__).resolve().parents[1]
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
-from scripts.export_excel_results import KIND, LABEL, NS, Workbook, colname, j, scalar
+from scripts.export_excel_results import KIND, LABEL, NS, Workbook, colname, j, sanitize_xml_text, scalar
 
 NOTICE = ('实际输出只来自指定run的results.jsonl；标准答案来自gold，按结果性质分行。'
           '调用失败的actual是批测器兜底，不是模型识别。功能与压测不合并准确率。'
@@ -246,7 +246,7 @@ def validate_snapshot(path, book):
             check_cond(len(data) == len(sheet['rows']) + 4)
             headings = [book.title + '｜' + sheet['name'], sheet['note'], sheet['source']]
             for index, value in enumerate(headings):
-                check_cond(''.join(t.text or '' for t in data[index].findall('.//s:t', ns)) == value)
+                check_cond(''.join(t.text or '' for t in data[index].findall('.//s:t', ns)) == sanitize_xml_text(value))
             check_cond([''.join(t.text or '' for t in cell.findall('.//s:t', ns)) for cell in data[3]] == [
                 label + '\n' + key for key, label in sheet['columns']])
             for index, row in enumerate(sheet['rows'], 5):
@@ -258,7 +258,7 @@ def validate_snapshot(path, book):
                     elif isinstance(value, (int, float)):
                         check_cond(math.isclose(float(cell.find('s:v', ns).text), value, rel_tol=1e-12, abs_tol=1e-12))
                     else:
-                        check_cond(''.join(t.text or '' for t in cell.findall('.//s:t', ns)) == str(value))
+                        check_cond(''.join(t.text or '' for t in cell.findall('.//s:t', ns)) == sanitize_xml_text(value))
                         check_cond(cell.get('t') == 'inlineStr')
                     checked += 1
     return {'file': str(path), 'sha256': sha(path), 'bytes': path.stat().st_size,

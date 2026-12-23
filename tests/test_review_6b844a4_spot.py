@@ -214,17 +214,29 @@ def test_ticket_product_evidence_uses_original_coordinates(raw, names):
         'P-' + n for n in names]
 
 
-# ---------------- P1-5 方向未定的转让单保留本方/对方产品 ----------------
+# ---------------- P1-5 / P1-16 方向未定的转让单保留本方/对方产品（对齐发言人视角） ----------------
 def test_transfer_ticket_without_direction_keeps_labelled_products():
-    deal, = parse_deal_tickets(f'1221+0 102690001.IB {A} 3500 2.31 甲公司 to 乙公司 本方产品：稳健七号 '
-                               f'对方产品：云山基金9号 约定号101', message_direction='received')[0]
-    assert deal['our_direction'] is None
-    assert (deal['our_account_raw'], deal['counterparty_account_raw']) == ('稳健七号', '云山基金9号')
-    s = start([(f'{A} 102690001.IB bid 2.31 3500万', True), ('done', False)])
-    out = turn(s, f'1221+0 102690001.IB {A} 3500 2.31 甲公司 to 乙公司 本方产品：稳健七号 对方产品：云山基金9号 约定号101')
-    booked = out['state']['deals'][-1]['fields']
-    assert (booked['our_direction'], booked['our_account_raw'], booked['counterparty_account_raw']) == (
+    ticket = (f'1221+0 102690001.IB {A} 3500 2.31 甲公司 to 乙公司 本方产品：稳健七号 '
+              f'对方产品：云山基金9号 约定号101')
+    # 本方发出(sent)：说话人即本方，"本方产品"归我方、"对方产品"归对手
+    deal_sent, = parse_deal_tickets(ticket, message_direction='sent')[0]
+    assert deal_sent['our_direction'] is None
+    assert (deal_sent['our_account_raw'], deal_sent['counterparty_account_raw']) == ('稳健七号', '云山基金9号')
+    s_sent = start([(f'{A} 102690001.IB bid 2.31 3500万', True), ('done', False)])
+    out_sent = turn(s_sent, ticket, sent=True)
+    booked_sent = out_sent['state']['deals'][-1]['fields']
+    assert (booked_sent['our_direction'], booked_sent['our_account_raw'], booked_sent['counterparty_account_raw']) == (
         'bid', '稳健七号', '云山基金9号')
+
+    # 对手发出(received)且双方均无本方品牌标识：按发言人视角，对手所称"本方产品"归对手、"对方产品"归我方
+    deal_recv, = parse_deal_tickets(ticket, message_direction='received')[0]
+    assert deal_recv['our_direction'] is None
+    assert (deal_recv['our_account_raw'], deal_recv['counterparty_account_raw']) == ('云山基金9号', '稳健七号')
+    s_recv = start([(f'{A} 102690001.IB bid 2.31 3500万', True), ('done', False)])
+    out_recv = turn(s_recv, ticket, sent=False)
+    booked_recv = out_recv['state']['deals'][-1]['fields']
+    assert (booked_recv['our_direction'], booked_recv['our_account_raw'], booked_recv['counterparty_account_raw']) == (
+        'bid', '云山基金9号', '稳健七号')
 
 
 # ---------------- P1-6 行身份缓存不被就地污染 ----------------

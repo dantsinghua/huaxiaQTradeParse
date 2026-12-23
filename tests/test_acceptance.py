@@ -222,22 +222,22 @@ class NumbersAndImagesAcceptance(unittest.TestCase):
                 self.assertIsNone(guard.preprocess('m', text, 'text', 'received'))
 
     def test_contract_amount_table(self):
-        for raw, expected in [('5k', .5), ('1.25kw', 1250), ('2e', 20000), ('3亿', 30000),
-                              ('3000', 3000), ('1000元', .1), ('5万元', 5), ('0.5亿元', 5000), ('１，０００Ｗ', 1000)]:
+        for raw, expected in [('5k', 5000), ('1.25kw', 1250), ('2e', 20000), ('3亿', 30000),
+                              ('3000', 3000), ('10000元', 1), ('5万元', 5), ('0.5亿元', 5000), ('１，０００Ｗ', 1000)]:
             with self.subTest(raw=raw):
                 self.assertEqual(guard.amount_to_wan(raw), expected)
 
     def test_amount_negative_or_ambiguous_rejected(self):
-        for raw in ('-1万', '3000+1+3亿', 'nan', 'inf'):
+        for raw in ('-1万', '1000元', '5000元', '3000+1+3亿', 'nan', 'inf'):
             with self.subTest(raw=raw), self.assertRaises(ValueError):
                 guard.amount_to_wan(raw)
 
     def test_explicit_unit_conflict_not_success(self):
-        """AR06：5k不能携带模型误填的5000万元成功返回。"""
+        """AR06：5k（5000万）不能携带模型误填的50000万元成功返回。"""
         text = '出隔夜5k'
-        out = guard.validate(proposal(text, funding_direction='出', amount_wan=5000), 'm', text)
+        out = guard.validate(proposal(text, funding_direction='出', amount_wan=50000), 'm', text)
         if out['processing_status'] != 'parse_error':
-            self.assertEqual(out['items'][0]['amount_wan'], .5, out)
+            self.assertEqual(out['items'][0]['amount_wan'], 5000, out)
 
     def test_discount_table_and_conflict(self):
         for raw, expected in [('95折', .95), ('9折', .9), ('打折-5', .95), ('打折-10', .9), ('折扣价95', .95), ('93.31', .9331)]:

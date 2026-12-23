@@ -159,7 +159,8 @@ def parse_evidence_volume_wan(evidence: str) -> float | None:
             # 债券口语中 "量的话三千吧" / "五千" 与 "3k" / "5k" 同义，单位即万元（3000 万 / 5000 万）
             return val
     if re.fullmatch(r'\d+(?:\.\d+)?', ev):
-        return float(ev)
+        val = float(ev)
+        return val if (val == 0.0 or val >= 1.0) else None
     return None
 
 

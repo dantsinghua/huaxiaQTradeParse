@@ -14,6 +14,7 @@ from contextlib import contextmanager
 from dataclasses import dataclass, field
 
 from huaxia.context_client import DIFY_QUOTA_EXHAUSTED, DifyRunError, is_dify_quota_exhausted
+from huaxia.parser_router import PARSER_TO_DOMAIN, normalize_parser_target
 
 
 class SessionBusy(RuntimeError):
@@ -177,7 +178,7 @@ class TesterJobs:
         return self._active.get(key) or self._finished.get(key) or self._failed.get(key)
 
     @contextmanager
-    def _lookup(self, key):
+    def _lookup(self, key, *, retry_digest=None):
         """查询数据库时放开任务锁。仅同一会话在此次读取结束前不能重置。"""
         scope = key[:2]
         with self._lock:
@@ -186,9 +187,15 @@ class TesterJobs:
             self._reading[scope] += 1
             job = self._cached(key)
         try:
-            stored = self._stored(key) if job is None or job.state == 'unknown' else None
+            # 事务失败的同内容重提必须先回查持久回执。结果未知、已提交、不同报文均不得重跑。
+            retry = (job is not None and job.digest == retry_digest and job.state == 'failed'
+                     and job.code == 500 and job.stage == 'database' and self.hub.db_store is not None)
+            stored = self._stored(key) if job is None or job.state == 'unknown' or retry else None
             with self._lock:
                 cached = self._cached(key)
+                if retry and cached is job:
+                    self._failed.pop(key, None)
+                    cached = None
                 if stored and cached and cached.state == 'unknown' and stored.digest == cached.digest:
                     cached = stored
                 yield cached or stored
@@ -208,12 +215,17 @@ class TesterJobs:
         route = body.get('route_decision')
         if isinstance(route, dict) and route.get('domain', key[0]) != key[0]:
             return 409, {'error': 'PARSE_DOMAIN_CONFLICT'}
+        if not isinstance(route, dict) or not route.get('domain'):
+            target = body.get('target_parser') if body.get('target_parser') is not None else body.get('parser')
+            parser_domain = PARSER_TO_DOMAIN.get(normalize_parser_target(target))
+            if parser_domain and parser_domain != key[0]:
+                return 409, {'error': 'PARSE_DOMAIN_CONFLICT'}
         # 入队前先解析等待上限：配置乱写时回落默认值，不能在任务已入队后才抛异常。
         wait_timeout = _wait_timeout_seconds() if wait else 0.0
         payload = {**body, 'session_id': key[1], 'message_id': key[2]}
         digest = hashlib.sha256(json.dumps(payload, sort_keys=True, ensure_ascii=False).encode()).hexdigest()
         future = None
-        with self._lookup(key) as job:
+        with self._lookup(key, retry_digest=digest) as job:
             if job is not None and job.digest != digest:
                 return 409, {'error': 'MESSAGE_ID_CONFLICT'}
             if job is None:

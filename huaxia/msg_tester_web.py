@@ -237,8 +237,12 @@ class ReceiverGatewayClient:
         eff_timeout = self.timeout if timeout is None else timeout
         try:
             with self._opener.open(req, timeout=eff_timeout) as resp:
-                if urllib.parse.urlsplit(req.full_url).path.endswith('/v1/identity/config'):
-                    self.supports_replay = resp.headers.get('X-Huaxia-Tester-Replay') == '1'
+                headers = getattr(resp, 'headers', None)
+                replay_hdr = headers.get('X-Huaxia-Tester-Replay') if headers is not None else None
+                if replay_hdr is not None:
+                    self.supports_replay = replay_hdr == '1'
+                elif req.get_method() == 'GET' and urllib.parse.urlsplit(req.full_url).path.endswith('/v1/identity/config'):
+                    self.supports_replay = False
                 return resp.status, json.loads(resp.read().decode('utf-8'))
         except urllib.error.HTTPError as he:
             try:
@@ -593,12 +597,24 @@ def make_tester_handler(
                 restore_money_display(event.get('turn'))
             return self._send_json(code, result, {'Cache-Control': 'no-store'})
 
-        def _read_bytes(self) -> bytes:
-            try:
-                length = int(self.headers.get('Content-Length') or '0')
-            except ValueError:
-                return b''
-            if length <= 0 or length > 160 * 1024 * 1024:
+        def _content_length(self) -> int:
+            raw_len = (self.headers.get('Content-Length') or '').strip()
+            if not raw_len:
+                if 'chunked' in (self.headers.get('Transfer-Encoding') or '').lower():
+                    self.close_connection = True
+                    raise BatchError(411, 'LENGTH_REQUIRED')
+                return 0
+            if not raw_len.isascii() or not raw_len.isdigit():
+                self.close_connection = True
+                raise BatchError(400, 'INVALID_CONTENT_LENGTH')
+            return int(raw_len)
+
+        def _read_bytes(self, max_bytes: int = 160 * 1024 * 1024) -> bytes:
+            length = self._content_length()
+            if length > max_bytes:
+                self.close_connection = True
+                raise BatchError(413, 'PAYLOAD_TOO_LARGE')
+            if length == 0:
                 return b''
             return self.rfile.read(length)
 
@@ -650,7 +666,7 @@ def make_tester_handler(
                 if not is_get and (path == '/api/batch/import' or path.endswith('/labels')):
                     if self.headers.get_content_type() != 'application/octet-stream':
                         raise BatchError(400, '请一次上传一个 Excel 文件。')
-                    length = int(self.headers.get('Content-Length') or 0)
+                    length = self._content_length()
                     if length > BATCH_MAX_BYTES:
                         # 在现有请求上限内流式丢弃超限内容，避免上传端只收到管道断开，拿不到 413 提示。
                         if length <= 160 * 1024 * 1024:
@@ -663,7 +679,7 @@ def make_tester_handler(
                         self.close_connection = True
                         raise BatchError(413, '单个 Excel 文件不能超过 16 MiB。')
                     name = param('filename')
-                    raw = self._read_bytes()
+                    raw = self._read_bytes(max_bytes=BATCH_MAX_BYTES)
                     try:
                         own_identity = _fetch_own_identity()
                         options = {'domain': domain}
@@ -671,8 +687,12 @@ def make_tester_handler(
                             options['identity_profile'] = own_identity
                         if path == '/api/batch/import':
                             mode, trader = param('mode', 'auto'), param('trader')
-                            if own_identity is not None and getattr(batches.load, '__func__', None) is BatchService.load:
-                                obj = batches.register(*import_workbook(name, raw, mode, trader, **options))
+                            if getattr(batches.load, '__func__', None) is BatchService.load:
+                                obj = batches.register(
+                                    *import_workbook(name, raw, mode, trader, **options),
+                                    trader=trader,
+                                    identity_profile=own_identity,
+                                )
                             else:
                                 obj = batches.load(name, raw, mode, trader)
                         else:
@@ -680,7 +700,8 @@ def make_tester_handler(
                             if not match:
                                 raise BatchError(404, '找不到批次，请重新上传。')
                             job = batches.get(match[1])
-                            _, labels = import_workbook(name, raw, 'gold', **options)
+                            trader = param('trader') or getattr(job, 'trader', '') or ''
+                            _, labels = import_workbook(name, raw, 'gold', trader, **options)
                             obj = job.attach(labels)
                     except ValueError as exc:
                         raise BatchError(400, str(exc)) from None
@@ -918,7 +939,18 @@ def make_tester_handler(
             qs = urllib.parse.parse_qs(parsed.query)
             if path.startswith('/api/batch/'):
                 return self._batch(path, qs)
-            raw = self._read_bytes()
+            if path == '/api/es/sync-upload':
+                max_body = 160 * 1024 * 1024
+            elif path in ('/api/parse-import-file', '/api/import-file'):
+                max_body = BATCH_MAX_BYTES
+            elif path in ('/api/messages/parse', '/api/collectors/messages', '/api/parse-import-text', '/api/import-text'):
+                max_body = 32 * 1024 * 1024
+            else:
+                max_body = 4 * 1024 * 1024
+            try:
+                raw = self._read_bytes(max_bytes=max_body)
+            except BatchError as exc:
+                return self._send_json(exc.status, {'error': str(exc)})
             if path in ('/api/live/mode', '/api/live/resolve'):
                 return self._live(path, qs, raw)
             retry_mq = path.startswith('/api/mq/messages/') and path.endswith('/retry')

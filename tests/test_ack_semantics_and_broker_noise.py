@@ -308,11 +308,13 @@ class SpotTransparentContextTests(unittest.TestCase):
 # 对方纯应答语（可经“你看看/你考虑下”透明消息回溯）-> 生效，amendment_results applied 且 source=ack_confirmation；
 # 对方否定/还价/有内容的其他话 -> 提议失效；提议方自己发应答语不算确认；不带数值的疑问按 G8 丢弃。
 # 基线询价：青禾2号 出 7D 3000万 1.5%（money_open）。
+# 仅另报期限和利率时另建报价。原输入和原量价期望保留用于独立报价验收。
+MONEY_NEW_TENOR = ('隔夜1.6要不要', {'tenor': '1D', 'rate_pct': 1.6})
 MONEY_PENDING_PROPOSALS = (
     ('1.52行吗', {'rate_pct': 1.52}),
     ('4000万可以吗', {'amount_wan': 4000}),
     ('这笔改成14天行不行', {'tenor': '14D'}),
-    ('隔夜1.6要不要', {'tenor': '1D', 'rate_pct': 1.6}),
+    (f"把这笔期限改成隔夜，利率改为{MONEY_NEW_TENOR[1]['rate_pct']}%可以吗？", MONEY_NEW_TENOR[1]),
 )
 MONEY_BASE_FIELDS = {'amount_wan': 3000, 'rate_pct': 1.5, 'tenor': '7D'}
 MONEY_REJECTIONS = ('不行', '算了', '不要了', '1.55吧', '3500万', '我问问', '今天资金面怎么样')
@@ -338,6 +340,80 @@ def is_ack_confirmation(result):
                for a in result.get('amendment_results') or [])
 
 
+class IndependentTenorQuoteTests(unittest.TestCase):
+    def _overnight(self, side, *, seed=False, reference=False):
+        text, expected = MONEY_NEW_TENOR
+        state = money_open()
+        if seed:
+            prior = mm('seed', f"出7D {MONEY_BASE_FIELDS['rate_pct']}", side, 1)
+            _, state = money_step(prior, state)
+            self.assertEqual(len(state['quotes']), 1)
+            self.assertEqual(state['quotes'][0]['fields']['tenor'], '7D')
+            self.assertEqual(state['quotes'][0]['fields']['rate_pct'], MONEY_BASE_FIELDS['rate_pct'])
+        before = copy.deepcopy(state)
+        self.assertEqual(money_fields(before), MONEY_BASE_FIELDS)
+        msg = mm('overnight', text, side, 2)
+        if reference:
+            msg['reply_to_message_id'] = 'seed'
+        result, after = money_step(msg, state)
+        self.assertEqual(len(after['inquiries']), 1)
+        old = before['inquiries'][0]
+        current = after['inquiries'][0]
+        for key in ('inquiry_id', 'status', 'fields'):
+            self.assertTrue(current[key] == old[key], key)
+        self.assertFalse(after.get('deals'))
+        self.assertEqual(len(after['quotes']), len(before['quotes']) + 1)
+        if seed:
+            self.assertTrue(after['inquiries'] == before['inquiries'])
+            self.assertTrue(after['quotes'][0] == before['quotes'][0])
+        fresh = after['quotes'][-1]
+        qid = fresh['quote_id']
+        self.assertTrue(qid and fresh['business_quote_id'])
+        self.assertNotEqual(qid, current['inquiry_id'])
+        self.assertNotIn(qid, [q['quote_id'] for q in before['quotes']])
+        self.assertNotIn(fresh['business_quote_id'], [q['business_quote_id'] for q in before['quotes']])
+        self.assertNotEqual(fresh['business_quote_id'], current['business_quote_id'])
+        self.assertIs(fresh.get('independent_offer'), True)
+        self.assertEqual(fresh['source_message_id'], msg['message_id'])
+        self.assertEqual(fresh['message_direction'], side)
+        self.assertEqual([q['quote_id'] for q in result['quote_results']], [qid])
+        self.assertEqual([link['quote_id'] for link in result['money_row_links']], [qid])
+        self.assertFalse(result['money_row_links'][0].get('inquiry_id'))
+        self.assertFalse(result.get('amendment_results'))
+        self.assertFalse(result.get('deal_results'))
+        for rec in (fresh, result['quote_results'][0]):
+            for key, value in expected.items():
+                self.assertEqual(rec['fields'][key], value)
+        return after
+
+    def _assert_isolated(self, state, replies):
+        before = copy.deepcopy(state)
+        for n, (side, text) in enumerate(replies, 3):
+            result, state = money_step(mm(f'ack-{n}', text, side, n), state)
+            self.assertFalse(is_ack_confirmation(result))
+            self.assertFalse(result.get('deal_results'))
+            for key in ('inquiries', 'quotes', 'deals'):
+                self.assertTrue(state[key] == before[key], key)
+
+    def test_new_quote_survives_ordinary_replies_with_and_without_reference(self):
+        for side in ('sent', 'received'):
+            for seed, reference in ((False, False), (True, False), (True, True)):
+                state = self._overnight(side, seed=seed, reference=reference)
+                for sender in (side, OPPOSITE[side]):
+                    for index, ack in enumerate(ACKS):
+                        with self.subTest(side=side, seed=seed, reference=reference, sender=sender, index=index):
+                            self._assert_isolated(copy.deepcopy(state), [(sender, ack)])
+
+    def test_invites_do_not_turn_new_quote_into_a_change(self):
+        state = self._overnight('received', seed=True)
+        bridges = [[invite] for invite in INVITES] + [list(INVITES[:2])]
+        for i, bridge in enumerate(bridges):
+            for j, ack in enumerate(TRANSPARENT_ACKS):
+                with self.subTest(bridge=i, index=j):
+                    replies = [('received', token) for token in bridge] + [('sent', ack)]
+                    self._assert_isolated(copy.deepcopy(state), replies)
+
+
 class MoneyPendingProposalTests(unittest.TestCase):
     def _assert_base(self, st, label):
         f = money_fields(st)
@@ -351,7 +427,7 @@ class MoneyPendingProposalTests(unittest.TestCase):
 
     def test_proposal_turn_does_not_apply(self):
         for side in ('received', 'sent'):
-            for text, _ in MONEY_PENDING_PROPOSALS:
+            for text, _ in (*MONEY_PENDING_PROPOSALS, MONEY_NEW_TENOR):
                 with self.subTest(side=side, proposal=text):
                     results, st = money_chain([(side, text)])
                     self._assert_base(st, '疑问式提议发出当轮不生效')
@@ -369,14 +445,14 @@ class MoneyPendingProposalTests(unittest.TestCase):
 
     def test_proposer_own_ack_does_not_confirm(self):
         for side in ('received', 'sent'):
-            for text, _ in MONEY_PENDING_PROPOSALS:
+            for text, _ in (*MONEY_PENDING_PROPOSALS, MONEY_NEW_TENOR):
                 for ack in ('好', 'OK', '1'):
                     with self.subTest(side=side, proposal=text, ack=ack):
                         _, st = money_chain([(side, text), (side, ack)])
                         self._assert_base(st, '提议方自己发应答语不算确认')
 
     def test_rejection_counter_offer_or_content_voids_proposal(self):
-        for text, expect in MONEY_PENDING_PROPOSALS:
+        for text, expect in (*MONEY_PENDING_PROPOSALS, MONEY_NEW_TENOR):
             for rej in MONEY_REJECTIONS:
                 with self.subTest(proposal=text, reply=rej):
                     _, st = money_chain([('received', text), ('sent', rej)])
@@ -406,7 +482,7 @@ class MoneyPendingProposalTests(unittest.TestCase):
                     self._assert_applied(st, expect, '连续透明消息仍可回溯')
 
     def test_self_process_or_content_after_invite_blocks_backtrack(self):
-        for text, _ in MONEY_PENDING_PROPOSALS:
+        for text, _ in (*MONEY_PENDING_PROPOSALS, MONEY_NEW_TENOR):
             cases = [[('received', text), ('sent', w), ('received', '好')] for w in SELF_PROCESS] + \
                     [[('received', text), ('received', '你看看'), ('received', c), ('sent', '好')] for c in ('我问问', '今天资金面怎么样')]
             for turns in cases:

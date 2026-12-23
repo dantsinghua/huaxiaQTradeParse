@@ -17,21 +17,150 @@ QC_NUM = r'(?:\d{1,3}(?:,\d{3})+|\d+)(?:\.\d+)?'
 QC_AMOUNT = QC_NUM + r'\s*(?:kw|k|w|e|亿元|万元|亿|万|元)?'
 QC_AMOUNT_TIGHT = QC_NUM + r'(?:\s*(?:kw|k|w|e|亿元|万元|亿|万|元))?'
 QC_PREFIX = r'(小于等于|大于等于|不高于|不超过|不低于|不少于|低于|小于|高于|大于|超过|至多|至少|<=|>=|≤|≥|<|>)'
-QC_SUFFIX = r'(以下|以内|以上|起)'
+QC_SUFFIX = r'(及以下|及以上|以下|以内|以上|起)'
 # 可选前缀自带尾随空白，不与下一段空白并列；数字只在数串起点开始匹配。保证长空白、长数字串下为线性时间。
 QC_RULE = re.compile(r'(?:(?:本期|本档|该期|该档)\s*)?(?:(?:单笔(?:金额|量)?|金额|量)\s*)?(?:'+QC_PREFIX+r'\s*(?<![\d,.])('+QC_AMOUNT_TIGHT+r')|(?<![\d,.])('+QC_AMOUNT_TIGHT+r')\s*'+QC_SUFFIX+r')\s*(?:的\s*)?(?:([+＋\-－]|加|减)\s*(?<![\d,.])('+QC_NUM+r')\s*bp|(?:(?:报价|报|利率)\s*)?(?<![\d,.])('+QC_NUM+r')\s*%)', re.I)
 QC_OPERATORS = {'低于':'lt','小于':'lt','<':'lt','不高于':'lte','不超过':'lte','至多':'lte','小于等于':'lte','<=':'lte','≤':'lte','以下':'lte','以内':'lte',
+                '及以上':'gte','及以下':'lte',
                 '高于':'gt','大于':'gt','超过':'gt','>':'gt','不低于':'gte','不少于':'gte','至少':'gte','大于等于':'gte','>=':'gte','≥':'gte','以上':'gte','起':'gte'}
 QC_EXTRA = ('tenor_min','tenor_max','tenor_options','amount_parts_wan','amount_min_wan','amount_max_wan','min_ticket_wan',
             'quote_party_raw','collateral_types','rating_requirement_raw','issuer_requirements_raw','account_requirements_raw',
             'counterparty_requirements_raw','custody_market','tags','other_requirements_raw')
 
+# 按行读有明确条件的行情。条件只限定该档，不是给对手的可成交数量。
+_QC_PERIOD = re.compile(r'隔夜|O/N|(?<![a-z])ON(?![a-z])|[1-9]\d{0,2}\s*(?:个月|天|日|月|D|M)', re.I)
+_QC_SIZE = QC_NUM + r'\s*(?:kw|k|w|e|亿元|万元|亿|万|元)'
+_QC_LIMIT = re.compile(
+    r'(?:(单笔(?:金额|量)?|起量|起点|起订量|最低)\s*[:：]?\s*)?'
+    r'(?:' + QC_PREFIX + r'\s*)?(' + _QC_SIZE + r')\s*' + QC_SUFFIX + r'?', re.I)
+_QC_RATE = re.compile(r'(\d{1,2}(?:\.\d+)?)[%％]?')
+_QC_COLLATERAL = re.compile(r'政策性金融债|金融债|利率债?|信用债?|国债|国开债?|政金债?|同业存单|存单|地方债|城投债?|二级资本债|二永债?|永续债|中票|短融')
+_QC_RATING = re.compile(r'(?<![A-Z])(?:AAA|AA|A)[+＋\-－]?(?![A-Z])', re.I)
+
+
+def qc_pledge_terms(raw):
+    """报价和承接均用相同的押品名称及评级，不将 AA 与 AA+ 混用。"""
+    kinds = {'信用': '信用债', '利率': '利率债', '同业存单': '存单',
+             '国开': '国开债', '政金': '政金债', '政策性金融债': '政金债'}
+    # “利率1.5”本身并非押品要求。
+    values = [kinds.get(m[0], m[0]) for m in _QC_COLLATERAL.finditer(raw)
+              if m[0] != '利率' or re.search(r'[押压]\s*$', raw[:m.start()])]
+    grades = [x.upper().replace('＋', '+').replace('－', '-') for x in _QC_RATING.findall(raw)]
+    return list(dict.fromkeys(values)), list(dict.fromkeys(grades))
+
+
+def qc_pledge_action(raw):
+    """从承接短句中剥离完整押品限定，保留原文供档位资格核验。"""
+    return re.sub(r'[押压](?:(?:' + _QC_COLLATERAL.pattern +
+                  r')|(?:(?:AAA|AA|A)[+＋\-－]?(?![A-Z]))){1,2}', '', raw, flags=re.I)
+
+
+def qc_tier_eligible(fields, amount, raw):
+    gate = fields.get('ticket_condition')
+    if gate and not qc_matches({'amount_condition': gate}, amount):
+        return False
+    types = fields.get('collateral_types') or []
+    grade = fields.get('rating_requirement_raw')
+    if not types and not grade:
+        return True
+    if not raw or re.search(r'不(?:能|再|想|可|用)?[押压]|不收|不接受|不含|除外|不要|或者|不再用|不能用|拒绝', raw):
+        return False
+    given_types, grades = qc_pledge_terms(raw)
+    return (not types or given_types == types) and (not grade or grades == [grade])
+
+
+def _qc_tier_line(line):
+    """只接受能完整解释的一行。混有询价动作、否定、第二个数值或未知条件时退回原流程。"""
+    periods = list(_QC_PERIOD.finditer(line))
+    if len(periods) != 1:
+        return None
+    rest = _QC_PERIOD.sub(' ', line)
+    size = _QC_LIMIT.search(rest)
+    gate = None
+    if size:
+        label, before, token, after = size.groups()
+        if not (label or before or after):
+            return None
+        if before and after and QC_OPERATORS[before] != QC_OPERATORS[after]:
+            return None
+        try:
+            gate = (QC_OPERATORS.get(before or after, 'gte'), qc_wan(token))
+        except ValueError:
+            return None
+        rest = rest[:size.start()] + ' ' + rest[size.end():]
+    dirs = re.findall(r'借出|出借|融入|融出|借|出', rest)
+    if len(dirs) > 1 and (len(set(dirs)) != 1 or not re.search(r'(?:正常|普通|常规)出', rest)):
+        return None
+    normal = bool(re.search(r'正常|普通|常规', rest))
+    kinds, grades = qc_pledge_terms(rest)
+    if len(grades) > 1 or len(kinds) > 1:
+        return None
+    if re.search(r'[押压]', rest) and not (kinds or grades):
+        return None
+    rest = _QC_RATING.sub(' ', _QC_COLLATERAL.sub(' ', rest))
+    rest = re.sub(r'来不来|要不要|正常量?|普通量?|常规量?|借出|出借|融入|融出|借|出|押券|押|压|报价|利率|年化', ' ', rest)
+    rate = _QC_RATE.fullmatch(rest.strip(' \t,，。！!？?~～:：'))
+    if not rate or ('.' not in rate[1] and not rate[0].endswith(('%', '％'))):
+        return None
+    return {'kind': 'REPO_QUOTE', 'tenor': periods[0][0], 'rate_pct': float(rate[1]),
+            'funding_direction': ('借' if dirs[0] in ('借', '融入') else '出') if dirs else None,
+            'collateral_types': kinds, 'rating_requirement_raw': grades[0] if grades else None,
+            'evidence_text': line, 'pricing_conditions': [], '_gate': gate, '_normal': normal}
+
+
+def _qc_tiers(raw, engine):
+    if not re.search(r'[\n;；]', raw) or not re.search(
+            r'单笔|起量|起订|起点|最低|正常|普通|常规|以上|以下|以内|[押压]|AAA?|利率债|信用债|存单|' + QC_PREFIX, raw, re.I):
+        return None
+    lines = [x.strip() for x in re.split(r'[\n;；]+', raw) if x.strip()]
+    if not 2 <= len(lines) <= 40 or any(len(x) > 160 for x in lines):
+        return None
+    header = lines.pop(0) if lines[0] in ('出', '借') else None
+    if len(lines) < 2:
+        return None
+    items = [_qc_tier_line(line) for line in lines]
+    if not all(items):
+        return None
+    directions = {x['funding_direction'] for x in items if x['funding_direction']}
+    if header:
+        directions.add(header)
+    if len(directions) != 1 or not any(x['_gate'] or x['collateral_types'] or x['rating_requirement_raw'] for x in items):
+        return None
+    # 只有同期限、同方向、同押品的唯一大额与正常量两档才能互补。
+    groups = {}
+    for item in items:
+        item['funding_direction'] = next(iter(directions))
+        item['tenor'] = engine['_tenor'](item['tenor'])
+        key = item['tenor'], tuple(item['collateral_types']), item['rating_requirement_raw']
+        groups.setdefault(key, []).append(item)
+    for group in groups.values():
+        floors = [x['_gate'] for x in group if x['_gate'] and x['_gate'][0] in ('gte', 'gt')]
+        for item in group:
+            gate = item['_gate']
+            if item['_normal'] and not gate:
+                if len(group) != 2 or len(floors) != 1:
+                    return None
+                op, value = floors[0]
+                gate = ('lt' if op == 'gte' else 'lte', value)
+            if gate:
+                op, value = gate
+                item['ticket_condition'] = {'field': 'single_amount_wan', 'operator': op, 'value': value, 'unit': '万元'}
+                if op == 'gte':
+                    item['min_ticket_wan'] = value
+                if op == 'lt':
+                    item['max_ticket_exclusive_wan'] = value
+                unit = f'{value / 10000:g}亿' if value >= 10000 else f'{value:g}万'
+                item['ticket_label'] = '单笔' + {'gt': '>', 'gte': '≥', 'lt': '<', 'lte': '≤'}[op] + unit
+    return items
+
 
 def qc_wan(text):
     m=re.fullmatch(r'('+QC_NUM+r')\s*(kw|k|w|e|亿元|万元|亿|万|元)?',text.strip(),re.I)
     if not m:raise ValueError('CONDITION_AMOUNT_INVALID')
-    units={'k':'.1','kw':'1000','w':'1','e':'10000','万元':'1','亿元':'10000','万':'1','亿':'10000','元':'.0001'}
-    return float(Decimal(m[1].replace(',',''))*Decimal(units[(m[2] or 'w').lower()]))
+    units={'k':'1000','kw':'1000','w':'1','e':'10000','万元':'1','亿元':'10000','万':'1','亿':'10000','元':'.0001'}
+    val=Decimal(m[1].replace(',',''))*Decimal(units[(m[2] or 'w').lower()])
+    if val<Decimal('1'):raise ValueError('AMOUNT_BELOW_MIN')
+    return float(val)
 
 
 def qc_decimal(value):
@@ -47,7 +176,8 @@ def qc_rules(raw):
         operator=QC_OPERATORS[m[1] or m[4]];amount_text=(m[2] or m[3]).strip()
         explicit_unit=bool(re.search(r'(?:kw|k|w|e|亿元|万元|亿|万|元)$',amount_text,re.I))
         if not explicit_unit and '.' in amount_text and not re.search(r'单笔|金额|量',m[0]):continue
-        amount=qc_wan(amount_text)
+        try:amount=qc_wan(amount_text)
+        except ValueError:continue
         rule={'amount_'+operator+'_wan':amount,'amount_condition':{'field':'single_amount_wan','operator':operator,'value':amount,'unit':'万元'},'condition_raw':m[0].strip()}
         if m[5]:
             signed=Decimal(m[6].replace(',',''))*(-1 if m[5] in ('-','－','减') else 1)
@@ -193,7 +323,7 @@ def qc_items(raw, *, subject_for=None):
     return items
 
 
-def structured_quote_events(message,engine,state=None):
+def structured_quote_events(message,engine,state=None, *, independent_only=False):
     strip_broker = globals().get('cg_strip_broker')
     question = globals().get('CG_INSTRUCTION_QUESTION')
     if strip_broker is None:
@@ -201,7 +331,10 @@ def structured_quote_events(message,engine,state=None):
     raw = strip_broker(message['raw_text'])
     profile = extract_identity_profile(message, state)
     asking = question.search(raw)
-    items = qc_items(raw, subject_for=lambda name: None if asking else _qc_subject(name, profile))
+    tiers = _qc_tiers(raw, engine) if message.get('source_text_complete') is not False else None
+    if independent_only and not tiers:
+        return None
+    items = tiers or qc_items(raw, subject_for=lambda name: None if asking else _qc_subject(name, profile))
     if items is None:return None
     state=state or {};events=[];parent=None
     if state.get('inquiries') and len(items)==1:
@@ -224,7 +357,6 @@ def structured_quote_events(message,engine,state=None):
             direction=direction if local else ('出' if direction=='借' else '借')
         core={k:item[k] for k in ('tenor','amount_wan','rate_pct') if item.get(k) is not None}
         if direction:core['funding_direction']=direction
-        if item.get('amount_parts_wan'):core.pop('amount_wan',None)
         details={k:copy.deepcopy(item.get(k,[] if k in ('tenor_options','amount_parts_wan','collateral_types','tags') else None)) for k in QC_EXTRA}
         conditions=copy.deepcopy(item.get('pricing_conditions',[]))
         if parent:
@@ -236,7 +368,14 @@ def structured_quote_events(message,engine,state=None):
             previous=[copy.deepcopy(r) for r in parent['fields'].get('pricing_conditions',[])
                       if (r['amount_condition']['operator'],r['amount_condition']['value']) not in keys]
             conditions=previous+conditions
-        additional=qc_additional(dict(item,**{k:v for k,v in details.items() if v is not None}),message['raw_text'])
+        additional=qc_additional(dict(item,**{k:v for k,v in details.items() if v is not None}),
+                                 item['evidence_text'] if tiers else message['raw_text'])
+        if tiers:
+            for k in ('ticket_condition', 'ticket_label', 'max_ticket_exclusive_wan'):
+                if k in item:
+                    details[k] = item[k]
+            if 'ticket_condition' in item:
+                additional['single_amount'] = dict(item['ticket_condition'])
         details['collateral_types']=list(additional['collateral']['allowed_types'])
         if item.get('_shared_scope'):additional['scope']={'type':'shared_suffix_candidate','status':'unresolved'};additional['unresolved'].append('scope')
         if any(c['basis_status']=='missing' for c in conditions):additional['unresolved'].append('pricing_conditions.base_rate_pct')
@@ -245,4 +384,6 @@ def structured_quote_events(message,engine,state=None):
             condition.setdefault('base_source_message_ids',[message['message_id']] if condition['base_rate_pct'] is not None else [])
         details.update(additional_conditions=additional,pricing_conditions=conditions)
         events.append({'event_type':'quote','fields':core,'quote_details':details,'structured_quote_index':index,'base_quote_id':parent['quote_id'] if parent else None})
+        if tiers:
+            events[-1]['independent_offer'] = True
     return events

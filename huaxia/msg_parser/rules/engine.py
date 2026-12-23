@@ -6,7 +6,7 @@ import dataclasses
 import json
 from typing import Any
 
-from huaxia.workflow_wire import loads_workflow_object
+from huaxia.workflow_wire import loads_workflow_object, restore_workflow_side_outputs
 
 from huaxia.spot_bond_context import (
     RULE_HINTS,
@@ -152,21 +152,7 @@ class RuleEngine:
             enriched = _enrich_with_master_data(raw_out, master_data_json)
             enriched = _apply_spot_canonical_enrichment(enriched, msg)
         packed = _spot_output_pack(enriched)
-        res = loads_workflow_object(packed['result_json'], 'result')
-        if 'entity_lookup_requests' not in res and packed.get('entity_lookup_requests_json'):
-            try:
-                parsed_reqs = json.loads(packed['entity_lookup_requests_json'])
-                if isinstance(parsed_reqs, list):
-                    res['entity_lookup_requests'] = parsed_reqs
-            except (TypeError, ValueError):
-                pass
-        if 'deal_results' not in res and packed.get('deal_results_json'):
-            try:
-                parsed_deals = json.loads(packed['deal_results_json'])
-                if isinstance(parsed_deals, list):
-                    res['deal_results'] = parsed_deals
-            except (TypeError, ValueError):
-                pass
+        res = restore_workflow_side_outputs(loads_workflow_object(packed['result_json'], 'result'), packed)
         st_after = loads_workflow_object(packed['state_json'], 'state')
         res['state'] = st_after
 

@@ -168,10 +168,35 @@ def order_terminal_items(items: list[dict]) -> None:
         a.update(session=sid, seq=counters[sid], mid=f'm{idx}')
 
 
-def _inherit_plain_five_dates(items: list[dict]) -> None:
-    """纯时分秒行按 (our, peer) 继承同双方已带日期行的基准日期，不能打上运行当天的系统日期。
+def _plain_five_stamp_dt(stamp: str) -> datetime | None:
+    if not stamp:
+        return None
+    dt = datetime.fromisoformat(stamp if 'T' in stamp else '2000-01-01T' + stamp)
+    return dt.replace(tzinfo=_LOCAL) if dt.tzinfo is None else dt
 
-    取同表源行距离最近的带日期行（等距时取上方行）；同表没有时取其他表同双方的带日期行。
+
+def _is_plain_five_group_reversed(group: list[dict]) -> bool:
+    dated_rows = [d for d in group if 'T' in (d.get('time') or '')]
+    if len(dated_rows) >= 2:
+        first_dt = _plain_five_stamp_dt(dated_rows[0]['time'])
+        last_dt = _plain_five_stamp_dt(dated_rows[-1]['time'])
+        return first_dt is not None and last_dt is not None and first_dt > last_dt
+    timed_rows = [d for d in group if (d.get('time') or '')]
+    if len(timed_rows) >= 2:
+        first_dt = _plain_five_stamp_dt(timed_rows[0]['time'])
+        last_dt = _plain_five_stamp_dt(timed_rows[-1]['time'])
+        return first_dt is not None and last_dt is not None and first_dt > last_dt
+    return False
+
+
+def _inherit_plain_five_dates(items: list[dict]) -> None:
+    """纯时分秒行与空白时间行按 (our, peer) 继承同双方已带日期行的基准日期，不能打上运行当天的系统日期。
+
+    1. 纯时分秒行：借用同双方距离最近带日期行的日期部分（同表优先、等距取上方），保留原时分秒。
+    2. 空白时间行：
+       - 若同 (our, peer, tab) 内带日期行呈严格时间倒序（上方更晚、下方更早），优先继承下方紧邻时间；
+       - 否则优先沿用同表上方最近时刻；跨 Sheet 续页（tab > 0 且本表上方无带日期行）优先沿用同双方前一个
+         Sheet 末尾最后时间；仅均无来源时借用基准日期并取 00:00:00+08:00，避免倒序拆会话。
     同双方全表都没有日期时保持原样。
     """
     dated = defaultdict(list)
@@ -180,14 +205,72 @@ def _inherit_plain_five_dates(items: list[dict]) -> None:
             dated[item['our'], item['peer']].append(item)
     for item in items:
         stamp = item.get('time') or ''
-        if 'T' in stamp:
+        if not stamp or 'T' in stamp:
             continue
         pool = dated.get((item['our'], item['peer']))
         if not pool:
             continue
         ref = min(pool, key=lambda d: (d['tab'] != item['tab'], abs(d['row'] - item['row']), d['row'] > item['row']))
-        base = ref['time']
-        item['time'] = base.split('T', 1)[0] + 'T' + stamp if stamp else base
+        item['time'] = ref['time'].split('T', 1)[0] + 'T' + stamp
+    by_pair_tab = defaultdict(list)
+    for item in items:
+        by_pair_tab[item['our'], item['peer'], item['tab']].append(item)
+    prev_sheet_last: dict[tuple[str, str], str] = {}
+    for (our, peer, tab), group in sorted(by_pair_tab.items(), key=lambda kv: (kv[0][2], kv[0][0], kv[0][1])):
+        group.sort(key=lambda d: d['row'])
+        is_reversed = _is_plain_five_group_reversed(group)
+        pool = dated.get((our, peer))
+        if is_reversed:
+            next_time = ''
+            for item in reversed(group):
+                stamp = item.get('time') or ''
+                if stamp:
+                    next_time = stamp
+                    continue
+                if next_time:
+                    item['time'] = next_time
+                    continue
+                if not pool:
+                    continue
+                ref = min(pool, key=lambda d: (d['tab'] != item['tab'], abs(d['row'] - item['row']), d['row'] > item['row']))
+                item['time'] = ref['time'].split('T', 1)[0] + 'T00:00:00+08:00'
+                next_time = item['time']
+        else:
+            first_dated_dt = None
+            for item in group:
+                if 'T' in (item.get('time') or ''):
+                    first_dated_dt = _plain_five_stamp_dt(item['time'])
+                    break
+            prev_time = prev_sheet_last.get((our, peer), '') if tab > 0 else ''
+            if prev_time and first_dated_dt is not None:
+                prev_dt = _plain_five_stamp_dt(prev_time)
+                if prev_dt is not None and prev_dt > first_dated_dt:
+                    prev_time = ''
+            last_time = ''
+            for item in group:
+                stamp = item.get('time') or ''
+                if stamp:
+                    last_time = stamp
+                    continue
+                if last_time:
+                    item['time'] = last_time
+                    continue
+                if prev_time:
+                    item['time'] = prev_time
+                    last_time = prev_time
+                    continue
+                if not pool:
+                    continue
+                ref = min(pool, key=lambda d: (d['tab'] != item['tab'], abs(d['row'] - item['row']), d['row'] > item['row']))
+                item['time'] = ref['time'].split('T', 1)[0] + 'T00:00:00+08:00'
+                last_time = item['time']
+        tail_time = ''
+        for item in (group if is_reversed else reversed(group)):
+            if item.get('time'):
+                tail_time = item['time']
+                break
+        if tail_time:
+            prev_sheet_last[our, peer] = tail_time
 
 
 def order_plain_five_items(items: list[dict]) -> None:
@@ -195,13 +278,38 @@ def order_plain_five_items(items: list[dict]) -> None:
     day = datetime.now(_LOCAL).date().isoformat()
     _inherit_plain_five_dates(items)
 
-    def order(item):
+    def time_key(item):
         stamp = item['time']
         if 'T' not in stamp:
             stamp = day + 'T' + (stamp or '00:00:00+08:00')
-        return datetime.fromisoformat(stamp), item['tab'], item['row']
+        dt = datetime.fromisoformat(stamp)
+        if dt.tzinfo is None:
+            dt = dt.replace(tzinfo=_LOCAL)
+        return dt
 
-    items.sort(key=order)
+    timestamps = {id(item): time_key(item) for item in items}
+    items.sort(key=lambda item: (timestamps[id(item)], item['tab'], item['row']))
+    # 同一私聊在同表同一时刻有连续倒排序号时才反转其源行位置。
+    # 缺号、重复或段内序号重启保留源序，其他私聊占据的位置也不移动。
+    by_pair_tab = defaultdict(dict)
+    for index, item in enumerate(items):
+        groups = by_pair_tab[item['tab'], item['our'], item['peer']]
+        groups.setdefault(timestamps[id(item)], []).append(index)
+    for groups in by_pair_tab.values():
+        times = list(groups.values())
+        for pos, slots in enumerate(times):
+            if len(slots) < 2:
+                continue
+            rows = [items[i] for i in slots]
+            if not all(r['_has_serial'] and r['seq'] == rows[0]['seq'] - n for n, r in enumerate(rows)):
+                continue
+            before = items[times[pos - 1][-1]] if pos else None
+            after = items[times[pos + 1][0]] if pos + 1 < len(times) else None
+            if ((before and before['_has_serial'] and before['seq'] >= rows[-1]['seq'])
+                    or (after and after['_has_serial'] and after['seq'] <= rows[0]['seq'])):
+                continue
+            for index, row in zip(slots, reversed(rows)):
+                items[index] = row
     sessions = {}
     next_session = 0
     for number, item in enumerate(items, 1):
@@ -212,7 +320,7 @@ def order_plain_five_items(items: list[dict]) -> None:
             next_session += 1
             session = f's{next_session}'
         sessions[pair] = seq, session
-        item.update(seq=seq, mid=f'm{number}', session=session)
+        item.update(seq=seq, mid=f'm{number}', session=session, plain_five=True)
 
 
 _PRIOR_KEYS = ('message_id', 'message_time', 'message_direction', 'raw_text', 'sender_name',

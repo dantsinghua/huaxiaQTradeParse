@@ -20,29 +20,35 @@ def load_contract():
 
 
 def amount_to_wan(raw):
-    s = unicodedata.normalize('NFKC', str(raw)).strip().lower().replace(',', '')
-    m = re.fullmatch(r'([+-]?\d+(?:\.\d+)?)\s*(kw|k|w|e|亿元|万元|亿|万|元)?', s)
-    if not m:
-        raise ValueError('AMOUNT_FORMAT_INVALID')
-    number, unit = m.groups()
-    unit = {'亿元': '亿', '万元': '万'}.get(unit, unit)
-    multiplier = load_contract()['rules']['unit_wan'].get(unit, 1)
-    value = Decimal(number) * Decimal(str(multiplier))
-    if value < 0:
+    parse = globals().get('parse_amount_expression')
+    if parse is None:
+        from huaxia.amount_expression import parse_amount_expression as parse
+    s = unicodedata.normalize('NFKC', str(raw)).strip().lower()
+    if s.startswith('-'):
         raise ValueError('NEGATIVE_AMOUNT')
-    return float(value)
+    if s.startswith('+'):
+        s = s[1:]
+    value, _ = parse(s, default_unit='' if '+' in s else 'w')
+    if value is None:
+        if re.fullmatch(r'(?:\d{1,3}(?:,\d{3})+|\d+)(?:\.\d+)?\s*(?:kw|k|w|e|亿元|万元|亿|万|元)?', s):
+            raise ValueError('AMOUNT_BELOW_MIN')
+        raise ValueError('AMOUNT_FORMAT_INVALID')
+    return value
 
 
 def discount_to_ratio(raw):
     s = unicodedata.normalize('NFKC', str(raw)).replace(' ', '').strip()
-    m = re.search(r'(?:打折|折扣)\s*-\s*(\d+(?:\.\d+)?)', s)
+    m = re.search(r'(?:打折|折扣)-(\d+(?:\.\d+)?)%?$', s)
     if m:
         value = Decimal(1) - Decimal(m.group(1)) / 100
     else:
-        m = re.fullmatch(r'(?:折扣价[:：]?)?(\d+(?:\.\d+)?)(%|折)?', s)
+        m = re.fullmatch(r'(?:折扣价[:：]?)?(?:(打)(\d+(?:\.\d+)?)(折)|(\d+(?:\.\d+)?)(%|折)?)', s)
         if not m:
             raise ValueError('DISCOUNT_FORMAT_INVALID')
-        n, suffix = Decimal(m.group(1)), m.group(2)
+        if m.group(1):
+            n, suffix = Decimal(m.group(2)), m.group(3)
+        else:
+            n, suffix = Decimal(m.group(4)), m.group(5)
         if suffix == '%':
             value = n / 100
         elif suffix == '折':
@@ -134,7 +140,9 @@ def _field_shapes(obj, defaults):
                 raise ValueError('ARRAY_REQUIRED:' + key)
             if key in ('tags', 'collateral_types', 'tenor_options') and any(not isinstance(v, str) for v in value):
                 raise ValueError('STRING_ARRAY_REQUIRED:' + key)
-        elif key.endswith('_wan') or key in numeric:
+        elif key.endswith('_wan'):
+            _numeric(value, key, lower=1)
+        elif key in numeric:
             _numeric(value, key)
         elif key == 'perpetual_flag':
             if not isinstance(value, bool): raise ValueError('BOOLEAN_REQUIRED:' + key)
@@ -189,8 +197,9 @@ def _bond(raw):
                 raise ValueError('DISCOUNT_CONFLICT')
             b['discount_ratio'] = calculated
     _numeric(b['discount_ratio'], 'discount_ratio', upper=1)
-    for k in ('face_amount_wan', 'quantity', 'discounted_amount_wan'):
-        _numeric(b[k], k)
+    for k in ('face_amount_wan', 'discounted_amount_wan'):
+        _numeric(b[k], k, lower=1)
+    _numeric(b['quantity'], 'quantity')
     if b['perpetual_flag'] is not None and not isinstance(b['perpetual_flag'], bool):
         raise ValueError('PERPETUAL_FLAG_INVALID')
     return b
@@ -203,8 +212,17 @@ def _guard_own_evidence(text, profile=None):
     return fn(text, profile)
 
 
+_NEGATED_DIR_PHRASE_RE = re.compile(
+    r'(?:不(?:能|再|要|会|愿|想|做|用|可|敢|打算|准备)|没(?:法|办法|有办法|能力)|无法|别|无需|拒绝|禁止|暂不|先不|停止|取消)\s*'
+    r'(?:正回购|逆回购|出借|借出|融入|融出|借|出|收)|'
+    r'(?:出借|借出|融入|融出|借|出)\s*不(?:到|了|出去|去|成|下来|出来|动|行|着)|'
+    r'(?:借不出|融不出|收不到|收不了)'
+)
+
+
 def _detect_directions(text):
-    # Do not treat 发出/出错/看不出 or a request for somebody else's offer as own lending.
+    # Do not treat 发出/出错/看不出 or negated phrases or a request for somebody else's offer as own lending.
+    text = _NEGATED_DIR_PHRASE_RE.sub(lambda m: ' ' * len(m.group(0)), text)
     borrow = bool(re.search(
         r'(?<!不)(?<!没)(?<!未)(?<!非)正回购|'
         r'(?<!不)(?<!没)(?<!未)(?<!出)(?:借(?!出|期)|融入)|'
@@ -212,7 +230,7 @@ def _detect_directions(text):
     lend = bool(re.search(
         r'(?<!不)(?<!没)(?<!未)(?<!非)逆回购|'
         r'(?<!不)(?<!没)(?<!未)(?:出借|借出)|(?<!不)(?<!没)(?<!未)融出|'
-        r'(?<!发)(?<!借)(?<!融)(?<!看不)(?<!不)(?<!没)(?<!未)出(?=$|[\s，,；;:：0-9]|资金|隔夜|宽松|整量|信用|存单|利率|上清|中债|在账|国股|地方|二级|社保|货币|早还|[一二三四五六七八九十百千万亿])', text))
+        r'(?<!发)(?<!借)(?<!融)(?<!看不)(?<!不)(?<!没)(?<!未)出(?=$|[\s，,；;:：0-9]|不出|资金|隔夜|宽松|整量|信用|存单|利率|上清|中债|在账|国股|地方|二级|社保|货币|早还|[一二三四五六七八九十百千万亿])', text))
     if borrow and re.search(r'有老板出|谁出|求出', text):
         lend = False
     return ({'借'} if borrow else set()) | ({'出'} if lend else set())
@@ -298,19 +316,29 @@ def _repo(raw, source_text, message_direction, identity_profile=None):
     r['tenor_options'] = [normalize_tenor(t) for t in r['tenor_options']]
     for k in ('tenor_min', 'tenor_max'):
         r[k] = normalize_tenor(r[k])
-    for k in ('amount_wan', 'amount_min_wan', 'amount_max_wan', 'min_ticket_wan', 'rate_pct'):
-        _numeric(r[k], k)
-    tokens = re.findall(r'(?<![\d.,])(?:\d{1,3}(?:,\d{3})+(?:\.\d+)?|\d+(?:\.\d+)?|\.\d+)\s*(?:kw|k|w|e|亿元|万元|亿|万|元)(?![a-zA-Z0-9])', unicodedata.normalize('NFKC', evidence), flags=re.I)
-    if len(tokens) == 1 and r['amount_wan'] is not None:
-        if abs(r['amount_wan'] - amount_to_wan(tokens[0])) > 1e-8:
+    for k in ('amount_wan', 'amount_min_wan', 'amount_max_wan', 'min_ticket_wan'):
+        _numeric(r[k], k, lower=1)
+    _numeric(r['rate_pct'], 'rate_pct')
+    spans = globals().get('financial_amount_spans')
+    if spans is None:
+        from huaxia.source_evidence import financial_amount_spans as spans
+    amounts, invalid = spans(unicodedata.normalize('NFKC', evidence))
+    if invalid and (r['amount_wan'] is not None or r['amount_parts_wan']):
+        raise ValueError('AMOUNT_FORMAT_INVALID')
+    if len(amounts) == 1 and r['amount_wan'] is not None and not r['amount_parts_wan']:
+        if abs(r['amount_wan'] - amounts[0][2]) > 1e-8:
             raise ValueError('AMOUNT_UNIT_EVIDENCE_CONFLICT')
     for amount in r['amount_parts_wan']:
-        _numeric(amount, 'amount_parts_wan')
+        _numeric(amount, 'amount_parts_wan', lower=1)
+    if r['amount_parts_wan'] and r['amount_wan'] is not None:
+        if sum(Decimal(str(a)) for a in r['amount_parts_wan']) != Decimal(str(r['amount_wan'])):
+            raise ValueError('AMOUNT_PARTS_TOTAL_CONFLICT')
     for condition in r['pricing_conditions']:
         if not isinstance(condition, dict) or not condition or set(condition) - set(c['pricing_condition_fields']):
             raise ValueError('PRICING_CONDITION_INVALID')
-        for key in ('amount_lt_wan', 'amount_gte_wan', 'rate_pct'):
-            _numeric(condition.get(key), key)
+        for key in ('amount_lt_wan', 'amount_gte_wan'):
+            _numeric(condition.get(key), key, lower=1)
+        _numeric(condition.get('rate_pct'), 'rate_pct')
         _numeric(condition.get('add_bp'), 'add_bp', lower=-10000)
         if 'collateral_types' in condition and (not isinstance(condition['collateral_types'], list) or any(not isinstance(v, str) for v in condition['collateral_types'])):
             raise ValueError('PRICING_COLLATERAL_INVALID')

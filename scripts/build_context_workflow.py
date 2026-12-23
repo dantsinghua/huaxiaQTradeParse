@@ -14,13 +14,19 @@ ROOT=Path(__file__).resolve().parents[1];sys.path.insert(0,str(ROOT))
 from huaxia.money_fields import MONEY_LABELS
 from huaxia.workflow_wire import loads_workflow_object
 from scripts.build_workflow import (
+    amount_and_repo_sources,
     DIFY_118_DSL_VERSION,
     DIFY_118_PROVIDER,
+    assert_no_unresolved_globals,
+    compact_code_ast_identical,
     image_presence_subgraph,
     node,
     inject_sandbox_marker,
+    lazy_compile_regexes,
     mark_sandbox_code_nodes,
     minify_sandbox_code,
+    shorten_sandbox_locals,
+    compact_sandbox_field_keys,
     prune_unused_top_level,
     run_code_in_sandbox,
     selector,
@@ -74,8 +80,47 @@ def _money_snapshot_factory():
         _money_inline_source('repo_parser/money_rows.py'),
         'return _MoneyMasterSnapshot, enrich_repo_result_with_fuzzy_entities, project_money_workflow_rows',
     ])
-    return ('def _make_money_snapshot():\n' + textwrap.indent(source, '    ') +
-            '\n_MoneyMasterSnapshot, enrich_repo_result_with_fuzzy_entities, project_money_workflow_rows = _make_money_snapshot()\n')
+    return (
+        'def _make_money_snapshot():\n' + textwrap.indent(source, '    ') + '\n'
+        '_MONEY_SNAPSHOT_CACHE = None\n'
+        'def _get_money_snapshot_bundle():\n'
+        '    global _MONEY_SNAPSHOT_CACHE\n'
+        '    if _MONEY_SNAPSHOT_CACHE is None:\n'
+        '        _MONEY_SNAPSHOT_CACHE = _make_money_snapshot()\n'
+        '    return _MONEY_SNAPSHOT_CACHE\n'
+        'class _LazyMoneyMasterSnapshot:\n'
+        '    def __call__(self, *a, **kw):\n'
+        '        return _get_money_snapshot_bundle()[0](*a, **kw)\n'
+        '    def __getattr__(self, name):\n'
+        '        return getattr(_get_money_snapshot_bundle()[0], name)\n'
+        '_MoneyMasterSnapshot = _LazyMoneyMasterSnapshot()\n'
+        'def enrich_repo_result_with_fuzzy_entities(*a, **kw):\n'
+        '    return _get_money_snapshot_bundle()[1](*a, **kw)\n'
+        'def project_money_workflow_rows(*a, **kw):\n'
+        '    return _get_money_snapshot_bundle()[2](*a, **kw)\n'
+    )
+
+
+_MONEY_HOST_ONLY_GUARDED: set[tuple[str, str]] = {
+    ('enrich_repo_result_with_fuzzy_entities', 'workflow_candidates'),
+}
+
+
+def _assemble_money_code(source: str, prune_roots: tuple[str, ...], label: str) -> str:
+    """资金 Dify code 节点统一瘦身管线：可达性裁剪 -> 去注释 -> LazyRe -> AST 等价压缩 -> 沙箱标记 -> 局部缩名 -> Py3.8 + symtable 校验。"""
+    compiled_src = prune_unused_top_level(source, prune_roots) if prune_roots else source
+    compiled_src = minify_sandbox_code(compiled_src)
+    compiled_src = lazy_compile_regexes(compiled_src)
+    compiled_src = compact_code_ast_identical(compiled_src)
+    # 在节点最终行号上执行缩名和字节码校验，避免后插标记影响解释器优化。
+    compiled_src = inject_sandbox_marker(compiled_src)
+    if len(compiled_src.encode('utf-8')) > 500_000:
+        compiled_src = shorten_sandbox_locals(compiled_src)
+        compiled_src = compact_sandbox_field_keys(compiled_src)
+    ast.parse(compiled_src, feature_version=(3, 8))
+    compile(compiled_src, f'<dify-money-{label}>', 'exec')
+    assert_no_unresolved_globals(compiled_src, label=f'money-{label}', host_only_guarded=_MONEY_HOST_ONLY_GUARDED)
+    return compiled_src
 
 
 def _verify_money_sandbox_bundle(label: str, compiled_src: str, smoke_args, check_fn=None, expect_called=()) -> list:
@@ -184,18 +229,70 @@ def verify_money_context_sandbox(document: dict) -> None:
 
 
 def build():
-    repo_factory='\ndef _make_context_repo_parser():\n'+textwrap.indent(_strip_future((ROOT/'huaxia/repo_rules.py').read_text()),'    ')+'\n    return parse_repo, _metadata\n_CONTEXT_REPO_PARSE, _CONTEXT_REPO_METADATA = _make_context_repo_parser()\n'
-    collateral_factory='\ndef _make_context_collateral_parser():\n'+textwrap.indent(_strip_future((ROOT/'huaxia/collateral_rules.py').read_text()),'    ')+'\n    return parse_collateral, _request_kind, collateral_conclusion, collateral_uncertain\n_CONTEXT_COLLATERAL_PARSE, _request_kind, collateral_conclusion, collateral_uncertain = _make_context_collateral_parser()\n'
+    amount_source, repo_source = amount_and_repo_sources()
+    repo_factory=(
+        '\ndef _make_context_repo_parser():\n'
+        + textwrap.indent(repo_source,'    ')
+        + '\n    return parse_repo, _metadata\n'
+        + '_CONTEXT_REPO_CACHE = None\n'
+        + 'def _get_context_repo_bundle():\n'
+        + '    global _CONTEXT_REPO_CACHE\n'
+        + '    if _CONTEXT_REPO_CACHE is None:\n'
+        + '        _CONTEXT_REPO_CACHE = _make_context_repo_parser()\n'
+        + '    return _CONTEXT_REPO_CACHE\n'
+        + 'def _CONTEXT_REPO_PARSE(*a, **kw):\n'
+        + '    return _get_context_repo_bundle()[0](*a, **kw)\n'
+        + 'def _CONTEXT_REPO_METADATA(*a, **kw):\n'
+        + '    return _get_context_repo_bundle()[1](*a, **kw)\n'
+    )
+    collateral_factory=(
+        '\ndef _make_context_collateral_parser():\n'
+        + textwrap.indent(_strip_future((ROOT/'huaxia/collateral_rules.py').read_text()),'    ')
+        + '\n    return parse_collateral, _request_kind, collateral_conclusion, collateral_uncertain\n'
+        + '_CONTEXT_COLLATERAL_CACHE = None\n'
+        + 'def _get_context_collateral_bundle():\n'
+        + '    global _CONTEXT_COLLATERAL_CACHE\n'
+        + '    if _CONTEXT_COLLATERAL_CACHE is None:\n'
+        + '        _CONTEXT_COLLATERAL_CACHE = _make_context_collateral_parser()\n'
+        + '    return _CONTEXT_COLLATERAL_CACHE\n'
+        + 'def _CONTEXT_COLLATERAL_PARSE(*a, **kw):\n'
+        + '    return _get_context_collateral_bundle()[0](*a, **kw)\n'
+        + 'def _request_kind(*a, **kw):\n'
+        + '    return _get_context_collateral_bundle()[1](*a, **kw)\n'
+        + 'def collateral_conclusion(*a, **kw):\n'
+        + '    return _get_context_collateral_bundle()[2](*a, **kw)\n'
+        + 'def collateral_uncertain(*a, **kw):\n'
+        + '    return _get_context_collateral_bundle()[3](*a, **kw)\n'
+    )
     single_contract=json.loads((ROOT/'schemas/contract.json').read_text())
-    validator_factory='\ndef _make_context_collateral_validator():\n    global CONTRACT\n    CONTRACT = '+repr(single_contract)+'\n'+textwrap.indent(_strip_future((ROOT/'huaxia/guard.py').read_text()),'    ')+'\n    return validate, amount_to_wan, discount_to_ratio\n_CONTEXT_COLLATERAL_VALIDATE, _CONTEXT_AMOUNT_TO_WAN, discount_to_ratio = _make_context_collateral_validator()\n'
+    validator_factory=(
+        '\nCONTRACT = None\n'
+        + 'def _make_context_collateral_validator():\n'
+        + '    global CONTRACT\n'
+        + '    CONTRACT = '+repr(single_contract)+'\n'
+        + textwrap.indent(_strip_future((ROOT/'huaxia/guard.py').read_text()),'    ')
+        + '\n    return validate, amount_to_wan, discount_to_ratio\n'
+        + '_CONTEXT_VALIDATOR_CACHE = None\n'
+        + 'def _get_context_validator_bundle():\n'
+        + '    global _CONTEXT_VALIDATOR_CACHE\n'
+        + '    if _CONTEXT_VALIDATOR_CACHE is None:\n'
+        + '        _CONTEXT_VALIDATOR_CACHE = _make_context_collateral_validator()\n'
+        + '    return _CONTEXT_VALIDATOR_CACHE\n'
+        + 'def _CONTEXT_COLLATERAL_VALIDATE(*a, **kw):\n'
+        + '    return _get_context_validator_bundle()[0](*a, **kw)\n'
+        + 'def _CONTEXT_AMOUNT_TO_WAN(*a, **kw):\n'
+        + '    return _get_context_validator_bundle()[1](*a, **kw)\n'
+        + 'def discount_to_ratio(*a, **kw):\n'
+        + '    return _get_context_validator_bundle()[2](*a, **kw)\n'
+    )
     collateral_code=_strip_future((ROOT/'huaxia/context_collateral.py').read_text())
     quote_code=_strip_future((ROOT/'huaxia/quote_conditions.py').read_text())
     amendment_code=_strip_future((ROOT/'huaxia/context_amendments.py').read_text())
     security_code=_strip_future((ROOT/'huaxia/prompt_injection.py').read_text())
     brokers_code=_strip_future((ROOT/'huaxia/money_brokers.py').read_text())
     matching_code='\n'.join(_strip_future((ROOT/('huaxia/'+name+'.py')).read_text()) for name in ('prompt_injection','source_evidence','entity_resolution','release_policy','context_matching'))
-    core='\n'.join(_strip_future((ROOT/'huaxia'/name).read_text())
-                   for name in ('identity.py', 'workflow_wire.py', 'message_scope.py', 'context_engine.py'))
+    core=amount_source+'\n'+'\n'.join(_strip_future((ROOT/'huaxia'/name).read_text())
+                   for name in ('identity.py', 'workflow_wire.py', 'message_scope.py', 'utterance.py', 'conversation_state.py', 'context_engine.py'))
     adapters=_strip_future((ROOT/'huaxia/context_workflow.py').read_text())
     guards=_strip_future((ROOT/'huaxia/context_guards.py').read_text())
     guards+='\n'+_strip_future((ROOT/'huaxia/funding_blocks.py').read_text())
@@ -209,7 +306,7 @@ def build():
         rules_src,
         _money_snapshot_factory(),
     ])
-    engine='from __future__ import annotations\n\n'+core+repo_factory+collateral_factory+validator_factory+'\n'+quote_code+'\n'+collateral_code+'\n'+_strip_future((ROOT/'huaxia/context_fast_rules.py').read_text())+'\n'+guards+'\n'+brokers_code+'\n'+ocr_code+'\n'+amendment_code+'\n'+matching_code+'\n'+converged_repo_code+'\n'+adapters
+    engine='from __future__ import annotations\n\n'+core+repo_factory+collateral_factory+validator_factory+'\n'+quote_code+'\n'+collateral_code+'\n'+_strip_future((ROOT/'huaxia/context_fast_rules.py').read_text())+'\n'+guards+'\n'+brokers_code+'\n'+amendment_code+'\n'+matching_code+'\n'+converged_repo_code+'\n'+adapters
     prompt=(ROOT/'prompts/context-events.txt').read_text()
     collateral_prompt=(ROOT/'prompts/context-collateral-events.txt').read_text()
     contract=json.loads((ROOT/'schemas/context-contract.json').read_text())
@@ -244,14 +341,47 @@ def build():
                       'allowed_file_extensions':['.png','.jpg','.jpeg','.webp','.gif'],'allowed_file_upload_methods':['local_file','remote_url']})
     # M5: one code node decides image presence by branch (no imgyes/imgno marker nodes in the sandbox).
     pre_body=engine+'\ndef _pre_main(message_json,state_json,history_json,has_img,master_data_json,images_present=None):\n    if images_present is not None:\n        has_img = images_present in (True, "yes", "true", "1") if not isinstance(images_present, list) else bool(images_present)\n    return prepare_context(message_json,state_json,history_json,has_img,master_data_json)\n'
-    pre_code=pre_body+'def main(message_json,state_json="{}",history_json="[]",master_data_json="[]",images_present=None):\n    return _pre_main(message_json,state_json,history_json,False,master_data_json,images_present)\n'
-    preimg_code=pre_body+'def main(message_json,state_json="{}",history_json="[]",master_data_json="[]",images_present=None):\n    return _pre_main(message_json,state_json,history_json,True,master_data_json,images_present)\n'
-    # 修复 D3 + P1-1：prompt_code 剔除用不到的 entity_resolution/context_matching 并裁剪不可达顶层定义；所有节点无损剥离注释与文档字符串
-    prompt_code='from __future__ import annotations\n\n'+core+'\n'+guards+'\n'+brokers_code+'\n'+ocr_code+'\n'+amendment_code+'\n'+security_code+'\n'+adapters+'\ndef main(message_json,state_json,history_json="[]",ocr_output="",security_base_state_json=""):\n    return prepare_money_model_prompt(message_json,state_json,history_json,ocr_output,security_base_state_json)\n'
-    prompt_code=prune_unused_top_level(prompt_code,('main','prepare_money_model_prompt','prepare_prompt','normalize_ocr_text','ocr_normalization_trace','load_state','_record_source','_state_output','_instant','am_link_inquiry_views','_expire_stale_inquiries'))+'\napply_events = None\n'
-    finish_code='from __future__ import annotations\n\n'+core+repo_factory+collateral_factory+validator_factory+'\n'+quote_code+'\n'+collateral_code+'\n'+guards+'\n'+brokers_code+'\n'+amendment_code+'\n'+matching_code+'\n'+converged_repo_code+'\n'+adapters+'\ndef main(model_output,message_json,state_json,master_data_json="[]",security_base_state_json="",model_refs_json=""):\n    return contextual_result(model_output,message_json,state_json,master_data_json,security_base_state_json,model_refs_json)\n'
-    # Dify 沙箱约定：无损瘦身并在每个 code 节点顶部（from __future__ 之后）注入 _DIFY_SANDBOX = True 与 DeprecationWarning 过滤
-    pre_code,preimg_code,prompt_code,finish_code=(inject_sandbox_marker(minify_sandbox_code(c)) for c in (pre_code,preimg_code,prompt_code,finish_code))
+    money_shared_roots = (
+        'main',
+        'apply_events',
+        'scan_prompt_input',
+        'classify_institution_tier',
+        'has_explicit_own_institution_evidence',
+        'is_external_lookalike',
+        '_eval_repo_deal_condition',
+        '_MoneyMasterSnapshot',
+        'enrich_repo_result_with_fuzzy_entities',
+        'project_money_workflow_rows',
+        'reconcile_money_target',
+        'sync_repo_deals',
+        'supplement_pledge_list',
+        'verify_repo_source',
+        'match_item_entities',
+    )
+    pre_code=_assemble_money_code(
+        pre_body+'def main(message_json,state_json="{}",history_json="[]",master_data_json="[]",images_present=None):\n    return _pre_main(message_json,state_json,history_json,False,master_data_json,images_present)\n',
+        ('_pre_main', 'prepare_context', *money_shared_roots),
+        'pre',
+    )
+    _pre_call_false = 'return _pre_main(message_json,state_json,history_json,False,master_data_json,images_present)'
+    _pre_call_true = 'return _pre_main(message_json,state_json,history_json,True,master_data_json,images_present)'
+    if pre_code.count(_pre_call_false) != 1:
+        raise RuntimeError('money-preimg: failed to derive from pre_code')
+    preimg_code = pre_code.replace(_pre_call_false, _pre_call_true, 1)
+    ast.parse(preimg_code, feature_version=(3, 8))
+    compile(preimg_code, '<dify-money-preimg>', 'exec')
+    # 修复 D3 + P1-1：prompt_code 剔除用不到的 entity_resolution/context_matching 并裁剪不可达顶层定义；统一走瘦身+LazyRe+AST压缩+symtable校验
+    prompt_src='from __future__ import annotations\n\n'+core+'\n'+guards+'\n'+brokers_code+'\n'+ocr_code+'\n'+amendment_code+'\n'+security_code+'\n'+adapters+'\ndef main(message_json,state_json,history_json="[]",ocr_output="",security_base_state_json=""):\n    return prepare_money_model_prompt(message_json,state_json,history_json,ocr_output,security_base_state_json)\n'
+    prompt_code = _assemble_money_code(
+        prompt_src,
+        ('main', 'prepare_money_model_prompt', 'prepare_prompt', 'normalize_ocr_text',
+         'ocr_normalization_trace', 'load_state', '_record_source', '_state_output',
+         '_instant', 'am_link_inquiry_views', '_expire_stale_inquiries'),
+        'prompt',
+    )
+    # 分句合并也需要预处理的规则入口。仅裁剪各节点未调用的函数。
+    finish_src=engine+'\ndef main(model_output,message_json,state_json,master_data_json="[]",security_base_state_json="",model_refs_json=""):\n    return contextual_result(model_output,message_json,state_json,master_data_json,security_base_state_json,model_refs_json)\n'
+    finish_code=_assemble_money_code(finish_src, ('contextual_result', *money_shared_roots), 'finish')
     end_keys=('result_json','state_json','processing_status','collateral_results_json','quote_results_json','business_records_json','amendment_results_json','message_analysis_json','deal_results_json','entity_lookup_requests_json')
 
     pre_keys=['fast','image_mode','security_base_state_json','message_json','history_json','master_data_json',*end_keys]
@@ -342,8 +472,10 @@ def main():
     manifest={f.relative_to(ROOT).as_posix():hashlib.sha256(f.read_bytes()).hexdigest() for f in [p,target_118,target_difytest,ROOT/'huaxia/identity.py',ROOT/'huaxia/workflow_wire.py',ROOT/'huaxia/context_engine.py',ROOT/'huaxia/context_fast_rules.py',ROOT/'huaxia/repo_rules.py',ROOT/'huaxia/quote_conditions.py',ROOT/'huaxia/context_amendments.py',ROOT/'huaxia/context_guards.py',ROOT/'huaxia/ocr_normalize.py',ROOT/'huaxia/entity_resolution.py',ROOT/'huaxia/source_evidence.py',ROOT/'huaxia/release_policy.py',ROOT/'huaxia/context_matching.py',ROOT/'huaxia/collateral_rules.py',ROOT/'huaxia/context_collateral.py',ROOT/'huaxia/guard.py',ROOT/'schemas/contract.json',ROOT/'huaxia/context_workflow.py',ROOT/'prompts/context-events.txt',ROOT/'prompts/context-collateral-events.txt',ROOT/'schemas/context-contract.json',ROOT/'schemas/quote-conditions.json']}
     manifest['huaxia/prompt_injection.py']=hashlib.sha256((ROOT/'huaxia/prompt_injection.py').read_bytes()).hexdigest()
     manifest['huaxia/message_scope.py']=hashlib.sha256((ROOT/'huaxia/message_scope.py').read_bytes()).hexdigest()
+    manifest['huaxia/conversation_state.py']=hashlib.sha256((ROOT/'huaxia/conversation_state.py').read_bytes()).hexdigest()
     manifest['huaxia/funding_blocks.py']=hashlib.sha256((ROOT/'huaxia/funding_blocks.py').read_bytes()).hexdigest()
-    for extra_rel in ('huaxia/money_brokers.py','huaxia/bond_identity.py','huaxia/repo_parser/targets.py',
+    for extra_rel in ('huaxia/amount_expression.py','huaxia/utterance.py','scripts/build_context_workflow.py','scripts/build_workflow.py',
+                      'huaxia/money_brokers.py','huaxia/bond_identity.py','huaxia/repo_parser/targets.py',
                       'huaxia/repo_parser/collateral_binding.py','huaxia/repo_parser/rules.py',
                       'huaxia/repo_parser/fuzzy_enrichment.py','huaxia/repo_parser/business_view.py',
                       'huaxia/repo_parser/money_rows.py','huaxia/repo_parser/mq_format.py','huaxia/money_fields.py',

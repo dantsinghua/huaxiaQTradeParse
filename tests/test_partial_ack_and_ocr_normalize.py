@@ -495,6 +495,32 @@ class MoneySingleTermAckTests(unittest.TestCase):
                 _, st = A.money_step(A.mm('a', text, 'received', 3), held)
                 self.assertEqual(A.money_snapshot(st), A.money_snapshot(held), '单要素应答不解除复核')
 
+    def test_single_term_ack_does_not_bind_a_new_tenor_to_the_old_inquiry(self):
+        A = self.A
+        offer, expected = A.MONEY_NEW_TENOR
+        for i, text in enumerate(MONEY_SINGLE_TERM):
+            with self.subTest(index=i):
+                base = A.money_open()
+                quoted, state = A.money_chain([('received', offer)], st=copy.deepcopy(base))
+                self.assertEqual(len(state['inquiries']), 1)
+                self.assertEqual(len(state['quotes']), 1)
+                new = state['quotes'][0]
+                self.assertTrue(new['quote_id'] and new['independent_offer'])
+                self.assertEqual(new['quote_id'], quoted[0]['quote_results'][0]['quote_id'])
+                for key, value in expected.items():
+                    self.assertEqual(new['fields'][key], value)
+                for key in ('inquiry_id', 'status', 'fields'):
+                    self.assertTrue(base['inquiries'][0][key] == state['inquiries'][0][key], key)
+                for n, (side, reply) in enumerate([('sent', text), ('sent', '好')], 3):
+                    result, after = A.money_step(A.mm(f'ack-{n}', reply, side, n), copy.deepcopy(state))
+                    self.assertFalse(result['changes'])
+                    self.assertFalse(result.get('amendment_results'))
+                    self.assertFalse(result.get('deal_results'))
+                    self.assertFalse(A.is_ack_confirmation(result))
+                    for key in ('inquiries', 'quotes', 'deals'):
+                        self.assertTrue(after[key] == state[key], key)
+                    state = after
+
     def test_single_term_ack_is_transparent_for_nearest_context(self):
         # 保留原测试入口。单要素答复自身不改状态，也不允许下一条纯应答跨过它确认旧提议。
         A = self.A

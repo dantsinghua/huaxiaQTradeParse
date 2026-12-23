@@ -191,7 +191,7 @@ def test_live_output_contract_rejects_invalid_rows(bad):
 
 @pytest.mark.parametrize('dealt', [False, True])
 def test_repo_pipeline_uses_only_workflow_verdict(dealt):
-    msg = message(text='业务投影')
+    msg = message(text='24国开10 业务投影')
     _, parsed = turn(msg, funding_direction='出', tenor='7D', rate_pct=1.24, amount_wan=3200)
     for item in (parsed['current_results'][0], parsed['state']['inquiries'][0]):
         item['status'] = 'confirmed'

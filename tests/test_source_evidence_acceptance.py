@@ -31,7 +31,7 @@ class SourceEvidenceAcceptance(unittest.TestCase):
     def test_unit_normalization_allowed_without_literal_normalized_value(self):
         text='出隔夜1e1.5%';r=validate(quote(text,amount_wan=10000,rate_pct=1.5),'m',text,'sent');self.assertEqual(r['processing_status'],'success')
     def test_explicit_decimal_amount_column_not_misread_as_rate(self):
-        text='方向 出；期限7D；金额(万元)0.8；利率(%)1.5';r=validate(quote(text,amount_wan=.8,rate_pct=1.5),'m',text,'sent');self.assertEqual(r['processing_status'],'success')
+        text='方向 出；期限7D；金额(万元)1.8；利率(%)1.5';r=validate(quote(text,amount_wan=1.8,rate_pct=1.5),'m',text,'sent');self.assertEqual(r['processing_status'],'success')
     def test_verified_context_can_supply_prior_value(self):
         s=apply_events(m('one','甲户出隔夜1亿1.5%'),None,[{'event_type':'open','fields':{'our_account_raw':'甲户','funding_direction':'出','tenor':'1D','amount_wan':10000,'rate_pct':1.5}}])['state']
         r=prepare_context(json.dumps(m('two','好')),json.dumps(s));self.assertEqual(json.loads(r['result_json'])['current_results'][0]['fields']['rate_pct'],1.5)

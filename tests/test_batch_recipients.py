@@ -47,10 +47,11 @@ class RecipientContract(TestCase):
             job.details['m1'] = [{'actual': {'意图': '询价'}}, {'actual': {'意图': '询价'}}]
             data = export_batch(job)
             self.assertEqual(_header(data)[:n], expected)
-            _, restored = import_workbook('out.xlsx', data, domain=domain)
+            restored_mode, restored = import_workbook('out.xlsx', data, domain=domain)
+            self.assertEqual(restored_mode, 'raw')
             self.assertEqual(len(restored), 1)
             self.assertEqual(restored[0]['receiver'], '我方')
-            self.assertEqual(len(restored[0]['gold']), 2)
+            self.assertEqual(len(restored[0]['gold']), 0)
 
     def test_new_label_uses_not_just_text_but_receiver(self):
         raw = [dict(mid='1', sender='甲', receiver='乙', text='好'), dict(mid='2', sender='甲', receiver='丙', text='好')]

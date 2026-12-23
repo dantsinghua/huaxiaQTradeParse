@@ -777,7 +777,7 @@
     </section>
   </main>
 
-  <!-- ==================== 弹窗 1：批量导入 4 列测试语料 ==================== -->
+  <!-- ==================== 弹窗 1：批量导入测试语料 ==================== -->
   <div class="modal-mask" id="import-modal" onclick="window.hxApp.onMaskClick(event, 'import-modal')">
     <div class="modal-box">
       <div class="modal-head">
@@ -786,7 +786,8 @@
       </div>
       <p style="font-size:12px;color:var(--text-secondary);line-height:1.6;margin-bottom:12px;">
         <strong>终端八列</strong>按顺序填写消息角色、姓名、对方用户类型、对方姓名|昵称、备注名、对方机构、消息时间、消息内容。<br>
-        消息角色填发送或接收，姓名固定为本方。对方姓名也可作表头，备注名可空。按时间从早到晚回放，同一会话按顺序接续。兼容原四列格式。
+        消息角色填发送或接收，姓名固定为本方。对方姓名也可作表头，备注名可空。按时间从早到晚回放，同一会话按顺序接续。<br>
+        <strong>旧五列</strong>按发送方、接收方、序号、发送时间、消息内容填写，也接受“消息时间”。真实姓名请先配置本方交易员。兼容原四列格式。
       </p>
       <div style="display:flex;gap:10px;align-items:center;flex-wrap:wrap;margin-bottom:12px;">
         <input type="file" id="import-file" accept=".xlsx,.csv,.tsv,.txt" class="dark-input" style="width:auto;flex:1;" />
@@ -795,7 +796,7 @@
         <a class="ghost-btn js-dl-csv" href="#" download="会话语料批量导入模板.csv">下载 .csv 模板</a>
       </div>
       <p style="font-size:12px;color:var(--text-secondary);margin-bottom:10px;">旧版四列模板　<a href="#" id="legacy-xlsx">Excel</a>　<a href="#" id="legacy-csv">CSV</a></p>
-      <p style="font-size:12px;color:var(--text-secondary);margin-bottom:6px;">也可粘贴含表头的八列表格或旧版四列，支持制表符或逗号分隔。</p>
+      <p style="font-size:12px;color:var(--text-secondary);margin-bottom:6px;">也可粘贴含表头的八列、五列或旧版四列表格，支持制表符或逗号分隔。</p>
       <textarea id="import-paste-text" class="dark-textarea"></textarea>
       <div style="display:flex;justify-content:space-between;align-items:center;margin-top:12px;flex-wrap:wrap;gap:10px;">
         <label style="font-size:12px;color:var(--text-secondary);cursor:pointer;">

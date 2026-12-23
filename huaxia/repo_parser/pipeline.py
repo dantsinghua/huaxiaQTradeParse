@@ -11,11 +11,15 @@ import threading
 import time
 from typing import Any, Mapping
 
+from huaxia.context_amendments import am_explicitly_external, am_link_inquiry_views, am_sync
 from huaxia.context_client import DifyContextClient, workflow_used_model
 from huaxia.context_engine import (
     CORE_FIELDS, _amounts, _direction_from_source, _exact_money_terms, _missing, _rates, _source_tenors,
+    validate_deal_condition_rule,
 )
-from huaxia.context_guards import cg_account_shape_ok, cg_is_single_term_ack, cg_nonassertive_instruction, cg_strip_broker
+from huaxia.context_guards import (
+    cg_account_shape_ok, cg_account_slot, cg_is_single_term_ack, cg_nonassertive_instruction, cg_strip_broker,
+)
 from huaxia.funding_blocks import _fb_dir_subject
 from huaxia.identity import extract_identity_profile, has_explicit_own_institution_evidence
 from huaxia.es_sync_fuzzy import EsFuzzyService, business_es_override
@@ -36,7 +40,9 @@ from huaxia.repo_parser.fuzzy_enrichment import (
 from huaxia.repo_parser.money_rows import money_review_flags, validate_money_workflow_rows
 from huaxia.repo_parser.ocr_projection import complete_ocr_rows
 from huaxia.repo_parser.mq_format import build_repo_mq_messages
-from huaxia.repo_parser.rules import RepoRuleEngine, RepoRuleOutcome, _num_same, sync_repo_deals
+from huaxia.repo_parser.rules import (
+    RepoRuleEngine, RepoRuleOutcome, _num_same, repo_selected_before, repo_workflow_state, sync_repo_deals,
+)
 from huaxia.repo_parser.targets import money_effect_blocked, pending_amendment, reconcile_money_target
 from huaxia.workflow_candidates import effective_ocr_message, workflow_candidates
 
@@ -132,7 +138,7 @@ class RepoPipeline:
         self.rule_engine = rule_engine or RepoRuleEngine()
         self.llm_client = llm_client
         self.money_mode = str(money_mode or 'auto').strip().lower()
-        self.deal_condition_rule = str(deal_condition_rule or '').strip()
+        self.deal_condition_rule = validate_deal_condition_rule(deal_condition_rule)
         self.llm_enabled = bool(llm_enabled)
         eff_p = llm_policy if llm_policy is not None else policy_mode
         self.policy_mode = eff_p if eff_p in ('off', 'shadow', 'assist') else 'off'
@@ -354,7 +360,7 @@ class RepoPipeline:
                     elif not text_rates:
                         grounded_ok, reject_reason = False, 'G3_NO_RATE_EVIDENCE'
                 elif field == 'amount_wan':
-                    if type(l_val) not in (int, float) or not 10.0 <= l_val <= 50_000_000.0:
+                    if type(l_val) not in (int, float) or not 1.0 <= l_val <= 50_000_000.0:
                         grounded_ok, reject_reason = False, 'G4_AMOUNT_OUT_OF_RANGE'
                     elif text_amounts and not any(abs(float(l_val) - x) < 1e-6 for x in text_amounts):
                         grounded_ok, reject_reason = False, 'G3_AMOUNT_NOT_GROUNDED'
@@ -390,6 +396,16 @@ class RepoPipeline:
                         grounded_ok, reject_reason = False, 'G3_ENTITY_NOT_IN_SOURCE_TEXT'
                     elif field in ('our_account_raw', 'counterparty_account_raw') and not cg_account_shape_ok(l_val, base_state):
                         grounded_ok, reject_reason = False, 'G4_INVALID_ACCOUNT_SHAPE'
+                    elif field == 'our_account_raw' and am_explicitly_external(l_val, extract_identity_profile(message, base_state)):
+                        grounded_ok, reject_reason = False, 'G4_EXTERNAL_ACCOUNT_IN_OUR_SLOT'
+                    elif field in ('our_account_raw', 'counterparty_account_raw'):
+                        eff_dir = rf.get('funding_direction') or lf.get('funding_direction')
+                        slot_hint = cg_account_slot(l_val, message, eff_dir)
+                        other_slot = 'counterparty_account_raw' if field == 'our_account_raw' else 'our_account_raw'
+                        if slot_hint and slot_hint != field:
+                            grounded_ok, reject_reason = False, 'G4_ACCOUNT_SLOT_MISMATCH'
+                        elif rf.get(other_slot) and str(rf.get(other_slot)).strip() == l_val.strip():
+                            grounded_ok, reject_reason = False, 'G4_ACCOUNT_CROSS_SIDE_CONFLICT'
 
                 if not grounded_ok:
                     decisions.append({
@@ -430,10 +446,16 @@ class RepoPipeline:
                     if field == 'funding_direction':
                         sf['huaxia_repo_direction'] = '正回购' if l_val == '借' else '逆回购'
                 if will_apply:
+                    mid_str = str(message.get('message_id') or '')
                     rf[field] = l_val
+                    r_inq.setdefault('field_sources', {})[field] = {
+                        'message_ids': [mid_str] if mid_str else [],
+                        'kind': 'llm_assist',
+                        'evidence_complete': message.get('source_text_complete') is not False,
+                    }
                     if field == 'funding_direction':
                         rf['huaxia_repo_direction'] = '正回购' if l_val == '借' else '逆回购'
-                    r_inq['updated_message_id'] = str(message.get('message_id') or '')
+                    r_inq['updated_message_id'] = mid_str
                     r_inq['version'] = int(r_inq.get('version') or 1) + 1
                     mutated = True
 
@@ -444,8 +466,17 @@ class RepoPipeline:
                 r_inq['missing_fields'] = missing
                 if not missing and not r_inq.get('issues') and r_inq.get('status') in ('draft', 'pending_confirmation'):
                     r_inq['status'] = 'confirmed'
+            if 'source_account_id' not in base_state and message.get('source_account_id') is not None:
+                base_state['source_account_id'] = message.get('source_account_id')
+            if 'conversation_id' not in base_state and message.get('conversation_id') is not None:
+                base_state['conversation_id'] = message.get('conversation_id')
+            registry = am_sync(base_state)
             base_res['current_results'] = copy.deepcopy(rule_inqs)
             base_res['final_results'] = [copy.deepcopy(i) for i in rule_inqs if i.get('status') == 'confirmed']
+            am_link_inquiry_views(base_res['current_results'], registry)
+            am_link_inquiry_views(base_res['final_results'], registry)
+            if 'business_records' in base_res:
+                base_res['business_records'] = copy.deepcopy(list(registry.values()))
             sync_repo_deals(
                 base_state,
                 base_res,
@@ -477,8 +508,11 @@ class RepoPipeline:
     ) -> RepoParseResponse:
         req = parse_repo_request(req_or_payload)
         # 各解析路径与消息出口取同一份成交口径，不改写调用方传入的请求。
-        deal_rule = req.message.get('deal_condition_rule') or self.deal_condition_rule
-        if deal_rule and not req.message.get('deal_condition_rule'):
+        try:
+            deal_rule = validate_deal_condition_rule(req.message.get('deal_condition_rule')) or self.deal_condition_rule
+        except ValueError as exc:
+            raise RepoContractError('DEAL_CONDITION_RULE_INVALID') from exc
+        if deal_rule and deal_rule != req.message.get('deal_condition_rule'):
             req = copy.copy(req)
             req.message = {**req.message, 'deal_condition_rule': deal_rule}
         if image_paths is None and isinstance(req_or_payload, dict) and 'original_images' in req_or_payload:
@@ -503,14 +537,7 @@ class RepoPipeline:
             client = dify_client_override if dify_client_override is not None else self.llm_client
             eff_llm, eff_mode = self._effective_mode(req, client=client)
 
-            prev_deals = copy.deepcopy((req.state or {}).get('deals') or [])
-            prev_deal_seq = int((req.state or {}).get('deal_seq') or 0)
-            prev_mq_ledger = copy.deepcopy((req.state or {}).get('_repo_mq_ledger'))
-            dify_state_in = (
-                {k: v for k, v in req.state.items() if k != '_repo_mq_ledger'}
-                if isinstance(req.state, dict)
-                else {}
-            )
+            dify_state_in = repo_workflow_state(req.state)
 
             t_rule0 = time.perf_counter()
             decisions: list[dict[str, Any]] = []
@@ -571,7 +598,7 @@ class RepoPipeline:
             else:
                 rule_out = self.rule_engine.run(
                     req.message,
-                    req.state,
+                    dify_state_in,
                     req.history,
                     master_data_json=req.options.master_data_json,
                 )
@@ -617,10 +644,12 @@ class RepoPipeline:
                             and isinstance(llm_parsed.get('state'), dict)
                             and llm_parsed.get('processing_status') != 'security_blocked'
                         ):
-                            final_res = reconcile_money_target(req.message, req.state, copy.deepcopy(llm_parsed))
+                            vision_msg = effective_ocr_message(req.message, llm_parsed)
+                            prior = repo_selected_before(vision_msg, req.state, llm_parsed['state'])
+                            final_res = reconcile_money_target(vision_msg, prior, copy.deepcopy(llm_parsed))
                             final_state = final_res.get('state') if isinstance(final_res.get('state'), dict) else {}
-                            sync_repo_deals(final_state, final_res, req.message, prev_deals=prev_deals,
-                                            prev_deal_seq=prev_deal_seq, deal_condition_rule=deal_rule)
+                            sync_repo_deals(final_state, final_res, vision_msg, prev_deals=prior.get('deals') or [],
+                                            prev_deal_seq=int(prior.get('deal_seq') or 0), deal_condition_rule=deal_rule)
                             final_res['state'] = final_state
                             exec_tag = f'dify-http:{run_id}'
                             fast_flag = False
@@ -645,6 +674,10 @@ class RepoPipeline:
                         fallbacks.append(f'REPO-LLM:{type(exc).__name__}')
 
             eff_msg = effective_ocr_message(req.message, final_res)
+            prior = repo_selected_before(eff_msg, req.state, final_state)
+            prev_deals = copy.deepcopy(prior.get('deals') or [])
+            prev_deal_seq = int(prior.get('deal_seq') or 0)
+            prev_mq_ledger = copy.deepcopy(prior.get('_repo_mq_ledger'))
             needs_post_ocr_es = (
                 use_dify_direct and eff_fuzzy is not None
                 and eff_msg is not req.message and not money_effect_blocked(final_res)
@@ -660,7 +693,7 @@ class RepoPipeline:
                     final_res,
                     message=eff_msg,
                     fuzzy_service=eff_fuzzy,
-                    previous_collaterals=(req.state or {}).get('collateral_records'),
+                    previous_collaterals=prior.get('collateral_records'),
                     prev_deals=prev_deals,
                     prev_deal_seq=prev_deal_seq,
                     deal_condition_rule=deal_rule,
@@ -671,7 +704,7 @@ class RepoPipeline:
             else:
                 enriched_res, es_resolved = enrich_repo_result_with_fuzzy_entities(
                     final_res, message=eff_msg, fuzzy_service=eff_fuzzy,
-                    previous_collaterals=(req.state or {}).get('collateral_records'),
+                    previous_collaterals=prior.get('collateral_records'),
                     prev_deals=prev_deals, prev_deal_seq=prev_deal_seq,
                     deal_condition_rule=deal_rule,
                 )

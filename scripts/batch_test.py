@@ -20,6 +20,7 @@ ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
 from huaxia.evaluation import score, summarize
 from huaxia.guard import result
+from huaxia.workflow_wire import loads_workflow_object
 
 _OPENER_TLS = threading.local()
 _TRANSIENT_CODES = frozenset({408, 429, 500, 502, 503, 504})
@@ -121,7 +122,7 @@ def call_workflow(case, url, key, timeout, scheduled, *, opener=None, max_attemp
         raw = outputs.get('result_json') if isinstance(outputs, dict) else None
         if not isinstance(raw, str):
             raise ValueError('RESULT_JSON_MISSING')
-        actual = json.loads(raw)
+        actual = loads_workflow_object(raw, 'result')
         if not isinstance(actual, dict) or actual.get('message_id') != str(inputs['message_id']):
             raise ValueError('MESSAGE_ID_MISMATCH')
         workflow_elapsed = data.get('elapsed_time')

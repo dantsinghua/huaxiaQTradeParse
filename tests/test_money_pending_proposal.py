@@ -8,6 +8,7 @@
 """
 from __future__ import annotations
 
+import copy
 import json
 import unittest
 
@@ -72,11 +73,32 @@ class PendingProposalTests(unittest.TestCase):
 
     def test_ack_through_invitation(self):
         st = opened()
-        _, st = step(m('p', '隔夜1.6要不要', 'received', 2), st)
+        _, st = step(m('p', '原来那笔改成隔夜1.6可以吗？', 'received', 2), st)
         _, st = step(m('inv', '你看看', 'received', 3), st)
         res, _ = step(m('ack', 'OK', 'sent', 4), st)
         self.assertEqual(ack_of(res).get('effect'), 'proposal_applied')
         self.assertEqual((row(res)['fields']['tenor'], row(res)['fields']['rate_pct']), ('1D', 1.6))
+
+    def test_independent_overnight_through_invitation(self):
+        st = opened()
+        before = copy.deepcopy(st['inquiries'][0])
+        quoted, st = step(m('p', '隔夜1.6要不要', 'received', 2), st)
+        self.assertEqual(len(st['quotes']), 1)
+        quote = st['quotes'][0]
+        self.assertTrue(quote['quote_id'])
+        self.assertEqual(quoted['quote_results'][0]['quote_id'], quote['quote_id'])
+        self.assertEqual((quote['fields']['tenor'], quote['fields']['rate_pct']), ('1D', 1.6))
+        self.assertIs(quote.get('independent_offer'), True)
+        self.assertEqual(st['inquiries'][0]['inquiry_id'], before['inquiry_id'])
+        self.assertTrue(st['inquiries'][0]['fields'] == before['fields'])
+        after_quote = copy.deepcopy(st)
+        _, st = step(m('inv', '你看看', 'received', 3), st)
+        res, st = step(m('ack', 'OK', 'sent', 4), st)
+        self.assertNotEqual(ack_of(res).get('effect'), 'proposal_applied')
+        self.assertFalse(res.get('amendment_results'))
+        self.assertFalse(res.get('deal_results'))
+        for key in ('inquiries', 'quotes', 'deals'):
+            self.assertTrue(st[key] == after_quote[key], key)
 
     def test_proposer_self_ack_is_not_confirmation(self):
         st = opened()

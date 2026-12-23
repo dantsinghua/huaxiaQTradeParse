@@ -102,15 +102,20 @@ def bond_name_parts(name):
     body = re.sub(r'\([^()]*\)', '', key)
     year = re.match(r'^\d{2}(?=\D)', body)
     body = body[2:] if year else body
-    suffix = re.search(r'(?<=\D)(?:(\d{1,4})([A-Z]{1,2}\d{0,2}|优先?|次)?|(优先?|次))$', body)
+    suffix = re.search(
+        r'(?<=\D)(?:(\d{1,4})(优先?[A-Z]{0,2}\d{0,2}|次级?[A-Z]{0,2}\d{0,2}|夹层[A-Z]{0,2}\d{0,2}|[A-Z]{1,2}\d{0,2})?'
+        r'|(优先?[A-Z]{0,2}\d{0,2}|次级?[A-Z]{0,2}\d{0,2}|夹层[A-Z]{0,2}\d{0,2}))$',
+        body,
+    )
     stem = body[:suffix.start()] if suffix else body
     product = re.search(r'(?<=\S)(?:ABN|PPN|MTN|SCP|CP|CD|GN|二级资本债|永续债|[KYDFCG])$', stem)
+    raw_layer = (suffix[2] or suffix[3] or '') if suffix else ''
     return {
         'name': name, 'key': key, 'year': year[0] if year else '',
         'issuer': stem[:product.start()] if product else stem, 'product': product[0] if product else '',
         'series': (suffix[1] or '') if suffix else '',
-        # “优”是“优先”的简写，分层相同。
-        'layer': re.sub(r'^优先$', '优', (suffix[2] or suffix[3] or '') if suffix else ''),
+        # “优”是“优先”的简写、“次”是“次级”的简写，保留尾部层级码（如 优A/优B/优A1）。
+        'layer': re.sub(r'^优先', '优', re.sub(r'^次级', '次', raw_layer)),
         'note': ''.join(re.findall(r'\([^()]*\)', key)),
     }
 

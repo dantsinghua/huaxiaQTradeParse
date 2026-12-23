@@ -376,7 +376,7 @@ def bind_verified_bonds(result, message, current, resolved):
                 positions = cc_positions(record['bond_items'], bonds[int(number) - 1])
                 if len(positions) == 1:
                     flag['target_ref'] = f"{record['record_id']}#{positions[0] + 1}"
-        state['collateral_records'] = working[-50:]
+        state['collateral_records'] = working
         state['collateral_seen_ids'] = list(dict.fromkeys([*(state.get('collateral_seen_ids') or []), mid]))[-1000:]
     elif original is not None:
         state['collateral_records'] = working

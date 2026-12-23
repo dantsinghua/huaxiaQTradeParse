@@ -171,7 +171,7 @@ class CollateralRulesTests(unittest.TestCase):
         self.assertEqual([len(i['bond_items']) for i in items], [1, 1])
 
     def test_amount_units_follow_contract(self):
-        for raw, expected in [('73k', 7.3), ('2.3kw', 2300), ('73w', 73),
+        for raw, expected in [('73k', 73000), ('2.3kw', 2300), ('73w', 73),
                               ('2.3e', 23000), ('73000元', 7.3)]:
             with self.subTest(raw=raw):
                 bond = self.parse('009876543 29远山MTN017 ' + raw)[0]['bond_items'][0]

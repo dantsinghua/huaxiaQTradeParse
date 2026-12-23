@@ -26,6 +26,7 @@ from huaxia.repo_parser.collateral_binding import (
 )
 from huaxia.repo_parser.mq_format import _parse_collateral_eligibility
 from huaxia.repo_parser.targets import money_effect_blocked, pending_amendment, source_quote_id
+from huaxia.workflow_wire import validate_money_deal_changes
 
 
 def _fields(record):
@@ -236,14 +237,24 @@ def _link(links, record, *, inquiry_id=None):
 
 
 def displayed_bond(col, bond, message):
-    """归属待核的完整原表仍可供查阅，返回展示副本，不改业务资格。"""
+    """归属待核的完整原表或明示单券折扣仍可供查阅，返回展示副本，不改业务资格。"""
+    issues = col.get('issues') or []
+    if (UNRESOLVED not in issues
+            or message.get('source_text_complete') is False
+            or col.get('source_text_complete') is False
+            or any(code in issues for code in ('COLLATERAL_CONCLUSION_CONFLICT', 'SOURCE_TEXT_INCOMPLETE', 'IMAGE_ORIGINAL_MISSING'))):
+        return bond
     table = col.get('table') or {}
-    if (UNRESOLVED in (col.get('issues') or []) and table.get('status_column')
-            and (table.get('header') or table.get('headerless'))
-            and not table.get('issues') and message.get('source_text_complete') is not False
-            and col.get('source_text_complete') is not False
+    if table.get('issues'):
+        return bond
+    if (table.get('status_column') and (table.get('header') or table.get('headerless'))
             and bond.get('reported_eligibility') in ('通过', '不通过')):
         return {**bond, 'eligibility': bond['reported_eligibility'],
+                'discount_raw': bond.get('reported_discount_raw'),
+                'discount_ratio': bond.get('reported_discount_ratio')}
+    if (not bond.get('reported_eligibility')
+            and (bond.get('reported_discount_raw') or bond.get('reported_discount_ratio') is not None)):
+        return {**bond,
                 'discount_raw': bond.get('reported_discount_raw'),
                 'discount_ratio': bond.get('reported_discount_ratio')}
     return bond
@@ -258,17 +269,19 @@ def _collateral_rows(message, result, es, service, inquiries, links=None):
     for i, col in enumerate(records, 1):
         # 仅供本轮展示的问句保留明示券码和名称，不挂询价、不生成结论。
         observation = col.get('request_kind') == 'consultation' and col.get('evidence_text') and not col.get('record_id')
-        if not observation and not is_collateral_action(col, message):
+        diagnostic = col.get('diagnostic_only') and 'SOURCE_TEXT_INCOMPLETE' in (col.get('issues') or [])
+        if not observation and not diagnostic and not is_collateral_action(col, message):
             continue
         target = collateral_inquiry_id(message, state, result, col)
         linked = inquiries.get(target)
         context = _fields(linked) if linked else {}
         data = {**context, **{k: v for k, v in _fields(col).items() if v not in (None, '')}}
         borrower, lender = data.get('borrower_account_raw'), data.get('lender_account_raw')
+        seen_line_keys = set()
         for j, raw_bond in enumerate(col.get('bond_items') or [{}], 1):
             bond = displayed_bond(col, raw_bond, message)
-            eligible = None if observation else _parse_collateral_eligibility(bond.get('eligibility'))
-            discount = None if observation else _discount(bond)
+            eligible = None if observation or diagnostic else _parse_collateral_eligibility(bond.get('eligibility'))
+            discount = None if observation or diagnostic else _discount(bond)
             verify = (eligible is not None or discount is not None or col.get('kind') == 'COLLATERAL_RESULT'
                       or '验券' in str(col.get('evidence_text') or message.get('raw_text') or ''))
             row = _row('验券' if verify else '对券', data)
@@ -285,6 +298,8 @@ def _collateral_rows(message, result, es, service, inquiries, links=None):
             ref = col.get('_ref') or col.get('record_id') or f'collateral-{i}'
             position = col['_indexes'][j - 1] if col.get('_indexes') else j
             risks = collateral_warnings(col, bond, message, es.get('risk_flags') or [], f'{ref}#{position}')
+            if diagnostic and bond.get('eligibility') in ('通过', '不通过'):
+                risks.append('原文报告“' + bond['eligibility'] + '”，未核验')
             if not entity and not ambiguous and 'bond_lookup' not in es and resolver:
                 warnings = []
                 entity, warning = resolve_bond_identity(resolver, code, market, name, warnings=warnings)
@@ -293,9 +308,17 @@ def _collateral_rows(message, result, es, service, inquiries, links=None):
                     risks.append(warning['reason'])
             if risks:
                 row['_risk'] = ' / '.join(risks)
+            disp_code = (entity or {}).get('code') or bond_code_display(code, market)
+            disp_name = name or (entity or {}).get('short_name')
+            ev_line = str(bond.get('evidence_text') or '').strip()
+            dedupe_key = (ev_line, str(disp_code or '').upper(), bond_name_key(disp_name)) if (ev_line and (disp_code or disp_name)) else None
+            if dedupe_key is not None:
+                if dedupe_key in seen_line_keys:
+                    continue
+                seen_line_keys.add(dedupe_key)
             row.update(
-                bond_code=(entity or {}).get('code') or bond_code_display(code, market),
-                bond_name=name or (entity or {}).get('short_name'),
+                bond_code=disp_code,
+                bond_name=disp_name,
                 eligible={True: '通过', False: '不通过'}.get(eligible),
                 discount=discount,
             )
@@ -388,6 +411,11 @@ def project_money_rows(message: dict, result: dict, *, es_resolved=None,
     for quote in result.get('quote_results') or []:
         fields = _fields(quote)
         row = _row('行情' if quote.get('publication') else '询价', fields)
+        if quote.get('independent_offer'):
+            row['independent_offer'] = True
+            if fields.get('ticket_condition'):
+                row['ticket_condition'] = dict(fields['ticket_condition'])
+                row['ticket_label'] = fields.get('ticket_label')
         if quote.get('status') in ('withdrawn', 'cancelled'):
             row['_risk'] = '已撤回报价'
         else:
@@ -476,6 +504,7 @@ def validate_money_workflow_rows(result):
         result['money_rows'] or result['business_rows']
     ):
         raise RuntimeError('MONEY_WORKFLOW_ROWS_BLOCKED')
+    validate_money_deal_changes(result, result.get('state'), result.get('message_id'))
 
 
 def money_review_flags(message, result, resolved, initial=()):

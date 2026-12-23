@@ -120,7 +120,7 @@ def enqueue_result(cur, message, public, run_id):
 
 
 def claim_delivery(store, lease_seconds, exclude_scopes=()):
-    """Claim one due outbox item while preserving strict FIFO order within each session scope_key."""
+    """同账号、同一私聊的待发结果按发生顺序投递，跨日修订也不能越过较早待发项。"""
     excluded = tuple(s for s in (exclude_scopes or ()) if s)
     with store._transaction() as cur:
         sql = (
@@ -131,7 +131,9 @@ def claim_delivery(store, lease_seconds, exclude_scopes=()):
             "AND (m.scope_key IS NULL OR NOT EXISTS ("
             "SELECT 1 FROM hx_result_outbox o2 "
             "JOIN hx_messages m2 ON m2.message_key=UNHEX(SHA2(o2.message_id,256)) "
-            "WHERE o2.status='pending' AND m2.scope_key=m.scope_key "
+            "WHERE o2.status='pending' AND (m2.scope_key=m.scope_key OR ("
+            "JSON_EXTRACT(m2.raw_json,'$.source_account_id')=JSON_EXTRACT(m.raw_json,'$.source_account_id') "
+            "AND JSON_EXTRACT(m2.raw_json,'$.conversation_id')=JSON_EXTRACT(m.raw_json,'$.conversation_id'))) "
             "AND (m2.occurred_at,m2.source_sequence,m2.received_at,m2.message_key)"
             "<(m.occurred_at,m.source_sequence,m.received_at,m.message_key)"
             ")) "

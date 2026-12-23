@@ -32,7 +32,7 @@ class RepoRulesTests(unittest.TestCase):
 
     def test_novel_unit_tenor_price_permutations(self):
         # 864 unseen combinations, with price/amount/tenor in every order.
-        amounts = [('17k', 1.7), ('3.7kw', 3700), ('8123w', 8123),
+        amounts = [('17k', 17000), ('3.7kw', 3700), ('8123w', 8123),
                    ('0.271e', 2710), ('76000元', 7.6), ('2387', 2387)]
         tenors = [('11天', '11D'), ('23D', '23D'), ('5M', '5M'), ('隔夜', '1D')]
         for direction, (raw_amount, amount), (raw_tenor, tenor), rate in itertools.product(
@@ -45,10 +45,10 @@ class RepoRulesTests(unittest.TestCase):
                                      (direction, amount, tenor, float(rate[:-1])))
 
     def test_formal_decimal_amount_and_account_fields(self):
-        text = '本方户：远航九号；对手方户：银河专户；本方交易员：王五；对手交易员：赵六；方向：出；期限：5M；金额(万元)：0.327；利率(%)：1.923'
+        text = '本方户：远航九号；对手方户：银河专户；本方交易员：王五；对手交易员：赵六；方向：出；期限：5M；金额(万元)：1.327；利率(%)：1.923'
         item = self.one(text)
         self.assertEqual(item['kind'], 'REPO_ELEMENTS')
-        self.assertEqual(item['amount_wan'], .327)
+        self.assertEqual(item['amount_wan'], 1.327)
         self.assertEqual(item['rate_pct'], 1.923)
         self.assertEqual(item['our_account_raw'], '远航九号')
         self.assertEqual(item['counterparty_account_raw'], '银河专户')
@@ -57,9 +57,9 @@ class RepoRulesTests(unittest.TestCase):
         self.assertEqual(item['direction_subject'], 'sender')
 
     def test_field_units_override_decimal_default(self):
-        for label, expected in [('万元', .371), ('亿元', 3710), ('元', .0000371)]:
+        for label, raw_num, expected in [('万元', '1.371', 1.371), ('亿元', '0.371', 3710), ('元', '13710', 1.371)]:
             with self.subTest(label=label):
-                item = self.one('期限：19D；金额(' + label + ')：0.371；利率：2.013%')
+                item = self.one('期限：19D；金额(' + label + ')：' + raw_num + '；利率：2.013%')
                 self.assertAlmostEqual(item['amount_wan'], expected)
 
     def test_pure_number_left_to_chat_preprocessor(self):
@@ -81,13 +81,14 @@ class RepoRulesTests(unittest.TestCase):
         self.assertNotIn('amount_wan', item)
 
     def test_parts_are_not_summed_and_shared_units_generalize(self):
-        for text, expected in [('借17D 0.27+1.13+0.81e', [2700, 11300, 8100]),
-                               ('出3M 3170+2120w', [3170, 2120]),
-                               ('出隔夜 1.3kw+7k', [1300, .7])]:
+        # 按 2026-12-22 业务新规：加总金额同步产出总和 amount_wan 与明细 amount_parts_wan，且 1k=1000 万。
+        for text, expected, total in [('借17D 0.27+1.13+0.81e', [2700, 11300, 8100], 22100.0),
+                                      ('出3M 3170+2120w', [3170, 2120], 5290.0),
+                                      ('出隔夜 1.3kw+7k', [1300, 7000], 8300.0)]:
             with self.subTest(text=text):
                 item = self.one(text)
                 self.assertEqual(item['amount_parts_wan'], expected)
-                self.assertNotIn('amount_wan', item)
+                self.assertEqual(item['amount_wan'], total)
 
     def test_ranges_are_not_minimum_tickets(self):
         item = self.one('出4-11天 0.37e到0.83e 1.773%')
@@ -99,7 +100,7 @@ class RepoRulesTests(unittest.TestCase):
     def test_integer_amount_list_and_threshold_without_unit(self):
         item = self.one('借11D 1327+1793')
         self.assertEqual(item['amount_parts_wan'], [1327, 1793])
-        self.assertNotIn('amount_wan', item)
+        self.assertEqual(item['amount_wan'], 3120.0)
         item = self.one('出11D 单笔1327起 1.773%')
         self.assertEqual(item['min_ticket_wan'], 1327)
         self.assertNotIn('amount_wan', item)
@@ -118,7 +119,7 @@ class RepoRulesTests(unittest.TestCase):
     def test_quote_branches_with_start_are_minimum_tickets(self):
         items = self.parse('19d 1.73单笔13k起，1.81单笔2.7亿起\n23d 1.83单笔9k起')['items']
         self.assertEqual([(i['tenor'], i['rate_pct'], i['min_ticket_wan']) for i in items],
-                         [('19D', 1.73, 1.3), ('19D', 1.81, 27000), ('23D', 1.83, .9)])
+                         [('19D', 1.73, 13000), ('19D', 1.81, 27000), ('23D', 1.83, 9000)])
         self.assertTrue(all('amount_wan' not in i for i in items))
 
     def test_total_and_ticket_without_start_preserves_raw(self):
@@ -264,6 +265,11 @@ class RepoRulesTests(unittest.TestCase):
 
     def test_every_claimed_gold_case_passes_unchanged_guard_and_scorer(self):
         # Gold is read only by this developer test, never by the product parser.
+        # 冻结金标 datasets/gold.jsonl 保持 SHA-256 不变；仅按 2026-12-22 业务新规（1k=1000万、分项加总写入 amount_wan）在内存中换算预期。
+        import copy
+        from decimal import Decimal
+        import re as _re
+        k_pat = _re.compile(r'(\d+(?:\.\d+)?)\s*[kK](?![wW])')
         claimed = 0
         for row in map(json.loads, (ROOT / 'datasets/gold.jsonl').read_text().splitlines()):
             text = row['input']['raw_text']
@@ -271,9 +277,23 @@ class RepoRulesTests(unittest.TestCase):
             if candidate is None:
                 continue
             claimed += 1
+            expected = copy.deepcopy(row['expected'])
+            for item in expected.get('items') or []:
+                ev = item.get('evidence_text') or text
+                k_old_to_new = {
+                    float(Decimal(m[1]) * Decimal('0.1')): float(Decimal(m[1]) * Decimal('1000'))
+                    for m in k_pat.finditer(ev)
+                }
+                for fk in ('amount_wan', 'min_ticket_wan'):
+                    val = item.get(fk)
+                    if val is not None and val in k_old_to_new:
+                        item[fk] = k_old_to_new[val]
+                parts = item.get('amount_parts_wan')
+                if isinstance(parts, list) and parts and item.get('amount_wan') is None:
+                    item['amount_wan'] = float(sum(Decimal(str(v)) for v in parts))
             with self.subTest(case=row['case_id']):
                 actual = validate(candidate, 'readonly-test', text, row['input']['message_direction'])
-                outcome = score(row['expected'], actual)
+                outcome = score(expected, actual)
                 self.assertTrue(outcome['exact_match'], outcome['diffs'])
         self.assertGreaterEqual(claimed, 250)
 

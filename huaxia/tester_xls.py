@@ -295,7 +295,7 @@ def _normalize_dates(rows: list[list[object]]) -> None:
     """将 1904 日期制的日期序号转为 1900 日期制，保留纯时间和其他列的数值。"""
     header = next(row for row in rows if row)
     for col, title in enumerate(header):
-        if str(title).strip() in ('消息时间', '清算日期'):
+        if str(title).strip() in ('消息时间', '发送时间', '清算日期'):
             for row in rows:
                 value = row[col] if col < len(row) else None
                 if isinstance(value, (int, float)) and not isinstance(value, bool) and value >= 1:

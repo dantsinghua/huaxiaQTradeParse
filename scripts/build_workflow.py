@@ -9,6 +9,7 @@ import io
 import json
 from pathlib import Path
 import re
+import symtable
 import textwrap
 import tokenize
 import yaml
@@ -38,6 +39,593 @@ SANDBOX_FORBIDDEN_MODULES = (
 
 def strip_future(code: str) -> str:
     return re.sub(r'^\s*from __future__ import annotations[ \t]*$', '', code, flags=re.M)
+
+
+def amount_and_repo_sources():
+    """独立语法须自包含。将内嵌金额语法提到节点外层，两域和各工厂只保留一份实现。"""
+    text = (ROOT / 'huaxia/repo_rules.py').read_text(encoding='utf-8')
+    start, end = '# --- AMOUNT_EXPRESSION_BEGIN ---', '# --- AMOUNT_EXPRESSION_END ---'
+    if text.count(start) != 1 or text.count(end) != 1:
+        raise ValueError('AMOUNT_EXPRESSION_SECTION_INVALID')
+    before, body = text.split(start)
+    amount, after = body.split(end)
+    return strip_future(amount), strip_future(before + '\n' + after)
+
+
+def _compact_leaf_suites(code: str, tree: ast.Module) -> str:
+    """仅合并单行简单语句与其冒号行，保留字面量、函数名、缩进语义和分支次序。"""
+    lines = code.splitlines(keepends=True)
+    simple = (ast.Pass, ast.Return, ast.Raise, ast.Assert, ast.Expr, ast.Break,
+              ast.Continue, ast.Assign, ast.AugAssign, ast.AnnAssign)
+    for block in ast.walk(tree):
+        for field in ('body', 'orelse', 'finalbody'):
+            suite = getattr(block, field, None)
+            if not isinstance(suite, list) or len(suite) != 1 or not isinstance(suite[0], simple):
+                continue
+            item = suite[0]
+            row = item.lineno - 1
+            if (row < 1 or item.col_offset <= 0 or item.end_lineno != item.lineno
+                    or not lines[row - 1].endswith(':\n') or lines[row][:item.col_offset].strip()):
+                continue
+            lines[row - 1] = lines[row - 1][:-1] + lines[row].lstrip(' ')
+            lines[row] = ''
+    return ''.join(lines)
+
+
+def compact_code_ast_identical(source: str) -> str:
+    """AST 完全等价压缩：逻辑语句缩进压至 1 空格/层，括号续行去前导空白，并压缩安全标点/赋值运算符水平空白。"""
+    lines = source.splitlines(keepends=True)
+    tokens = list(tokenize.generate_tokens(io.StringIO(source).readline))
+    multiline_cont: set[int] = set()
+    for tok in tokens:
+        if tok.start[0] < tok.end[0]:
+            multiline_cont.update(range(tok.start[0] + 1, tok.end[0] + 1))
+    indent_depth = 0
+    bracket_depth = 0
+    line_mode: dict[int, tuple[str, int]] = {}
+    at_line_start = True
+    for tok in tokens:
+        tt, ts = tok.type, tok.string
+        if tt == tokenize.INDENT:
+            indent_depth += 1
+            continue
+        if tt == tokenize.DEDENT:
+            indent_depth = max(0, indent_depth - 1)
+            continue
+        if tt in (tokenize.ENDMARKER, tokenize.ENCODING):
+            continue
+        ln = tok.start[0]
+        if at_line_start and tt not in (tokenize.NL, tokenize.NEWLINE):
+            if ln not in multiline_cont:
+                line_mode[ln] = ('cont', 0) if bracket_depth > 0 else ('stmt', indent_depth)
+            at_line_start = False
+        if tt == tokenize.OP:
+            if ts in '([{':
+                bracket_depth += 1
+            elif ts in ')]}':
+                bracket_depth = max(0, bracket_depth - 1)
+        if tt in (tokenize.NL, tokenize.NEWLINE):
+            at_line_start = True
+    for ln, (mode, depth) in line_mode.items():
+        stripped = lines[ln - 1].lstrip(' \t')
+        lines[ln - 1] = stripped if mode == 'cont' else (' ' * depth) + stripped
+    s1 = ''.join(lines)
+    if ast.dump(ast.parse(source)) != ast.dump(ast.parse(s1)):
+        raise ValueError('SANDBOX_INDENT_COMPACT_CHANGED_AST')
+
+    lines2 = s1.splitlines(keepends=True)
+    tokens2 = list(tokenize.generate_tokens(io.StringIO(s1).readline))
+    fstring_depth = 0
+    fstart = getattr(tokenize, 'FSTRING_START', -1)
+    fend = getattr(tokenize, 'FSTRING_END', -1)
+    safe_ops = {
+        '=', '==', '!=', '<=', '>=', '<', '>', '+=', '-=', '*=', '/=', '|=', '&=', '^=', ':=', '->',
+        '+', '-', '*', '/', '//', '%', '|', '&', '^',
+    }
+    dels: list[tuple[int, int, int]] = []
+    prev = None
+    for tok in tokens2:
+        tt = tok.type
+        if tt == fstart:
+            fstring_depth += 1
+        elif tt == fend:
+            fstring_depth = max(0, fstring_depth - 1)
+        if tt in (tokenize.INDENT, tokenize.DEDENT, tokenize.ENDMARKER, tokenize.ENCODING):
+            continue
+        if fstring_depth == 0 and prev is not None and tok.start[0] == prev.end[0] and tok.start[1] > prev.end[1]:
+            ln_txt = lines2[tok.start[0] - 1]
+            if ln_txt[prev.end[1]:tok.start[1]].strip(' \t') == '':
+                pt, ps = prev.type, prev.string
+                ct, cs = tt, tok.string
+                # 只删词元间的空格。不能把两个运算符拼成新运算符（例如 * 和 *），
+                # 也不能把字面量前缀或数字和关键字拼起来。最终仍逐节点核对完整 AST。
+                if (
+                    (ct == tokenize.OP and cs in (',', ':', ')', ']', '}'))
+                    or (pt == tokenize.OP and ps in (',', ':', '(', '[', '{'))
+                    or (ct == tokenize.OP and cs in safe_ops and pt != tokenize.OP)
+                    or (pt == tokenize.OP and ps in safe_ops and ct != tokenize.OP)
+                    or (pt == ct == tokenize.OP and ps + cs not in tokenize.EXACT_TOKEN_TYPES)
+                    or (pt == tokenize.OP and ps in (')', ']', '}') and ct == tokenize.NAME)
+                    or (ct == tokenize.OP and cs in ('(', '[', '{') and pt == tokenize.NAME)
+                    or (pt == tokenize.STRING and ct == tokenize.NAME)
+                    or (ct == tokenize.STRING and cs[:1] in ('"', "'") and pt == tokenize.NAME
+                        and ps in ('if', 'elif', 'else', 'or', 'and', 'in', 'not', 'is', 'return', 'assert', 'yield'))
+                ):
+                    dels.append((tok.start[0], prev.end[1], tok.start[1]))
+        prev = tok
+    by_line: dict[int, list[tuple[int, int]]] = {}
+    for ln_no, a, b in dels:
+        by_line.setdefault(ln_no, []).append((a, b))
+    for ln_no, spans in by_line.items():
+        seg = lines2[ln_no - 1]
+        for a, b in sorted(spans, reverse=True):
+            seg = seg[:a] + seg[b:]
+        lines2[ln_no - 1] = seg
+    s2 = ''.join(lines2)
+    # 保留完整源码和注解。大节点继续压缩纯排版，最后与起始源码一次比对。
+    if len(s2.encode('utf-8')) > 140000:
+        s2 = _compact_leaf_suites(s2, ast.parse(s2))
+    if ast.dump(ast.parse(source)) != ast.dump(ast.parse(s2)):
+        raise ValueError('SANDBOX_OP_COMPACT_CHANGED_AST')
+    return s2
+
+
+def assert_no_unresolved_globals(
+    compiled_src: str,
+    label: str = 'sandbox',
+    host_only_guarded: set[tuple[str, str]] | None = None,
+) -> None:
+    """构建期符号表自检：杜绝 prune_roots 裁掉动态/跨模块引用导致沙箱 NameError。"""
+    st = symtable.symtable(compiled_src, f'<{label}>', 'exec')
+    defined = set(dir(builtins)) | {
+        '__name__', '__file__', '__doc__', '__package__', '__spec__', '__builtins__',
+        # Python 3.14 PEP 649 条件注解编译器合成符号
+        '__conditional_annotations__', '__annotate__',
+    }
+    guarded = set(host_only_guarded or ())
+    for sym in st.get_symbols():
+        if sym.is_assigned() or sym.is_imported() or sym.is_namespace():
+            defined.add(sym.get_name())
+    missing: set[tuple[str, str]] = set()
+
+    def _walk(tbl) -> None:
+        for sym in tbl.get_symbols():
+            if sym.is_global() and sym.is_referenced() and sym.get_name() not in defined:
+                pair = (tbl.get_name(), sym.get_name())
+                if pair not in guarded:
+                    missing.add(pair)
+        for child in tbl.get_children():
+            _walk(child)
+
+    _walk(st)
+    if missing:
+        raise RuntimeError(f'{label}: unresolved global symbols after prune: {sorted(missing)}')
+
+
+_LAZY_RE_RUNTIME = (
+    'import re as _lazy_re_mod\n'
+    'class _LazyRe:\n'
+    '    __slots__ = ("_p", "_f", "_c")\n'
+    '    def __init__(self, pattern, flags=0):\n'
+    '        self._p = pattern\n'
+    '        self._f = flags\n'
+    '        self._c = None\n'
+    '    def _r(self):\n'
+    '        c = self._c\n'
+    '        if c is None:\n'
+    '            p = self._p._r() if isinstance(self._p, _LazyRe) else self._p\n'
+    '            c = _lazy_re_mod.compile(p, self._f)\n'
+    '            self._c = c\n'
+    '        return c\n'
+    '    @property\n'
+    '    def pattern(self):\n'
+    '        p = self._p\n'
+    '        return p if isinstance(p, (str, bytes)) else self._r().pattern\n'
+    '    @property\n'
+    '    def flags(self):\n'
+    '        return self._r().flags\n'
+    '    @property\n'
+    '    def groups(self):\n'
+    '        return self._r().groups\n'
+    '    @property\n'
+    '    def groupindex(self):\n'
+    '        return self._r().groupindex\n'
+    '    def search(self, *a, **kw):\n'
+    '        c = self._c\n'
+    '        return (self._r() if c is None else c).search(*a, **kw)\n'
+    '    def match(self, *a, **kw):\n'
+    '        c = self._c\n'
+    '        return (self._r() if c is None else c).match(*a, **kw)\n'
+    '    def fullmatch(self, *a, **kw):\n'
+    '        c = self._c\n'
+    '        return (self._r() if c is None else c).fullmatch(*a, **kw)\n'
+    '    def sub(self, *a, **kw):\n'
+    '        c = self._c\n'
+    '        return (self._r() if c is None else c).sub(*a, **kw)\n'
+    '    def subn(self, *a, **kw):\n'
+    '        c = self._c\n'
+    '        return (self._r() if c is None else c).subn(*a, **kw)\n'
+    '    def split(self, *a, **kw):\n'
+    '        c = self._c\n'
+    '        return (self._r() if c is None else c).split(*a, **kw)\n'
+    '    def findall(self, *a, **kw):\n'
+    '        c = self._c\n'
+    '        return (self._r() if c is None else c).findall(*a, **kw)\n'
+    '    def finditer(self, *a, **kw):\n'
+    '        c = self._c\n'
+    '        return (self._r() if c is None else c).finditer(*a, **kw)\n'
+    '    def scanner(self, *a, **kw):\n'
+    '        c = self._c\n'
+    '        return (self._r() if c is None else c).scanner(*a, **kw)\n'
+    '    def __repr__(self):\n'
+    '        return repr(self._r())\n'
+    '    def __copy__(self):\n'
+    '        return self\n'
+    '    def __deepcopy__(self, memo):\n'
+    '        return self\n'
+    '    def __eq__(self, other):\n'
+    '        return self._r() == (other._r() if isinstance(other, _LazyRe) else other)\n'
+    '    def __hash__(self):\n'
+    '        return hash(self._r())\n'
+)
+
+_RE_DIRECT_PATTERN_METHODS = frozenset({
+    'compile', 'search', 'match', 'fullmatch', 'sub', 'subn', 'split', 'findall', 'finditer',
+})
+
+
+def lazy_compile_regexes(source: str) -> str:
+    """构建期 AST 转换：将生成的 Dify 沙箱代码顶层及 `_make_*` 工厂闭包内的 `re.compile(...)`
+    安全替换为 `_LazyRe(...)` 延迟编译代理，降低沙箱冷启动 exec 耗时。不改动宿主模块。"""
+    if not isinstance(source, str) or not source.strip():
+        return source
+    tree = ast.parse(source)
+    # 收集模块顶层与 `_make_*` 工厂内的 re 导入别名
+    module_re_aliases: set[str] = set()
+    all_re_aliases: set[str] = set()
+    for stmt in tree.body:
+        if isinstance(stmt, ast.Import):
+            for a in stmt.names:
+                if a.name == 're':
+                    nm = a.asname or 're'
+                    module_re_aliases.add(nm)
+                    all_re_aliases.add(nm)
+        elif isinstance(stmt, ast.FunctionDef) and stmt.name.startswith('_make_'):
+            for sub in stmt.body:
+                if isinstance(sub, ast.Import):
+                    for a in sub.names:
+                        if a.name == 're':
+                            all_re_aliases.add(a.asname or 're')
+    if not all_re_aliases:
+        return source
+
+    # 安全扫描：若变量被传入 isinstance(..., *Pattern*) 或直接作为首参传给 re.<func>(var, ...)，跳过该变量
+    unsafe_vars: set[str] = set()
+    for node_n in ast.walk(tree):
+        if isinstance(node_n, ast.Call):
+            if isinstance(node_n.func, ast.Name) and node_n.func.id == 'isinstance' and len(node_n.args) >= 2:
+                if isinstance(node_n.args[0], ast.Name):
+                    second = node_n.args[1]
+                    if any(
+                        (isinstance(s, ast.Attribute) and s.attr == 'Pattern')
+                        or (isinstance(s, ast.Name) and s.id == 'Pattern')
+                        for s in ast.walk(second)
+                    ):
+                        unsafe_vars.add(node_n.args[0].id)
+            elif (
+                isinstance(node_n.func, ast.Attribute)
+                and node_n.func.attr in _RE_DIRECT_PATTERN_METHODS
+                and isinstance(node_n.func.value, ast.Name)
+                and node_n.func.value.id in all_re_aliases
+                and node_n.args
+                and isinstance(node_n.args[0], ast.Name)
+            ):
+                unsafe_vars.add(node_n.args[0].id)
+
+    def _assign_targets(stmt_n) -> set[str]:
+        out: set[str] = set()
+        if isinstance(stmt_n, ast.Assign):
+            for t in stmt_n.targets:
+                for s in ast.walk(t):
+                    if isinstance(s, ast.Name):
+                        out.add(s.id)
+        elif isinstance(stmt_n, ast.AnnAssign) and isinstance(stmt_n.target, ast.Name):
+            out.add(stmt_n.target.id)
+        return out
+
+    spans: list[tuple[int, int, int, int]] = []
+
+    def _collect_from_expr(expr_node, aliases: set[str]) -> None:
+        if isinstance(expr_node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.Lambda, ast.Try)):
+            return
+        if isinstance(expr_node, ast.Call):
+            func = expr_node.func
+            if (
+                isinstance(func, ast.Attribute)
+                and func.attr == 'compile'
+                and isinstance(func.value, ast.Name)
+                and func.value.id in aliases
+                and 1 <= len(expr_node.args) <= 2
+                and not any(isinstance(a, ast.Starred) for a in expr_node.args)
+                and all(kw.arg in ('pattern', 'flags') for kw in expr_node.keywords)
+                and func.end_lineno is not None
+                and func.end_col_offset is not None
+            ):
+                spans.append((func.lineno, func.col_offset, func.end_lineno, func.end_col_offset))
+        for child in ast.iter_child_nodes(expr_node):
+            _collect_from_expr(child, aliases)
+
+    def _scan_block(stmts: list[ast.stmt], aliases: set[str], allow_factory: bool) -> None:
+        local_aliases = set(aliases)
+        for st in stmts:
+            if isinstance(st, ast.Import):
+                for a in st.names:
+                    if a.name == 're':
+                        local_aliases.add(a.asname or 're')
+                continue
+            if isinstance(st, ast.FunctionDef):
+                if allow_factory and st.name.startswith('_make_'):
+                    _scan_block(st.body, local_aliases, allow_factory=False)
+                continue
+            if isinstance(st, (ast.AsyncFunctionDef, ast.Try)):
+                continue
+            if isinstance(st, (ast.Assign, ast.AnnAssign)):
+                if _assign_targets(st) & unsafe_vars:
+                    continue
+                _collect_from_expr(st, local_aliases)
+            elif isinstance(st, ast.ClassDef):
+                if st.name != '_LazyRe':
+                    _scan_block(st.body, local_aliases, allow_factory=False)
+            elif isinstance(st, ast.If):
+                _scan_block(st.body, local_aliases, allow_factory=False)
+                _scan_block(st.orelse, local_aliases, allow_factory=False)
+            else:
+                _collect_from_expr(st, local_aliases)
+
+    _scan_block(tree.body, module_re_aliases, allow_factory=True)
+    if not spans:
+        return source
+
+    # AST col_offset 为 UTF-8 字节偏移，必须在 UTF-8 字节缓冲上逆序精确替换
+    raw_bytes = source.encode('utf-8')
+    line_bytes = raw_bytes.splitlines(keepends=True)
+    line_offsets = [0]
+    for lb in line_bytes:
+        line_offsets.append(line_offsets[-1] + len(lb))
+    buf = bytearray(raw_bytes)
+    repl = b'_LazyRe'
+    for sl, sc, el, ec in sorted(spans, reverse=True):
+        a = line_offsets[sl - 1] + sc
+        b = line_offsets[el - 1] + ec
+        buf[a:b] = repl
+    rewritten = buf.decode('utf-8')
+
+    has_lazy_cls = any(isinstance(s, ast.ClassDef) and s.name == '_LazyRe' for s in tree.body)
+    if not has_lazy_cls:
+        rt_tree = ast.parse(rewritten)
+        rt_lines = rewritten.splitlines(keepends=True)
+        insert_after = 0
+        for st in rt_tree.body:
+            if isinstance(st, ast.ImportFrom) and st.module == '__future__':
+                insert_after = st.end_lineno
+            elif (
+                isinstance(st, ast.Assign)
+                and len(st.targets) == 1
+                and isinstance(st.targets[0], ast.Name)
+                and st.targets[0].id == '_DIFY_SANDBOX'
+            ):
+                insert_after = st.end_lineno
+            elif isinstance(st, ast.Import) and len(st.names) == 1 and st.names[0].name == 'warnings':
+                insert_after = st.end_lineno
+            elif (
+                isinstance(st, ast.Expr)
+                and isinstance(st.value, ast.Call)
+                and isinstance(st.value.func, ast.Attribute)
+                and isinstance(st.value.func.value, ast.Name)
+                and st.value.func.value.id == 'warnings'
+                and st.value.func.attr == 'filterwarnings'
+            ):
+                insert_after = st.end_lineno
+            elif (
+                isinstance(st, ast.Expr)
+                and isinstance(getattr(st, 'value', None), ast.Constant)
+                and isinstance(st.value.value, str)
+                and insert_after == 0
+                and st is rt_tree.body[0]
+            ):
+                continue
+            else:
+                break
+        head = ''.join(rt_lines[:insert_after])
+        if head and not head.endswith('\n'):
+            head += '\n'
+        rewritten = head + _LAZY_RE_RUNTIME + ''.join(rt_lines[insert_after:])
+
+    ast.parse(rewritten, feature_version=(3, 8))
+    compile(rewritten, '<dify-sandbox-lazy-re>', 'exec')
+    return rewritten
+
+
+def shorten_sandbox_locals(source: str) -> str:
+    """仅在打包时缩短函数私有局部名。参数、关键字、属性、字面量及动态命名空间原样保留。"""
+    data = source.encode('utf-8')
+    starts = [0]
+    for line in data.splitlines(keepends=True):
+        starts.append(starts[-1] + len(line))
+    patches = []
+    module = ast.parse(source)
+    original = compile(source,'<source>','exec')
+    captured = {}
+
+    def collect_cells(code):
+        for item in code.co_consts:
+            if isinstance(item, type(code)):
+                captured.setdefault(item.co_name, set()).update(item.co_cellvars)
+                collect_cells(item)
+
+    def short_names(limit):
+        yield from 'abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ'
+        for i in range(limit):
+            yield f'_{i}'
+
+    collect_cells(original)
+    introspection = {'locals', 'vars', 'exec', 'eval', 'dir', 'f_locals', 'co_varnames'}
+    for func in ast.walk(module):
+        if not isinstance(func, ast.FunctionDef):
+            continue
+        nodes = list(ast.walk(func))
+        if any(isinstance(n, ast.ClassDef)
+               or isinstance(n, ast.Name) and n.id in introspection
+               or isinstance(n, ast.Attribute) and n.attr in introspection
+               or isinstance(n, ast.alias) and n.name in introspection for n in nodes):
+            continue
+        # 每个工厂及内部函数独立分配短名。闭包、导入和显式跨作用域绑定都不能改名。
+        pinned = {n.arg for n in nodes if isinstance(n, ast.arg)}
+        pinned.update(captured.get(func.name, ()))
+        pinned.update(n.name for n in nodes if isinstance(n, (ast.ExceptHandler, ast.FunctionDef, ast.AsyncFunctionDef)))
+        pinned.update(name for n in nodes if isinstance(n, (ast.Global, ast.Nonlocal)) for name in n.names)
+        pinned.update(n.asname or n.name.split('.')[0] for n in nodes if isinstance(n, ast.alias))
+        # 默认值、注解和装饰器在函数体之外求值，可能与函数内赋值同名。
+        for expr in (func.args, func.returns, *func.decorator_list):
+            if expr is not None:
+                pinned.update(v.id for v in ast.walk(expr) if isinstance(v, ast.Name))
+        counts = {}
+        locals_only = set()
+        for n in nodes:
+            if n is not func and isinstance(n, (ast.FunctionDef, ast.AsyncFunctionDef, ast.Lambda, ast.JoinedStr)):
+                pinned.update(v.id for v in ast.walk(n) if isinstance(v,ast.Name))
+            if isinstance(n, ast.comprehension):
+                pinned.update(v.id for v in ast.walk(n.target) if isinstance(v,ast.Name))
+            if isinstance(n,ast.Name):
+                if isinstance(n.ctx,ast.Store):
+                    locals_only.add(n.id)
+                counts.setdefault(n.id, []).append(n)
+        reserved = set(counts) | pinned
+        iterator = (s for s in short_names(len(reserved) + len(locals_only)) if s not in reserved)
+        for name, uses in sorted(counts.items(), key=lambda pair: -len(pair[1])):
+            if name not in locals_only or name in pinned or len(name) < 2 or len(uses) < 2:
+                continue
+            replacement = next(iterator)
+            if len(replacement)>=len(name):
+                continue
+            offsets = [(starts[n.lineno-1]+n.col_offset,starts[n.end_lineno-1]+n.end_col_offset) for n in uses]
+            if all(data[a:b]==name.encode('utf-8') for a,b in offsets):
+                patches.extend((a,b,replacement.encode()) for a,b in offsets)
+    buf = []
+    last = 0
+    for a,b,repl in sorted(patches):
+        if a<last:
+            raise RuntimeError('SANDBOX_LOCAL_OVERLAP')
+        buf.extend((data[last:a],repl))
+        last=b
+    buf.append(data[last:])
+    packed = b''.join(buf).decode('utf-8')
+    def bytecode_signature(code):
+        return (code.co_code,code.co_names,code.co_flags,code.co_argcount,code.co_nlocals,
+                code.co_posonlyargcount,code.co_kwonlyargcount,code.co_freevars,code.co_cellvars,
+                getattr(code, 'co_exceptiontable', b''),
+                tuple(bytecode_signature(c) if isinstance(c,type(code)) else c for c in code.co_consts))
+    packed_module = compile(packed,'<packed>','exec')
+    if bytecode_signature(original) != bytecode_signature(packed_module):
+        # 某些 Python 版本还会按源码位置插入 NOP。整函数保留原文，不能放宽字节码校验。
+        old_lines = source.splitlines(keepends=True)
+        new_lines = packed.splitlines(keepends=True)
+        changed = {a.co_name for a,b in zip(original.co_consts,packed_module.co_consts)
+                   if isinstance(a,type(original)) and isinstance(b,type(original))
+                   and bytecode_signature(a)!=bytecode_signature(b)}
+        for node in module.body:
+            if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)) and node.name in changed:
+                new_lines[node.lineno-1:node.end_lineno] = old_lines[node.lineno-1:node.end_lineno]
+        packed = ''.join(new_lines)
+        if bytecode_signature(original)!=bytecode_signature(compile(packed,'<packed>','exec')):
+            raise RuntimeError('SANDBOX_LOCAL_CHANGED_BYTECODE')
+    return packed
+
+
+def compact_sandbox_field_keys(source: str) -> str:
+    """仅对重复的字典键提取模块常量。反向展开生成的名字，验证与原 AST 完全一致。"""
+    tree = ast.parse(source)
+    data = source.encode()
+    starts = [0]
+    for line in data.splitlines(keepends=True):
+        starts.append(starts[-1]+len(line))
+    # 名称不与任何字面量、形参、变量、导入名或动态查表键重叠。跳过注解和 f-string。
+    reserved = set(re.findall(r'\bK\d+\b', source))
+    locations = {}
+
+    class Fields(ast.NodeVisitor):
+        def visit_JoinedStr(self, node):
+            pass
+
+        def visit_arg(self, node):
+            pass
+
+        def visit_AnnAssign(self, node):
+            if node.value:
+                self.visit(node.value)
+
+        def visit_FunctionDef(self, node):
+            for stmt in node.body:
+                self.visit(stmt)
+
+        def key(self, node):
+            if (not isinstance(node, ast.Constant) or not isinstance(node.value, str)
+                    or not re.fullmatch('[a-z][a-z0-9_]{5,}',node.value)):
+                return
+            start = starts[node.lineno-1]+node.col_offset
+            end = starts[node.end_lineno-1]+node.end_col_offset
+            if data[start:end] in (repr(node.value).encode(),json.dumps(node.value).encode()):
+                locations.setdefault(node.value, set()).add((start,end))
+
+        def visit_Subscript(self, node):
+            self.key(node.slice)
+            self.generic_visit(node)
+
+        def visit_Call(self, node):
+            if isinstance(node.func,ast.Attribute) and node.func.attr in ('get','setdefault','pop') and node.args:
+                self.key(node.args[0])
+            self.generic_visit(node)
+
+    Fields().visit(tree)
+    keys = sorted((s for s,hits in locations.items() if len(hits)>=8),
+                  key=lambda s: -(len(s)-2)*len(locations[s]))
+    if not keys:
+        return source
+    names = (f'K{i}' for i in range(len(keys)+len(reserved)) if f'K{i}' not in reserved)
+    definitions = dict(zip(names,keys))
+    patches = [(a,b,k.encode()) for k,v in definitions.items() for a,b in locations[v]]
+    start = next(i for i,n in enumerate(tree.body)
+                 if not (isinstance(n,ast.ImportFrom) and n.module=='__future__'))
+    # 启动标记和 warning 过滤必须先于任何应用常量，不能被词典压缩挤出节点头。
+    marker = tree.body[start]
+    if (isinstance(marker,ast.Assign) and len(marker.targets)==1
+            and isinstance(marker.targets[0],ast.Name) and marker.targets[0].id=='_DIFY_SANDBOX'):
+        start += 1
+        if source.splitlines(keepends=True)[marker.end_lineno:marker.end_lineno+2] == SANDBOX_WARNING_LINES.splitlines(keepends=True):
+            start += 2
+    if start>=len(tree.body):
+        return source
+    prefix = starts[tree.body[start].lineno-1]
+    chunks = [data[:prefix], ''.join(f'{k}={v!r}\n' for k,v in definitions.items()).encode()]
+    last = prefix
+    for a,b,sub in sorted(patches):
+        if a < last:
+            raise ValueError('FIELD_KEY_OVERLAP')
+        chunks.extend((data[last:a],sub))
+        last=b
+    packed=b''.join([*chunks,data[last:]]).decode()
+    rebuilt=ast.parse(packed)
+    del rebuilt.body[start:start+len(definitions)]
+
+    class Expand(ast.NodeTransformer):
+        def visit_Name(self, node):
+            if isinstance(node.ctx,ast.Load) and node.id in definitions:
+                return ast.Constant(value=definitions[node.id])
+            return node
+
+    if ast.dump(tree)!=ast.dump(Expand().visit(rebuilt)):
+        raise ValueError('SANDBOX_FIELD_KEY_CHANGED_AST')
+    return packed
 
 
 def _compact_indentation(source: str) -> str:
@@ -155,6 +743,8 @@ def prune_unused_top_level(code: str, roots: tuple[str, ...]) -> str:
                             and left.value.isidentifier()):
                         refs.add(left.value)
                     left = right
+            elif isinstance(sub, ast.Attribute) and isinstance(sub.value, ast.Name) and sub.value.id == 'engine':
+                refs.add(sub.attr)
             elif isinstance(sub, ast.Call):
                 for arg in sub.args:
                     if isinstance(arg, ast.Constant) and isinstance(arg.value, str) and arg.value.isidentifier():
@@ -168,16 +758,46 @@ def prune_unused_top_level(code: str, roots: tuple[str, ...]) -> str:
             return (n.module or '').split('.', 1)[0] == 'huaxia'
         return False
 
-    def _is_host_fallback_guard(stmt_node) -> bool:
-        if isinstance(stmt_node, (ast.If, ast.Try)):
-            return any(_is_huaxia_import(sub) for sub in ast.walk(stmt_node))
-        return False
+    def _has_huaxia_import(nodes_seq) -> bool:
+        return any(_is_huaxia_import(sub) for n in nodes_seq for sub in ast.walk(n))
 
-    for idx, stmt in enumerate(body):
-        stmt_refs.append(_collect_refs(stmt))
-        if _is_huaxia_import(stmt) or _is_host_fallback_guard(stmt):
+    def _stmt_chunk(stmt_n, dedent: bool = False) -> str:
+        start_ln = min([stmt_n.lineno] + [d.lineno for d in getattr(stmt_n, 'decorator_list', ())])
+        chunk = ''.join(lines[start_ln - 1:stmt_n.end_lineno])
+        if dedent:
+            chunk = textwrap.dedent(chunk)
+        if chunk and not chunk.endswith('\n'):
+            chunk += '\n'
+        return chunk
+
+    # 展开包含宿主 huaxia 导入回退的 if/else：剔除宿主分支，保留沙箱分支参与正常可达性裁剪
+    entries: list[tuple[ast.stmt, str]] = []
+    for stmt in body:
+        if _is_huaxia_import(stmt):
             continue
+        if isinstance(stmt, ast.Try) and _has_huaxia_import([stmt]):
+            continue
+        if isinstance(stmt, ast.If) and _has_huaxia_import([stmt]):
+            body_has = _has_huaxia_import(stmt.body)
+            else_has = _has_huaxia_import(stmt.orelse)
+            if body_has and not else_has and stmt.orelse:
+                if not lines[stmt.orelse[0].lineno - 1].lstrip().startswith('elif'):
+                    for sub_st in stmt.orelse:
+                        entries.append((sub_st, _stmt_chunk(sub_st, dedent=True)))
+            elif else_has and not body_has and stmt.body:
+                for sub_st in stmt.body:
+                    entries.append((sub_st, _stmt_chunk(sub_st, dedent=True)))
+            continue
+        entries.append((stmt, _stmt_chunk(stmt)))
+
+    seen_imports: set[str] = set()
+    for idx, (stmt, _chunk) in enumerate(entries):
+        stmt_refs.append(_collect_refs(stmt))
         if isinstance(stmt, (ast.Import, ast.ImportFrom)):
+            imp_key = ast.dump(stmt)
+            if imp_key in seen_imports:
+                continue
+            seen_imports.add(imp_key)
             mandatory.add(idx)
         elif isinstance(stmt, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
             defined_by.setdefault(stmt.name, []).append(idx)
@@ -213,7 +833,7 @@ def prune_unused_top_level(code: str, roots: tuple[str, ...]) -> str:
                 if nxt not in keep:
                     keep.add(nxt)
                     queue.append(nxt)
-    kept_chunks = [''.join(lines[body[i].lineno - 1:body[i].end_lineno]) for i in sorted(keep)]
+    kept_chunks = [entries[i][1] for i in sorted(keep)]
     result = ''.join(kept_chunks)
     compile(result, '<dify-sandbox-pruned>', 'exec')
     return result
@@ -614,12 +1234,14 @@ def schema(contract):
 
 
 def build(provider, text_model, vision_model, dsl_version):
+    amount_source, repo_source = amount_and_repo_sources()
     contract = json.loads((ROOT / 'schemas/contract.json').read_text())
     prompt = (ROOT / 'prompts/extract.txt').read_text().replace('{{CONTRACT}}', json.dumps(contract, ensure_ascii=False, separators=(',', ':')))
     # from __future__ 只能在最前；内联模块各自去掉后统一放在包头
     guard = (
         'from __future__ import annotations\n\n'
         + strip_future((ROOT / 'huaxia/identity.py').read_text()) + '\n'
+        + amount_source + '\n'
         + strip_future((ROOT / 'huaxia/prompt_injection.py').read_text()) + '\n'
         + strip_future((ROOT / 'huaxia/source_evidence.py').read_text()) + '\n'
         + strip_future((ROOT / 'huaxia/entity_resolution.py').read_text()) + '\nCONTRACT = '
@@ -629,7 +1251,7 @@ def build(provider, text_model, vision_model, dsl_version):
     # OCR 同义词归一化（0fr→ofr、5OOO→5000…）：单条图片支路在沙箱内需要 ocr_normalization_trace
     guard += '\n' + strip_future((ROOT / 'huaxia/ocr_normalize.py').read_text())
     for module, function, binding in [('collateral_rules','parse_collateral','_COLLATERAL_RULE'),('repo_rules','parse_repo','_REPO_RULE')]:
-        source=(ROOT / ('huaxia/'+module+'.py')).read_text()
+        source=repo_source if module == 'repo_rules' else (ROOT / ('huaxia/'+module+'.py')).read_text()
         guard += '\ndef _make_'+module+'():\n'+textwrap.indent(source,'    ')+'\n    return '+function+'\n'+binding+' = _make_'+module+'()\n'
     guard += '\n'+(ROOT/'huaxia/pipeline.py').read_text()
     pre = guard + '''
@@ -803,7 +1425,8 @@ def main():
     target.write_text(header + yaml.safe_dump(dsl, allow_unicode=True, sort_keys=False, width=120), encoding='utf-8')
     (ROOT/'schemas/model-output.schema.json').write_text(json.dumps(model_schema, ensure_ascii=False, indent=2), encoding='utf-8')
     manifest = {path.relative_to(ROOT).as_posix(): hashlib.sha256(path.read_bytes()).hexdigest() for path in [target, ROOT/'schemas/contract.json', ROOT/'schemas/model-output.schema.json', ROOT/'prompts/extract.txt', ROOT/'huaxia/identity.py', ROOT/'huaxia/guard.py', ROOT/'huaxia/pipeline.py', ROOT/'huaxia/collateral_rules.py', ROOT/'huaxia/repo_rules.py',ROOT/'huaxia/entity_resolution.py',ROOT/'huaxia/source_evidence.py']}
-    manifest['huaxia/prompt_injection.py']=hashlib.sha256((ROOT/'huaxia/prompt_injection.py').read_bytes()).hexdigest()
+    for rel in ('huaxia/prompt_injection.py', 'huaxia/amount_expression.py', 'scripts/build_workflow.py'):
+        manifest[rel] = hashlib.sha256((ROOT / rel).read_bytes()).hexdigest()
     (ROOT/'dify/manifest.json').write_text(json.dumps(manifest, ensure_ascii=False, indent=2), encoding='utf-8')
     print(json.dumps({'dsl': str(target), 'sha256': manifest[target.relative_to(ROOT).as_posix()]}, ensure_ascii=False))
 

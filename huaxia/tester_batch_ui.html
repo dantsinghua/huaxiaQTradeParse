@@ -601,8 +601,8 @@
     }
     const pageSize = 100;
     const rows = new Map();
-    const isActivePhase = p => p === 'running' || p === 'queued';
-    const phases = {ready:['待开始',''], queued:['排队中','live'], running:['解析中','live'], completed:['已完成','good'], failed:['批次失败','bad']};
+    const isActivePhase = p => p === 'starting' || p === 'running' || p === 'queued';
+    const phases = {ready:['待开始',''], starting:['启动中','live'], queued:['排队中','live'], running:['解析中','live'], completed:['已完成','good'], failed:['批次失败','bad']};
     const states = {pending:['未开始',''], running:['解析中','live'], done:['已完成','good'], failed:['失败','bad'], skipped_after_error:['已跳过','bad'], missing:['未解析','warn']};
     const verdicts = {pass:['一致','good'], fail:['不一致','bad'], unlabeled:['未标注','warn'], unparsed:['未解析','warn'], excluded:['不计分','']};
     const bankVerdicts = {passed:['行方计正确','good'], failed:['行方计错','bad'], unparsed:['行方未关联','warn']};
@@ -677,9 +677,9 @@
       const locked = busy || checking !== null;
       for (const id of ['choose','mode','trader','backToJob','labels','start','change']) $(id).disabled = locked;
       if (!task) return;
-      $('change').disabled = locked || task.phase === 'running' || task.phase === 'queued';
+      $('change').disabled = locked || isActivePhase(task.phase);
       $('start').hidden = task.phase !== 'ready';
-      $('follow').hidden = !['ready','queued','running'].includes(task.phase);
+      $('follow').hidden = !['ready','starting','queued','running'].includes(task.phase);
       $('labels').hidden = task.phase !== 'completed';
       $('export').hidden = task.phase !== 'completed' || locked;
       $('export').href = pathFor(task.id) + '/export.xlsx';
@@ -1436,9 +1436,9 @@
         options.body = file;
         if (creating) {
           query.set('mode',$('mode').value);
-          const trader = $('trader').value.trim();
-          if (trader) query.set('trader',trader);
         }
+        const trader = $('trader').value.trim();
+        if (trader) query.set('trader',trader);
       }
       busy = true;
       controls();

@@ -637,6 +637,8 @@ def _timestamp(value, use_1904, tab, row):
 
 def _header(values, mode, tab, row, *, money=False):
     names, keys, business = (_MONEY_NAMES, MONEY_KEYS, _MONEY_GOLD) if money else (_NAMES, BATCH_KEYS, _GOLD)
+    raw_headers = {v.strip().lstrip('\ufeff') for v in values}
+    is_output = '解析状态' in raw_headers and '核对状态' not in raw_headers
     columns = {}
     for i, value in enumerate(values):
         key = names.get(value.strip().lstrip('\ufeff').casefold())
@@ -646,13 +648,18 @@ def _header(values, mode, tab, row, *, money=False):
             columns[key] = i
         elif money and value.strip() and i < len(keys):
             raise _location(tab, row, '表头与资金跑批模板不符，请下载资金原始或带标注模板')
-    is_gold = 'bank_feedback' in columns or any(key in columns for key in business)
-    expected = keys if is_gold else MESSAGE_KEYS
+    is_gold = (not is_output) and ('bank_feedback' in columns or any(key in columns for key in business))
+    expected = keys if (is_gold or is_output) else MESSAGE_KEYS
     if 'receiver' not in columns:
         expected = tuple(k for k in expected if k != 'receiver')
     if any(columns.get(key) != index for index, key in enumerate(expected)):
         kind = '资金' if money else '现券'
         raise _location(tab, row, f'表头名称或顺序不符合{kind}跑批模板，请使用原始或带标注模板')
+    if is_output:
+        for k in business:
+            columns.pop(k, None)
+        columns.pop('bank_feedback', None)
+        columns.pop('bank_scope', None)
     actual = 'gold' if is_gold else 'raw'
     if mode not in ('auto', actual):
         raise _location(tab, row, '表头与导入模式不符，请检查工作簿')
@@ -670,8 +677,31 @@ def _explicit_direction(value, tab, row):
     return None
 
 
+_OWN_ROLE_RE = re.compile(r'(?:(?:我方|本方|本人)(?:交易员)?|交易员)[A-Za-z0-9]*')
+_PEER_ROLE_RE = re.compile(r'(?:对方|对手方?|对方交易员|中介|broker)[A-Za-z0-9]*', re.I)
+
+
+def _is_own_party_name(name, identity_profile=None):
+    token = (name or '').strip()
+    if not token:
+        return False
+    if _OWN_ROLE_RE.fullmatch(token):
+        return True
+    if (is_own_trader_name(token, identity_profile) or is_own_trader_uin(token, identity_profile)
+            or is_own_bot_name(token, identity_profile) or is_own_bot_uin(token, identity_profile)):
+        return True
+    if isinstance(identity_profile, dict):
+        canonical = str(identity_profile.get('canonical_name') or '').strip()
+        if canonical and token == canonical:
+            return True
+        if token in (identity_profile.get('org_aliases') or ()):
+            return True
+    return False
+
+
 def _role(fields, trader, tab, row, note_direction, *, identity_profile=None):
     sender = fields['sender'].strip()
+    receiver = fields.get('receiver', '').strip()
     our = fields.get('trader', '').strip() or trader.strip()
     explicit = _explicit_direction(fields.get('direction', ''), tab, row)
     sender_org = fields.get('sender_org', '').strip()
@@ -693,12 +723,21 @@ def _role(fields, trader, tab, row, note_direction, *, identity_profile=None):
                 sent = False
             elif s_tier == 0:
                 sent = False
-        if sent is None and identity_profile is not None:
-            if is_own_trader_uin(sender, identity_profile) or is_own_trader_name(sender, identity_profile):
-                sent = True
         if sent is None:
-            sent = bool(re.fullmatch(r'(?:本方|我方|交易员)[A-Za-z0-9]*', sender))
-    receiver = fields.get('receiver', '').strip()
+            sender_own = _is_own_party_name(sender, identity_profile)
+            receiver_own = _is_own_party_name(receiver, identity_profile) if receiver else False
+            sender_peer = bool(_PEER_ROLE_RE.fullmatch(sender))
+            receiver_peer = bool(receiver and _PEER_ROLE_RE.fullmatch(receiver))
+            if sender_own and not receiver_own:
+                sent = True
+            elif receiver_own and not sender_own:
+                sent = False
+            elif receiver_peer and not sender_peer:
+                sent = True
+            elif sender_peer and not receiver_peer:
+                sent = False
+            else:
+                sent = sender_own
     if sent:
         return 'sent', sender, receiver or '对方'
     return 'received', receiver or (our if our and our != sender else '本方'), sender
@@ -728,12 +767,9 @@ def _private_direction(sender, receiver, trader, identity_profile, tab, row):
         raise _location(tab, row, '本方身份必须与收发一方一致')
     evidence = set()
     for name, sent in ((sender, True), (receiver, False)):
-        if (name == own or re.fullmatch(r'(?:(?:我方|本方|本人)(?:交易员)?|交易员)[A-Za-z0-9]*', name)
-                or is_own_trader_name(name, identity_profile) or is_own_trader_uin(name, identity_profile)
-                or is_own_bot_name(name, identity_profile) or is_own_bot_uin(name, identity_profile)
-                or name in ((identity_profile or {}).get('org_aliases') or ())):
+        if name == own or _is_own_party_name(name, identity_profile):
             evidence.add(sent)
-        if re.fullmatch(r'(?:对方|对手方?|对方交易员|中介|broker)[A-Za-z0-9]*', name, re.I):
+        if _PEER_ROLE_RE.fullmatch(name):
             evidence.add(not sent)
     if not evidence:
         raise _location(tab, row, '无法识别本方，请配置本方交易员姓名或 UIN，或明确收发方向')
@@ -771,7 +807,7 @@ def _money_parties(fields, context, tab, row, *, trader='', identity_profile=Non
             directions.add(role == sent_if)
     if context:
         directions.add(context[1] == 'sent')
-    if not directions and identity_profile:
+    if not directions:
         directions.add(_private_direction(sender, receiver, our, identity_profile, tab, row) == 'sent')
     if not directions:
         raise _location(tab, row, '资金使用姓名时，请补充收发方向、角色或有效的序号批注')

@@ -17,7 +17,13 @@ import uuid
 
 from huaxia.circuit_permit import CircuitPermit, CircuitPermits
 from huaxia.fuzzy_http import ThreadResourceCache
-from huaxia.workflow_wire import restore_workflow_object, validate_workflow_identity, workflow_state_input
+from huaxia.workflow_wire import (
+    restore_workflow_object,
+    restore_workflow_side_outputs,
+    validate_money_deal_changes,
+    validate_workflow_identity,
+    workflow_state_input,
+)
 
 # M5: Dify sandbox start-up failures ("operation not permitted") and runs that end with
 # data.status=failed are retried with bounded exponential backoff.
@@ -112,6 +118,68 @@ class DifyRunError(RuntimeError):
         super().__init__(message)
         self.run_id = run_id
         self.status = status
+
+
+class DifyOutputDecodeError(json.JSONDecodeError, DifyRunError):
+    """工作流已执行成功，但内层 JSON 损坏。保留解码错误接口，不携带客户原文。"""
+
+    def __init__(self, code, run_id, status):
+        json.JSONDecodeError.__init__(self, code, '', 0)
+        self.args = (code,)
+        self.run_id = run_id
+        self.status = status
+
+    def __reduce__(self):
+        return type(self), (self.msg, self.run_id, self.status), vars(self)
+
+
+def _workflow_result(message, data, run_id, require_run_id):
+    """只解析已成功运行的工作流。内层输出损坏不属于可重试的 HTTP 响应故障。"""
+    def invalid(code, field='', error_type=DifyRunError):
+        error = error_type(code, run_id=run_id, status='failed')
+        error.workflow_id = data.get('workflow_id')
+        error.output_field = field
+        return error
+
+    if require_run_id and not str(run_id or '').strip():
+        run_id = None
+        raise invalid('DIFY_RUN_ID_MISSING')
+    outputs = data.get('outputs')
+    if not isinstance(outputs, dict):
+        raise invalid('DIFY_OUTPUTS_INVALID')
+
+    def load(kind):
+        field = kind + '_json'
+        raw = outputs.get(field)
+        if not isinstance(raw, str):
+            raise invalid('DIFY_OUTPUTS_JSON_MISSING', field)
+        try:
+            value = json.loads(raw)
+        except json.JSONDecodeError:
+            raise invalid('DIFY_OUTPUTS_JSON_INVALID', field, DifyOutputDecodeError) from None
+        except (ValueError, RecursionError):
+            raise invalid('DIFY_OUTPUTS_JSON_INVALID', field) from None
+        try:
+            value = restore_workflow_object(value, kind)
+        except ValueError:
+            raise invalid('WORKFLOW_ARCHIVE_INVALID', field) from None
+        if not isinstance(value, dict):
+            raise invalid('DIFY_OUTPUTS_OBJECT_REQUIRED', field)
+        return value
+
+    result = load('result')
+    state = load('state')
+    try:
+        validate_workflow_identity(message, result, state)
+    except ValueError:
+        raise invalid('WORKFLOW_IDENTITY_MISMATCH') from None
+    if result.get('schema_version') == 'context-1.0' or 'money_rows' in result:
+        try:
+            validate_money_deal_changes(result, state, message.get('message_id'))
+        except RuntimeError:
+            raise invalid('MONEY_DEAL_PROOF_INVALID', 'result_json') from None
+    result['state'] = state
+    return result
 
 
 class DifyCircuitOpenError(DifyRunError):
@@ -340,7 +408,8 @@ _DIFY_CALL_ERRORS = (
 
 
 def _is_transient_parse_error(exc: Exception) -> bool:
-    if is_dify_quota_exhausted(exc):
+    # 已成功执行的不可解码输出计入协议失败，不能重放本轮交易。
+    if isinstance(exc, DifyOutputDecodeError) or is_dify_quota_exhausted(exc):
         return False
     if _is_transient_transport_error(exc):
         return True
@@ -745,29 +814,8 @@ class DifyContextClient:
                             error.dify_code = 'rate_limit_exceeded'
                         raise error
                     run_id = body.get('workflow_run_id') or data.get('id')
-                    if getattr(self, 'require_run_id', False) and not str(run_id or '').strip():
-                        raise DifyRunError('DIFY_RUN_ID_MISSING', run_id=None, status='failed')
-                    out = data.get('outputs')
-                    if not isinstance(out, dict):
-                        raise DifyRunError('DIFY_OUTPUTS_INVALID', run_id=run_id, status='failed')
-                    raw_result_json = out.get('result_json')
-                    raw_state_json = out.get('state_json')
-                    if not isinstance(raw_result_json, str) or not isinstance(raw_state_json, str):
-                        raise DifyRunError('DIFY_OUTPUTS_JSON_MISSING', run_id=run_id, status='failed')
-                    parsed_result = json.loads(raw_result_json)
-                    parsed_state = json.loads(raw_state_json)
-                    try:
-                        parsed_result = restore_workflow_object(parsed_result, 'result')
-                        parsed_state = restore_workflow_object(parsed_state, 'state')
-                    except ValueError as exc:
-                        raise DifyRunError('WORKFLOW_ARCHIVE_INVALID', run_id=run_id, status='failed') from exc
-                    if not isinstance(parsed_result, dict) or not isinstance(parsed_state, dict):
-                        raise DifyRunError('DIFY_OUTPUTS_OBJECT_REQUIRED', run_id=run_id, status='failed')
-                    try:
-                        validate_workflow_identity(message, parsed_result, parsed_state)
-                    except ValueError as exc:
-                        raise DifyRunError('WORKFLOW_IDENTITY_MISMATCH', run_id=run_id, status='failed') from exc
-                    parsed_result['state'] = parsed_state
+                    parsed_result = _workflow_result(message, data, run_id, getattr(self, 'require_run_id', False))
+                    out = data['outputs']
                     # A run that succeeded but whose model output could not be parsed is re-run once (stateless input).
                     if model_retries > 0 and _model_issues_invalid(parsed_result):
                         model_retries -= 1
@@ -821,21 +869,8 @@ class DifyContextClient:
         finally:
             if permit is not None and permit.probe and not permit.settled:
                 cb.release_probe(permit=permit)
-        # 透传工作流显式输出的裁剪 ES 请求与独立成交记录（若有），避免宿主再次正则推导
-        if 'entity_lookup_requests' not in result and out.get('entity_lookup_requests_json'):
-            try:
-                parsed_reqs = json.loads(out['entity_lookup_requests_json'])
-                if isinstance(parsed_reqs, list):
-                    result['entity_lookup_requests'] = parsed_reqs
-            except (TypeError, ValueError):
-                pass
-        if 'deal_results' not in result and out.get('deal_results_json'):
-            try:
-                parsed_deals = json.loads(out['deal_results_json'])
-                if isinstance(parsed_deals, list):
-                    result['deal_results'] = parsed_deals
-            except (TypeError, ValueError):
-                pass
+        # 透传工作流显式输出的裁剪 ES 请求、独立成交记录与旁路 message_analysis（无损解包归档并过滤截断哨兵）
+        restore_workflow_side_outputs(result, out)
         evidence = {
             'workflow_run_id': body.get('workflow_run_id') or data.get('id'),
             'workflow_id': data.get('workflow_id'),

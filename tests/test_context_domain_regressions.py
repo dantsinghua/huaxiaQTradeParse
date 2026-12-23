@@ -349,7 +349,7 @@ class EvidenceRepairs(unittest.TestCase):
         old, new = out['current_results']
         self.assertEqual(old['fields']['amount_wan'], 6050)
         self.assertEqual(old['status'], 'confirmed')
-        self.assertEqual(new['fields']['amount_wan'], 0.3)
+        self.assertEqual(new['fields']['amount_wan'], 3000)
         self.assertEqual(new['fields']['tenor'], '4D')
         self.assertEqual(new['fields']['rate_pct'], 1.6)
         self.assertIsNone(new['fields']['our_account_raw'])
@@ -364,9 +364,9 @@ class EvidenceRepairs(unittest.TestCase):
         )
         target = parent['current_results'][0]['inquiry_id']
         out = apply_events(self._msg('add', '这笔再加3k', 1), parent['state'],
-                           [{'event_type': 'update', 'target_id': target, 'amount_delta_wan': 0.3, 'fields': {}}])
+                           [{'event_type': 'update', 'target_id': target, 'amount_delta_wan': 3000, 'fields': {}}])
         self.assertEqual(len(out['current_results']), 1)
-        self.assertEqual(out['current_results'][0]['fields']['amount_wan'], 6050.3)
+        self.assertEqual(out['current_results'][0]['fields']['amount_wan'], 9050)
 
     def test_answered_amount_question_does_not_consume_later_numeric_ack(self):
         parent = apply_events(

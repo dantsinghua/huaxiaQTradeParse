@@ -76,7 +76,7 @@ class MoneyRobustnessTests(TestCase):
         from huaxia.tester_batch import BatchJob, MoneyWorkflowParser, _MoneyLookup
         from threading import Lock
         items=[
-            dict(mid='M'+str(i),session='s',seq=i,sheet='test',row=i+1,tab=0,sender='我方',text='测试',
+            dict(mid='M'+str(i),session='s',seq=i,sheet='test',row=i+1,tab=0,sender='我方',text='24国开10 测试',
                  time='2026-12-05T10:00:00+08:00',our='我方',peer='对方',direction='sent',
                  gold=[dict(our_rate='1.75')])
             for i in (1,2)]

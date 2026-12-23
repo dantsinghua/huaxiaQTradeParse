@@ -286,13 +286,15 @@ class ReviewBatch2EnginesTests(unittest.TestCase):
         f_vol2 = r_vol2['current_results'][0]['fields']
         self.assertEqual(f_vol2['yield_pct'], 2.25)
         self.assertEqual(f_vol2['volume_wan'], 5000.0)
+        self.assertEqual(f_vol2['our_direction_source'], 'default_bid')
 
+        # P0-10 红线：无显式方向的 default_bid 禁止成交；对有明确方向的 r_ofr1 验证「好的done了」词边界
         r_done = process_spot_message({
             'message_id': 'b-done-2',
-            'conversation_id': 'conv-b-vol-2',
+            'conversation_id': 'conv-b-ofr-1',
             'message_direction': 'received',
             'raw_text': '好的done了',
-        }, r_vol2['state'])
+        }, r_ofr1['state'])
         self.assertIn('MATCH_CONFIRM', r_done['message_intents'])
         self.assertEqual(r_done['current_results'][0]['status'], 'matched')
         self.assertEqual(len(r_done['deal_results']), 1)

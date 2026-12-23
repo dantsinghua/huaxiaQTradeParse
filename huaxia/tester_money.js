@@ -85,6 +85,29 @@
     return published ? label : label.replace(/行情/g, '询价');
   }
   const hasData = values => fields.some(name => present(values[name]));
+  function quoteRate(value) {
+    // 仅补足两位小数，避免 toFixed 对精细报价舍入。
+    const text = String(value).trim();
+    if (!/^[+-]?(?:\d+(?:\.\d*)?|\.\d+)$/.test(text)) return text;
+    const [whole, fraction = ''] = text.split('.');
+    return whole + '.' + fraction.padEnd(2, '0') + '%';
+  }
+
+  function ticketLabel(row) {
+    if (row.ticket_label) return row.ticket_label;
+    const condition = row.ticket_condition;
+    if (condition?.field === 'single_amount_wan' && condition.unit === '万元') {
+      const op = {gt:'>', gte:'≥', lt:'<', lte:'≤'}[condition.operator];
+      const value = condition.value;
+      if (typeof op === 'string' && Number.isFinite(value) && value > 0) {
+        return '单笔' + op + (value >= 10000 ? value / 10000 + '亿' : value + '万');
+      }
+    }
+    if (row.min_ticket_wan != null) return '单笔' + row.min_ticket_wan + '万起';
+    return row.independent_offer && row.amount_wan == null && !present(row['我方报量']) &&
+      !present(row['对方报量']) && !row.ticket_condition ? '未设起量' : '';
+  }
+
   const display = (field, value) => {
     if (!present(value)) return '—';
     if (field === '意图') return intentLabel(value);
@@ -196,7 +219,13 @@
           const cell = row.insertCell();
           const origin = meta && i < firstField ? meta : values;
           const value = field === '接收方' ? recipient(origin['发送方'],origin[field]) : origin[field];
-          cell.textContent = display(field, value);
+          const offer = kind === 'actual' && values.independent_offer &&
+            (field === '我方报价' || field === '对方报价') && present(value);
+          cell.textContent = offer ? quoteRate(value) : display(field, value);
+          if (offer) {
+            const label = ticketLabel(values);
+            if (label) cell.append(make('span','money-used',label));
+          }
           if (i === 0) cell.dataset.label = panel.dataset.scope && details.length === 1 ? '实测'
             : '#' + number + (kind === 'gold' ? ' 标注' : ' 实测');
           if (different.has(field)) cell.classList.add('diff');
@@ -331,5 +360,6 @@
     }
   }
 
-  window.TesterMoney = {render, showTurn, fields, recipient, intentLabel, selectInquiry, sameSnapshot};
+  window.TesterMoney = {render, showTurn, fields, recipient, intentLabel, selectInquiry, sameSnapshot,
+                        quoteRate, ticketLabel};
 })();

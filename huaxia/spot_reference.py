@@ -146,8 +146,8 @@ def ticket_reference(term, messages, *, consecutive=False):
 
 
 _RETREAT_OFFER = re.compile(
-    r'\s*[,，:：]?\s*退(?:到|至)?\s*(\d{2,4}|\d{1,2}\.\d+%?)\s*[,，:：]?\s*'
-    r'(?:再|继续)\s*出\s*(\d+(?:\.\d+)?\s*(?:kw?|ed?|w|千万|亿元?|万元?|元)?)\s*[。!~]*', re.I,
+    r'(?P<term>[^，,;；。\n]{0,48}?)\s*[,，:：]?\s*退(?:到|至)?\s*(?:\d{2,4}|\d{1,2}\.\d+%?)\s*[,，:：]?\s*'
+    r'(?:再|继续)\s*出\s*(?P<amount>(?:\d{1,3}(?:,\d{3})+|\d+)(?:\.\d+)?\s*(?:kw?|ed?|w|千万|亿元?|万元?|元)?)\s*[。!~]*', re.I,
 )
 
 
@@ -162,7 +162,7 @@ def _receipt_anchor(term, message, state, quoted):
         source = (state.get('sources') or {}).get(deal.get('source_message_id')) or {}
         when = _message_epoch_hours(deal.get('trade_time') or source.get('message_time'))
         if (deal.get('status') in ('confirmed', 'matched') and when is not None and when <= now
-                and (deal.get('trade_day') or _business_date(source)) == day):
+                and (quoted or (deal.get('trade_day') or _business_date(source)) == day)):
             rows.append(deal['fields'])
     if not quoted and not state.get('seen_message_ids') and not rows:
         pair = ('our_trader_name', 'counterparty_name', 'counterparty_institution')
@@ -190,22 +190,29 @@ def _receipt_anchor(term, message, state, quoted):
                 break
             rows.extend(tickets)
             now = when
-    matches = {
+    code_token = re.search(r'(?<!\d)(\d{6,9})(?:\.(IB|SH|SZ|BJ))?(?![\dA-Za-z])', term, re.I)
+    if code_token:
+        rows = [f for f in rows if f.get('bond_code') == code_token[1]
+                and (not code_token[2] or f.get('market') == code_token[2].upper())]
+        term = (term[:code_token.start()] + term[code_token.end():]).strip(' ()')
+    matches = [
         (f.get('bond_code'), f.get('market'), f.get('bond_name'), f.get('yield_pct'))
-        for f in rows if _similarity(term, f.get('bond_name'))
-    }
+        for f in rows if not term or _similarity(term, f.get('bond_name'))
+    ]
     if len(matches) != 1:
         return None
     code, market, name, rate = matches.pop()
-    if code and rate is not None:
+    if (code or (name and len(name) >= 4)) and rate is not None:
         return {'bond_code': code, 'market': market, 'bond_name': name, 'last_yield_pct': rate}
     return None
 
 
 def prepare_reference(message, previous, service=None, history=(), *, prior_ticket=None):
     """在现券引擎启动前解析短称。前态及解析器收到的原文都保持不变。"""
-    term = short_reference(message.get('raw_text') or '')
-    if not term:
+    line = strip_broker_decor(norm_spot_text(message.get('raw_text'))).strip()
+    retreat = _RETREAT_OFFER.fullmatch(line) if message.get('message_direction') == 'sent' else None
+    term = retreat['term'].strip() if retreat else short_reference(line)
+    if not term and not retreat:
         return previous, None
     sid = message.get('conversation_id')
     state = previous or {}
@@ -214,15 +221,16 @@ def prepare_reference(message, previous, service=None, history=(), *, prior_tick
     ):
         return previous, None
     quoted = any(message.get(k) for k in ('target_quote_id', 'reply_to_message_id', 'reply_reference', 'reply_snapshot', 'reply_context'))
-    line = strip_broker_decor(norm_spot_text(message.get('raw_text'))).strip()
-    retreat = _RETREAT_OFFER.fullmatch(line[len(term):]) if message.get('message_direction') == 'sent' else None
     if retreat:
         result = load_spot_state(state, message)
         ref = _receipt_anchor(term, message, result, quoted)
-        result['_retreat_offer'] = [message['message_id'], ref, parse_single_volume(retreat[2])]
+        if not ref and not quoted and not short_reference(line) and result.get('focus_bond_info'):
+            # 已转发的独立标的有自己的指代与承价规则。没有原成交时由该路径验证最近转发。
+            return previous, None
+        result['_retreat_offer'] = [message['message_id'], ref, parse_single_volume(retreat['amount'])]
         if ref:
             anchor = _upsert_bond_anchor(result, bond_code=ref['bond_code'], bond_name=ref['bond_name'], market=ref['market'])
-            if term not in anchor['aliases']:
+            if term and term not in anchor['aliases']:
                 anchor['aliases'].append(term)
         return result, None
     if quoted:

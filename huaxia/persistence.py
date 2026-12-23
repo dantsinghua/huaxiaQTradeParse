@@ -159,26 +159,49 @@ def make_message_key(domain: str, session_id: str, session_epoch: str, message_i
     return hashlib.sha256(f'{domain}|{session_id}|{session_epoch}|{message_id}'.encode('utf-8')).hexdigest()
 
 
-def compute_immutable_message_sha256(message: dict) -> str:
-    canon = json.dumps(
-        {
-            k: message.get(k)
-            for k in (
-                'message_id',
-                'conversation_id',
-                'source_account_id',
-                'sender_id',
-                'message_direction',
-                'message_time',
-                'raw_text',
-                'reply_to_message_id',
-                'reply_reference',
-            )
-        },
-        sort_keys=True,
-        ensure_ascii=False,
-    )
+_IMMUTABLE_BASE = (
+    'message_id', 'conversation_id', 'source_account_id', 'sender_id', 'message_direction',
+    'message_time', 'raw_text', 'reply_to_message_id', 'reply_reference',
+)
+_IMMUTABLE_REFERENCES = (
+    'reference_conversation_id', 'reference_source_account_id', 'reply_snapshot',
+    'target_quote_id', 'target_ordinal', 'source_sequence', 'counterparty_id', 'deal_condition_rule',
+    'target_record_id', 'collateral_record_id', 'list_revision',
+)
+
+
+def _immutable_digest(fields):
+    canon = json.dumps(fields, sort_keys=True, ensure_ascii=False)
     return hashlib.sha256(canon.encode('utf-8')).hexdigest()
+
+
+def legacy_message_digests(message):
+    """只定位旧摘要格式。命中后仍须核实当时保存的引用和附件。"""
+    base = {k: message.get(k) for k in _IMMUTABLE_BASE}
+    extended = {k: message[k] for k in _IMMUTABLE_REFERENCES if message.get(k) is not None}
+    return {_immutable_digest(base), _immutable_digest({**base, **extended})}
+
+
+def _immutable_evidence(message, images=None):
+    refs = {k: message[k] for k in (*_IMMUTABLE_REFERENCES, 'reference_counterparty_id', 'withdrawn_message_id')
+            if message.get(k) is not None}
+    originals = image_meta_from_payload(message.get('original_images')) if images is None else images
+    content = message.get('content_type') or 'text'
+    if originals and content == 'text':
+        content = 'mixed' if str(message.get('raw_text') or '').strip() else 'image'
+    available = bool(originals) and all(im.get('status') == 'available' for im in originals)
+    attachments = [{k: item[k] for k in ('type', 'file_id', 'sha256', 'size', 'size_bytes', 'status')
+                    if item.get(k) is not None} for item in message.get('attachments') or () if isinstance(item, dict)]
+    return {**refs, 'content_type': content, 'source_text_complete': message.get('source_text_complete', True),
+            'conversation_type': 'group' if message.get('conversation_type') == 'group' else 'single',
+            'images_present': message.get('images_present', available),
+            'original_images': originals, 'attachments': attachments}
+
+
+def compute_immutable_message_sha256(message: dict, *, images=None) -> str:
+    """v2 覆盖消息类型、完整性、原图和附件身份。只持久化摘要，不保存图片字节。"""
+    fields = {k: message.get(k) for k in _IMMUTABLE_BASE}
+    return _immutable_digest({'version': 2, **fields, **_immutable_evidence(message, images)})
 
 
 SQLITE_SCHEMA_DDL = """
@@ -724,9 +747,20 @@ def image_meta_from_payload(images) -> list[dict]:
         if not isinstance(im, dict):
             continue
         size = im.get('size_bytes')
+        digest = str(im.get('sha256') or '')
+        if not digest or size is None:
+            raw = im.get('bytes')
+            if not raw and im.get('data_base64'):
+                try:
+                    raw = base64.b64decode(im['data_base64'], validate=True)
+                except (TypeError, ValueError):
+                    raw = None
+            if isinstance(raw, bytes):
+                digest = digest or hashlib.sha256(raw).hexdigest()
+                size = len(raw) if size is None else size
         out.append({
             'image_index': idx,
-            'sha256': str(im.get('sha256') or '')[:64],
+            'sha256': digest[:64],
             'size_bytes': size if isinstance(size, int) and not isinstance(size, bool) else 0,
             'media_type': str(im.get('media_type') or '')[:64],
             'status': str(im.get('status') or '')[:32],
@@ -2061,7 +2095,7 @@ class UnifiedRelationalStore:
         version = int((state or {}).get('version') or total_turns)
         mid = str(message.get('message_id') or '')
         mkey = make_message_key(domain, session_id, session_epoch, mid)
-        imm_sha = compute_immutable_message_sha256(message)
+        imm_sha = compute_immutable_message_sha256(message, images=images)
         seq = message.get('source_sequence')
         seq_int = seq if isinstance(seq, int) and not isinstance(seq, bool) else turn_no
         complete_int = 1 if bool(message.get('source_text_complete', True)) else 0
@@ -2352,6 +2386,15 @@ class UnifiedRelationalStore:
             for ob_params in prepared_outbox:
                 cur.execute(outbox_sql, ob_params)
             for draft, mq_pre in prepared_mq:
+                if draft.get('route') == 'repo_raw_message':
+                    # 采集先行入队与解析重放可能有不同轮次，原始消息按同私聊、同源编号只记一次。
+                    cur.execute(
+                        "SELECT 1 FROM hx_mq_outbox WHERE domain='money_market' AND route='repo_raw_message' "
+                        "AND session_id=? AND message_id=? LIMIT 1",
+                        (session_id, draft['message_id']),
+                    )
+                    if cur.fetchone() is not None:
+                        continue
                 if self.insert_mq_outbox_record_if_absent(draft, cursor=cur, _prepared=mq_pre):
                     inserted_mq.add(draft['mq_message_id'])
         return inserted_mq
@@ -2415,6 +2458,17 @@ class UnifiedRelationalStore:
                 (domain, session_id, message_id),
             )
             return [dict(r) for r in cur.fetchall()]
+
+    @staticmethod
+    def _body_image_metadata(cur, domain, session_id, epoch, mid):
+        cur.execute("SELECT image_index,sha256,size_bytes,media_type,status FROM hx_message_images "
+                    "WHERE domain=? AND session_id=? AND session_epoch=? AND message_id=? AND role='body' "
+                    "ORDER BY image_index", (domain, session_id, epoch, mid))
+        return [dict(row) for row in cur.fetchall()]
+
+    def body_image_metadata(self, domain, session_id, epoch, mid):
+        with self._driver.transaction(write=False) as cur:
+            return self._body_image_metadata(cur, domain, session_id, epoch, mid)
 
     def load_message_record(self, domain: str, session_id: str, session_epoch: str, message_id: str) -> dict | None:
         """按 message_id 读取本会话（当前 epoch）某条已解析消息的原文与识别结果，供引用上下文使用。"""
@@ -2819,6 +2873,12 @@ class UnifiedRelationalStore:
         raw_hbd = _json_loads(srow['histories_by_date_json'], {})
         sbd = OrderedDict(raw_sbd.items()) if isinstance(raw_sbd, dict) else OrderedDict()
         hbd = OrderedDict((k, list(v)) for k, v in raw_hbd.items()) if isinstance(raw_hbd, dict) else OrderedDict()
+        state = _json_loads(srow['state_json'], None)
+        history = _json_loads(srow['history_json'], [])
+        if srow['domain'] == 'money_market' and not sbd and isinstance(state, dict) and state.get('business_date'):
+            day = state['business_date']
+            sbd[day] = state
+            hbd.setdefault(day, history)
 
         return {
             'domain': srow['domain'],
@@ -2826,8 +2886,8 @@ class UnifiedRelationalStore:
             'our_party': srow['our_party'],
             'counterparty': srow['counterparty'],
             'session_epoch': epoch,
-            'state': _json_loads(srow['state_json'], None),
-            'history': _json_loads(srow['history_json'], []),
+            'state': state,
+            'history': history,
             'states_by_date': sbd,
             'histories_by_date': hbd,
             'turns': turns,
@@ -3073,6 +3133,36 @@ class UnifiedRelationalStore:
     # ------------------------------------------------------------------
     # 4. 上游企点/QTrade 批次幂等账本、异步入队消费与采集席位管理
     # ------------------------------------------------------------------
+    def _upgrade_legacy_message_digest(self, cur, source_id, entry, old_digest):
+        """旧收件摘要未包含媒体。仅在原队列或原解析记录能够还原全部附加依据时升级。"""
+        if old_digest not in entry.get('legacy_message_digests', ()):
+            return False
+        mid = entry['message_id']
+        domain, session_id = entry['domain'], entry['session_id']
+        cur.execute('SELECT dispatch_json FROM hx_qidian_messages WHERE message_id=? AND source_id=? '
+                    'AND domain=? AND session_id=? AND immutable_sha256=?',
+                    (mid, source_id, domain, session_id, old_digest))
+        inbox = cur.fetchone()
+        if not inbox:
+            return False
+        prior = _json_loads(inbox['dispatch_json'], None)
+        images = None
+        if prior is None:
+            cur.execute('SELECT session_epoch,message_json FROM hx_messages WHERE domain=? AND session_id=? '
+                        'AND message_id=? LIMIT 2', (domain, session_id, mid))
+            rows = cur.fetchall()
+            if len(rows) != 1:
+                return False
+            prior = _json_loads(rows[0]['message_json'], None)
+            images = self._body_image_metadata(cur, domain, session_id, rows[0]['session_epoch'], mid)
+        proposed = entry.get('dispatch_payload')
+        if (not isinstance(prior, dict) or not isinstance(proposed, dict)
+                or _immutable_evidence(prior, images) != _immutable_evidence(proposed)):
+            return False
+        cur.execute('UPDATE hx_qidian_messages SET immutable_sha256=? WHERE message_id=? AND immutable_sha256=?',
+                    (entry['immutable_sha256'], mid, old_digest))
+        return cur.rowcount == 1
+
     def precheck_or_enqueue_qidian_batch(
         self,
         *,
@@ -3112,7 +3202,8 @@ class UnifiedRelationalStore:
                 )
                 m_row = cur.fetchone()
                 if m_row is not None:
-                    if m_row['immutable_sha256'] != msha:
+                    if (m_row['immutable_sha256'] != msha and not self._upgrade_legacy_message_digest(
+                            cur, source_id, entry, m_row['immutable_sha256'])):
                         raise MessageIdConflictError('MESSAGE_ID_CONTENT_CONFLICT')
                     if m_row['status'] in ('processed', 'queued'):
                         existing_mids.add(mid)
@@ -3160,8 +3251,14 @@ class UnifiedRelationalStore:
                     ['message_id'],
                     ['status', 'updated_at'],
                 )
+                last_received = None
                 for entry in new_entries:
                     disp = self._stash_queued_images(cur, entry, now_s)
+                    # 同批同秒且未给来源序时保留原始入队顺序。毫秒级批次时间会让编号反向排序。
+                    received = datetime.now(timezone.utc)
+                    if last_received and received <= last_received:
+                        received = last_received + timedelta(microseconds=1)
+                    last_received = received
                     cur.execute(
                         m_sql,
                         (
@@ -3177,7 +3274,7 @@ class UnifiedRelationalStore:
                             'queued' if disp is not None else 'processed',
                             0,
                             now_ms,
-                            now_s,
+                            received.strftime('%Y-%m-%dT%H:%M:%S.%fZ'),
                             now_s,
                         ),
                     )
@@ -4398,6 +4495,19 @@ class UnifiedRelationalStore:
         """更新 MQ 投递状态（SQL 语句物理层面不包含 payload_json / payload_sha256 列，100% 保证零篡改）。"""
         self.finish_mq_outbox_delivery(rec, claim_token=None)
 
+    def mark_kafka_write_started(self, mq_message_id: str, claim_token: str) -> bool:
+        """在调用非事务 Kafka 之前持久化不确定区间。进程失联时由人工核账，禁止按普通过期租约重投。"""
+        if not mq_message_id or not claim_token:
+            return False
+        with self._driver.transaction(write=True) as cur:
+            cur.execute(
+                "UPDATE hx_mq_outbox SET status='outcome_unknown',last_error=?,updated_at=? "
+                "WHERE mq_message_id=? AND claim_token=? AND status IN ('pending','sending') "
+                "AND lease_until_ms>? AND route<>'staging'",
+                ('KAFKA_ACK_PENDING', utc_now_iso(), mq_message_id, claim_token, epoch_ms_now()),
+            )
+            return int(cur.rowcount or 0)==1
+
     def finish_mq_outbox_delivery(self, rec: dict, *, claim_token: str | None) -> bool:
         """发送结束后回写状态并释放租约。给出 claim_token 时为 CAS：仅当前持有该令牌的行才更新，返回是否更新成功。"""
         now_s = rec.get('updated_at') or utc_now_iso()
@@ -4516,7 +4626,8 @@ class UnifiedRelationalStore:
         with self._driver.transaction(write=True) as cur:
             cur.execute(
                 f'SELECT mq_message_id FROM hx_mq_outbox WHERE {cond} '
-                f'ORDER BY send_time_ms ASC, turn_no ASC, created_at ASC LIMIT ?{lock_sfx}',
+                f"ORDER BY send_time_ms ASC, turn_no ASC, CASE WHEN route='repo_raw_message' THEN 0 ELSE 1 END, "
+                f'created_at ASC LIMIT ?{lock_sfx}',
                 (*cond_params, lim),
             )
             cand_ids = [str(r['mq_message_id']) for r in cur.fetchall()]

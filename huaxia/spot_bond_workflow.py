@@ -159,6 +159,15 @@ def _spot_target_line(text, fields):
 
 def _unique_yield_evidence(value, text):
     """补收益率时排除日期、编号、未标单位的整数以及同句无法归属的多个价。"""
+    engine = _spot_engine()
+    # 被询侧的价只属于对方，即使直调合并节点，也不能把同一区间的数再填到本方。
+    text = engine['_ASK_OFR_PRICE'].sub(' ', engine['_ASK_BID_PRICE'].sub(' ', text))
+    text = engine['_PROTECTED_NUMBER'].sub(' ', text)
+    spans, rejected = engine['amount_expression_spans'](text, domain='spot')
+    if rejected:
+        return False
+    for a, b, *_ in reversed(spans):
+        text = text[:a] + ' ' + text[b:]
     if not 0.3 <= value <= 15 or not _numeric_token_in_masked_text(value, text):
         return False
     rates = set()
@@ -466,7 +475,7 @@ def _resolve_our_direction_for_quote(
     """为批量行情匹配我方已确立的交易方向（不从对手盘口买/卖边反向伪造我方方向）：
     1. 同券在谈询价单（按代码或规范化简称匹配）的 `our_direction`；
     2. 关联父模糊询盘 `parent_fuzzy_inquiry_id` 的 `our_direction`；
-    3. 会话内所有活跃询价/模糊询盘方向一致时的唯一我方方向；
+    3. 当前消息明示的本方方向；
     若我方尚无方向，返回 ""，遵循《14-森浦Quebee三接口适配.md》“我方还没有方向时，行情不发，只在内部保留盘口”。
     """
     split_code_market = _spot_engine()['split_code_market']
@@ -482,7 +491,7 @@ def _resolve_our_direction_for_quote(
             continue
         inf = inq.get('fields') or {}
         od = str(inf.get('our_direction') or '').strip().lower()
-        if od not in ('bid', 'ofr'):
+        if od not in ('bid', 'ofr') or inf.get('our_direction_source') == 'default_bid':
             continue
         security = str(inf.get('security_id') or inf.get('bond_code') or '')
         ic, suffix = split_code_market(security)
@@ -496,9 +505,10 @@ def _resolve_our_direction_for_quote(
             if same and not previous_bond:
                 previous_bond = od
             continue
-        active_dirs.add(od)
         if same:
-            return od
+            active_dirs.add(od)
+    if active_dirs:
+        return next(iter(active_dirs)) if len(active_dirs) == 1 else ''
 
     pfid = str(quote_obj.get('parent_fuzzy_inquiry_id') or '').strip()
     for fz in state.get('fuzzy_inquiries') or []:
@@ -506,16 +516,11 @@ def _resolve_our_direction_for_quote(
             continue
         f_od = str((fz.get('fields') or {}).get('our_direction') or '').strip().lower()
         if f_od in ('bid', 'ofr'):
-            active_dirs.add(f_od)
             if pfid and str(fz.get('fuzzy_inquiry_id') or '') == pfid:
                 return f_od
 
-    # 存在在谈业务时，已成交记录不能改变当前方向；已结案的其他券方向也不外溢给无关新券（仅保留同券历史）。
-    if not active_dirs:
-        if previous_bond:
-            return previous_bond
-    if len(active_dirs) == 1:
-        return next(iter(active_dirs))
+    if previous_bond:
+        return previous_bond
 
     explicit_our = str(message.get('our_direction') or '').strip().lower()
     if explicit_our in ('bid', 'ofr'):
@@ -731,7 +736,9 @@ def _apply_spot_canonical_enrichment(result_with_state: dict, message: dict) -> 
             inf['security_type'] = inf.get('security_type') or ext['extract_security_type'](
                 inf.get('bond_code'), inf.get('bond_name'), raw_text=src_text, counterparty_name=cp_name,
             )
-        if compact_state and not (is_touched and ('price_type' in inf or 'side_code' in inf)):
+        # 已撤单不再出现在 current_results。该轮需在原询价上保留撤销报文所用的协议字段。
+        if compact_state and not (is_touched and (
+                'price_type' in inf or 'side_code' in inf or inq_obj.get('status') == 'cancelled')):
             return
         settl = ext['extract_settlement_quebee'](inf.get('settlement_raw'), src_text, msg_time)
         conds = ext['extract_trade_conditions'](src_text)
@@ -741,7 +748,8 @@ def _apply_spot_canonical_enrichment(result_with_state: dict, message: dict) -> 
             else:
                 inf.setdefault(f'quebee_{ck}', '')
         side_code = ext['extract_quebee_side'](
-            inf.get('our_direction'), src_text, intents=intents if is_touched else (),
+            None if inf.get('our_direction_source') == 'default_bid' else inf.get('our_direction'),
+            src_text, intents=intents if is_touched else (),
             message_direction=msg_dir, is_market_quote=False, is_deal=False,
         )
         inf.update({
@@ -1260,14 +1268,13 @@ def _mask_spot_text_for_numeric_evidence(
         rtok = str(sh.get('raw_token') or '').strip()
         if rtok:
             s = re.sub(rf'(?<![0-9.]){re.escape(rtok)}(?![0-9.])', ' ', s)
-    # 兼容千分位数字书写如 2,000 -> 2000
-    s = re.sub(r'(?<=\d),(?=\d{3}(?![0-9]))', '', s)
-    return s
+    # 千分位由金额解析器验证。直接删除数字间的逗号会把“2.18，500万”拼错。
+    return e['_PROTECTED_NUMBER'].sub(' ', s)
 
 
 def _volume_has_valid_evidence(f_num: float, masked_text: str) -> bool:
-    """模型只能补入唯一可核对的数量。相同数量按万元合并，低于 100 万须明示单位。"""
-    if f_num <= 0.0 or f_num > 500000.0:
+    """模型只能补入唯一可核对的数量。相同数量按万元合并，低于 100 万须明示单位，非零量不低于 1 万元。"""
+    if f_num < 1.0 or f_num > 500000.0:
         return False
     engine = _spot_engine()
     text = re.sub(r'(?<![A-Za-z])(?:bid|ofr|offer)(?![A-Za-z])', ' ', masked_text, flags=re.I)
@@ -1276,16 +1283,22 @@ def _volume_has_valid_evidence(f_num: float, masked_text: str) -> bool:
         if cash:
             a, b = cash['span']
             text = text[:a] + ' ' + text[b:]
-    amounts = set()
+    spans, rejected = engine['amount_expression_spans'](text, domain='spot')
+    if rejected:
+        return False
+    amounts = {n for _, _, n, _ in spans}
+    for a, b, *_ in reversed(spans):
+        text = text[:a] + ' ' + text[b:]
     for match in re.finditer(
-        r'(?<![0-9A-Za-z.])(\d+(?:\.\d+)?)(?:\s*(kw|k|ed|e|w|千万|亿元|万元|亿|万|千))?(?![0-9A-Za-z.%])',
+        r'(?<![0-9A-Za-z.])((?:\d{1,3}(?:,\d{3})+|\d+)(?:\.\d+)?)(?:\s*(千))?(?![0-9A-Za-z.%])',
         text, re.I,
     ):
         number, unit = match.groups()
+        number = number.replace(',', '')
         if not unit and float(number) < 100:
             continue
         amount = float(number) * 100 if unit == '千' else engine['parse_single_volume'](match[0])
-        if amount is not None and 0 < amount <= 500000:
+        if amount is not None and 1.0 <= amount <= 500000:
             amounts.add(amount)
     return amounts == {f_num}
 
@@ -1319,7 +1332,9 @@ def _strip_image_placeholders(raw: str) -> str:
 
 def _effective_vision(message: dict) -> str:
     """消息级视觉开关：on / off / auto（缺省 auto）。接收服务会把 SPOT_VISION 或请求里的 vision 写进 message_json。"""
-    v = str(message.get('vision') or 'auto').strip().lower()
+    if str(message.get('vision_mode') or '').strip().lower() == 'off':
+        return 'off'
+    v = str(message.get('vision') or message.get('vision_mode') or 'auto').strip().lower()
     return v if v in ('on', 'off', 'auto') else 'auto'
 
 
@@ -1394,15 +1409,33 @@ def prepare_spot_context(
     message = json.loads(message_json) if isinstance(message_json, str) else copy.deepcopy(message_json)
     e['validate_spot_message'](message)
     state = e['load_spot_state'](state_json, message)
-    security_base_state = copy.deepcopy(state)
+    raw_state_bd = None
+    if isinstance(state_json, str) and 2 < len(state_json) <= 72000:
+        try:
+            raw_state_obj = json.loads(state_json)
+            if isinstance(raw_state_obj, dict):
+                raw_state_bd = raw_state_obj.get('business_date')
+        except ValueError:
+            raw_state_bd = None
+    msg_bd = e['_business_date'](message)
+    state_bd = state.get('business_date')
+    raw_state_reusable = (
+        isinstance(state_json, str)
+        and 2 < len(state_json) <= 72000
+        and int(state.get('version') or 0) > 0
+        and isinstance(raw_state_bd, str)
+        and bool(raw_state_bd)
+        and raw_state_bd == state_bd
+        and (msg_bd == '1970-01-01' or state_bd == msg_bd)
+    )
     history = json.loads(history_json or '[]') if isinstance(history_json, str) else list(history_json or [])
     if not isinstance(history, list):
         raise ValueError('HISTORY_ARRAY_REQUIRED')
 
     security = _spot_security_scan({'message': message, 'history': history})
     if security['verdict'] == 'block':
-        sec_base_str = _ensure_state_under_limit(security_base_state, max_chars=72000)
-        blocked = _security_spot_output(message, security_base_state, security)
+        sec_base_str = state_json if raw_state_reusable else _ensure_state_under_limit(state, max_chars=72000)
+        blocked = _security_spot_output(message, state, security)
         return dict(
             blocked,
             fast='yes',
@@ -1417,6 +1450,7 @@ def prepare_spot_context(
     master_index = _build_master_data_index(master_data_json)
 
     # 若调用方未持久化 state_json 而传入了同会话前序 history_json，按序重放建态
+    history_replayed = False
     for old in history:
         e['validate_spot_message'](old)
         if (str(old['conversation_id']) != str(message['conversation_id'])
@@ -1429,6 +1463,7 @@ def prepare_spot_context(
                 and str(old['message_id']) not in (state.get('message_quote_links') or {})):
             replayed = e['process_spot_message'](old, state, product_resolver=_product_resolver(master_index, old, replay=True))
             state = _enrich_with_master_data(replayed, master_data_json, master_index=master_index)['state']
+            history_replayed = True
 
     history = scope_history(history, 'spot', state)
     can_transcribe = images_present and _is_spot_llm_enabled(message) and _effective_vision(message) != 'off'
@@ -1447,28 +1482,56 @@ def prepare_spot_context(
         return dict(packed, fast='yes', image_mode='no', message_json='{}', history_json='[]',
                     master_data_json='[]', security_base_state_json=packed['state_json'])
     message = scope_reply(scoped, 'spot')
+    units = e['conversation_plan'](message, 'spot')
     # 先验证同会话历史，再在工作流内解析短称。宿主只提供候选，不得改变上一轮状态。
     message.pop('_spot_reference_risk', None)
     reference_risk = None
+    ref_mutated = False
     if (not _is_image_message(message) and message['message_id'] not in state.get('seen_message_ids', ())
+            and len(units) == 1 and not units[0].get('members')
             and message['message_id'] not in (state.get('message_quote_links') or {})):
-        state, reference_risk = prepare_reference(message, state, _reference_candidates(master_index), history)
+        next_state, reference_risk = prepare_reference(message, state, _reference_candidates(master_index), history)
+        ref_mutated = next_state is not state
+        state = next_state
     message.pop('preceding_private_messages', None)
     if reference_risk:
         message['_spot_reference_risk'] = reference_risk
 
-    # 记录处理本轮消息前的干净前态快照，供 fast='no' 支路（textprompt -> Qwen LLM -> textmerge）无重复建态使用
-    pre_turn_state = copy.deepcopy(state)
-    pre_turn_state_str = _ensure_state_under_limit(pre_turn_state, max_chars=72000)
-    history_json_str = pack_workflow_field(history[-16:], 'history')
-    master_json_str = pack_workflow_field(master_data_json or '[]', 'master')
-    msg_json_str = pack_workflow_field(message, 'message')
+    # process_spot_message 与 _image_issue_output 均会在内部深拷贝 state，无需在此额外 deepcopy。
+    # 未发生 history 重放或短称前态修改时直接复用已过上限检查的 state_json，避免重复序列化。
+    _pre_state_cache: list[str] = []
+
+    def _pre_turn_state_json() -> str:
+        if not _pre_state_cache:
+            if (raw_state_reusable and not history_replayed and not ref_mutated
+                    and raw_state_bd == state.get('business_date')):
+                _pre_state_cache.append(state_json)
+            else:
+                _pre_state_cache.append(_ensure_state_under_limit(state, max_chars=72000))
+        return _pre_state_cache[0]
+
+    def _master_wire_json(*, for_slow: bool) -> str:
+        if isinstance(master_data_json, str) and len(master_data_json) <= 74999:
+            return master_data_json or '[]'
+        if not for_slow:
+            return ''
+        return pack_workflow_field(master_data_json or '[]', 'master')
 
     kind = message.get('content_type', 'text')
     raw = str(message.get('raw_text') or '')
     has_pic_tag = bool(re.search(r'\[/pic/[^\]]+\]', raw, re.I))
     mid_str = str(message.get('message_id', ''))
-    is_image_msg = kind in ('image', 'mixed') or has_pic_tag
+    ocr_transcript = message.get('ocr_text_normalized') or message.get('transcription')
+    has_valid_ocr = bool(
+        message.get('ocr_status') == 'ok'
+        and isinstance(ocr_transcript, str)
+        and strip_media_placeholders(ocr_transcript)
+    )
+    if has_valid_ocr and not raw.strip():
+        message = dict(message, raw_text=ocr_transcript.strip())
+        raw = message['raw_text']
+    msg_json_str = pack_workflow_field(message, 'message')
+    is_image_msg = (kind in ('image', 'mixed') or has_pic_tag) and not (has_valid_ocr and not images_present)
     llm_enabled = _is_spot_llm_enabled(message)
     vision = 'off' if not llm_enabled else _effective_vision(message)
 
@@ -1482,41 +1545,59 @@ def prepare_spot_context(
             packed_obj,
             fast='yes',
             image_mode='no',
-            security_base_state_json=pre_turn_state_str,
+            security_base_state_json=_pre_turn_state_json(),
             message_json=msg_json_str,
-            history_json=history_json_str,
-            master_data_json=master_json_str,
+            history_json='[]',
+            master_data_json=_master_wire_json(for_slow=False),
+        )
+
+    def _pack_needs_llm(out_obj: dict) -> dict:
+        # 既有回归测试（如 test_spot_reoffer_receipt_evidence / test_review_batch1_security_and_dsl /
+        # test_spot_bond_workflow）在 fast='no' 时仍会读取 result_json / current_results_json /
+        # message_analysis_json，因此保留 _spot_output_pack，仅避免重复构建无读者 entity_lookup_requests。
+        out_obj.setdefault('entity_lookup_requests', [])
+        packed_obj = _spot_output_pack(out_obj)
+        return dict(
+            packed_obj,
+            fast='no',
+            image_mode='no',
+            security_base_state_json=_pre_turn_state_json(),
+            message_json=msg_json_str,
+            history_json=pack_workflow_field(history[-16:], 'history') if history else '[]',
+            master_data_json=_master_wire_json(for_slow=True),
         )
 
     # 关闭视觉（vision=off 或行内无视觉模型）：有图也不进 OCR，工作流必须成功。
     # 纯图仍保留 IMAGE_SKIPPED 诊断。带图片占位的文案已由 message_scope 整条忽略。
-    if is_image_msg and vision == 'off' and mid_str not in pre_turn_state.get('seen_message_ids', []):
+    if is_image_msg and vision == 'off' and mid_str not in state.get('seen_message_ids', []):
         if not _strip_image_placeholders(raw):
             return _pack_fast(_image_issue_output(
-                e, message, pre_turn_state, 'IMAGE_SKIPPED',
+                e, message, state, 'IMAGE_SKIPPED',
                 '视觉识别已关闭（vision=off），图片未进入 OCR，需人工查看原图',
             ))
-        out = e['process_spot_message'](message, copy.deepcopy(pre_turn_state), product_resolver=_product_resolver(master_index, message))
+        out = e['process_spot_message'](message, state, _units=units, product_resolver=_product_resolver(master_index, message))
         _add_notice(out, 'IMAGE_SKIPPED', message)
         out = _enrich_with_master_data(out, master_data_json, master_index=master_index)
         add_reference_risk(out, reference_risk)
         needs_llm = bool(llm_enabled and out.get('message_analysis', {}).get('needs_llm_fallback'))
-        if not needs_llm:
-            out = _apply_spot_canonical_enrichment(out, message)
-            out['entity_lookup_requests'] = _build_spot_entity_lookup_requests(out, message)
+        if needs_llm:
+            return _pack_needs_llm(out)
+        out = _apply_spot_canonical_enrichment(out, message)
+        out['entity_lookup_requests'] = _build_spot_entity_lookup_requests(out, message)
         packed = _spot_output_pack(out)
         return dict(
             packed,
-            fast='no' if needs_llm else 'yes',
+            fast='yes',
             image_mode='no',
-            security_base_state_json=pre_turn_state_str,
+            security_base_state_json=_pre_turn_state_json(),
             message_json=msg_json_str,
-            history_json=history_json_str,
-            master_data_json=master_json_str,
+            history_json='[]',
+            master_data_json=_master_wire_json(for_slow=False),
         )
 
     # 若是带原图的图像消息，进入 Qwen Vision OCR 支路
     if is_image_msg and images_present:
+        pre_turn_state_str = _pre_turn_state_json()
         return {
             'fast': 'no',
             'image_mode': 'yes',
@@ -1525,8 +1606,8 @@ def prepare_spot_context(
             'state_json': pre_turn_state_str,
             'processing_status': '',
             'message_json': msg_json_str,
-            'history_json': history_json_str,
-            'master_data_json': master_json_str,
+            'history_json': pack_workflow_field(history[-16:], 'history') if history else '[]',
+            'master_data_json': _master_wire_json(for_slow=True),
             'quote_results_json': '[]',
             'current_results_json': '[]',
             'amendment_results_json': '[]',
@@ -1537,28 +1618,29 @@ def prepare_spot_context(
         }
 
     # 图文类型或含图片占位符但缺失原图字节时，对齐 context_workflow 显式标记 IMAGE_ORIGINAL_MISSING + needs_clarification，禁止静默当 CHAT 放行
-    if is_image_msg and not images_present and mid_str not in pre_turn_state.get('seen_message_ids', []):
+    if is_image_msg and not images_present and mid_str not in state.get('seen_message_ids', []):
         return _pack_fast(_image_issue_output(
-            e, message, pre_turn_state, 'IMAGE_ORIGINAL_MISSING',
+            e, message, state, 'IMAGE_ORIGINAL_MISSING',
             '图片原件缺失（IMAGE_ORIGINAL_MISSING），需补传原图或人工核对',
         ))
 
-    out = e['process_spot_message'](message, copy.deepcopy(pre_turn_state), product_resolver=_product_resolver(master_index, message))
+    out = e['process_spot_message'](message, state, _units=units, product_resolver=_product_resolver(master_index, message))
     out = _enrich_with_master_data(out, master_data_json, master_index=master_index)
     add_reference_risk(out, reference_risk)
     needs_llm = bool(llm_enabled and out.get('message_analysis', {}).get('needs_llm_fallback'))
-    if not needs_llm:
-        out = _apply_spot_canonical_enrichment(out, message)
-        out['entity_lookup_requests'] = _build_spot_entity_lookup_requests(out, message)
+    if needs_llm:
+        return _pack_needs_llm(out)
+    out = _apply_spot_canonical_enrichment(out, message)
+    out['entity_lookup_requests'] = _build_spot_entity_lookup_requests(out, message)
     packed = _spot_output_pack(out)
     return dict(
         packed,
-        fast='no' if needs_llm else 'yes',
+        fast='yes',
         image_mode='no',
-        security_base_state_json=pre_turn_state_str,
+        security_base_state_json=_pre_turn_state_json(),
         message_json=msg_json_str,
-        history_json=history_json_str,
-        master_data_json=master_json_str,
+        history_json='[]',
+        master_data_json=_master_wire_json(for_slow=False),
     )
 
 
@@ -1628,7 +1710,7 @@ def prepare_spot_prompt(
             if not isinstance(doc, dict):
                 raise ValueError('OCR_JSON_OBJECT_REQUIRED')
             raw_transcription = doc.get('transcription')
-            if not isinstance(raw_transcription, str) or not raw_transcription.strip():
+            if not isinstance(raw_transcription, str) or not strip_media_placeholders(raw_transcription):
                 raise ValueError('TRANSCRIPTION_REQUIRED')
             transcription = raw_transcription.strip()
         except (ValueError, TypeError):
@@ -1636,8 +1718,22 @@ def prepare_spot_prompt(
     elif needs_ocr:
         ocr_failed = True
 
+    if not ocr_failed and transcription:
+        # OCR 转录同义词归一化（0fr→ofr、6id→bid …）：只作用于转录文本，聊天原文不动；前后文本与替换明细留痕
+        ocr_trace = _spot_ocr_normalization_trace(transcription)
+        norm_transcription = ocr_trace['ocr_text_normalized']
+        if not strip_media_placeholders(norm_transcription):
+            ocr_failed = True
+        else:
+            transcription = norm_transcription
+            message.update(ocr_trace)
+            message.setdefault('source_raw_text', message.get('raw_text', ''))
+            message['raw_text'] = (str(message.get('raw_text') or '') + '\n' + transcription).strip()
+            message['transcription'] = transcription
+            message['ocr_status'] = 'ok'
+
     if ocr_failed:
-        # 视觉开启但转录为空/损坏：不是提示词注入，不按安全拦截；坏转录绝不送模型。
+        # 视觉开启但转录为空/损坏/剥占位符后为空：不是提示词注入，不按安全拦截；坏转录绝不送模型。
         # 纯图保留 OCR_FAILED 诊断。图文消息交 message_scope 整条忽略，不执行残缺指令。
         message['ocr_status'] = 'failed'
         if not _strip_image_placeholders(message.get('raw_text')):
@@ -1649,15 +1745,6 @@ def prepare_spot_prompt(
             packed = _spot_output_pack(failed_out)
             # security_blocked=yes 仅作为「短路直出」的路由标记，业务状态为 needs_clarification
             return dict(packed, payload_json='', message_json=pack_workflow_field(message, 'message'), security_blocked='yes')
-    elif transcription:
-        # OCR 转录同义词归一化（0fr→ofr、6id→bid …）：只作用于转录文本，聊天原文不动；前后文本与替换明细留痕
-        ocr_trace = _spot_ocr_normalization_trace(transcription)
-        transcription = ocr_trace['ocr_text_normalized']
-        message.update(ocr_trace)
-        message.setdefault('source_raw_text', message.get('raw_text', ''))
-        message['raw_text'] = (str(message.get('raw_text') or '') + '\n' + transcription).strip()
-        message['transcription'] = transcription
-        message['ocr_status'] = 'ok'
 
     scoped, reason = message_scope(message, 'spot', state=prompt_state)
     if reason:
@@ -1833,10 +1920,13 @@ def finalize_spot_context(
 
     # 运行证据绑定上下文状态归约，并融合真实大模型提取且通过八道零恶化仲裁门控校验的要素
     master_index = _build_master_data_index(master_data_json)
-    out = e['process_spot_message'](message, base_state, product_resolver=_product_resolver(master_index, message))
+    llm_enabled = _is_spot_llm_enabled(message)
+    # 只按原文复现前置句界。业务模型不具备拆分、合并、重排原文的权限。
+    units = e['conversation_plan'](message, 'spot')
+    out = e['process_spot_message'](message, base_state, _units=units,
+                                    product_resolver=_product_resolver(master_index, message))
     raw_text = str(message.get('raw_text') or '')
     msg_dir = _effective_workflow_direction(message, out.get('state'))
-    llm_enabled = _is_spot_llm_enabled(message)
     if not llm_enabled:
         llm_invoked = False
     analysis_obj = out.get('message_analysis') or {}
@@ -1915,6 +2005,7 @@ def finalize_spot_context(
 
             for inq in target_inqs:
                 if (str(inq.get('status') or '') in closed_statuses or inq.get('deal_locked')
+                        or (inq.get('fields') or {}).get('our_direction_source') == 'default_bid'
                         or message.get('source_text_complete') is False):
                     continue
                 scoped = _spot_target_line(raw_text, inq['fields'])
