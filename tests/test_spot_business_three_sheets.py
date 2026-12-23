@@ -193,7 +193,9 @@ class InquirySheetCounterMarketTests(unittest.TestCase):
         self._check_legacy_parity(b, sheets)
         row = [r for r in sheets['inquiry_rows'] if r['message_id'] == 'cm-r177-m2'][-1]
         self.assertEqual((row['our_direction'], row['our_price'], row['our_volume_wan']), ('bid', 2.66, 1000.0))
-        self.assertEqual((row['counter_market_bid_price'], row['counter_market_ofr_price'], row['counter_market_ofr_volume_wan']), (2.64, 2.6, 4500.0))
+        # 2026-12-22/23 口径（docs/私聊报价与成交上下文实施说明-20261223.md 第 4 节）：
+        # 同价不同条件的量（2000(*,行权)+2500*）分存 volume_lots，首档展示为 2000.0 而非合并 4500.0。
+        self.assertEqual((row['counter_market_bid_price'], row['counter_market_ofr_price'], row['counter_market_ofr_volume_wan']), (2.64, 2.6, 2000.0))
         self.assertEqual(row['counter_market_quote_side'], '双边')
         self.assertEqual(row['counter_market_origin'], COUNTER_MARKET_ORIGIN_ENGINE)
         self.assertEqual(row['counter_market_source_message_id'], 'cm-r177-m2')
@@ -247,14 +249,19 @@ class DealSheetEventTests(unittest.TestCase):
         out = feed_case(b, '全流程3.0case::case3.0_case3', stop_suffix='m032_r144')
         self.assertTrue(out[-1][0]['message_id'].endswith('m032_r144'))
         sheets = b.finalize()
-        rep = [r for r in sheets['deal_rows'] if r['message_id'] == out[-1][0]['message_id']]
-        self.assertEqual(len(rep), 1)
-        first = next(r for r in sheets['deal_rows'] if r['deal_id'] == rep[0]['deal_id'] and r['message_id'] != rep[0]['message_id'])
+        # 2026-12-22/23 口径（docs/现券成交锁定与改成交-开发修改说明.md / docs/私聊主数据与整组操作-20261222.md）：
+        # 单笔成交回执（m019_r131）紧随裸 done（m020_r132）计为“重复确认”且不重复计笔；
+        # 多笔批次回单（m031_r143 共 5 笔）紧随裸 done（m032_r144）不得任意挑选末笔输出成交行。
+        rep_single = [r for r in sheets['deal_rows'] if r['message_id'].endswith('m020_r132')]
+        self.assertEqual(len(rep_single), 1)
+        first = next(r for r in sheets['deal_rows'] if r['deal_id'] == rep_single[0]['deal_id'] and r['message_id'] != rep_single[0]['message_id'])
         self.assertEqual(first['deal_event'], '首次成交')
-        self.assertEqual(rep[0]['deal_event'], '重复确认')
-        self.assertEqual(rep[0]['counted_in_deals'], '否')
-        self.assertEqual(rep[0]['modified_fields'], '无字段变化')
-        self.assertEqual(rep[0]['deal_version'], first['deal_version'])
+        self.assertEqual(rep_single[0]['deal_event'], '重复确认')
+        self.assertEqual(rep_single[0]['counted_in_deals'], '否')
+        self.assertEqual(rep_single[0]['modified_fields'], '无字段变化')
+        self.assertEqual(rep_single[0]['deal_version'], first['deal_version'])
+        rep_batch_done = [r for r in sheets['deal_rows'] if r['message_id'] == out[-1][0]['message_id']]
+        self.assertEqual(rep_batch_done, [])
 
     def test_d_engine_volume_amend_is_modify_with_version_bump(self) -> None:
         b = SpotBusinessSheetBuilder()

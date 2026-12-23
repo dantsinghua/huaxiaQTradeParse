@@ -49,6 +49,8 @@ class CircuitPermits:
             queue[-1][2] += 1
         else:
             queue.append([permit.generation, permit.probe, 1])
+            while len(queue) > 256:
+                queue.popleft()
         return permit.probe
 
     def capture(self, acquire) -> CircuitPermit | None:

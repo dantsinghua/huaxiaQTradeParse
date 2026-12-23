@@ -6,7 +6,7 @@ import re
 
 from huaxia.bond_parser.business_view import _extract_price_and_form, format_business_price
 from .bank_review import adjudicate
-from .fields import bare, filled
+from .fields import bare, code_market, filled
 from .project import bond_match, equivalent, ordered_bond_pairs, pre_eliminate_unique_bonds, visible_values
 
 
@@ -84,8 +84,47 @@ def bind_counter_offers(message, result, state):
 def projection_context(message, result, state, ids):
     """将当轮可追溯的工作流字段限定到当前会话、本次目标和关联行情。"""
     analysis = result.get('message_analysis') or {}
+    receipt_confirmations = []
+    if result.get('message_intents') != ['DUPLICATE_IGNORED']:
+        seen_rc_ids = set()
+        for rc in analysis.get('receipt_confirmations') or ():
+            if (isinstance(rc, dict) and rc.get('status') == 'confirmed'
+                    and rc.get('counts_as_deal') is False
+                    and (rc.get('original_deal_id') or rc.get('deal_id'))):
+                did = str(rc.get('original_deal_id') or rc.get('deal_id'))
+                receipt_confirmations.append(rc)
+                seen_rc_ids.add(did)
+        deal_res_ids = {
+            str(d.get('deal_id'))
+            for d in result.get('deal_results') or ()
+            if isinstance(d, dict) and d.get('deal_id')
+        }
+        live_deals = {
+            str(d['deal_id']): d
+            for d in state.get('deals') or ()
+            if isinstance(d, dict) and d.get('deal_id')
+        }
+        for rev in analysis.get('deal_revisions') or ():
+            if not isinstance(rev, dict) or rev.get('status') != 'confirmed':
+                continue
+            did = str(rev.get('deal_id') or '')
+            if not did or did in seen_rc_ids or did in deal_res_ids or did not in live_deals:
+                continue
+            live = live_deals[did]
+            receipt_confirmations.append({
+                'deal_id': did,
+                'original_deal_id': did,
+                'inquiry_id': live.get('inquiry_id') or rev.get('inquiry_id') or '',
+                'status': 'confirmed',
+                'counts_as_deal': False,
+                'receipt_kind': 'revision_confirmed',
+                'version': live.get('version', rev.get('version', 1)),
+                'fields': dict(live.get('fields') or {}),
+            })
+            seen_rc_ids.add(did)
     target_ids = set(analysis.get('target_inquiry_ids') or [])
     target_ids.update(d.get('inquiry_id') for d in result.get('deal_results') or [])
+    target_ids.update(rc.get('inquiry_id') for rc in receipt_confirmations if rc.get('inquiry_id'))
     sources = state.get('sources') or {}
     targets, market_updates = {}, set()
     for i in state.get('inquiries', []):
@@ -109,6 +148,7 @@ def projection_context(message, result, state, ids):
                 reported_deal=analysis.get('reported_deal'), sale_quote_id=analysis.get('sale_quote_id'),
                 pending_account=analysis.get('pending_account'),
                 pending_account_scope=analysis.get('pending_account_scope'),
+                receipt_confirmations=receipt_confirmations,
                 bindings=bind_counter_offers(message, result, state))
 
 
@@ -190,6 +230,63 @@ def business_rows(event):
         scope = {'category': '按品种分配', 'remainder': '余量分配'}.get(event.get('pending_account_scope'), '本方户名')
         result.append(dict(intent='补充', own_account=event['pending_account'],
                            _source=f'本轮明示{scope}，归属待核，未回填询价或成交'))
+    emitted_deal_ids = {str(r.get('deal_id')) for r in result if r.get('intent') == '成交' and r.get('deal_id')}
+    for rc in event.get('receipt_confirmations') or ():
+        if not isinstance(rc, dict) or rc.get('counts_as_deal') is not False:
+            continue
+        if rc.get('status') not in (None, '', 'confirmed'):
+            continue
+        did = str(rc.get('original_deal_id') or rc.get('deal_id') or '')
+        if not did or did in emitted_deal_ids:
+            continue
+        rf = rc.get('fields') if isinstance(rc.get('fields'), dict) else {}
+        rf_form = rf.get('price_form') or ''
+        if rf_form == '全价' and filled(rf.get('full_price')):
+            rc_price, rc_form = format_business_price(rf['full_price']), '全价'
+        elif rf_form == '净价' and filled(rf.get('net_price')):
+            rc_price, rc_form = format_business_price(rf['net_price']), '净价'
+        elif filled(rf.get('yield_pct')):
+            rc_price, rc_form = format_business_price(rf['yield_pct']), '收益率'
+        elif filled(rf.get('net_price')):
+            rc_price, rc_form = format_business_price(rf['net_price']), '净价'
+        elif filled(rf.get('full_price')):
+            rc_price, rc_form = format_business_price(rf['full_price']), '全价'
+        else:
+            rc_price, rc_form = None, rf_form or None
+        is_rev_conf = rc.get('receipt_kind') == 'revision_confirmed'
+        iid = rc.get('inquiry_id') or ''
+        rc_row = {
+            'intent': '成交',
+            'code': code_market(rf.get('bond_code'), rf.get('market')),
+            'name': rf.get('bond_name') or '',
+            'risk': '',
+            'source': [],
+            'side': (rf.get('our_direction') or '').lower(),
+            'price': rc_price,
+            'form': rc_form,
+            'deal_qty': rf.get('volume_wan'),
+            'own_qty': None,
+            'counter': rf.get('counterparty_name') or rf.get('seller_raw') or rf.get('buyer_raw') or '',
+            'own_account': rf.get('our_account_raw') or '',
+            'counter_account': rf.get('counterparty_account_raw') or '',
+            'settle': rf.get('settlement_raw') or rf.get('clearing_time') or '',
+            'deal_id': did,
+            'deal_version': rc.get('version', 1),
+            'linked_inquiry': iid,
+            'state': '已确认(confirmed)',
+            'event': '确认修订回执(只读)' if is_rev_conf else '重复回执(只读)',
+            'counts_as_deal': False,
+            'counted_in_deals': '否',
+            '_source': '确认修订回执，沿用原成交号，只读不重复核量' if is_rev_conf else '已确认重复回执，沿用原成交号，只读不重复核量',
+        }
+        if iid in targets:
+            inq = _inquiry_snapshot(iid, targets[iid])
+            if bond_match(inq, rc_row):
+                for k in ('own_account', 'counter_account'):
+                    if not filled(rc_row.get(k)) and filled(inq.get(k)):
+                        rc_row[k] = inq.get(k)
+        result.append(rc_row)
+        emitted_deal_ids.add(did)
     if not result:
         # 定向追问或反馈可以引用已有询价。保留本句真实意图，不把快照当作新单。
         label = event.get('intent_label') or '无业务记录'

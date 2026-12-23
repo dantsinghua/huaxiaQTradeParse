@@ -152,7 +152,9 @@ class AccountTests(unittest.TestCase):
         self.say(ticket(2000), 'received')
         prior = self.say(ticket(2400), 'received')
         self.assertEqual(len(self.state['deals']), 2)
-        self.assertEqual(len({d['inquiry_id'] for d in self.state['deals']}), 1)
+        # 2026-12-23 口径（AGENTS.md）：首张 2000 回单即按实成量一次结案原询价，次条 2400 回单独立计笔（inquiry_id=None）；
+        # 面对两笔成交时的裸户名仍须待核（pending_account），不得写入任一笔。
+        self.assertEqual([d['inquiry_id'] for d in self.state['deals']], [self.state['inquiries'][0]['inquiry_id'], None])
         result = self.say(ACCOUNT)
         self.assert_pending(result)
         self.assertEqual(self.state['deals'], prior['state']['deals'])
@@ -192,13 +194,27 @@ class AccountTests(unittest.TestCase):
         self.assertFalse(row.get('our_account_raw'))
 
     def test_reply_to_shared_parent_is_not_authorization_to_populate_all_fills(self):
+        # 2026-12-23 口径（AGENTS.md / docs/私聊报价与成交上下文实施说明-20261223.md）：
+        # 同条消息多张分单共享父询价（account-1）时，引用父询价给单一户名仍不得批量覆盖多笔；
+        # 若两张回单分属两条消息，首单已一次结案 account-1、次单独立，回复 account-1 仅定位首单且绝不触碰次单。
+        self.say(ORDER)
+        self.say(ticket(2000) + '\n' + ticket(2400), 'received')
+        self.assertEqual(len({d['inquiry_id'] for d in self.state['deals']}), 1)
+        shared_reply = self.say(ACCOUNT, reply_to_message_id='account-1')
+        self.assert_pending(shared_reply)
+        rows = self.sheets.finalize()['deal_rows']
+        self.assertEqual(len(rows), 2)
+        self.assertFalse(any(row.get('our_account_raw') for row in rows))
+
+        # 两条独立消息到达时，次笔未挂靠 account-1，引用 account-1 只补首笔而不污染次笔
+        self.setUp()
         self.say(ORDER)
         self.say(ticket(2000), 'received')
         self.say(ticket(2400), 'received')
         self.say(ACCOUNT, reply_to_message_id='account-1')
-        rows = self.sheets.finalize()['deal_rows']
-        self.assertEqual(len(rows), 2)
-        self.assertFalse(any(row.get('our_account_raw') for row in rows))
+        sep_rows = self.sheets.finalize()['deal_rows']
+        self.assertEqual([(r['deal_volume_wan'], r.get('our_account_raw') or '') for r in sep_rows],
+                         [(2000.0, ACCOUNT), (2400.0, '')])
 
     def test_mentioning_a_bond_does_not_select_one_of_its_multiple_fills(self):
         self.say(ORDER)

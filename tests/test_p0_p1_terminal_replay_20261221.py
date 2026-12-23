@@ -149,9 +149,11 @@ def test_p0_3_authoritative_money_post_ocr_enriches_es_and_mq(monkeypatch):
         monkeypatch.setattr('huaxia.msg_receiver_service.build_repo_mq_messages', spy_build_mq)
 
         # 1) Pure-image/OCR turn (raw_text empty, Dify produces ocr_text_normalized)
+        # 2026-12-23 口径（conversation_storage.money_write_day）：返回状态中的 source_account_id/conversation_id 须与请求作用域一致。
         turn = hub.parse_message({
             'domain': 'money_market',
             'session_id': 'sess-ocr',
+            'source_account_id': 'acct-1',
             'message_id': mid,
             'role': 'sent',
             'raw_text': '[/pic/ocr1.png]',
@@ -170,12 +172,14 @@ def test_p0_3_authoritative_money_post_ocr_enriches_es_and_mq(monkeypatch):
         parsed2 = copy.deepcopy(parsed)
         parsed2['message_id'] = mid2
         parsed2['message_analysis'] = {'llm_invoked': True}
+        parsed2['state']['conversation_id'] = 'sess-text'
         parsed2['state']['sources'] = {mid2: {}}
         parsed2['state']['seen_message_ids'] = [mid2]
         hub._dify_clients['money_market'] = _FakeDifyClient(parsed2, {'workflow_id': 'wf-money', 'workflow_run_id': 'run-2', 'total_tokens': 50})
         hub.parse_message({
             'domain': 'money_market',
             'session_id': 'sess-text',
+            'source_account_id': 'acct-1',
             'message_id': mid2,
             'role': 'sent',
             'raw_text': '汇盈2号借7D 5000万 1.55%',
@@ -426,8 +430,9 @@ def test_16_2_replay_mode_skips_mq_raw_and_quebee_outbound(monkeypatch):
             assert t_sp['workflow_id'] == 'wf-sp' and t_sp['workflow_run_id'] == 'run-sp'
             assert t_sp['business_rows'] == [{'bond_code': '242580034.IB'}]
 
+            # 2026-12-23 口径（conversation_storage.money_write_day）：返回状态 source_account_id 须与请求作用域匹配。
             t_mm = eng.parse_message({
-                'domain': 'money_market', 'session_id': 's-rep-m', 'message_id': 'm-mm-1',
+                'domain': 'money_market', 'session_id': 's-rep-m', 'source_account_id': 'acct-1', 'message_id': 'm-mm-1',
                 'role': 'sent', 'raw_text': '借7D 5000万 1.55%', 'message_time': '2026-12-21T10:01:00+08:00',
             })
             assert t_mm['workflow_id'] == 'wf-mm' and t_mm['workflow_run_id'] == 'run-mm'

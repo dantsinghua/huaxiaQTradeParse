@@ -101,7 +101,7 @@ def test_original_offer_ordinal_survives_merge():
 
 
 @pytest.mark.parametrize('events,expected', [([_event()], 3), ([_event(), _event()], 3),
-                                             ([_event('msg-9')], 2), ([_event(rate_pct=1.87)], 2), ([], 2)])
+                                             ([_event('msg-9')], 0), ([_event(rate_pct=1.87)], 0), ([], 0)])
 def test_one_model_call_no_partial_state_or_cross_clause_fields(events, expected):
     m = _message(_MIXED)
     after, out, pre, routes = _run(m, events=events)
@@ -112,8 +112,8 @@ def test_one_model_call_no_partial_state_or_cross_clause_fields(events, expected
     assert after['seen_message_ids'] == ['t1'] and after['version'] == 1
     assert after['sources']['t1']['raw_text'] == m['raw_text']
     assert len(after['quotes']) == expected and routes == ['repo_quote'] * expected
-    assert [s['status'] for s in _segments(out)] == ['applied', 'applied' if expected == 3 else 'review', 'applied']
-    assert [q['fields']['amount_wan'] for q in after['quotes']] == ([20000, 30000, 40000] if expected == 3 else [20000, 40000])
+    assert [s['status'] for s in _segments(out)] == (['applied', 'applied', 'applied'] if expected == 3 else ['review', 'review', 'review'])
+    assert [q['fields']['amount_wan'] for q in after['quotes']] == ([20000, 30000, 40000] if expected == 3 else [])
 
 
 @pytest.mark.parametrize('correct', [True, False])
@@ -145,7 +145,7 @@ def test_async_collateral_reply_then_new_quote():
     assert [v['result_revision'] for v in older['collateral_records']] == [1, 1]
     invalid, _, _, sent = _run(dict(m, reply_to_message_id='t1'), both)
     assert [v['result_revision'] for v in invalid['collateral_records']] == [0, 0]
-    assert sent == ['repo_quote']
+    assert sent == []
 
 
 def test_prevents_cross_conversation_and_cross_day_reply():

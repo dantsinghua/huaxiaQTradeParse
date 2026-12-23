@@ -222,21 +222,43 @@ def test_transfer_ticket_without_direction_keeps_labelled_products():
     deal_sent, = parse_deal_tickets(ticket, message_direction='sent')[0]
     assert deal_sent['our_direction'] is None
     assert (deal_sent['our_account_raw'], deal_sent['counterparty_account_raw']) == ('稳健七号', '云山基金9号')
-    s_sent = start([(f'{A} 102690001.IB bid 2.31 3500万', True), ('done', False)])
-    out_sent = turn(s_sent, ticket, sent=True)
-    booked_sent = out_sent['state']['deals'][-1]['fields']
+    # 2026-12-23 口径：无冲突固定机构（仅由联系人回落）时，唯一匹配口头单补齐方向并推进同一成交，保留标注产品；
+    # 若会话已固定为不同机构（样例券商 != 甲公司），严禁借已结案询价盗用方向，须保持方向待核并留痕标注产品。
+    s_sent_open = None
+    for text, flag in [(f'{A} 102690001.IB bid 2.31 3500万', True), ('done', False)]:
+        s_sent_open = turn(s_sent_open, text, flag, counterparty_institution='')['state']
+    out_sent_open = turn(s_sent_open, ticket, sent=True, counterparty_institution='')
+    assert len(out_sent_open['state']['deals']) == 1
+    booked_sent = out_sent_open['state']['deals'][0]['fields']
     assert (booked_sent['our_direction'], booked_sent['our_account_raw'], booked_sent['counterparty_account_raw']) == (
         'bid', '稳健七号', '云山基金9号')
+
+    s_sent_fixed = start([(f'{A} 102690001.IB bid 2.31 3500万', True), ('done', False)])
+    out_sent_fixed = turn(s_sent_fixed, ticket, sent=True)
+    booked_sent_fixed = out_sent_fixed['state']['deals'][-1]['fields']
+    assert (booked_sent_fixed['our_direction'], booked_sent_fixed['our_account_raw'],
+            booked_sent_fixed['counterparty_account_raw']) == (None, '稳健七号', '云山基金9号')
+    assert 'DEAL_DIRECTION_UNRESOLVED' in codes(out_sent_fixed)
 
     # 对手发出(received)且双方均无本方品牌标识：按发言人视角，对手所称"本方产品"归对手、"对方产品"归我方
     deal_recv, = parse_deal_tickets(ticket, message_direction='received')[0]
     assert deal_recv['our_direction'] is None
     assert (deal_recv['our_account_raw'], deal_recv['counterparty_account_raw']) == ('云山基金9号', '稳健七号')
-    s_recv = start([(f'{A} 102690001.IB bid 2.31 3500万', True), ('done', False)])
-    out_recv = turn(s_recv, ticket, sent=False)
-    booked_recv = out_recv['state']['deals'][-1]['fields']
+    s_recv_open = None
+    for text, flag in [(f'{A} 102690001.IB bid 2.31 3500万', True), ('done', False)]:
+        s_recv_open = turn(s_recv_open, text, flag, counterparty_institution='')['state']
+    out_recv_open = turn(s_recv_open, ticket, sent=False, counterparty_institution='')
+    assert len(out_recv_open['state']['deals']) == 1
+    booked_recv = out_recv_open['state']['deals'][0]['fields']
     assert (booked_recv['our_direction'], booked_recv['our_account_raw'], booked_recv['counterparty_account_raw']) == (
         'bid', '云山基金9号', '稳健七号')
+
+    s_recv_fixed = start([(f'{A} 102690001.IB bid 2.31 3500万', True), ('done', False)])
+    out_recv_fixed = turn(s_recv_fixed, ticket, sent=False)
+    booked_recv_fixed = out_recv_fixed['state']['deals'][-1]['fields']
+    assert (booked_recv_fixed['our_direction'], booked_recv_fixed['our_account_raw'],
+            booked_recv_fixed['counterparty_account_raw']) == (None, '云山基金9号', '稳健七号')
+    assert 'DEAL_DIRECTION_UNRESOLVED' in codes(out_recv_fixed)
 
 
 # ---------------- P1-6 行身份缓存不被就地污染 ----------------

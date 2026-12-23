@@ -56,7 +56,7 @@ def fast_number(token, engine, rate=False):
     values = engine['_rates' if rate else '_amounts'](token if rate else '金额 ' + token)
     if len(values) != 1 or not fast_math.isfinite(values[0]):
         return None
-    return values[0] if (values[0] >= 0 if rate else values[0] >= 1.0) else None
+    return values[0] if (values[0] >= 0 if rate else values[0] > 0) else None
 
 
 def fast_event(kind, fields, message, target=None):

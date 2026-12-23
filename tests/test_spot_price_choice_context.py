@@ -51,9 +51,15 @@ _FORWARD = ('91D  258067.SH  25云岭02  2.36/2.31  --/2800  --/国利  主/债-
 def _unpriced_then_forward(body=_FORWARD):
     start, state = _send('25云岭02 3000万')
     reference, state = _send(body, 2, state)
-    assert not reference['quote_results']
+    # 2026-12-23 口径：本方转发制式盘口标记 reference_only 只读资料（无 quote_id、不入 state.quotes、不发 Quebee）。
+    assert reference['quote_results']
+    assert all(q.get('reference_only') is True and q.get('status') == 'reference'
+               and q.get('quote_id') is None and q.get('message_direction') == 'sent'
+               for q in reference['quote_results'])
     assert not reference['deal_results']
-    original, = loads_workflow_object(state, 'state')['inquiries']
+    decoded = loads_workflow_object(state, 'state')
+    assert not decoded['quotes']
+    original, = decoded['inquiries']
     assert original['inquiry_id'] == start['current_results'][0]['inquiry_id']
     assert original['fields'].get('yield_pct') is None
     return original, state

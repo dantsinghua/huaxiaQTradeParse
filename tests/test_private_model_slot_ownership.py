@@ -38,10 +38,10 @@ def test_same_number_repeated_by_name_can_fill_both_sides():
     assert (f['yield_pct'],f['counter_yield_pct'],f['volume_wan']) == (2.35,2.35,15000)
 
 
-@pytest.mark.parametrize('text', ['0.5万隔夜出吗', '借7D 0.5万吗', '借0.5万隔夜可以么',
-                                  '0.5万隔夜', '7D 0.5万', '7D 1000元', '借7D 0.5万', '出7D 1e+0.5万',
-                                  '华夏合盈2号出7D 0.5万+3000万 1.48',
-                                  '隔夜 出1000元吗', '借隔夜0.01万 1.8% 行吗', '隔夜0.5万要吗'])
+@pytest.mark.parametrize('text', ['0万隔夜出吗', '借7D 0万吗', '借0万隔夜可以么',
+                                  '0万隔夜', '7D 0万', '7D 0元', '借7D 0万', '出7D 1e+0万',
+                                  '华夏合盈2号出7D 0万+3000万 1.48',
+                                  '隔夜 出0元吗', '借隔夜0.00万 1.8% 行吗', '隔夜0万要吗'])
 def test_explicit_under_floor_amount_never_goes_back_to_the_model(text):
     p = prepare_context(envelope(text), '{}', '[]')
     assert p['fast'] == 'yes'
@@ -53,7 +53,8 @@ def test_explicit_under_floor_amount_never_goes_back_to_the_model(text):
     assert not state['inquiries'] and not state['deals'] and not state['quotes']
 
 
-@pytest.mark.parametrize('text', ['隔夜出0.5亿吗', '出隔夜 1.38e+8000 1.59%', '借隔夜 3k+2k 1.58'])
+@pytest.mark.parametrize('text', ['隔夜出0.5亿吗', '出隔夜 1.38e+8000 1.59%', '借隔夜 3k+2k 1.58',
+                                  '出7D 0.5万 1.50%', '借隔夜 1000元 1.55%'])
 def test_valid_funding_amount_does_not_trigger_invalid_amount_hold(text):
     p = prepare_context(envelope(text), '{}', '[]')
     assert p['fast'] == 'yes'

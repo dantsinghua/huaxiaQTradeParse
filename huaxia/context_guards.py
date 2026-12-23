@@ -30,7 +30,10 @@ CG_ACCOUNT_QUESTION = _cg_re.compile(r'[?？]|吗|怎么|哪[个里儿]?|什么|
 CG_DEAL_DOCUMENT = _cg_re.compile(r'成交(?:单号?|记录|回报|明细|价格?|编号|金额|信息|确认单|数量|量|结果)|交易(?:编号|流水号)')
 # 单要素应答（利率OK/金额没问题/期限可以/价格OK…）: agreeing on one term is never a deal confirmation or review release.
 CG_TERM_WORDS = r'(?:利率|价格|价钱|价|金额|量|数量|期限|天数|账户|户名|户|对手|押品|押券|券|清算|方向)'
-CG_SINGLE_TERM_ACK_WORD = r'(?:ok[的a]?|okk+|可以|没问题|行|好[的滴嘞]?|收到|同意|认可|合适|能接受|接受|满足|对[的]?|没毛病|也?可以|都?行)(?:的|啦|啊|呀|吧)?'
+CG_SINGLE_TERM_ACK_WORD = (
+    r'(?:ok(?:k+|de|la|ay|a|的)?|hao(?:de|d|le|da|ba|ya)?|ouke|xing(?:de|ba)?|keyi(?:de)?|shoudao|meiwenti|enen|'
+    r'可以|没问题|行|好[的滴嘞]?|收到|同意|认可|合适|能接受|接受|满足|对[的]?|没毛病|也?可以|都?行)(?:的|啦|啊|呀|吧)?'
+)
 CG_MEDIA_TAG = _cg_re.compile(r'\[/(?:pic|image|file|face)/[^\]]*\]', _cg_re.I)
 
 
@@ -486,8 +489,13 @@ CG_DECOR = r'(?:' + CG_FACE + r'|[\s,，.。!！~～、…·:：;；\-—^_]|[�
 # 应答词的可选尾字不能与 CG_DECOR 重叠，否则「好滴好滴…X」每段有两种拆法，回溯呈 O(2^N)。
 # 滴嘞哒吧呀 等语气字已在 CG_DECOR 中，「好滴」「对滴」由 好/对 + 装饰匹配；
 # 「是」单独不算应答，只有「是的」「是滴」才算；滴由 CG_DECOR 消费，这里只用前瞻避免重叠。
-CG_ACK_WORD = r'(?:好(?:的)?|ok(?:的|a)?|1|嗯|行|可以|收到|没问题|是(?:的|(?=滴))|对(?:的)?|欧克)'
-CG_ACK = _cg_re.compile(r'(?:' + CG_DECOR + r')*' + CG_ACK_WORD + r'(?:(?:' + CG_DECOR + r')*' + CG_ACK_WORD + r')*(?:' + CG_DECOR + r')*', _cg_re.I)
+_CG_ACK_CN = r'(?:好(?:的)?|ok(?:的)|嗯|行|可以|收到|没问题|是(?:的|(?=滴))|对(?:的)?|欧克)'
+_CG_ACK_ASCII = r'(?:hao(?:de|d|le|da|ba|ya)?|ok(?:de|la|ay|a)?|ouke|xing(?:de|ba)?|keyi(?:de)?|shoudao|meiwenti|enen|1)'
+CG_ACK_WORD = r'(?:' + _CG_ACK_CN + r'|(?<![A-Za-z0-9])' + _CG_ACK_ASCII + r'(?![A-Za-z0-9]))'
+CG_ACK = _cg_re.compile(
+    r'(?:' + CG_DECOR + r')*' + CG_ACK_WORD + r'(?:(?:' + CG_DECOR + r')*' + CG_ACK_WORD + r')*(?:' + CG_DECOR + r')*',
+    _cg_re.I,
+)
 CG_DECORATION_ONLY = _cg_re.compile(r'(?:' + CG_DECOR + r')*')
 CG_DEAL_INTENT = _cg_re.compile(
     r'(?:我|那|就|那就|ok|好)?(?:还)?(?:点|点吧|点了|点你|要|要了|要吧|我要|拿|拿了|我拿|收|收了|给你|给你吧|给你了|给我|给我吧|出给你|tkn|taken|gvn|given|done|成交|成交吧|成交了|走|走吧)(?:吗|不)?', _cg_re.I)
@@ -533,8 +541,8 @@ def cg_is_ack(raw):
     if _cg_re.search(r'1{7,}', text):
         return False
     folded = _cg_re.sub(r'嗯+', '嗯', text)
-    folded = _cg_re.sub(r'1+', '1', folded)
-    folded = _cg_re.sub(r'(?i)o+k+', 'ok', folded)
+    folded = _cg_re.sub(r'(?<![A-Za-z0-9])1{2,6}(?![A-Za-z0-9])', '1', folded)
+    folded = _cg_re.sub(r'(?i)(?<![A-Za-z0-9])o+k+(?=(?:[\s,，.。!！~～、…·:：;；\-—^_的哈呀啊哦噢呢啦嘞滴哒吧嗷呐呗嘛]|$))', 'ok', folded)
     return bool(CG_ACK.fullmatch(folded))
 
 
@@ -740,7 +748,7 @@ def cg_content_kind(message, out, state):
 CG_PROPOSAL_QUESTION = _cg_re.compile(
     r'(?:[？?]|吗|行不行|要不要|好不好|可不可以|可以不|行不|成不成|ok不|OK不)\s*[~～。.!！]*\s*$', _cg_re.I)
 CG_NEW_REQUEST = _cg_re.compile(r'再来|再要|另来|另开|新开|另一笔|另起|再借|再出|还有(?:吗|不)?|有吗|有不|有合适')
-CG_RATE_SHORTHAND = _cg_re.compile(r'^\s*(\d{2})\s*(?=[?？吗行要好可成]|$)')
+CG_RATE_SHORTHAND = _cg_re.compile(r'^\s*(?!11(?!\d))(\d{2})\s*(?=[?？吗行要好可成]|$)')
 
 
 CG_REPO_ORAL = _cg_re.compile(r'成交(?:了|哈|吧)?|done|发前台|前台已发|已成交|这笔定了|敲定', _cg_re.I)

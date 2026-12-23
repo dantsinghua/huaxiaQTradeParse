@@ -151,7 +151,7 @@ def numeric_source_values(text, field, *, include_parts=True, contextual=False):
     if field == 'amount_wan' and include_parts:
         for match in re.finditer(r'(?<![\d.])('+EV_NUMBER+r')(?:\s*[到至-]\s*('+EV_NUMBER+r'))+\s*('+EV_UNIT+r')(?![A-Za-z0-9])',mask_nonfinancial_numbers(raw,'amount_wan'),re.I):
             unit=match[3].lower();nums=re.findall(EV_NUMBER,match[0][:-len(match[3])]);parts=[float(Decimal(n.replace(',',''))*EV_FACTORS[unit]) for n in nums]
-            values+=[p for p in parts if p>=1.0]
+            values+=[p for p in parts if p>0.0]
     return values
 
 

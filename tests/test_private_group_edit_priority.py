@@ -85,8 +85,8 @@ class TestGroupEditPriority(unittest.TestCase):
 
     def test_bad_scope_or_value_never_partially_writes(self):
         for phrase in ('十一笔都改为三千万', '十二笔都加500万', '二两笔都加500万', '两笔合计3500万',
-                       '全部减1500万', '其中 1 笔成交', '农行改3000，招行改0.5万',
-                       '都改3000，除了农发', '除招行外都改为0.5万', '除了招行，农行不改，其他都改3000',
+                       '全部减1500万', '其中 1 笔成交', '农行改3000，招行改0万',
+                       '都改3000，除了农发', '除招行外都改为0万', '除了招行，农行不改，其他都改3000',
                        '如果可以，都改3500', '都改金额为1.25', '都改3,50万', '除招行外都明天+0吗',
                        '都改成3,500万，农行改5000', '都改3000，第二笔加1500万', '都改3000，第二笔改1500',
                        '两笔都改量为2%，招行不改'):
@@ -107,7 +107,7 @@ class TestGroupEditPriority(unittest.TestCase):
             self.assertFalse(series[1]['deal_results'])
 
     def test_clearing_token_cannot_swallow_an_invalid_second_operation(self):
-        for clause in ('量改为-5万','量改0.5万','量改3,50万','价改为2.7','方向改为ofr'):
+        for clause in ('量改为-5万','量改0万','量改3,50万','价改为2.7','方向改为ofr'):
             for phrase in ('清算改为今天+0，'+clause,clause+'，清算改为今天+0'):
                 with self.subTest(phrase=phrase):
                     old,new=sequence((False,A),(True,phrase))

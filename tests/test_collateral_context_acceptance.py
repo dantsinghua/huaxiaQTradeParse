@@ -222,11 +222,15 @@ class CollateralPublicAcceptance(unittest.TestCase):
                 if same_side_report:
                     self._check_same_side_report(step, state_before, state, previous, public, expectation)
                 elif expectation.get('preserve_prior_business_facts'):
-                    # Public history may be retained, but a bare acknowledgement
-                    # must not create or alter any bond/business fact.
+                    # 2026-12-23 口径：不完整原文（source_text_complete=False）的独立验券结果仅作当轮 diagnostic_only 审计输出，
+                    # 不落入持久化 collateral_records，也不带入下一轮；后续纯应答语不得改变已持久化记录，
+                    # 亦不得把当轮 diagnostic_only 诊断升级为正式券单或核验通过。
+                    persisted_prev = [x for x in previous if not x.get('diagnostic_only')]
                     self.assertEqual([business_view(x) for x in records],
-                                     [business_view(x) for x in previous])
-                    for before, after in zip(previous, records):
+                                     [business_view(x) for x in persisted_prev])
+                    self.assertEqual(json.loads(state).get('collateral_records', []), persisted_prev)
+                    self.assertEqual(public.get('message_items', []), [])
+                    for before, after in zip(persisted_prev, records):
                         if before['extraction_status'] == 'needs_review':
                             self.assertEqual(after['extraction_status'], 'needs_review')
                     current = []

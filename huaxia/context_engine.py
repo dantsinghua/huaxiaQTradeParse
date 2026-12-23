@@ -449,7 +449,7 @@ def _number(value,key):
         raise ContextError(key.upper()+'_NOT_NUMBER')
     try:finite=math.isfinite(value)
     except OverflowError:finite=False
-    if (not finite or value < 0 or (key == 'amount_wan' and value < 1)
+    if (not finite or value < 0 or (key == 'amount_wan' and value <= 0)
             or (key == 'rate_pct' and value > 100)):
         raise ContextError(key.upper() + '_OUT_OF_RANGE')
 

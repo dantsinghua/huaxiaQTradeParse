@@ -65,7 +65,7 @@ _SPOT_NON_BOND_TOKEN_RE = re.compile(
     r'|(?<![A-Za-z0-9.])\d{3,4}(?![\d.])'
     r'|(?:T|今[天日]?|明[天日]?|后[天日]?)\s*[+＋]\s*[01]'
     r'|[+＋\-－]\s*\d+(?:\.\d+)?\s*(?:bp)?'
-    r'|(?<![A-Za-z])(?:ofr|offer|bid|tkn|taken|gvn|given|done|ref|all|ok+a?|yes|no|thx|thanks)(?![A-Za-z])'
+    r'|(?<![A-Za-z0-9])(?:ofr|offer|bid|tkn|taken|gvn|given|done|ref|all|ok+(?:de|la|ay|a)?|hao(?:de|d|le|da|ba|ya)?|ouke|xing(?:de|ba)?|keyi(?:de)?|shoudao|meiwenti|enen|yes|no|thx|thanks)(?![A-Za-z0-9])'
     r'|(?:估值|中债|中证|行权|到期|净价|全价|清算|结算|交割|报价|询价|价格|利率|金额|数量|单笔|一共|合计|总计|左右|上下|以内|以上|以下|起|整量|散量|双边|暗盘|全部|全都|所有|均|都|一起)'
     r'|(?:今天|今日|明天|明日|现在|刚才|刚刚|马上|稍等|等下|等一下|等等|等会|一会儿|先|再|还|继续|坚持|一直|已经|可以|不能|不行|不要|不用|没法|没问题|没毛病|没有|没了|有|能|要不了|拿不了|做不了|给不了|出不了|买不了|卖不了)'
     r'|(?:成交|敲定|拍板|确认|撤单|取消|撤销|作废|放弃|算了|问问看|问问|问下|问一下|看看|看下|看一下|瞅瞅|考虑下|考虑一下|聊|说|去说|去拿|求个户|求你|求|帮我|帮忙|麻烦|辛苦|谢谢|多谢|感谢|不好意思|抱歉)'
@@ -137,18 +137,21 @@ _PURE_ACK_SINGLE = frozenset({
     '看下', '看一下', '看看', '看看我', '我问问', '我问下', '我得问问',
     '在的', '在吗', '在嘛', '来了', '我来了', '咋样', '怎么样', '怎么说', '咋说',
     '哈哈', '哈哈哈', '哈哈哈哈', '呵呵', '巧哦', '留痕', '没事',
-    'ok', 'okk', 'okkk', 'okay', 'yes', 'no', 'thx', 'thanks', 'done', 'tkn', 'gvn',
-    '1',
+    'ok', 'okk', 'okkk', 'okay', 'okde', 'oka', 'okla', 'ouke',
+    'hao', 'haode', 'haod', 'haole', 'haoda', 'haoba', 'haoya',
+    'xing', 'xingde', 'xingba', 'keyi', 'keyide', 'shoudao', 'meiwenti', 'enen',
+    'yes', 'no', 'thx', 'thanks', 'done', 'tkn', 'gvn',
+    '1', '111', '1111', '11111', '111111',
 })
 _PURE_ACK_SPLIT_RE = re.compile(r'[\s,，。！!？?~～、；;·.…👍👌🙏🤝]+')
 
 
 def _is_ack_unit(token: str, *, allow_one: bool) -> bool:
-    if token == '1' and not allow_one:
+    if re.fullmatch(r'1{1,6}', token) and not allow_one:
         return False
     if token in _PURE_ACK_SINGLE:
         return True
-    if len(token) >= 4:
+    if len(token) >= 4 and not token.isascii():
         for cut in range(2, len(token) - 1):
             if token[:cut] in _PURE_ACK_SINGLE and token[cut:] in _PURE_ACK_SINGLE:
                 return True
@@ -216,6 +219,9 @@ def _is_bond_short_name(word: str) -> bool:
     if _BOND_NAME_NOISE_RE.match(s) or _PRODUCT_SPAN.search(s):
         return False
     if _BOND_CODE_TOKEN_RE.fullmatch(s):
+        return False
+    has_bond_prefix = bool(re.match(r'^(?:[A-Z]{0,2}\d{2}|(?:PR|GN|GC|DR|ST))', s, re.I))
+    if not has_bond_prefix and ('的' in s or re.match(r'^(?:发给|发到|发|给)', s)):
         return False
     return bool(_BOND_SHORT_NAME_RE.fullmatch(s))
 
@@ -562,6 +568,18 @@ def _query_spans(raw, domain, message):
                         and (not external_org or classify_institution_tier(word, profile))):
                     add('plan', tok.start(), tok.end())
             elif _ORG_SPAN.search(word):
+                if '的' in word:
+                    before_de = word.split('的', 1)[0]
+                    if _ORG_SPAN.search(before_de):
+                        lead = re.match(r'^(?:发给|发到|发|给)', before_de)
+                        off = lead.end() if lead else 0
+                        org_text = before_de[off:]
+                        s_start = tok.start() + off
+                        s_end = tok.start() + len(before_de)
+                        external_org = bool(org_text) and not classify_institution_tier(org_text, profile)
+                        if external_org:
+                            add('org', s_start, s_end)
+                        continue
                 external_org = not classify_institution_tier(word, profile)
                 if external_org:
                     add('org', tok.start(), tok.end())

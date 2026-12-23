@@ -184,21 +184,24 @@ def build(domain, *, profile='shim', compact=False):
     return compact_graph(doc) if compact else doc
 
 
-def main():
+def main(argv=None):
     parser = argparse.ArgumentParser()
     parser.add_argument('--output-dir', type=Path, required=True)
     parser.add_argument('--profile', choices=('shim', 'bank'), default='shim',
                         help='bank 保留正式流程的模型名，两个配置均在工作流中校验事件')
-    parser.add_argument('--compact', action='store_true',
-                        help='发布到 Dify 1.18 时合并内容相同的图文预处理和事件归约节点')
-    args = parser.parse_args()
+    parser.add_argument('--compact', action=argparse.BooleanOptionalAction, default=True,
+                        help='发布到 Dify 1.18 时默认合并内容相同的图文预处理和事件归约节点（--no-compact 可关闭）')
+    parser.add_argument('--overwrite', action='store_true',
+                        help='允许覆盖输出目录中已存在的同名工作流文件')
+    args = parser.parse_args(argv)
     docs = {k: build(k, profile=args.profile, compact=args.compact) for k in FILES}
     args.output_dir.mkdir(parents=True, exist_ok=True)
     paths = {k: args.output_dir / name for k, name in FILES.items()}
-    if any(p.exists() for p in paths.values()):
+    if not args.overwrite and any(p.exists() for p in paths.values()):
         raise FileExistsError('OUTPUT_EXISTS')
     for name, doc in docs.items():
         paths[name].write_text(yaml.safe_dump(doc, allow_unicode=True, sort_keys=False, width=120), encoding='utf-8')
+    return paths
 
 
 if __name__ == '__main__':

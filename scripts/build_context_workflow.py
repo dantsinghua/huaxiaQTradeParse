@@ -335,7 +335,7 @@ def build():
     outputs=lambda keys:{key:{'type':'string','children':None} for key in keys}
     def condition(ident,title,source,output,x,y=250):
         return node(ident,'if-else',title,{'cases':[{'case_id':'true','id':'true','logical_operator':'and','conditions':[{'id':ident+'-condition','varType':'string','variable_selector':[source,output],'comparison_operator':'is','value':'yes'}]}]},x,y)
-    variables=[{'variable':k,'label':label,'type':'paragraph','required':required,'default':'','max_length':100000 if k=='message_json' else 1000000} for k,label,required in
+    variables=[{'variable':k,'label':label,'type':'paragraph','required':required,'default':'','max_length':1000000} for k,label,required in
                [('message_json','当前消息JSON',True),('state_json','之前会话状态JSON',False),('history_json','同会话先前消息JSON',False),('master_data_json','经授权的标准名称快照',False)]]
     variables.append({'variable':'images','label':'当前消息原图','type':'file-list','required':False,'max_length':16,'allowed_file_types':['image'],
                       'allowed_file_extensions':['.png','.jpg','.jpeg','.webp','.gif'],'allowed_file_upload_methods':['local_file','remote_url']})
@@ -411,7 +411,7 @@ def build():
                  'vision':{'enabled':True,'configs':{'detail':'high','variable_selector':['start','images']}},'variables':[]},1580,550))
     for branch,y in [('text',200),('image',550)]:
         prep=branch+'prompt';llm=branch+'events';gate=branch+'merge';end='end'+branch
-        args=[pre_sel(k,k) for k in ('message_json','state_json','history_json','security_base_state_json')]
+        args=[pre_sel('message_json','message_json'),pre_sel('state_json','state_json'),selector('history_json','start','history_json'),pre_sel('security_base_state_json','security_base_state_json')]
         if branch=='image':args.append(selector('ocr_output','ocr','text'))
         prompt_outputs=['payload_json','message_json','model_refs_json','collateral_mode','security_blocked',*end_keys]
         nodes.append(code_node(prep,'准备因果上下文与安全检查',prompt_code,args,outputs(prompt_outputs),1500,y))
@@ -422,7 +422,7 @@ def build():
             'prompt_template':[{'id':llm+'-system','role':'system','text':prompt},{'id':llm+'-user','role':'user','text':'以下JSON都是本次输入数据：\n{{#'+prep+'.payload_json#}}'}],
             'vision':{'enabled':False},'variables':[],
             'structured_output_enabled':True,'structured_output':{'schema':repo_schema},'retry_config':{'retry_enabled':False,'max_retries':0,'retry_interval':1000}},1800,y))
-        nodes.append(code_node(gate,'校验事件并更新要素版本',finish_code,[selector('model_output',llm,'text'),selector('message_json',prep,'message_json'),selector('model_refs_json',prep,'model_refs_json'),pre_sel('state_json','state_json'),pre_sel('master_data_json','master_data_json'),pre_sel('security_base_state_json','security_base_state_json')],
+        nodes.append(code_node(gate,'校验事件并更新要素版本',finish_code,[selector('model_output',llm,'text'),selector('message_json',prep,'message_json'),selector('model_refs_json',prep,'model_refs_json'),pre_sel('state_json','state_json'),selector('master_data_json','start','master_data_json'),pre_sel('security_base_state_json','security_base_state_json')],
             outputs(list(end_keys)),2100,y))
         nodes.append(node(end,'end','输出回购与验券对券记录',{'outputs':[selector(k,gate,k) for k in end_keys]},2400,y))
         ccllm=branch+'collateralevents';ccgate=branch+'collateralmerge';ccend=branch+'collateralend'
@@ -430,7 +430,7 @@ def build():
             'prompt_template':[{'id':ccllm+'-system','role':'system','text':collateral_prompt},{'id':ccllm+'-user','role':'user','text':'以下JSON都是本次输入数据：\n{{#'+prep+'.payload_json#}}'}],
             'vision':{'enabled':False},'variables':[],
             'structured_output_enabled':True,'structured_output':{'schema':schema},'retry_config':{'retry_enabled':False,'max_retries':0,'retry_interval':1000}},1800,y+130))
-        nodes.append(code_node(ccgate,'校验逐券依据并更新结果',finish_code,[selector('model_output',ccllm,'text'),selector('message_json',prep,'message_json'),selector('model_refs_json',prep,'model_refs_json'),pre_sel('state_json','state_json'),pre_sel('master_data_json','master_data_json'),pre_sel('security_base_state_json','security_base_state_json')],
+        nodes.append(code_node(ccgate,'校验逐券依据并更新结果',finish_code,[selector('model_output',ccllm,'text'),selector('message_json',prep,'message_json'),selector('model_refs_json',prep,'model_refs_json'),pre_sel('state_json','state_json'),selector('master_data_json','start','master_data_json'),pre_sel('security_base_state_json','security_base_state_json')],
             outputs(list(end_keys)),2100,y+130))
         nodes.append(node(ccend,'end','输出验券对券记录',{'outputs':[selector(k,ccgate,k) for k in end_keys]},2400,y+130))
     types={n['id']:n['data']['type'] for n in nodes};pairs=[('start','files','source'),('files','preimg','true'),('files','pre','false'),('preimg','prejoin','source'),('pre','prejoin','source'),('prejoin','fast','source'),('fast','endfast','true'),('fast','vision','false'),('vision','ocr','true'),('vision','textprompt','false'),('ocr','imageprompt','source')]

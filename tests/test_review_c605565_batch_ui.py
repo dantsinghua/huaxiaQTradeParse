@@ -928,11 +928,13 @@ def test_p2_5_and_discount_ratio_display():
     play_end = app_js.index('\nasync function runPresetSequential(', play_start)
     play_src = app_js[play_start:play_end]
     assert '} catch (' in play_src
-    ui_lines = ui_html.splitlines()
-    app_lines = app_js.splitlines()
-    ui_role_block = '\n'.join(ui_lines[3880:3905])
-    ui_disc_block = '\n'.join(ui_lines[4935:4975])
-    app_disc_block = '\n'.join(app_lines[2155:2190])
+    # 2026-12-23 口径：按语义锚点截取角色映射与折扣展示代码段，避免因前端新增行导致静态行号切片漂移。
+    ui_role_idx = ui_html.index("'对方发送'")
+    ui_role_block = ui_html[max(0, ui_role_idx - 400):ui_role_idx + 400]
+    ui_disc_idx = ui_html.index('const discDisp =')
+    ui_disc_block = ui_html[max(0, ui_disc_idx - 200):ui_disc_idx + 400]
+    app_disc_idx = app_js.index('const discDisp =')
+    app_disc_block = app_js[max(0, app_disc_idx - 200):app_disc_idx + 400]
     for tok in ("'接收'", "'收'", "'收到'", "'对方发送'", "'receive'", "'broker'", "'中介'"):
         assert tok in play_src, tok
         assert tok in ui_role_block, tok

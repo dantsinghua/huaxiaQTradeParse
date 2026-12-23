@@ -6,6 +6,7 @@
 """
 from __future__ import annotations
 
+import re
 import unittest
 
 from . import _support as S
@@ -60,14 +61,23 @@ class RuleLayerGateTests(_EvalMixin, unittest.TestCase):
         from scripts.eval_spot_badcase import load_formatted_samples
         from tests.spot_market_receipt_checks import is_unsolicited_terminal_block
 
-        # 不修改原报告。历史表只统计报价条数，另核完整终端行情明确不建单的接收结果。
+        # 2026-12-23 口径：仅对手单券纯终端播报按 MARKET_SCREEN 过滤；
+        # 多券制式盘口（含 S03 粘在一行的 6 只券）分档保留为行情且不建询价。
+        def _is_single_bond_terminal(text: str) -> bool:
+            if not is_unsolicited_terminal_block(text):
+                return False
+            codes = {m.group(0).upper() for m in re.finditer(r'(?<!\d)\d{6,9}\.(?:IB|SH|SZ|BJ)', text, re.I)}
+            return len(codes) == 1
+
         samples = load_formatted_samples()
-        terminal = {s['id']: s for s in samples if is_unsolicited_terminal_block(s['text'])}
-        self.assertEqual(len(terminal), 1)
+        terminal = {s['id']: s for s in samples if _is_single_bond_terminal(s['text'])}
+        self.assertEqual(len(terminal), 0)
         incoming = [row for row in rep['formatted']['rows'] if row['role'] == 'received']
         self.assertEqual(len(incoming), g['samples'])
         self.assertEqual({row['id'] for row in incoming if not row['ok']}, set(terminal))
         self.assertEqual(g['received_quote_count_ok'], g['samples'] - len(terminal), g)
+        s03 = next(row for row in incoming if row['id'] == 'S03')
+        self.assertEqual((s03['quotes'], s03['inquiries']), (6, 0))
         for row in incoming:
             if row['id'] in terminal:
                 self.assertEqual(row['expected_quotes'], terminal[row['id']]['expected_quotes'])

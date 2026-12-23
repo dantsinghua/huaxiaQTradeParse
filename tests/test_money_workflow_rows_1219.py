@@ -196,7 +196,21 @@ def test_repo_pipeline_uses_only_workflow_verdict(dealt):
     for item in (parsed['current_results'][0], parsed['state']['inquiries'][0]):
         item['status'] = 'confirmed'
     if dealt:
-        parsed['deal_results'] = [{'deal_id': 'custom-deal', 'inquiry_id': 'i-1', 'status': 'confirmed'}]
+        # 2026-12-23 口径（docs/私聊报价与成交上下文实施说明-20261223.md §7，workflow_wire.validate_money_deal_changes）：
+        # 确认成交回执必须携带完整凭据（成交号、询价号、有效版本、当前消息号及方向/期限/金额/利率），空壳回执一律拒收。
+        parsed['deal_results'] = [{
+            'deal_id': 'custom-deal',
+            'inquiry_id': 'i-1',
+            'version': 1,
+            'status': 'confirmed',
+            'updated_message_id': msg['message_id'],
+            'fields': {
+                'funding_direction': '出',
+                'tenor': '7D',
+                'amount_wan': 3200,
+                'rate_pct': 1.24,
+            },
+        }]
         parsed['state']['deals'] = copy.deepcopy(parsed['deal_results'])
     parsed.update(money_rows=[{'intent': '自定义', 'our_amount': 3200}], money_row_links=[{'inquiry_id': 'i-1'}],
                   business_rows=[{'intent_category': '自定义'}], review_flags=[{'code': 'TEST_REVIEW'}],

@@ -264,8 +264,30 @@ def check_dify():
             if not result['actual_workflow_name'] or not result['name_matched']:
                 print(name, 'info=unexpected_app')
                 failed = True
-            else:
-                print(name, 'info=ok', 'name=matched' if title else 'name=not_checked')
+                continue
+            request_fn = getattr(client, '_request', None)
+            if callable(request_fn):
+                try:
+                    request_fn('/parameters', None)
+                except urllib.error.HTTPError as exc:
+                    dify_code = str(getattr(exc, 'dify_code', '') or '').strip().lower()
+                    status_code = exc.code
+                    exc.close()
+                    if dify_code == 'workflow_not_published':
+                        print(name, 'error=WorkflowNotPublished')
+                        failed = True
+                        continue
+                    if dify_code == 'workflow_not_found':
+                        print(name, 'error=WorkflowNotFound')
+                        failed = True
+                        continue
+                    if status_code == 404 and dify_code in ('', 'non_json_error'):
+                        pass
+                    else:
+                        print(name, 'error=ParametersHttp' + str(status_code))
+                        failed = True
+                        continue
+            print(name, 'info=ok', 'name=matched' if title else 'name=not_checked')
         except urllib.error.HTTPError as exc:
             exc.close()
             print(name, 'http=' + str(exc.code))

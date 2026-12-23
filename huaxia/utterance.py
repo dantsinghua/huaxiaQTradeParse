@@ -5,7 +5,11 @@ import re
 _CV_HOLD = re.compile(r'不(?:用|要|必|再)?(?:修改|更正|改|动|变|撤|换|成|要)|别(?:动|改|撤)|保持(?:原样|不变)|维持原')
 _CV_CHANGE = re.compile(r'改(?:为|到|成|下|一下|量|价|户|名|期|清算)?|调(?:整|高|低)|更正|换(?:户|券)|加量|减量|(?:数量|金额|价格|量|价|清算|交割)(?:增加|减少|换成)')
 _CV_NEW = re.compile(r'另(?:外)?(?:起|开|一笔|一单|出|收|借|报)|新(?:开|来|增|报)|(?:再|继续)(?:退|出|来|要|拿|收|借|报)|退(?:到|至)?\s*\d+.*出')
-_CV_CONDITIONAL = re.compile(r'如果|假如|假设|如若|只要|要是|万一|除非|一旦|等.{0,10}(?:确认|同意|批准)|(?:没|未|不)(?:通过|批准|同意)')
+_CV_CONDITIONAL = re.compile(
+    r'如果|假如|假设|如若|只要|要是|万一|除非|一旦|的话|等.{0,10}(?:确认|同意|批准)|(?:没|未|不)(?:通过|批准|同意)'
+    r'|(?:不给|不能|没法|无法)(?:改价?|谈|让步|松口)|(?:改|谈)不(?:了|下来|成)|看着不对'
+    r'|(?<![可还])不行(?:\s*[,，；;]|的话|就|(?:直接)?点(?:了|吧|了?吧))'
+)
 _CV_SCOPE = re.compile(r'除(?:了|去|开)?|以外|之外|其余|剩下(?:的)?都|全部|全都|都(?:改|撤|不|成|明|今)|各(?:改|成|撤)|\ball\b', re.I)
 # 只看是否有一个独立的编号或混排词。这里不识别简称或判定买卖方向。
 _CV_LABEL = re.compile(r'(?<!\d)\d{6,9}(?!\d)|(?:[A-Za-z]|\d)[\w]{1,30}[\u4e00-\u9fffA-Za-z]\w*')
@@ -51,7 +55,11 @@ def _cv_action(text, domain):
     if domain == 'spot' and re.search(r'\d',text) and re.search(
             r'bid|ofr|offer|收|出|买|卖|净价|全价|行权|到期|\d\.\d+.*[/／]',text,re.I):
         return 'quote'
-    if re.fullmatch(r'(?:好[的滴]?|可以|ok+|行|收到|嗯+)[！!~～]*',text,re.I):
+    if re.fullmatch(
+            r'(?:好[的滴嘞哒呀吧]?|可以(?:的)?|行[的吧]?|收到|没问题|嗯+|欧克|'
+            r'(?<![A-Za-z0-9])(?:ok+(?:de|la|ay|a|的|啦)?|hao(?:de|d|le|da|ba|ya)?|ouke|'
+            r'xing(?:de|ba)?|keyi(?:de)?|shoudao|meiwenti|enen|1{1,6})(?![A-Za-z0-9]))[！!？?~～。.]*',
+            text, re.I):
         return 'ack'
     return 'other'
 
@@ -87,6 +95,12 @@ _CV_NAMED_EDIT = re.compile(
     r'([\u4e00-\u9fffA-Za-z0-9]{2,30}?)(?:不改|别动|不动|保持原样|'
     r'改(?:为|成|到)?\s*\d[\d.,，]*(?:万元?|亿元?|kw?|w|e)?)', re.I)
 _CV_FIELD = re.compile(r'(?:成交)?(?:金额|数量|价格|收益率|净价|全价|清算|交割|面值|面额|产品|户名|方向|利率|量|价)')
+_CV_SINGLE_FIELD_EDIT = re.compile(
+    r'^(?:请|麻烦|帮我|把|将)?'
+    r'(?:(?:本方|我方|我司|本司|对方|对手方?|交易对手方?|你方|贵方|买方|买入方|卖方|卖出方)?(?:产品(?:户|账户)?|账户|户名|户|机构)'
+    r'|(?:成交)?(?:清算|交割|结算|数量|量|面额|面值|金额|净价|全价|价格|价|收益率|利率|方向|行权|到期|债券|券码|标的|简称|对手机构|交易机构)'
+    r'|(?:改|修改|更改|变更|调整|更正|换)(?:清算|交割|结算|数量|量|面额|面值|金额|净价|全价|价格|价|收益率|方向|行权|到期|户名?|产品|债券|券码|标的|简称|机构))'
+)
 _CV_SHARED = re.compile(r'除|所有|全部|其余|各|非|都|一共|合计|约定|第.{1,3}笔|全体|\ball\b',re.I)
 _CV_RECEIPT = re.compile(r'卖出方|买入方|出给|卖给|约定号|(?<![a-z])to(?![a-z])',re.I)
 _CV_TABLE = re.compile(r'中债|中证|估值|行权/到期|评级|成交时间|交易方向|交易明细|成交回报')
@@ -131,6 +145,14 @@ def _cv_shared_list(raw, units):
         return not re.search(r'通过|不收|拒绝|可押|折扣|打折|券码|代码|清单|\d{6,12}',texts[-1])
     if not actions <= {'inquiry','quote'}:
         return False
+    if re.match(
+        r'^\s*[\u4e00-\u9fff\d \t]{0,12}?(?<!第)(?:\d{1,2}|[一二两三四五六七八九十]{1,3})\s*笔'
+        r'[\u4e00-\u9fff \t]{0,10}[:：]',
+        texts[0],
+    ):
+        return True
+    if len(re.findall(r'发给\s*(?:账户|户名)?[：:]?\s*[^\s，,。；;：:]{2,60}', raw)) >= 2 and '\n' in raw:
+        return True
     if all(_CV_ACCOUNT.match(t) for t in texts):
         return not all(_cv_complete_instruction(t) for t in texts)
     if len(_CV_PAYEE.findall(raw)) >= 2 and '\n' in raw:
@@ -154,18 +176,27 @@ def _cv_bind_fragments(raw, domain, units, unit):
     actions = {u['action'] for u in units}
     hard = bool(re.search(r'[\r\n。；;]',raw))
     if actions <= {'amend','hold','cancel'} and actions != {'hold'}:
-        if (domain=='money' and actions=={'amend'} and not hard and re.search(r'[,，、]',raw)
-                and not re.search(r'同时|并且|然后|接着',raw)):
+        glued = any(a['end'] == b['start'] for a, b in zip(units, units[1:]))
+        if (domain == 'money' and actions == {'amend'} and not hard
+                and (re.search(r'[,，、]', raw) or glued)
+                and not re.search(r'同时|并且|然后|接着', raw)):
             return bundle()
         subjects = [_CV_NAMED_EDIT.fullmatch(u['text']) for u in units]
         named = all(subjects) and not any(_CV_FIELD.fullmatch(m[1]) for m in subjects)
+        all_vol_edits = all(
+            re.fullmatch(r'(?:数量|金额|面额|量)改(?:为|到|成)?\s*\d[\d.,，]*(?:万|亿|kw?|w|e)?', u['text'], re.I)
+            for u in units
+        )
+        if (domain == 'spot' and actions == {'amend'} and not named
+                and not all_vol_edits
+                and not any(u.get('sequential') for u in units)
+                and all(_CV_SINGLE_FIELD_EDIT.match(u['text']) and not _CV_LABEL.search(u['text'][:8]) for u in units)):
+            return bundle()
         # “其他不变”约束同一提案，不可单独变成最后一次发言并遮掉下一轮确认目标。
         if actions=={'amend','hold'} and not named and any(
                 u['action']=='hold' and not re.search(r'\d',u['text']) for u in units):
             return bundle()
-        if _CV_SHARED.search(raw) or (not hard and not named and not all(
-                re.fullmatch(r'(?:数量|金额|面额|量)改(?:为|到|成)?\s*\d[\d.,，]*(?:万|亿|kw?|w|e)?',u['text'],re.I)
-                for u in units)):
+        if _CV_SHARED.search(raw) or (not hard and not named and not all_vol_edits):
             return bundle()
         if named:
             for u, match in zip(units, subjects):
@@ -177,17 +208,28 @@ def _cv_bind_fragments(raw, domain, units, unit):
             and not any(u.get('sequential') for u in units)):
         # 同文直接重述完整标的再改价量。保留两个原文范围，统一核验标的一致性后才允许写入。
         return bundle()
-    if actions=={'quote'}:
+    if actions == {'quote'}:
         if all(_CV_OFFER_HEAD.match(t['text']) and not _CV_TABLE.search(t['text']) for t in units):
-            return units
+            seen_by_side = {'bid': set(), 'ofr': set()}
+            same_bond_same_side = False
+            for t in units:
+                head = _CV_OFFER_HEAD.match(t['text'])[0].strip().lower()
+                side = 'ofr' if head in ('ofr', 'offer', '卖出') else 'bid'
+                labels = {m.group(0).upper() for m in _CV_LABEL.finditer(t['text'])}
+                if labels & seen_by_side[side]:
+                    same_bond_same_side = True
+                    break
+                seen_by_side[side].update(labels)
+            if not same_bond_same_side:
+                return units
         return bundle()
     if len(units)==2:
         first, second = units
         if first['action']=='quote' and re.fullmatch(r'(?:同券|这只|这笔|同一只)?(?:另问|另报|另起一笔|再报一笔|另算一笔)',second['text']):
             return bundle()
-        # 无独立宾语的口头确认与此前的修改共用要素，先整体核验，不能先提交半句。
-        if not hard and first['action']=='amend' and second['action']=='take' and not re.search(
-                r'\d|再|另|先',second['text']):
+        # 无独立宾语的口头确认与此前的修改/报价/询价共用要素，先整体核验，不能先提交半句。
+        if (not hard and first['action'] in ('quote', 'inquiry', 'amend') and second['action'] == 'take'
+                and not re.search(r'\d|再|另|先|继续|改|换|撤|退|借|出|收|买|卖', second['text'])):
             return bundle()
         if re.match(r'第.{1,3}(?:笔|条|单|只|张)',raw.strip()) and re.search(r'(?:补充?|加上)\s*约定号',first['text']):
             return bundle()
@@ -231,9 +273,18 @@ def _cv_speech(raw, domain):
         boundary = prev not in ('other','ack') and action not in ('other','ack')
         if (prev in ('other','ack') and action in ('inquiry','quote') and
                 (hard or _CV_NEW.search(new)) and re.fullmatch(
-                    r'(?:好的?|收到|ok|嗯|我(?:去|再)?(?:问问|看看|确认一下)|等一下|稍等)[哈啊吧啦!！~～]*',old,re.I)):
+                    r'(?:好(?:的|滴|嘞|哒|呀|吧)?|收到|行[的吧]?|可以|嗯+|'
+                    r'(?<![A-Za-z0-9])(?:ok+(?:de|la|ay|a)?|hao(?:de|d|le|da|ba|ya)?|ouke|'
+                    r'xing(?:de|ba)?|keyi(?:de)?|shoudao|meiwenti|enen|1{1,6})(?![A-Za-z0-9])|'
+                    r'我(?:去|再)?(?:问问|看看|确认一下)|等一下|稍等)[哈啊吧啦!！~～。.]*',
+                    old, re.I)):
             boundary = True
-        if _CV_CONDITIONAL.search(old) and (not hard or action == 'take'):
+        if (prev == 'ack' and re.fullmatch(r'1{1,6}[？?!！~～。.]*', old)
+                and action in ('inquiry', 'quote', 'amend', 'take', 'cancel', 'collateral', 'ticket')):
+            boundary = True
+        if _CV_CONDITIONAL.search(old) and (
+                not hard or action == 'take'
+                or (re.search(r'[；;]', gap) and not _CV_NEW.search(new) and not _CV_LABEL.search(new))):
             boundary = False
         if _CV_SCOPE.search(old+new) and (prev in ('hold','amend','cancel') or action=='hold') and not hard:
             boundary = False
@@ -267,6 +318,10 @@ def _cv_speech(raw, domain):
             boundary = False
         if hard and _CV_CONDITIONAL.match(new) and prev not in ('ack','other'):
             boundary = True
+        # 逗号/顿号相连的尾随无要素成交词（如“出隔夜1000万，利率1.63，成交”）与前句共用交易要素，不拆成孤立 take。
+        if (not hard and prev in ('quote', 'inquiry', 'amend') and action == 'take'
+                and not re.search(r'\d|再|另|先|继续|改|换|撤|退|借|出|收|买|卖', new)):
+            boundary = False
         if not boundary:
             units[-1] = unit(prior['start'], row['end'])
         else:

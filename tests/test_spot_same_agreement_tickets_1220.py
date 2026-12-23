@@ -189,9 +189,12 @@ class SameAgreementTicketTests(unittest.TestCase):
                 self.assertEqual(state['deals'][0]['deal_id'], original['deal_id'])
                 self.assertEqual(state['next_ids']['deal'], first['next_ids']['deal'])
                 inquiry, = state['inquiries']
+                # 2026-12-23 口径（AGENTS.md）：首张 1600 回单即按实成量一次结案（remaining=0，原 4800 留于快照），
+                # 后续同约定号补户、重复回单和同消息重投均不二次核量。
                 self.assertEqual((inquiry['fields']['filled_volume_wan'], inquiry['fields']['remaining_volume_wan']),
-                                 (1600, 3200))
-                self.assertEqual(inquiry['status'], 'partial_filled')
+                                 (1600, 0))
+                self.assertEqual(inquiry['status'], 'filled')
+                self.assertEqual(state['deals'][0]['proposal_before_confirmation']['volume_wan'], 4800)
                 if step:
                     self.assertEqual(state['deals'][0]['fields']['our_account_raw'], _PRODUCT)
         self.assertFalse(replay['deal_results'])
@@ -400,5 +403,8 @@ class SameAgreementTicketTests(unittest.TestCase):
         self.assertEqual(len(result['amendment_results']), 1)
         self.assertFalse(result['issues'])
         inquiry, = result['state']['inquiries']
+        # 2026-12-23 口径（AGENTS.md / docs/私聊报价与成交上下文实施说明-20261223.md）：
+        # 已结案询价不保留或重算差额（remaining_volume_wan 保持 0），原 4800 报量留于成交前快照。
         self.assertEqual(inquiry['fields']['filled_volume_wan'], 1800)
-        self.assertEqual(inquiry['fields']['remaining_volume_wan'], inquiry['fields']['volume_wan'] - 1800)
+        self.assertEqual(inquiry['fields']['remaining_volume_wan'], 0)
+        self.assertEqual(updated['proposal_before_confirmation']['volume_wan'], 4800)

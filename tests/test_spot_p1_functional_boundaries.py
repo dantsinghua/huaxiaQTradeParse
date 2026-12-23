@@ -47,8 +47,9 @@ def test_p1_7_zero_credited_summary_must_not_reverse_the_brokers_fill():
     state['deals'].append(ctx._compact_deal_summary(deal))
     out = turn('撤单', 3, state, target_quote_id='bd-summary')
     assert out['state']['deals'][-1]['status'] == 'withdrawn'
+    # 2026-12-23 口径（AGENTS.md）：首笔 1200 已按实成量一次结案（remaining=0），撤零核销汇总单不改原核销量。
     assert out['state']['inquiries'][0]['fields']['filled_volume_wan'] == 1200
-    assert out['state']['inquiries'][0]['fields']['remaining_volume_wan'] == 1800
+    assert out['state']['inquiries'][0]['fields']['remaining_volume_wan'] == 0
 
 
 @pytest.mark.parametrize('stage', ['first_confirm', 'double_confirm', 'robot_confirm'])
@@ -60,8 +61,10 @@ def test_p1_7_cold_confirmation_sources_survive_and_referenced_cancel_reverses_o
     state['message_quote_links'].clear()
     out = turn('撤单', 3, state, reply_to_message_id='robot')
     assert out['state']['deals'][0]['status'] == 'withdrawn'
+    # 2026-12-23 口径（AGENTS.md / docs/现券成交锁定与改成交-开发修改说明.md）：
+    # 撤单将已核量清零但不得重新打开已结案的询价（remaining_volume_wan 保持 0）。
     assert out['state']['inquiries'][0]['fields']['filled_volume_wan'] == 0
-    assert out['state']['inquiries'][0]['fields']['remaining_volume_wan'] == 3000
+    assert out['state']['inquiries'][0]['fields']['remaining_volume_wan'] == 0
     again = turn('撤单', 4, out['state'], reply_to_message_id='robot')
     assert again['state']['deals'][0]['version'] == out['state']['deals'][0]['version']
     assert again['state']['inquiries'][0]['fields']['filled_volume_wan'] == 0
@@ -89,8 +92,9 @@ def test_p1_7_old_full_order_remains_reversible_via_the_real_deal_reference():
     assert [d['deal_id'] for d in out['deal_results']] == [original]
     iid = out['deal_results'][0]['inquiry_id']
     parent = next(i for i in out['state']['inquiries'] if i['inquiry_id'] == iid)
+    # 2026-12-23 口径（AGENTS.md）：撤单清零已核量，不重新打开已结案询价（remaining=0）。
     assert parent['fields']['filled_volume_wan'] == 0
-    assert parent['fields']['remaining_volume_wan'] == 3000
+    assert parent['fields']['remaining_volume_wan'] == 0
 
 
 def test_directed_quote_and_identical_linked_inquiry_use_one_bond_request_only():

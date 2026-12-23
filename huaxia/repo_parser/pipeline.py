@@ -360,7 +360,7 @@ class RepoPipeline:
                     elif not text_rates:
                         grounded_ok, reject_reason = False, 'G3_NO_RATE_EVIDENCE'
                 elif field == 'amount_wan':
-                    if type(l_val) not in (int, float) or not 1.0 <= l_val <= 50_000_000.0:
+                    if type(l_val) not in (int, float) or not (0 < l_val <= 50_000_000.0):
                         grounded_ok, reject_reason = False, 'G4_AMOUNT_OUT_OF_RANGE'
                     elif text_amounts and not any(abs(float(l_val) - x) < 1e-6 for x in text_amounts):
                         grounded_ok, reject_reason = False, 'G3_AMOUNT_NOT_GROUNDED'

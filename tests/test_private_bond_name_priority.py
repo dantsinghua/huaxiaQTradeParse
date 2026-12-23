@@ -113,11 +113,19 @@ def test_size_cap(msg, size):
     s = sent(A + ' OFR 2.49 2300万')
     r = step(s, msg, 'received')
     out = r['state']
-    assert out['inquiries'][0]['fields']['volume_wan'] == 2300
+    inq = out['inquiries'][0]
     if size:
-        assert out['deals'][0]['fields']['volume_wan'] == size
+        # 2026-12-23 裁决：现券按本次实成量一次结案（询价 volume_wan/filled_volume_wan 收口为实成量，余量归零），原报量保留在成交前快照。
+        deal = out['deals'][0]
+        assert deal['fields']['volume_wan'] == size
+        assert deal['proposal_before_confirmation']['volume_wan'] == 2300
+        assert inq['fields']['volume_wan'] == size
+        assert inq['fields']['filled_volume_wan'] == size
+        assert inq['fields']['remaining_volume_wan'] == 0
+        assert inq['deal_locked'] is True
     else:
-        assert not out['deals'] and (not out['inquiries'][0]['fields'].get('filled_volume_wan')) and ('DEAL_VOLUME_CONFLICT' in issues(r))
+        assert inq['fields']['volume_wan'] == 2300
+        assert not out['deals'] and (not inq['fields'].get('filled_volume_wan')) and ('DEAL_VOLUME_CONFLICT' in issues(r))
 
 @pytest.mark.parametrize('msg,own,other,conflict', [('我方产品改为华夏合盈71号', '华夏合盈65号', '向阳专户5号', True), ('本方产品改为华夏合盈71号', '华夏合盈71号', '向阳专户5号', False), ('对方产品改为向阳专户8号', '华夏合盈65号', '向阳专户8号', False), ('我方产品改为向阳专户8号', '华夏合盈65号', '向阳专户8号', False)])
 def test_party_product(msg, own, other, conflict):

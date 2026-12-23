@@ -348,8 +348,10 @@ class RulePatchTests(unittest.TestCase):
                       m('p5', '1.6% 出隔夜、出4D', 'received'), initial_state(m('x', 'x')))
         qs = {q['fields']['tenor']: q for q in r['quote_results']}
         self.assertEqual(set(qs), {'1D', '4D'})
+        # 2026-12-23 口径（funding_blocks._FB_SHARED_RATE）：多期限同价报价逐期限分配独立确定性 q- 编号，并通过 split_from_quote_id 关联首档。
         self.assertEqual(qs['4D']['split_from_quote_id'], qs['1D']['quote_id'])
-        self.assertEqual(qs['4D']['quote_id'], qs['1D']['quote_id'] + '-4D')
+        self.assertNotEqual(qs['4D']['quote_id'], qs['1D']['quote_id'])
+        self.assertTrue(all(q['quote_id'].startswith('q-') for q in qs.values()))
         self.assertTrue(all(q['fields']['rate_pct'] == 1.6 for q in qs.values()))
 
     def test_p5_fast_rule_multi_tenor_quote_carries_rate_to_every_tenor(self):

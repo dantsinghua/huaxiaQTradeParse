@@ -590,7 +590,18 @@ def test_followup_subject_does_not_inherit_a_different_clause():
     assert len(prev['quotes']) == 2
     msg = message(2, '华夏理财那笔保持不变，我借7D 5000万', True)
     result = step(msg, prev)
-    assert result['state']['quotes'] == prev['quotes']
+    # 2026-12-23 口径（4afeae7 连续分句执行）：前句“华夏理财那笔保持不变”保留原两档行情不变，
+    # 后句“我借7D 5000万”独立按发言人（对手）视角生成新行情（本方方向为“出”，不继承前句“华夏理财”的本方主语或旧价 1.8%）。
+    assert result['state']['quotes'][:2] == prev['quotes']
+    assert len(result['state']['quotes']) == 3
+    added = result['state']['quotes'][2]
+    assert added['source_message_id'] == 'm2'
+    assert added['fields']['funding_direction'] == '出'
+    assert added['fields']['tenor'] == '7D'
+    assert added['fields']['amount_wan'] == 5000.0
+    assert added['fields']['rate_pct'] is None
+    assert not added['fields'].get('our_account_raw')
+    assert not result['state']['inquiries']
     assert not result.get('deal_results')
     assert engine._direction_from_source(msg, _target_dir_subject(msg['raw_text'], msg, prev)) == '出'
 

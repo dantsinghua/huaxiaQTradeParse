@@ -52,12 +52,13 @@ def test_prior_segment_only_supplies_the_matching_bond_and_reference_rate(body, 
     order = state['inquiries'][0]
     f = order['fields']
     assert (f['bond_name'], f['bond_code'], f['market']) == ('25恒河永续债03', '281234', 'SH')
-    assert (f['our_direction'], f['yield_pct'], f['volume_wan']) == ('bid', rate, size)
+    # 2026-12-23 业务裁决（原第 246 条）：本方“退xxx再出yyy”从原成交取券与锚点价，产生新的本方 OFR。
+    assert (f['our_direction'], f['yield_pct'], f['volume_wan']) == ('ofr', rate, size)
     assert f.get('counter_yield_pct') is f.get('counter_volume_wan') is None
     assert not order['related_quote_ids'] and order['source_message_ids'] == ['m3']
     assert output['fast'] == 'yes'
     row = result['business_rows'][0]
-    assert (row['our_direction'], row['our_price'], row['our_volume_wan']) == ('bid', rate, size)
+    assert (row['our_direction'], row['our_price'], row['our_volume_wan']) == ('ofr', rate, size)
     assert row['counter_price'] is None
 
 
@@ -75,7 +76,8 @@ def test_same_dialog_actual_deal_beats_unrelated_market_and_preceding_segment():
     order = new['inquiries'][-1]
     assert not order['related_quote_ids']
     f = order['fields']
-    assert (f['bond_code'], f['our_direction'], f['yield_pct'], f['volume_wan']) == ('281234', 'bid', 3.135, 2300)
+    # 2026-12-23 业务裁决（原第 246 条）：本方“退135再出2300”对应本方 OFR。
+    assert (f['bond_code'], f['our_direction'], f['yield_pct'], f['volume_wan']) == ('281234', 'ofr', 3.135, 2300)
     assert not f.get('counter_volume_wan') and not f.get('counter_yield_pct')
 
 
@@ -146,7 +148,8 @@ def test_same_dialog_confirmed_oral_deal_can_seed_a_fresh_bid_without_reusing_it
     assert after['inquiries'][0] == before['inquiries'][0]
     assert result['message_analysis']['target_inquiry_ids'] == [after['inquiries'][1]['inquiry_id']]
     f = after['inquiries'][1]['fields']
-    assert (f['bond_code'], f['our_direction'], f['yield_pct'], f['volume_wan']) == ('281234', 'bid', 3.135, 2300)
+    # 2026-12-23 业务裁决（原第 246 条）：本方“退135再出2300”对应本方 OFR，且不复用原成交/询价编号。
+    assert (f['bond_code'], f['our_direction'], f['yield_pct'], f['volume_wan']) == ('281234', 'ofr', 3.135, 2300)
 
 
 @pytest.mark.parametrize('own,peer', [('我方', '对手方'), ('交易员甲', '对方'), ('本方', '经纪乙'), ('匿名', '匿名')])

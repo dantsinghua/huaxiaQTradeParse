@@ -82,7 +82,7 @@ class ClosedQuoteFollowupTests(unittest.TestCase):
                 after = _send(before, '行权', day=day, clock=clock)['state']
                 self.assertFalse(after['inquiries'])
                 self.assertEqual(after['deals'], before['deals'])
-        for action in ('撤单', '[withdraw msg]3Y 240001.IB 24国开01 --/2.37 --/3000'):
+        for action in ('报价作废', '[withdraw msg]3Y 240001.IB 24国开01 --/2.37 --/3000'):
             with self.subTest(action=action):
                 original = self._book()
                 result = _send(original, action)

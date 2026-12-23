@@ -161,7 +161,11 @@ class AcceptedTermsTests(unittest.TestCase):
         inquiry, = result['state']['inquiries']
         self.assertEqual(terms(deal)[1:], ('bid', 2.27, 2500))
         self.assertEqual(counter_terms(inquiry), (2.27, 2500))
-        self.assertEqual(inquiry['fields']['volume_wan'], 3000)
+        # 2026-12-23 口径（AGENTS.md / docs/私聊报价与成交上下文实施说明-20261223.md）：
+        # 现券按实成量 2500 一次结案（remaining=0），原询价报量 3000 保存在 proposal_before_confirmation。
+        self.assertEqual(inquiry['fields']['volume_wan'], 2500)
+        self.assertEqual(inquiry['fields']['remaining_volume_wan'], 0)
+        self.assertEqual(deal['proposal_before_confirmation']['volume_wan'], 3000)
         self.assertIsNone(inquiry['fields'].get('counter_market_ofr_volume_wan'))
 
     def test_directed_hit_accepts_the_only_available_price(self):
@@ -207,10 +211,18 @@ class ShortReplyTargetTests(unittest.TestCase):
         earlier = turn(None, BOOK)
         quote_id = earlier['quote_results'][0]['quote_id']
         newer = turn(earlier, OTHER_BOOK)
-        reply = turn(newer, '给我吧', 'sent', target_quote_id=quote_id, reply_to_message_id='m2')
-        accepted, = reply['final_results']
-        self.assertIn(quote_id, accepted['related_quote_ids'])
-        self.assertEqual(terms(accepted)[1:], ('bid', 2.28, 3100))
+        # 2026-12-23 口径（docs/私聊报价与成交上下文实施说明-20261223.md 第 2.6 节 / test_private_bond_name_priority.py）：
+        # target_quote_id 与指向另一条报价的 reply_to_message_id 冲突时须拦截（REFERENCE_TARGET_CONFLICT）；
+        # 无冲突的显式 target_quote_id（单传或配一致的 reply_to_message_id='m1'）仍胜过较新焦点。
+        conflict = turn(newer, '给我吧', 'sent', target_quote_id=quote_id, reply_to_message_id='m2')
+        self.assertEqual(conflict['processing_status'], 'needs_clarification')
+        self.assertIn('REFERENCE_TARGET_CONFLICT', [i['code'] for i in conflict['issues']])
+        self.assertFalse(conflict['final_results'])
+        for ref in ({'target_quote_id': quote_id}, {'target_quote_id': quote_id, 'reply_to_message_id': 'm1'}):
+            reply = turn(newer, '给我吧', 'sent', **ref)
+            accepted, = reply['final_results']
+            self.assertIn(quote_id, accepted['related_quote_ids'])
+            self.assertEqual(terms(accepted)[1:], ('bid', 2.28, 3100))
 
     def test_missing_quote_reference_does_not_fall_back_to_another_bond(self):
         books = turn(turn(None, BOOK), OTHER_BOOK)
@@ -469,18 +481,23 @@ def broker_ticket(volume):
 
 class FormalTicketAndContinuationTests(unittest.TestCase):
     def test_two_formal_fills_reduce_the_remaining_quantity_separately(self):
+        # 2026-12-23 口径（AGENTS.md）：现券按实成量一次结案，首张 1800 正式回单即结案原询价
+        # （filled=1800, remaining=0，原 3000 留于 proposal_before_confirmation），次张 1200 另编独立成交。
         order = turn(None, ORDER, 'sent')
         first = turn(order, broker_ticket(1800))
-        partial, = first['current_results']
-        self.assertEqual(partial['status'], 'partial_filled')
-        self.assertEqual(partial['fields']['remaining_volume_wan'], 1200)
+        closed, = first['current_results']
+        self.assertEqual(closed['status'], 'filled')
+        self.assertEqual(closed['fields']['filled_volume_wan'], 1800)
+        self.assertEqual(closed['fields']['remaining_volume_wan'], 0)
+        self.assertEqual(first['deal_results'][0]['proposal_before_confirmation']['volume_wan'], 3000)
         second = turn(first, broker_ticket(1200))
         a, b = second['state']['deals']
         self.assertNotEqual(a['deal_id'], b['deal_id'])
-        self.assertEqual(a['inquiry_id'], b['inquiry_id'])
+        self.assertEqual(a['inquiry_id'], closed['inquiry_id'])
+        self.assertIsNone(b['inquiry_id'])
         filled, = second['current_results']
         self.assertEqual(filled['status'], 'filled')
-        self.assertEqual(filled['fields']['filled_volume_wan'], 3000)
+        self.assertEqual(filled['fields']['filled_volume_wan'], 1800)
         self.assertEqual(filled['fields']['remaining_volume_wan'], 0)
 
     def test_first_formal_ticket_only_confirms_the_oral_deal_once(self):
@@ -492,12 +509,21 @@ class FormalTicketAndContinuationTests(unittest.TestCase):
         self.assertEqual(result['current_results'][0]['fields']['filled_volume_wan'], 3000)
 
     def test_larger_unlinked_formal_ticket_remains_independent_of_smaller_order(self):
+        # 2026-12-23 口径（AGENTS.md / docs/现券成交锁定与改成交-开发修改说明.md）：
+        # 询价量不构成额度上限，唯一同券同向同价在谈询价可由 4200 正式回单一次结案（快照保留原 3000）；
+        # 已结案后，后续另一张 4200 回单仍独立建单（inquiry_id=None）。
         order = turn(None, ORDER, 'sent')
         result = turn(order, broker_ticket(4200))
         deal, = result['deal_results']
         self.assertEqual(terms(deal)[1:], ('bid', 2.27, 4200))
-        self.assertFalse(deal.get('inquiry_id'))
-        self.assertEqual(result['current_results'][0]['fields']['filled_volume_wan'], 0)
+        self.assertEqual(deal['inquiry_id'], order['current_results'][0]['inquiry_id'])
+        self.assertEqual(deal['proposal_before_confirmation']['volume_wan'], 3000)
+        self.assertEqual(result['current_results'][0]['fields']['filled_volume_wan'], 4200)
+        self.assertEqual(result['current_results'][0]['fields']['remaining_volume_wan'], 0)
+        # 已结案后，后续另一笔不同量的完整回单独立建单（inquiry_id=None），不与原询价关联。
+        extra = turn(result, broker_ticket(3600))
+        self.assertIsNone(extra['deal_results'][0].get('inquiry_id'))
+        self.assertNotEqual(extra['deal_results'][0]['deal_id'], deal['deal_id'])
 
     def test_explicit_continuation_and_done_have_their_own_price_and_quantity(self):
         original = turn(turn(None, ORDER, 'sent'), 'done')

@@ -35,11 +35,19 @@ def test_receiving_a_full_board_does_not_create_orders_or_drop_sent_identity(tex
     assert is_unsolicited_terminal_block(text)
     assert len(parse_market_quotes(text)[0]) == number
     incoming, state = _turn(1, text)
-    assert incoming['message_analysis']['ignored_reason'] == 'MARKET_SCREEN'
-    assert not any(incoming.get(k) for k in (
-        'business_rows', 'deal_results', 'amendment_results', 'current_results', 'quote_results',
-    ))
-    assert not state['deals'] and not state['quotes'] and not state['inquiries']
+    if number == 1:
+        assert incoming['message_analysis']['ignored_reason'] == 'MARKET_SCREEN'
+        assert not any(incoming.get(k) for k in (
+            'business_rows', 'deal_results', 'amendment_results', 'current_results', 'quote_results',
+        ))
+        assert not state['deals'] and not state['quotes'] and not state['inquiries']
+    else:
+        # 2026-12-23 口径：多券制式盘口（含粘在一行的多张盘口）分档保留为行情，仍不得建询价或成交。
+        assert not incoming['message_analysis'].get('ignored_reason')
+        assert len(incoming['quote_results']) == number
+        assert len(state['quotes']) == number
+        assert not any(incoming.get(k) for k in ('deal_results', 'amendment_results', 'current_results'))
+        assert not state['deals'] and not state['inquiries']
     sent, own = _turn(1, text, direction='sent')
     assert not sent['message_analysis'].get('ignored_reason')
     assert len(sent['message_analysis']['bond_mentions']) == number

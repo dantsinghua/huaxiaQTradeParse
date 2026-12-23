@@ -755,14 +755,32 @@ class CollateralTurn(unittest.TestCase):
 
 class CollateralDateBucket(unittest.TestCase):
     def message(self, mid, text, *, day='2026-06-08', direction='received', **fields):
+        # 2026-12-23 口径（AGENTS.md / conversation_storage.py）：跨日仅认同私聊（single）的明确消息引用，
+        # 群聊（group）跨日引用一律拒收并返回 _reference_error。
         msg = dict(message_id=mid, message_direction=direction, raw_text=text, source_account_id='local',
                    sender_id='ours' if direction == 'sent' else 'peer', conversation_id='chat',
-                   message_time=day + 'T10:00:00+08:00', conversation_type='group')
+                   message_time=day + 'T10:00:00+08:00', conversation_type='single')
         return {**msg, **fields}
 
     def apply(self, state, message):
         output = apply_events(message, state, [{'event_type': 'collateral'}])
         return attach_collateral(output, message)
+
+    def run_workflow(self, state, message):
+        import json
+        from huaxia.context_workflow import contextual_result, prepare_context
+        from huaxia.workflow_wire import loads_workflow_object
+
+        prep = prepare_context(json.dumps(message, ensure_ascii=False),
+                               json.dumps(state, ensure_ascii=False) if state else '{}')
+        if prep['fast'] == 'yes':
+            out = prep
+        else:
+            out = contextual_result(json.dumps({'events': [{'event_type': 'collateral'}]}),
+                                    prep['message_json'], prep['state_json'])
+        res = loads_workflow_object(out['result_json'], 'result')
+        res['state'] = loads_workflow_object(out['state_json'], 'state')
+        return res
 
     def select(self, states, msg):
         hist = {day: [{'day': day}] for day in states}
@@ -786,22 +804,45 @@ class CollateralDateBucket(unittest.TestCase):
         states = {'2026-06-08': state, '2026-06-09': today_state}
         for ref in ({'reply_to_message_id': 'request'}, {'reply_reference': {'message_id': 'partial'}}):
             msg = {**today, **ref}
+            # 2026-12-23 口径：_select_money_date_bucket 始终返回当日桶，并通过 _reference_state 信封携带被引用日状态供工作流消费。
             day, previous, history = self.select(states, msg)
-            self.assertEqual(day, '2026-06-08')
-            self.assertEqual(history, [{'day': '2026-06-08'}])
-            out = self.apply(previous, msg)
-            current = out['state']['collateral_records'][0]
+            self.assertEqual(day, '2026-06-09')
+            self.assertEqual(history, [{'day': '2026-06-09'}])
+            self.assertEqual(previous['_reference_state']['business_date'], '2026-06-08')
+            self.assertNotIn('_reference_error', previous)
+            out = self.run_workflow(previous, msg)
+            self.assertEqual(out['state']['business_date'], '2026-06-08')
+            current = out['collateral_results'][0]
             self.assertEqual(current['record_id'], rid)
             self.assertEqual([r['eligibility'] for r in current['bond_items']], ['通过', '不通过'])
             self.assertTrue(current['reply_complete'])
+        # 群聊跨日、已淘汰普通消息、缺失引用、冲突引用、未解析状态一律不得携带 _reference_state
         for extra in ({}, {'reply_to_message_id': 'note-0'}, {'reply_to_message_id': 'missing'},
-                      {'reply_to_message_id': 'request', 'sender_id': 'other'},
-                      {'reply_to_message_id': 'request', 'source_account_id': 'other'},
-                      {'reply_to_message_id': 'request', 'conversation_id': 'other'},
+                      {'reply_to_message_id': 'request', 'conversation_type': 'group'},
                       {'reply_to_message_id': 'request', 'reply_reference': {'message_id': 'partial'}},
                       {'reply_reference': {'message_id': 'request', 'status': 'unresolved'}}):
-            self.assertEqual(self.select(states, {**today, **extra})[0], '2026-06-09')
-        self.assertEqual(self.select(states, {**today, 'reply_to_message_id': 'note-200'})[0], '2026-06-08')
+            day, previous, _ = self.select(states, {**today, **extra})
+            self.assertEqual(day, '2026-06-09')
+            self.assertNotIn('_reference_state', previous or {})
+            if extra:
+                self.assertTrue((previous or {}).get('_reference_error'))
+        # 跨账号/跨会话直接触发 SESSION_IDENTITY_CONFLICT（存在当日桶时）或 REFERENCE_SCOPE_MISMATCH（无当日桶时）
+        for extra in ({'reply_to_message_id': 'request', 'source_account_id': 'other'},
+                      {'reply_to_message_id': 'request', 'conversation_id': 'other'}):
+            with self.assertRaises(ValueError):
+                self.select(states, {**today, **extra})
+            day, prev_only_old, _ = self.select({'2026-06-08': state}, {**today, **extra})
+            self.assertEqual(day, '2026-06-09')
+            self.assertNotIn('_reference_state', prev_only_old or {})
+            self.assertEqual(prev_only_old.get('_reference_error'), 'REFERENCE_SCOPE_MISMATCH')
+        # 异发件人（sender_id='other'）由工作流 cc_same_peer 拦截，不得改写原券单
+        _, prev_other_sender, _ = self.select(states, {**today, 'reply_to_message_id': 'request', 'sender_id': 'other'})
+        blocked_other = self.run_workflow(prev_other_sender, {**today, 'reply_to_message_id': 'request', 'sender_id': 'other'})
+        self.assertIn('COLLATERAL_REPLY_TARGET_UNRESOLVED', [x['code'] for x in blocked_other.get('issues') or []])
+        self.assertFalse(blocked_other['collateral_results'][0]['reply_complete'])
+        # 仍在普通窗口内的 note-200 可跨日命中前日 _reference_state
+        _, prev_200, _ = self.select(states, {**today, 'reply_to_message_id': 'note-200'})
+        self.assertEqual(prev_200['_reference_state']['business_date'], '2026-06-08')
         self.assertEqual(today_state, initial_state(today))
 
     def test_cross_day_withdraw_all_tables_prevents_verify_publication(self):
@@ -812,8 +853,10 @@ class CollateralDateBucket(unittest.TestCase):
         withdraw = self.message('remove', '[withdraw msg]', day='2026-06-09',
                                 direction='sent', reply_to_message_id='orig')
         day, previous, _ = self.select({'2026-06-08': state}, withdraw)
-        self.assertEqual(day, '2026-06-08')
-        removed = self.apply(previous, withdraw)
+        self.assertEqual(day, '2026-06-09')
+        self.assertEqual(previous['_reference_state']['business_date'], '2026-06-08')
+        removed = self.run_workflow(previous, withdraw)
+        self.assertEqual(removed['state']['business_date'], '2026-06-08')
         self.assertTrue(all(r['status'] == 'withdrawn' for r in removed['collateral_results']))
         self.assertFalse(build_repo_mq_messages(removed, message=withdraw, session_id='test'))
         same_day = self.apply(state, {**withdraw, 'message_time': '2026-06-08T10:04:00+08:00'})['state']
@@ -821,10 +864,11 @@ class CollateralDateBucket(unittest.TestCase):
             for reference in ({}, {'reply_to_message_id': 'orig'}):
                 reply = self.message('later', code + '.IB 通过', day='2026-06-09', **reference)
                 if reference:
-                    route, previous, _ = self.select({day: removed['state']}, reply)
+                    route, prev_after, _ = self.select({'2026-06-08': removed['state']}, reply)
                     self.assertEqual(route, '2026-06-09')
-                    self.assertFalse(build_repo_mq_messages(self.apply(previous, reply),
-                                                            message=reply, session_id='test'))
+                    after_reply = self.run_workflow(prev_after, reply)
+                    self.assertFalse(build_repo_mq_messages(after_reply, message=reply, session_id='test'))
+                    self.assertTrue(all(r['status'] == 'withdrawn' for r in after_reply['collateral_results']))
                 local = {**reply, 'message_time': '2026-06-08T10:05:00+08:00'}
                 out = self.apply(same_day, local)
                 self.assertEqual(out['state']['collateral_records'], same_day['collateral_records'])

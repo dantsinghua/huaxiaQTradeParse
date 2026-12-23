@@ -775,13 +775,15 @@ class MqQueuePublisher:
     # 原子领取（CAS + 租约）：只有领到的一方才发送 Kafka，杜绝并发 drain / 主线程与 drain 之间的重复投递
     # ------------------------------------------------------------------
     @staticmethod
-    def _mem_claimable(r: Mapping[str, Any], now_ms: int, *, force: bool) -> bool:
+    def _mem_claimable(r: Mapping[str, Any], now_ms: int, *, force: bool, allow_unknown: bool = False) -> bool:
         if r.get('route') == 'staging':
             return False
         st = str(r.get('status') or '')
         if st in ('pending', 'sending'):
             return int(r.get('lease_until_ms') or 0) <= now_ms
         if force:
+            if st == 'outcome_unknown':
+                return bool(allow_unknown)
             return st in ('retry_pending', 'staged', 'dead_letter')
         return st in ('retry_pending', 'staged') and int(r.get('next_retry_at_ms') or 0) <= now_ms
 
@@ -791,12 +793,20 @@ class MqQueuePublisher:
         rec: dict[str, Any],
         *,
         force: bool,
+        allow_unknown: bool = False,
     ) -> tuple[dict[str, Any] | None, str | None]:
         """返回 `(待发送记录, claim_token)`；未领到返回 `(None, None)`。"""
         db = self.db_store
         if db is not None:
             if hasattr(db, 'claim_mq_outbox_record'):
-                got = db.claim_mq_outbox_record(mq_id, lease_ms=self.claim_lease_ms, force=force)
+                try:
+                    got = db.claim_mq_outbox_record(
+                        mq_id, lease_ms=self.claim_lease_ms, force=force, allow_unknown=allow_unknown,
+                    )
+                except TypeError as exc:
+                    if "unexpected keyword argument 'allow_unknown'" not in str(exc):
+                        raise
+                    got = db.claim_mq_outbox_record(mq_id, lease_ms=self.claim_lease_ms, force=force)
                 if got is None:
                     return None, None
                 return got, (str(got.get('claim_token') or '') or None)
@@ -807,7 +817,7 @@ class MqQueuePublisher:
         with self._lock:
             target = self._by_id.get(mq_id)
             probe = target if target is not None else rec
-            if not self._mem_claimable(probe, now_ms, force=force):
+            if not self._mem_claimable(probe, now_ms, force=force, allow_unknown=allow_unknown):
                 return None, None
             claim_patch = {'status': 'sending', 'claim_token': token, 'lease_until_ms': now_ms + self.claim_lease_ms}
             if target is not None:
@@ -882,9 +892,11 @@ class MqQueuePublisher:
             return self.publish_existing_record(existing_rec)
         return copy.deepcopy(existing_rec)
 
-    def publish_existing_record(self, rec: dict[str, Any], *, force: bool = True) -> dict[str, Any]:
+    def publish_existing_record(
+        self, rec: dict[str, Any], *, force: bool = True, allow_unknown: bool = False,
+    ) -> dict[str, Any]:
         """补投一条已落库记录：先 CAS 领取（status→sending + 租约），领到才发送；未领到则原样返回当前状态，不发送。"""
-        return self._publish_record(rec, force=force, claimed=False)[0]
+        return self._publish_record(rec, force=force, claimed=False, allow_unknown=allow_unknown)[0]
 
     def _prepare_delivery(self, work: dict[str, Any]) -> tuple[bytes, dict, int, int]:
         """只校验单行数据，发送、回写等外部操作均在此范围之外。"""
@@ -919,15 +931,16 @@ class MqQueuePublisher:
         *,
         force: bool,
         claimed: bool,
+        allow_unknown: bool = False,
     ) -> tuple[dict[str, Any], bool]:
-        if rec.get('route') == 'staging' or rec.get('status') == 'outcome_unknown':
+        if rec.get('route') == 'staging' or (rec.get('status') == 'outcome_unknown' and not (force and allow_unknown)):
             return copy.deepcopy(rec), False
         mq_id = str(rec.get('mq_message_id') or rec.get('event_id') or '')
         if claimed:
             work: dict[str, Any] | None = rec
             claim_token = str(rec.get('claim_token') or '') or None
         else:
-            work, claim_token = self._claim_for_send(mq_id, rec, force=force)
+            work, claim_token = self._claim_for_send(mq_id, rec, force=force, allow_unknown=allow_unknown)
             if work is None:
                 return self._current_view(mq_id, rec), False
         try:
@@ -991,7 +1004,7 @@ class MqQueuePublisher:
             self.ws_hub.ingest_local_record(updated)
         return copy.deepcopy(updated), True
 
-    def retry_by_id(self, mq_message_id: str) -> dict[str, Any] | None:
+    def retry_by_id(self, mq_message_id: str, *, confirm_unknown: bool = False) -> dict[str, Any] | None:
         rec = None
         if self.db_store is not None and hasattr(self.db_store, 'get_mq_outbox_record'):
             rec = self.db_store.get_mq_outbox_record(mq_message_id)
@@ -1000,7 +1013,9 @@ class MqQueuePublisher:
                 rec = copy.deepcopy(self._by_id.get(mq_message_id))
         if rec is None:
             return None
-        return self.publish_existing_record(rec, force=True)
+        if rec.get('status') == 'outcome_unknown' and not confirm_unknown:
+            return copy.deepcopy(rec)
+        return self.publish_existing_record(rec, force=True, allow_unknown=bool(confirm_unknown))
 
     def drain(self, *, max_items: int = 100, include_stats: bool = True) -> dict[str, Any]:
         """补投到期的 outbox 行。进程内串行（`_drain_lock`），每行先 CAS 领取再发送，跨实例并发也恰好一次。"""

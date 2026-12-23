@@ -11,6 +11,15 @@ import zlib
 
 _WIRE_ARCHIVE = '_hx_archive_v1'
 _WIRE_MAX_BYTES = 8 * 1024 * 1024
+_WIRE_KIND_MAX_BYTES = {
+    'message': 2 * 1024 * 1024,
+    'model_refs': 2 * 1024 * 1024,
+    'history': 4 * 1024 * 1024,
+    'state': 4 * 1024 * 1024,
+    'master': 8 * 1024 * 1024,
+    'master_data': 8 * 1024 * 1024,
+    'result': 8 * 1024 * 1024,
+}
 _WIRE_SCOPE = ('schema_version', 'version', 'conversation_id', 'source_account_id',
                'business_date', 'message_id', 'last_message_id', 'processing_status')
 _WIRE_IDS = ('inquiry_id', 'quote_id', 'business_quote_id', 'deal_id', 'record_id',
@@ -37,9 +46,10 @@ def restore_workflow_object(value, kind):
     if not isinstance(encoded, str) or len(encoded) > 1_000_000:
         raise ValueError('WORKFLOW_ARCHIVE_INVALID')
     try:
+        max_bytes = _WIRE_KIND_MAX_BYTES.get(kind, _WIRE_MAX_BYTES)
         decoder = zlib.decompressobj()
-        plain = decoder.decompress(base64.b64decode(encoded, validate=True), _WIRE_MAX_BYTES + 1)
-        if len(plain) > _WIRE_MAX_BYTES or not decoder.eof or decoder.unused_data or decoder.unconsumed_tail:
+        plain = decoder.decompress(base64.b64decode(encoded, validate=True), max_bytes + 1)
+        if len(plain) > max_bytes or not decoder.eof or decoder.unused_data or decoder.unconsumed_tail:
             raise ValueError
         envelope = json.loads(plain)
         if not isinstance(envelope, list) or len(envelope) != 2 or envelope[0] != kind:

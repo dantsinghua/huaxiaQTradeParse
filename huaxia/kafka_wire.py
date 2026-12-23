@@ -495,6 +495,8 @@ class _KafkaTcpConn:
         self._corr = 0
         self._lock = threading.Lock()
         self._plan: KafkaNegotiatedPlan | None = None
+        self._last_io_mono: float = 0.0
+        self._max_idle_s: float = 120.0
 
     def close(self) -> None:
         with self._lock:
@@ -507,12 +509,47 @@ class _KafkaTcpConn:
             except OSError:
                 pass
             self._sock = None
+        self._last_io_mono = 0.0
+
+    def _is_conn_stale_or_closed_unlocked(self) -> bool:
+        if self._sock is None:
+            return True
+        if self._last_io_mono > 0.0 and (time.monotonic() - self._last_io_mono) > self._max_idle_s:
+            return True
+        msg_peek = getattr(socket, 'MSG_PEEK', 0)
+        if msg_peek:
+            try:
+                prev_timeout = self._sock.gettimeout()
+            except (AttributeError, TypeError):
+                return False
+            except OSError:
+                return True
+            try:
+                self._sock.setblocking(False)
+                peeked = self._sock.recv(1, msg_peek)
+                if peeked == b'':
+                    return True
+            except BlockingIOError:
+                return False
+            except (AttributeError, TypeError):
+                return False
+            except OSError:
+                return True
+            finally:
+                try:
+                    self._sock.settimeout(prev_timeout)
+                except OSError:
+                    return True
+        return False
 
     def _ensure_sock_unlocked(self) -> socket.socket:
+        if self._sock is not None and self._is_conn_stale_or_closed_unlocked():
+            self._close_unlocked()
         if self._sock is None:
             s = socket.create_connection((self.host, self.port), timeout=self.timeout_s)
             s.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
             self._sock = s
+            self._last_io_mono = time.monotonic()
         return self._sock
 
     @staticmethod
@@ -547,6 +584,7 @@ class _KafkaTcpConn:
                     (resp_corr,) = struct.unpack_from('>i', resp, 0)
                     if resp_corr != corr:
                         raise KafkaWireError(f'CORRELATION_MISMATCH:{resp_corr}!={corr}')
+                    self._last_io_mono = time.monotonic()
                     return resp[4:]
                 except KafkaWireError as exc:
                     # 响应帧错位后连接已不可信，立即关闭，防止残留字节毒化后续全部 RPC。
@@ -857,7 +895,10 @@ class PureKafkaProducer(_KafkaCluster):
         headers: list[tuple[str, bytes]] | None = None,
     ) -> dict[str, Any]:
         """发送不可变字节到指定 Topic，返回 `{topic, partition, offset, produce_version}`。"""
-        routes = self._routes_for_topic(topic)
+        try:
+            routes = self._routes_for_topic(topic)
+        except (TimeoutError, OSError) as route_exc:
+            raise _ProduceNotSent(f'KAFKA_PRODUCE_NOT_SENT:{type(route_exc).__name__}') from route_exc
         parts = sorted(routes)
         key_b = partition_key.encode('utf-8') if partition_key else None
         part_idx = parts[0] if (len(parts) == 1 or not key_b) else parts[crc32c(key_b) % len(parts)]

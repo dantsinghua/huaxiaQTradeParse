@@ -401,7 +401,9 @@ def am_ordinal_targets(raw, state, ids):
 
 
 def am_amount(number, unit, e):
-    return parse_amount_expression(number, default_unit=unit or 'w')[0]
+    if unit:
+        return parse_amount_expression(f'{number}{unit}')[0]
+    return parse_amount_expression(number, default_unit='w')[0]
 
 
 def am_condition_rules(raw):
@@ -625,7 +627,7 @@ def am_paired_relay(message, profile=None):
         return False
     profile = profile or extract_identity_profile(message)
     value = own.group(own.lastindex)
-    return bool((has_explicit_own_institution_evidence(value, profile) or classify_institution_tier(value, profile) >= 1)
+    return bool(has_explicit_own_institution_evidence(value, profile)
                 and am_explicitly_external(other.group(other.lastindex), profile))
 
 
@@ -659,8 +661,7 @@ def am_labeled_account_field(role, message, record=None, value=None):
             # 只转发单侧“本方户”时，才用该标签内的本方产品证据识别转发模板。
             product = re.sub(r'^\s*(?:更正为|改为|改成|换成|换为|改用|应为|为|是|用)?\s*[:：]?\s*', '', str(value))
             profile = extract_identity_profile(message)
-            local = (has_explicit_own_institution_evidence(product, profile)
-                     or classify_institution_tier(product, profile) >= 1)
+            local = has_explicit_own_institution_evidence(product, profile)
     elif role in (extract_identity_profile(message).get('org_aliases') or ()):
         local = True
     else:
@@ -994,7 +995,9 @@ _AM_ALL_CANCEL = re.compile(
 )
 # 整组指令前的应答词（“好的，全部成交”“好吧，好的，全部成交”）只是装饰，整句仍按整组指令走提议方、私聊和版本门闩。
 _AM_ACK_LEAD = re.compile(
-    r'(?:好(?:的|吧|滴|嘞|哒|呀|啊)?|ok(?:的|a|k+)?|可以(?:的)?|行(?:吧|的)?|嗯+|收到|没问题|欧克|1(?!\d))[，,、。！!~～ ]*',
+    r'(?:好(?:的|吧|滴|嘞|哒|呀|啊)?|ok的|可以(?:的)?|行(?:吧|的)?|嗯+|收到|没问题|欧克|'
+    r'(?<![A-Za-z0-9])(?:ok+(?:de|la|ay|a)?|hao(?:de|d|le|da|ba|ya)?|ouke|xing(?:de|ba)?|keyi(?:de)?|shoudao|meiwenti|enen)(?![A-Za-z0-9])|'
+    r'(?<![A-Za-z0-9])1{1,6}(?=(?:[,，](?!\d)|[、。！!~～ ]+)))(?:[,，](?!\d)|[、。！!~～ ])*',
     re.I,
 )
 
@@ -1259,7 +1262,7 @@ def am_deal_amount(message, state, e):
     amount = op.get('value')
     if op['operation'] == 'delta':
         amount = float(Decimal(str(terms['amount_wan'])) + Decimal(str(op['delta'])))
-    if amount is None or not math.isfinite(amount) or amount < 1:
+    if amount is None or not math.isfinite(amount) or amount <= 0:
         return hold('AMOUNT_BELOW_MIN')
     ceiling = (inquiry.get('fields') or {}).get('amount_wan')
     siblings = [d['fields'].get('amount_wan') for d in trades if d.get('inquiry_id') == iid and d is not deal]
@@ -1332,7 +1335,7 @@ def am_current_offer_change(message, state, e):
     op = ops[0]
     field = op['field']
     value = op['value']
-    if (field == 'amount_wan' and value < 1 or field == 'rate_pct' and not 0 <= value <= 100
+    if (field == 'amount_wan' and value <= 0 or field == 'rate_pct' and not 0 <= value <= 100
             or not e['_exact_money_terms'](raw, [value] if field == 'amount_wan' else [],
                                           [value] if field == 'rate_pct' else [])):
         return None
@@ -1647,7 +1650,7 @@ def am_special(message, state, e, model_events=None, *, ordinal_target=None):
                 if old is None or isinstance(old, bool) or (not isinstance(old, (int, float))):
                     value = None
                     errors.append('BASE_VALUE_MISSING')
-                elif field == 'amount_wan' and abs(op['delta']) < 1:
+                elif field == 'amount_wan' and abs(op['delta']) <= 0:
                     value = None
                     errors.append('AMOUNT_BELOW_MIN')
                 else:
@@ -1664,8 +1667,6 @@ def am_special(message, state, e, model_events=None, *, ordinal_target=None):
             if value is not None:
                 if field == 'amount_wan' and value <= 0:
                     errors.append('NONPOSITIVE_AMOUNT')
-                elif field == 'amount_wan' and value < 1:
-                    errors.append('AMOUNT_BELOW_MIN')
                 elif field == 'rate_pct' and (not 0 <= value <= 100):
                     errors.append('RATE_OUT_OF_RANGE')
                 else:

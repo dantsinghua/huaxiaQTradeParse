@@ -135,8 +135,10 @@ class ClosedAmount(unittest.TestCase):
                     self.assertNotEqual(new['inquiry_id'], closed['inquiries'][0]['inquiry_id'])
                     self.assertEqual(result['state']['inquiries'][0], closed['inquiries'][0])
                     self.assertEqual(result['state']['deals'][0], closed['deals'][0])
-        for text in ('再成5000 3000', '再成2.41 0.5万', '如果可以再成10000万', '再成2.41 1.25'):
+        for text in ('再成5000 3000', '再成2.41 0万', '如果可以再成10000万', '再成2.41 1.25'):
             self.assertFalse(step(closed, text, 'received', 1)['deal_results'])
+        sub_res = step(closed, '再成2.41 0.5万', 'received', 1)
+        self.assertEqual(sub_res['deal_results'][0]['fields']['volume_wan'], 0.5)
 
     def test_no_subtraction_from_a_new_quoted_amount(self):
         base = step({}, BOND + ' BID 2.41 4000万')['state']

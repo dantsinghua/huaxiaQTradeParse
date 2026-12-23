@@ -75,9 +75,9 @@ def test_volume_chain_credits_once():
     assert deal['fields']['yield_pct'] == 2.18
 
 
-@pytest.mark.parametrize('text', ['分两笔 1000万 1000万', '量从3000万改成1500万', '量改成0.5万',
-                                  '量改成3,500.25元', '量改成3,50万', '量改成1,23,456万', '量改为1.25',
-                                  '量改成1.5亿+', '量改成1亿+0.1万', '量减3000万', '量改到1500万，量不变'])
+@pytest.mark.parametrize('text', ['分两笔 1000万 1000万', '量从3000万改成1500万', '量改成0万',
+                                  '量改成0元', '量改成3,50万', '量改成1,23,456万', '量改为1.25',
+                                  '量改成1.5亿+', '量改成1亿+0万', '量减3000万', '量改到1500万，量不变'])
 def test_inconsistent_or_unresolved_size_stays_pending(text):
     result = _run(OFFER, text)
     inquiry, = result['state']['inquiries']
@@ -86,7 +86,7 @@ def test_inconsistent_or_unresolved_size_stays_pending(text):
     assert not _run(OFFER, text, ('好的', 'received'))['state']['deals']
 
 
-@pytest.mark.parametrize('text', ['成交0.5万', '成交5000元', '0.5万成交', '只要领导同意，2000万成交', '等审批通过再成交'])
+@pytest.mark.parametrize('text', ['成交0万', '成交0元', '0万成交', '只要领导同意，2000万成交', '等审批通过再成交'])
 def test_below_minimum_or_conditional_cannot_consume_full_offer(text):
     result = _run(OFFER, (text, 'received'))
     assert not result['state']['deals']
@@ -146,7 +146,8 @@ def test_retreat_reopens_buy_without_reusing_the_old_deal(name, ref, action):
     assert old['fields']['yield_pct'] == 2.18 and old['version'] == 1
     order, = res['state']['inquiries']
     f = order['fields']
-    assert (f['bond_code'], f['our_direction'], f['yield_pct'], f['volume_wan']) == ('250201', 'bid', 2.245, 2000)
+    # 2026-12-23 第 246 条裁决：本方“退245再出2000”按人工标记生成新的本方 OFR 询价，不带走原成交编号。
+    assert (f['bond_code'], f['our_direction'], f['yield_pct'], f['volume_wan']) == ('250201', 'ofr', 2.245, 2000)
     assert not order.get('related_quote_ids')
 
 
@@ -170,11 +171,21 @@ def test_partial_acceptance_never_restores_full_volume(role):
     assert result['state']['inquiries'][0]['fields']['counter_volume_wan'] == 1000
 
 
-@pytest.mark.parametrize('text', ['其中 1 笔成交', '除了250201.IB\n全部成交', '除开 250201.IB，\n都改成1K'])
+@pytest.mark.parametrize('text', ['其中 1 笔成交', '除了250201.IB\n全部成交', '除开 25国开，\n都改成1K'])
 def test_exclusion_applies_before_splitting_rows(text):
     result = _run(OFFER, OTHER_OFFER, (text, 'received'))
     assert not result['state']['deals'] and not result['message_analysis']['target_inquiry_ids']
     assert {i['code'] for i in result['issues']} == {'AMBIGUOUS_BATCH_TARGET'}
+
+
+def test_unique_exclusion_in_modify_edits_only_the_remaining_order():
+    # 2026-12-22/23 局部例外裁决：现券修改能唯一排除目标时只改剩余目标，且对手发言仅更新 counter_volume_wan。
+    result = _run(OFFER, OTHER_OFFER, ('除开 250201.IB，\n都改成1K', 'received'))
+    assert not result['state']['deals'] and not result['issues']
+    first, second = result['state']['inquiries']
+    assert result['message_analysis']['target_inquiry_ids'] == [second['inquiry_id']]
+    assert first['fields']['volume_wan'] == 2000 and first['fields'].get('counter_volume_wan') is None
+    assert second['fields']['volume_wan'] == 3000 and second['fields']['counter_volume_wan'] == 1000
 
 
 @pytest.mark.parametrize('side,action,expected', [('bid', '这两只都收了', 0), ('ofr', '这三只都收了', 0),
@@ -251,12 +262,15 @@ def _workflow_mq(*steps):
     return rich, build_quebee_mq_messages(rich, message=msg, session_id='synthetic')
 
 
-@pytest.mark.parametrize('ref', [None, 1])
-def test_cancelled_order_emits_its_original_id_and_side(ref, monkeypatch):
+@pytest.mark.parametrize('cancel_text,ref', [('询价作废', None), ('撤单', 1)])
+def test_cancelled_order_emits_its_original_id_and_side(cancel_text, ref, monkeypatch):
     monkeypatch.setenv('QUEBEE_STATUS_CANCELLED', 'cancelled')
     msg = '260001.IB bid 2.35 3000万'
     before, first = _workflow_mq(msg)
-    result, pending = _workflow_mq(msg, ('撤单', 'sent', ref))
+    # 询报价阶段无引用裸「撤单」不处理
+    bare, _ = _workflow_mq(msg, ('撤单', 'sent', None))
+    assert bare['state']['inquiries'][0]['status'] == 'inquiring'
+    result, pending = _workflow_mq(msg, (cancel_text, 'sent', ref))
     assert result['state']['inquiries'][0]['status'] == 'cancelled'
     assert len(first) == len(pending) == 1
     data = pending[0]['payload']['data']
@@ -331,19 +345,37 @@ def test_quantity_syntax_means_the_same_for_acceptance_and_receipt(amount, value
     assert (deal['fields']['yield_pct'], deal['fields']['volume_wan']) == (2.18, value)
 
 
-@pytest.mark.parametrize('amount', ['五千万', '0.5万', '3,50万', '1,23,456万', '3,500.25元'])
+@pytest.mark.parametrize('amount', ['三千元', '一亿五千万', '0万', '3,50万', '1,23,456万', '0元'])
 def test_invalid_size_does_not_authorize_a_following_confirmation(amount):
     for result in (_run(OFFER, '量改成' + amount, ('成交', 'received')),
                    _run(OFFER, (amount + '成交', 'received'))):
         assert not result['state']['deals'] and result['state']['inquiries'][0]['fields']['volume_wan'] == 2000
 
 
-@pytest.mark.parametrize('label', ['我方', '本方'])
-def test_forwarded_own_product_keeps_broker_side(label):
+def test_valid_chinese_size_can_amend_but_still_respects_initial_offer_cap():
+    # 2026-12-23 中文数量口径：“五千万”解析为 5000 万，可合法改量后成交；直接“五千万成交”超原 2000 万报量上限仍拦截。
+    amended = _run(OFFER, '量改成五千万', ('成交', 'received'))
+    deal, = amended['state']['deals']
+    assert deal['fields']['volume_wan'] == 5000 and amended['state']['inquiries'][0]['fields']['volume_wan'] == 5000
+    over = _run(OFFER, ('五千万成交', 'received'))
+    assert not over['state']['deals'] and over['state']['inquiries'][0]['fields']['volume_wan'] == 2000
+    assert 'DEAL_VOLUME_CONFLICT' in {i['code'] for i in over['issues']}
+
+
+@pytest.mark.parametrize('label,own_ok', [('本方', True), ('我方', False)])
+def test_forwarded_own_product_keeps_broker_side(label, own_ok):
+    # 2026-12-23 称谓归属裁决：“本方”按单据栏名指我方，“我方”按发言人视角指对手方，人称与本方产品冲突时拒收。
     amended = _run((TICKET, 'received'), (label + '产品改为华夏合盈49号', 'received'))
     deal, = amended['state']['deals']
-    assert deal['fields']['our_account_raw'] == '华夏合盈49号'
-    assert deal['fields']['counterparty_account_raw'] == '星湖精选401号'
+    if own_ok:
+        assert not amended['issues']
+        assert deal['fields']['our_account_raw'] == '华夏合盈49号'
+        assert deal['fields']['counterparty_account_raw'] == '星湖精选401号'
+    else:
+        assert 'DEAL_AMEND_TARGET_CONFLICT' in {i['code'] for i in amended['issues']}
+        assert deal['version'] == 1
+        assert deal['fields']['our_account_raw'] == '华夏合盈48号'
+        assert deal['fields']['counterparty_account_raw'] == '星湖精选401号'
 
 
 def test_inconsistent_trade_role_and_product_must_not_swap_accounts():
@@ -385,10 +417,19 @@ def test_model_cannot_use_amount_as_rate(expr, rate):
 
 
 def test_implicit_amount_is_protected_from_optional_repricing():
-    message = _message(BOND + ' bid 2.32 1250', 1)
+    # 2026-12-22/23 独立价量规则直解：显式“方向 + 收益率 + 3~5位整数”由规则直接定值且不开放模型覆盖。
+    direct = _message(BOND + ' bid 2.32 1250', 1)
+    direct_res = process_spot_message(direct)
+    assert not direct_res['message_analysis']['needs_llm_fallback']
+    assert not direct_res['message_analysis']['llm_patch_allowed']
+    candidate = json.dumps({'events': [{'fields': {'yield_pct': 2.125, 'volume_wan': 1250}}]})
+    packed_direct = finalize_spot_context(candidate, json.dumps(direct), '{}')
+    order_direct, = json.loads(packed_direct['state_json'])['inquiries']
+    assert (order_direct['fields']['yield_pct'], order_direct['fields']['volume_wan']) == (2.32, 1250)
+    # 真正未直解的隐式数量句仍走模型补充：禁止可选改价，接受有据数量，拒绝无据数量。
+    message = _message(BOND + ' bid 2.32 给我1250', 1)
     result = process_spot_message(message)
     assert result['message_analysis']['needs_llm_fallback']
-    candidate = json.dumps({'events': [{'fields': {'yield_pct': 2.125, 'volume_wan': 1250}}]})
     packed = finalize_spot_context(candidate, json.dumps(message), '{}')
     order, = json.loads(packed['state_json'])['inquiries']
     assert (order['fields']['yield_pct'], order['fields']['volume_wan']) == (2.32, 1250)
@@ -467,7 +508,7 @@ def test_cash_price_with_unlabelled_unit_needs_confirmation_for_size():
     assert json.loads(packed['state_json'])['inquiries'][0]['fields']['volume_wan'] == 275
 
 
-@pytest.mark.parametrize('token', ['0.5万', '5000元'])
+@pytest.mark.parametrize('token', ['0万', '0元'])
 def test_new_price_with_subminimum_size_is_unexecutable(token):
     raw = f'{BOND} bid 2.31 {token}'
     result, queued = _workflow_mq(raw)
@@ -525,10 +566,13 @@ def test_exact_old_size_can_only_replace_quantity(edit, stage):
     assert (f['volume_wan'], f['yield_pct'], f['our_direction']) == (1250, 2.18, 'ofr')
     assert order['fields']['filled_volume_wan'] == (1250 if stage == 'credited' else 0)
     if stage == 'credited':
-        assert order['fields']['remaining_volume_wan'] == 750
+        # 2026-12-23 裁决：成交后改量只更新该笔实成量，不重新打开已结案询价（remaining_volume_wan 恒为 0）。
+        assert order['status'] == 'filled' and order['deal_locked'] is True
+        assert order['fields']['remaining_volume_wan'] == 0
+        assert deal['proposal_before_confirmation']['volume_wan'] == 2000
 
 
-@pytest.mark.parametrize('text', ['3000改到1250', '原来3K，现在1250万', '2000万改成0.5万', '2000万改成1.25',
+@pytest.mark.parametrize('text', ['3000改到1250', '原来3K，现在1250万', '2000万改成0万', '2000万改成1.25',
                                   '2K不要了，改成1,25万', '1,23,456万改为1500万', '2000万改成1K+'])
 def test_old_quantity_or_numeric_evidence_must_match(text):
     for prior in ((OFFER,), (OFFER, ('成交', 'received'))):
@@ -629,7 +673,9 @@ def test_anchored_buy_request_only_uses_confirmed_size(question):
     assert (oral['status'], oral['confirmation_stage']) == ('matched', 'oral_done')
     assert (oral['fields']['our_direction'], oral['fields']['yield_pct'], oral['fields']['volume_wan']) == ('bid', 2.19, 2000)
     assert (f['bid_yield_pct'], f['bid_volume_wan'], f['ofr_yield_pct'], f['ofr_volume_wan']) == (2.19, 2000, 2.19, 2000)
-    assert f['filled_volume_wan'] == 0
+    # 2026-12-23 裁决：确认轮明示数量（“2k done”）当轮即实核（credited=2000, filled=2000, remaining=0），后续正式回单不再二次核销。
+    assert oral['credited_volume_wan'] == 2000 and oral.get('reserved_volume_wan') is None
+    assert (f['filled_volume_wan'], f['remaining_volume_wan']) == (2000, 0)
     assert any(item['route'] == 'deal' for item in queued)
     formal = _run(*prior, (BUY_TICKET, 'received'), (BUY_TICKET, 'received'))
     final, = formal['state']['deals']

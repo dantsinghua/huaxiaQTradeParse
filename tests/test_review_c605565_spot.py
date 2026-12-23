@@ -95,9 +95,27 @@ def test_p1_22_spot_dsl_code_nodes_under_900kb_and_py38_sandbox_clean():
     bs.verify_spot_context_sandbox(doc)
 
 
-# -------------------- P0-6: 现券局部例外拦停（不反向改写/拍板被排除标的） --------------------
+# -------------------- P0-6: 现券局部例外：明确唯一排除时只改剩余目标，模糊/未指定例外拦停 --------------------
+def test_p0_6_explicit_unique_exclusion_amends_only_remaining_deal():
+    # 2026-12-23 口径（AGENTS.md / docs/私聊主数据与整组操作-20261222.md §6）：
+    # 现券修改先定位原组并识别明确排除目标，能唯一排除时只改剩余目标，绝不触碰被排除项。
+    t1 = '明天+0 240210.IB 24国开10 3000 2.15 远桥证券 卖给 华夏理财 约定号101'
+    t2 = '明天+0 240215.IB 24国开15 2000 2.20 远桥证券 卖给 华夏理财 约定号102'
+    before = _start([(f'{t1}\n{t2}', False)])
+    assert len(before['deals']) == 2
+    out = _turn(before, '除240210外都改今天+0', True)
+    assert out['state']['deals'][0] == before['deals'][0]
+    amended = out['state']['deals'][1]
+    assert amended['deal_id'] == before['deals'][1]['deal_id']
+    assert amended['version'] == 2
+    assert amended['fields']['settlement_raw'] == '今天+0'
+    assert amended['fields']['delivery_date'] == '2026-12-22'
+    assert [d['fields']['bond_code'] for d in out['deal_results']] == ['240215']
+    assert len(out['amendment_results']) == 1 and out['amendment_results'][0]['bond_code'] == '240215'
+    assert not _issue_codes(out)
+
+
 @pytest.mark.parametrize('words', [
-    '除240210外都改今天+0',
     '240210以外都改今天+0',
     '其余都改今天+0',
     '剩下的改今天+0',
@@ -554,16 +572,16 @@ def test_user_rule_1_spot_volume_k_and_min_1_wan():
     assert parse_single_volume('0') == 0.0
     assert parse_single_volume('0万') == 0.0
     assert parse_volume_expr('0') == (0.0, [0.0])
-    # 非零量绝不接受 < 1.0 万元
-    for bad in ('0.5万', '0.5w', '0.99万', '5000元', '0.0005k', '0.0001K'):
-        assert parse_single_volume(bad) is None, bad
-        assert parse_volume_expr(bad) == (None, []), bad
-    assert not _volume_has_valid_evidence(0.5, '0.5万')
+    # 2026-12-23 业务裁决：原文明确带单位的正数量（含 <1万 如 0.5万/5000元）按实放行；裸小数 0.1=1000万
+    for ok_raw, ok_val in (('0.5万', 0.5), ('0.5w', 0.5), ('0.99万', 0.99), ('5000元', 0.5), ('0.0005k', 0.5), ('0.0001K', 0.1)):
+        assert parse_single_volume(ok_raw) == ok_val, ok_raw
+        assert parse_volume_expr(ok_raw) == (ok_val, [ok_val]), ok_raw
+    assert _volume_has_valid_evidence(0.5, '0.5万')
     assert _volume_has_valid_evidence(1000.0, '1k')
 
-    # 上下文归约遇 sub-1万 数量不崩溃且不写入 <1.0 的量
+    # 上下文归约明示带单位 0.5w 正常写入 0.5 万
     out = _turn(None, '240210.IB 24国开10 bid 2.15 0.5w', True)
-    assert out['state']['inquiries'][0]['fields']['volume_wan'] is None
+    assert out['state']['inquiries'][0]['fields']['volume_wan'] == 0.5
 
 
 # -------------------- P0-2: 大写量改写串不得误识为债券简称 --------------------
@@ -617,13 +635,13 @@ def test_p1_4_spot_yuan_amount_vs_cash_price_and_merge_floor():
     assert fq['volume_wan'] == 1.0
     assert fq['net_price'] is None
 
-    # 低于 1 万的 5000元 既不当净价也不当有效数量（绝不降级成裸数 5000万）
+    # 明示单位 5000元 识别为数量 0.5 万（不当净价，也不降级为 5000 万）
     sub_txt = '240210.IB 24国开10 2.15 bid 5000元'
     assert extract_price_form_token(sub_txt) is None
     out_sub = _turn(None, sub_txt, True)
     fsub = out_sub['state']['inquiries'][0]['fields']
     assert fsub['yield_pct'] == 2.15
-    assert fsub['volume_wan'] is None
+    assert fsub['volume_wan'] == 0.5
     assert fsub['net_price'] is None
 
     # 合理债价区间内的无标签 N元 仍识别为净价
@@ -651,13 +669,14 @@ def test_p1_4_spot_yuan_amount_vs_cash_price_and_merge_floor():
     assert _volume_has_valid_evidence(1.0, '24国开10 2.15 bid 10000元') is True
     assert _volume_has_valid_evidence(5000.0, '24国开10 2.15 bid 5000元') is False
 
-    # merge.py parse_evidence_volume_wan 裸数兜底强制 >= 1.0（保留 0）
-    assert parse_evidence_volume_wan('0.5') is None
-    assert parse_evidence_volume_wan('0.99') is None
+    # merge.py parse_evidence_volume_wan：裸小数 0.5/0.99 按 0.5e/0.99e 亿元换算，明确带单位正数 5000元=0.5万放行，负数拦截
+    assert parse_evidence_volume_wan('0.5') == 5000.0
+    assert parse_evidence_volume_wan('0.99') == 9900.0
     assert parse_evidence_volume_wan('0') == 0.0
     assert parse_evidence_volume_wan('1') == 1.0
     assert parse_evidence_volume_wan('10000元') == 1.0
-    assert parse_evidence_volume_wan('5000元') is None
+    assert parse_evidence_volume_wan('5000元') == 0.5
+    assert parse_evidence_volume_wan('-1万') is None
 
 
 # -------------------- P1-9: 千万改量免锁 & 非条件「只要」不误杀 --------------------

@@ -442,6 +442,7 @@ class SpotBusinessSheetBuilder:
         self.quote_rows = row_factory()
         self.inquiry_rows = row_factory()
         self.deal_rows = row_factory()
+        self.receipt_rows: list[dict[str, Any]] = row_factory()
         self.coverage_rows = row_factory()
         self.legacy_rows = row_factory()
         self.mismatches: list[dict[str, Any]] = []
@@ -620,6 +621,100 @@ class SpotBusinessSheetBuilder:
             n_deal += 1
         if len(legacy_deals) != len([d for d in deals]) and not raw_text.lstrip().lower().startswith('[withdraw msg]'):
             self.mismatches.append({'message_id': mid, 'issue': f'deal_rows legacy={len(legacy_deals)} engine={len(deals)}'})
+        n_receipt = 0
+        if res.get('message_intents') != ['DUPLICATE_IGNORED']:
+            seen_receipt_ids: set[str] = set()
+            receipt_entries: list[dict] = []
+            analysis_cur = res.get('message_analysis') or {}
+            for rc in analysis_cur.get('receipt_confirmations') or ():
+                if isinstance(rc, dict) and rc.get('status') == 'confirmed' and rc.get('counts_as_deal') is False:
+                    receipt_entries.append(rc)
+            deals_by_id_st = {
+                str(d.get('deal_id')): d
+                for d in (st.get('deals') or ())
+                if isinstance(d, dict) and d.get('deal_id')
+            }
+            for rev in analysis_cur.get('deal_revisions') or ():
+                if not isinstance(rev, dict) or rev.get('status') != 'confirmed':
+                    continue
+                rdid = str(rev.get('deal_id') or '')
+                if not rdid:
+                    continue
+                d_snap = deals_by_id_st.get(rdid) or {}
+                receipt_entries.append({
+                    'deal_id': rdid,
+                    'original_deal_id': rdid,
+                    'inquiry_id': rev.get('inquiry_id') or d_snap.get('inquiry_id'),
+                    'quote_id': d_snap.get('quote_id'),
+                    'status': 'confirmed',
+                    'counts_as_deal': False,
+                    'version': rev.get('version') or d_snap.get('version', 1),
+                    'confirmation_stage': d_snap.get('confirmation_stage') or 'revision_confirmed',
+                    'trade_day': d_snap.get('trade_day'),
+                    'fields': dict(d_snap.get('fields') or {}),
+                    'evidence_text': d_snap.get('evidence_text') or '',
+                })
+            for rc in receipt_entries:
+                did = str(rc.get('original_deal_id') or rc.get('deal_id') or '')
+                if not did or did in row_ids or did in seen_receipt_ids:
+                    continue
+                seen_receipt_ids.add(did)
+                rf = rc.get('fields') if isinstance(rc.get('fields'), dict) else {}
+                bcode = bond_code_display(rf.get('bond_code'), rf.get('market')) if rf.get('bond_code') else ''
+                bname = rf.get('bond_name') or ''
+                _pf, _pv, p_disp = format_deal_price_display(
+                    rf.get('yield_pct'), net_price=rf.get('net_price'), full_price=rf.get('full_price'), price_form=rf.get('price_form'),
+                )
+                y = rf.get('yield_pct')
+                s_date = _format_settlement_date(rf.get('settlement_raw') or rf.get('clearing_time'), msg_time) or ''
+                ex_type = '行权' if (rf.get('exercise_flag') == '行权' or rf.get('exercise_type') == '行权') else ''
+                cpty = rf.get('counterparty_name') or rf.get('seller_raw') or rf.get('buyer_raw') or ''
+                self.receipt_rows.append({
+                    **base,
+                    'intent_category': '成交',
+                    'sub_intent': '重复回执核对(只读)',
+                    'deal_event': '重复回执(只读)',
+                    'deal_id': did,
+                    'inquiry_id': str(rc.get('inquiry_id') or ''),
+                    'quote_id': rc.get('quote_id') or '',
+                    'deal_status': f"{DEAL_STATUS_CN.get('confirmed', 'confirmed')}(confirmed)",
+                    'counted_in_deals': '否',
+                    'counts_as_deal': False,
+                    'withdrawn_message_id': '',
+                    'deal_version': rc.get('version', 1),
+                    'modified_fields': '',
+                    'confirmation_stage': rc.get('confirmation_stage') or rf.get('confirmation_stage') or '',
+                    'bond_name': bname,
+                    'bond_code': bcode,
+                    'tenor_raw': rf.get('tenor_raw') or '',
+                    'our_direction': rf.get('our_direction') or '',
+                    'our_direction_cn': rf.get('our_direction_cn') or '',
+                    'deal_price_display': rf.get('price_display') or p_disp or '',
+                    'deal_price_form': rf.get('price_form') or '',
+                    'deal_yield_pct': format_business_price(y) if y is not None else None,
+                    'deal_net_price': rf.get('net_price'),
+                    'deal_full_price': rf.get('full_price'),
+                    'deal_volume_wan': rf.get('volume_wan'),
+                    'counterparty_name': cpty,
+                    'seller_raw': rf.get('seller_raw') or '',
+                    'buyer_raw': rf.get('buyer_raw') or '',
+                    'broker_raw': rf.get('broker_raw') or '',
+                    'broker_name': broker_name(rf, rc.get('evidence_text'), raw_text),
+                    'exercise_type': ex_type,
+                    'settlement_raw': rf.get('settlement_raw') or rf.get('clearing_time') or '',
+                    'settlement_date': s_date,
+                    'delivery_date': rf.get('delivery_date') or '',
+                    'settlement_form': rf.get('settlement_form') or '',
+                    'trade_date': rc.get('trade_day') or rf.get('trade_date') or (str(msg_time)[:10] if msg_time else ''),
+                    'our_account_raw': rf.get('our_account_raw') or '',
+                    'counterparty_account_raw': rf.get('counterparty_account_raw') or '',
+                    'account_allocations_text': '',
+                    'account_source': '成交回执(只读)' if rf.get('our_account_raw') else '',
+                    'evidence_text': '',
+                    'fast_path_label': fast_lbl,
+                    'risk_flags_text': risk_txt,
+                })
+                n_receipt += 1
 
         # ---------------- 询价 ----------------
         # 无独立询价编号的成交价报卖由原报价行承载，不重复输出同一笔价量。
@@ -665,6 +760,8 @@ class SpotBusinessSheetBuilder:
             note = ''
         elif supplements:
             note = '成交账户分配补充：已回填成交表本方户名/分配明细（' + '、'.join(str(d.get('deal_id')) for d in supplements) + '）'
+        elif n_receipt:
+            note = f'重复回执核对（只读，共 {n_receipt} 笔，不计入成交笔数）'
         elif raw_text.lstrip().lower().startswith('[withdraw msg]'):
             note = '撤回消息：未关联成交，按撤回处理不出业务行'
         elif res.get('processing_status') in (None, 'error', 'failed', 'security_blocked') or not res.get('message_analysis'):
@@ -1273,6 +1370,7 @@ class SpotBusinessSheetBuilder:
             'quote_rows': self.quote_rows,
             'inquiry_rows': self.inquiry_rows,
             'deal_rows': self.deal_rows,
+            'receipt_rows': self.receipt_rows,
             'coverage_rows': self.coverage_rows,
             'legacy_rows': self.legacy_rows,
             'mismatches': self.mismatches,
@@ -1297,6 +1395,7 @@ class SpotBusinessSheetBuilder:
             'counter_market_origin': dict(Counter(r['counter_market_origin'] or '无对手行情' for r in self.inquiry_rows)),
             'deal_rows': len(self.deal_rows),
             'deal_count': sum(1 for r in self.deal_rows if r['counted_in_deals'] == '是'),
+            'receipt_row_count': len(self.receipt_rows),
             'deal_events': dict(events),
             'withdrawn_rows': events.get('撤回', 0),
             'deal_supplements': self._supplement_count,

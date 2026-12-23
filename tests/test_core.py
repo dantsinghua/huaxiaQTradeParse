@@ -16,9 +16,9 @@ def repo(text, direction=None, **fields):
 
 class GuardTests(unittest.TestCase):
     def test_units_follow_user_not_market_shorthand(self):
-        for raw, value in [('5k',5000),('6kw',6000),('2e',20000),('1.85e',18500),('3000',3000),('1000w',1000),('5万元',5),('10000元',1)]:
+        for raw, value in [('5k',5000),('6kw',6000),('2e',20000),('1.85e',18500),('3000',3000),('1000w',1000),('5万元',5),('10000元',1),('5000元',0.5)]:
             with self.subTest(raw=raw):self.assertEqual(amount_to_wan(raw),value)
-        with self.assertRaises(ValueError):amount_to_wan('5000元')
+        with self.assertRaises(ValueError):amount_to_wan('0元')
     def test_ambiguous_mixed_amount_not_added(self):
         with self.assertRaises(ValueError):amount_to_wan('3000+1+3亿')
     def test_discount_convention(self):

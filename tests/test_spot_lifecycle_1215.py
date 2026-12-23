@@ -533,14 +533,16 @@ class SameBondLevelTest(SessionTest):
         result = self.send(ticket(A, 2.43, 1100))
         (deal,) = result["deal_results"]
         self.assertEqual(deal["inquiry_id"], ids[2.43])
+        # 2026-12-23 裁决：现券按实成量一次结案，不挂余量，原报量保留在成交前快照。
+        self.assertEqual(deal["proposal_before_confirmation"]["volume_wan"], 2100)
         partial = self.inquiry(ids[2.43])
-        self.assertEqual(partial["status"], "partial_filled")
+        self.assertEqual(partial["status"], "filled")
         self.assertEqual(
             (
                 partial["fields"]["filled_volume_wan"],
                 partial["fields"]["remaining_volume_wan"],
             ),
-            (1100, 1000),
+            (1100, 0),
         )
         self.assertEqual(self.inquiry(ids[2.34])["fields"]["filled_volume_wan"], 0)
 
@@ -549,11 +551,14 @@ class SameBondLevelTest(SessionTest):
         self.send(ticket(A, 2.43, 1100))
         self.send(ticket(A, 2.34, 3200))
         self.send(ticket(A, 2.43, 1000))
+        # 2026-12-23 裁决：首笔 1100 结案 2.43 档，后续独立回单 1000 不再复挂已结案询价、也不跨档串挂 2.34 档。
         self.assertCountEqual(
             [(d["inquiry_id"], d["fields"]["volume_wan"]) for d in self.state["deals"]],
-            [(ids[2.43], 1100), (ids[2.34], 3200), (ids[2.43], 1000)],
+            [(ids[2.43], 1100), (ids[2.34], 3200), (None, 1000)],
         )
-        for price, qty in ((2.43, 2100), (2.34, 3200)):
+        first = next(d for d in self.state["deals"] if d["inquiry_id"] == ids[2.43])
+        self.assertEqual(first["proposal_before_confirmation"]["volume_wan"], 2100)
+        for price, qty in ((2.43, 1100), (2.34, 3200)):
             row = self.inquiry(ids[price])
             self.assertEqual(row["status"], "filled")
             self.assertEqual(
@@ -576,14 +581,16 @@ class SameBondLevelTest(SessionTest):
         self.assertEqual(len(deals), 2)
         self.assertEqual(terms(deals[target["deal_id"]]), buy(A, 2.34, 1000))
         self.assertEqual(self.inquiry(ids[2.43])["fields"]["filled_volume_wan"], 2100)
+        # 2026-12-23 裁决：改量只更新该笔成交与实核量，不能重新打开已结案询价（status 保持 filled，余量为 0）。
         changed = self.inquiry(ids[2.34])
-        self.assertEqual(changed["status"], "partial_filled")
+        self.assertEqual(changed["status"], "filled")
+        self.assertTrue(changed["deal_locked"])
         self.assertEqual(
             (
                 changed["fields"]["filled_volume_wan"],
                 changed["fields"]["remaining_volume_wan"],
             ),
-            (1000, 2200),
+            (1000, 0),
         )
 
 
@@ -599,9 +606,13 @@ class DealIdentityTest(SessionTest):
         replay = self.send(text, message_id=original["message_id"])
         self.assertFalse(replay["deal_results"])
         self.assertEqual([d["deal_id"] for d in self.state["deals"]], [deal["deal_id"]])
-        fields = self.inquiry(current["inquiry_id"])["fields"]
+        # 2026-12-23 裁决：单笔一次结案（filled=1100, remaining=0），原量 2200 留存成交前快照，重放不二次核销。
+        self.assertEqual(deal["proposal_before_confirmation"]["volume_wan"], 2200)
+        row = self.inquiry(current["inquiry_id"])
+        self.assertEqual(row["status"], "filled")
+        fields = row["fields"]
         self.assertEqual(
-            (fields["filled_volume_wan"], fields["remaining_volume_wan"]), (1100, 1100)
+            (fields["filled_volume_wan"], fields["remaining_volume_wan"]), (1100, 0)
         )
 
     def test_identical_broker_tickets_with_different_message_ids_count_once(
@@ -617,11 +628,13 @@ class DealIdentityTest(SessionTest):
         self.assertEqual(len({d["deal_id"] for d in deals}), 1)
         self.assertEqual(deals, [first])
         self.assertEqual(first['inquiry_id'], current['inquiry_id'])
+        # 2026-12-23 裁决：单笔一次结案（status='filled', remaining=0），原量 2200 留存成交前快照，重复回单只计一次。
+        self.assertEqual(first["proposal_before_confirmation"]["volume_wan"], 2200)
         row = self.inquiry(current["inquiry_id"])
-        self.assertEqual(row["status"], "partial_filled")
+        self.assertEqual(row["status"], "filled")
         self.assertEqual(
             (row["fields"]["filled_volume_wan"], row["fields"]["remaining_volume_wan"]),
-            (1100, 2200 - 1100),
+            (1100, 0),
         )
 
     def test_first_matching_broker_ticket_confirms_the_oral_deal_without_creating_another(

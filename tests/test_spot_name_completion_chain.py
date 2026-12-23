@@ -201,8 +201,11 @@ def test_first_cash_receipt_fills_only_its_size_and_keeps_prior_quote_terms(cash
     receipt = _turn(_ticket(1200, cash), 2, result['state'])
     order = receipt['state']['inquiries'][0]
     assert receipt['deal_results'][0]['inquiry_id'] == order['inquiry_id']
-    assert order['status'] == 'partial_filled'
-    assert (order['fields']['filled_volume_wan'], order['fields']['remaining_volume_wan']) == (1200, 1800)
+    # 2026-12-23 口径（AGENTS.md）：首张 1200 回单即按实成量一次结案（remaining=0，原 3000 留于快照），
+    # 保留原收益率报价条件不回写净全价；后续另笔 1900 回单独立计笔（inquiry_id=None）。
+    assert order['status'] == 'filled'
+    assert (order['fields']['filled_volume_wan'], order['fields']['remaining_volume_wan']) == (1200, 0)
+    assert receipt['deal_results'][0]['proposal_before_confirmation']['volume_wan'] == 3000
     assert order['fields']['net_price'] is order['fields']['full_price'] is None
     assert receipt['deal_results'][0]['fields']['full_price' if cash.startswith('全') else 'net_price'] == 101.32
     too_big = _turn(_ticket(1900, cash, agreement=124), 3, receipt['state'])
@@ -316,9 +319,15 @@ def test_quantity_only_on_counter_side_is_used_as_the_fill_limit():
     first = _turn('OFR 281234.SH 25河松03 2.165 3000')
     receipt = _turn(_ticket(1200), 2, first['state'])
     order = receipt['state']['inquiries'][0]
-    assert order['status'] == 'partial_filled'
-    assert order['fields']['volume_wan'] is None
-    assert order['fields']['remaining_volume_wan'] == 1800
+    # 2026-12-23 口径（AGENTS.md）：现券按本次实成量 1200 一次结案（filled / remaining=0），
+    # 成交前快照保留对手原报量 3000 且无我方原始报量。
+    assert order['status'] == 'filled'
+    assert order['fields']['volume_wan'] == 1200
+    assert order['fields']['filled_volume_wan'] == 1200
+    assert order['fields']['remaining_volume_wan'] == 0
+    assert order['fields']['counter_volume_wan'] == 3000
+    assert receipt['deal_results'][0]['proposal_before_confirmation']['counter_volume_wan'] == 3000
+    assert 'volume_wan' not in receipt['deal_results'][0]['proposal_before_confirmation']
 
 
 def test_multiple_bond_names_never_become_model_price_evidence():

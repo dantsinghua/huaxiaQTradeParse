@@ -571,6 +571,7 @@ class MasterDataDbSource:
                 autocommit=True,
                 connect_timeout=self.connect_timeout,
                 read_timeout=45,
+                write_timeout=45,
                 cursorclass=pymysql_cursors.DictCursor,
             )
 
@@ -592,7 +593,19 @@ class MasterDataDbSource:
             dsn = ora_mod.makedsn(self.host, self.port, service_name=svc)
         else:
             dsn = f'{self.host}:{self.port}/{svc or self.sid}'
-        return ora_mod.connect(user=self.user, password=self.password, dsn=dsn)
+        conn_kwargs: dict[str, Any] = {'user': self.user, 'password': self.password, 'dsn': dsn}
+        if ora_mod.__name__ == 'oracledb':
+            conn_kwargs['tcp_connect_timeout'] = float(self.connect_timeout)
+        try:
+            conn = ora_mod.connect(**conn_kwargs)
+        except TypeError:
+            conn = ora_mod.connect(user=self.user, password=self.password, dsn=dsn)
+        if hasattr(conn, 'call_timeout'):
+            try:
+                conn.call_timeout = 45000
+            except Exception:  # noqa: BLE001
+                pass
+        return conn
 
     @staticmethod
     def _fetchall_as_dicts(cur: Any) -> list[dict[str, Any]]:

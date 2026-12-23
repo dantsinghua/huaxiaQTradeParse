@@ -286,15 +286,15 @@ class PersistencePerfP13Tests(unittest.TestCase):
         )
         self.addCleanup(drv.close)
 
-        # 1) init_schema 创建两条缺失索引；第二次 init_schema 跳过不重复建
+        # 1) init_schema 创建全部 SCHEMA_INDEX_MIGRATIONS 缺失索引；第二次 init_schema 跳过不重复建
         drv.init_schema()
         self.assertIn('ix_hx_qidian_msg_batch', shared_indexes)
         self.assertIn('ix_hx_qidian_msg_sid', shared_indexes)
         create_idx_sqls = [s for s in created[0].executed if s.upper().startswith('CREATE INDEX')]
-        self.assertEqual(len(create_idx_sqls), 2)
+        self.assertEqual(len(create_idx_sqls), len(persistence.SCHEMA_INDEX_MIGRATIONS))
         drv.init_schema()
         create_idx_sqls_after = [s for s in created[0].executed if s.upper().startswith('CREATE INDEX')]
-        self.assertEqual(len(create_idx_sqls_after), 2)
+        self.assertEqual(len(create_idx_sqls_after), len(persistence.SCHEMA_INDEX_MIGRATIONS))
 
         # 2) 热路径连续 checkout/checkin 不触发 COM_PING
         c0 = drv._checkout()

@@ -124,7 +124,6 @@ def test_unlinked_formal_deal_also_has_a_clear_size():
     ('3200w', True, 0, 3200, None),
     ('3300w', False, 0, 4600, 3300),
     ('3200w', False, 11, 4600, 3200),
-    ('改量为2900万', True, 0, 2900, None),
 ])
 def test_non_repeated_size_still_uses_the_single_live_focus(text, sent, gap, own, counter):
     state = _setup()
@@ -134,6 +133,26 @@ def test_non_repeated_size_still_uses_the_single_live_focus(text, sent, gap, own
     assert live['fields']['volume_wan'] == own and live['fields'].get('counter_volume_wan') == counter
     assert filled == state['inquiries'][1]
     assert result['state']['deals'] == state['deals'] and not result['deal_results']
+
+
+def test_explicit_amend_targets_focused_deal_until_new_topic_switches_focus():
+    # 2026-12-23 裁决：当前焦点为唯一成交且无新话题时，“改量为2900万”修改该成交，旁边未结案询价不动；
+    # 若已有新询价/议价明确切换话题，再发无指向改量则改新话题询价，不回写旧成交。
+    state = _setup()
+    deal_edit = _turn(6, '改量为2900万', state, sent=True, second=5)
+    live, booked = deal_edit['state']['inquiries']
+    amended, = deal_edit['state']['deals']
+    assert live == state['inquiries'][0]
+    assert amended['deal_id'] == state['deals'][0]['deal_id']
+    assert amended['version'] == state['deals'][0]['version'] + 1
+    assert amended['fields']['volume_wan'] == amended['credited_volume_wan'] == 2900
+    assert booked['fields']['filled_volume_wan'] == 2900 and booked['fields']['remaining_volume_wan'] == 0
+
+    switched = _turn(6, OPEN + ' BID 2.399% 4300万', state, sent=True, second=5)['state']
+    inq_edit = _turn(7, '改量为2900万', switched, sent=True, second=6)
+    assert inq_edit['state']['deals'] == state['deals'] and not inq_edit['deal_results']
+    assert inq_edit['state']['inquiries'][0]['fields']['volume_wan'] == 2900
+    assert inq_edit['state']['inquiries'][1] == state['inquiries'][1]
 
 
 @pytest.mark.parametrize('target', ['name', 'reply', 'reference', 'entity'])
@@ -191,8 +210,10 @@ def test_explicit_previous_trade_size_amendment_never_moves_to_the_other_bond(ec
         assert after['fields'][key] == original['fields'][key]
     other, booked = result['state']['inquiries']
     assert other == state['inquiries'][0]
+    # 2026-12-23 裁决：改量只重算该笔实核量，不重新打开已结案询价（remaining_volume_wan 保持 0）。
+    assert booked['status'] == 'filled' and booked['deal_locked'] is True
     assert booked['fields']['filled_volume_wan'] == 2900
-    assert booked['fields']['remaining_volume_wan'] == 300
+    assert booked['fields']['remaining_volume_wan'] == 0
 
 
 def test_explicit_cancellation_releases_only_the_booked_volume():
@@ -202,8 +223,10 @@ def test_explicit_cancellation_releases_only_the_booked_volume():
     assert deal['deal_id'] == state['deals'][0]['deal_id'] and deal['status'] == 'withdrawn'
     other, cancelled = result['state']['inquiries']
     assert other == state['inquiries'][0]
+    # 2026-12-23 裁决：撤单清零已核量但不重新打开已结案询价（remaining_volume_wan 保持 0）。
+    assert cancelled['deal_locked'] is True and cancelled['last_trade_withdrawn'] == 'q6'
     assert cancelled['fields']['filled_volume_wan'] == 0
-    assert cancelled['fields']['remaining_volume_wan'] == 3200
+    assert cancelled['fields']['remaining_volume_wan'] == 0
 
 
 def _two_tickets():
@@ -354,7 +377,9 @@ def test_previous_trade_and_explicit_amount_unit_select_the_latest_deal_without_
     assert changed['fields']['yield_pct'] == latest['fields']['yield_pct'] == 2.316
     other, booked = result['state']['inquiries']
     assert other == state['inquiries'][0]
-    assert booked['fields']['filled_volume_wan'] == 2700 and booked['fields']['remaining_volume_wan'] == 500
+    # 2026-12-23 裁决：改量不重新打开已结案询价（remaining_volume_wan 保持 0）。
+    assert booked['status'] == 'filled' and booked['deal_locked'] is True
+    assert booked['fields']['filled_volume_wan'] == 2700 and booked['fields']['remaining_volume_wan'] == 0
 
 
 @pytest.mark.parametrize('text', [

@@ -86,7 +86,7 @@ def amount_token_view(text):
     return _AMT_RATE_SEPARATOR.sub(r'\1、', raw)
 
 
-def parse_amount_expression(expr, *, domain='money', default_unit='', allow_zero=False):
+def parse_amount_expression(expr, *, domain='money', default_unit='', allow_zero=False, explicit_default=False):
     """输入完整数量位，输出万元合计和按原顺序排列的分项，任何一项不明则整体拒绝。"""
     text = chinese_amount_view(str(expr if expr is not None else '').translate(_AMT_ASCII).strip())
     if not text or '\n' in text or '\r' in text:
@@ -114,9 +114,13 @@ def parse_amount_expression(expr, *, domain='money', default_unit='', allow_zero
                   and all(not u and n.isdigit() and d < 50 for n, d, u in parsed))
     parts = []
     for number, value, unit in parsed:
+        has_explicit_unit = bool(unit) or (bool(default_unit) and bool(explicit_default))
         if not unit:
             if default_unit:
-                unit = default_unit
+                if not explicit_default and '.' in number and Decimal('0') < value < Decimal('1') and default_unit in ('w', '万', '万元'):
+                    unit = '亿'
+                else:
+                    unit = default_unit
             elif short_spot:
                 unit = 'k'
             elif ',' in number or (grouped and value >= 100):
@@ -124,6 +128,9 @@ def parse_amount_expression(expr, *, domain='money', default_unit='', allow_zero
             elif grouped and trailing:
                 unit = trailing
             elif grouped and yi_anchor and '.' in number:
+                unit = '亿'
+            elif '.' in number and Decimal('0') < value < Decimal('1') and not grouped:
+                # 裸小数 0.1 / 0.2 / 0.5 无单位时按 0.1e（亿元）换算，而非 0.1 元或 0.1 万
                 unit = '亿'
             elif value == 0 and not grouped and allow_zero:
                 unit = 'w'
@@ -135,7 +142,10 @@ def parse_amount_expression(expr, *, domain='money', default_unit='', allow_zero
         if unit not in _AMT_FACTORS:
             return None, []
         wan = value * _AMT_FACTORS[unit]
-        if wan < 1 and not (allow_zero and not grouped and wan == 0):
+        if has_explicit_unit:
+            if wan <= 0 and not (allow_zero and not grouped and wan == 0):
+                return None, []
+        elif wan < 1 and not (allow_zero and not grouped and wan == 0):
             return None, []
         if Decimal(str(float(wan))) != wan:
             return None, []
@@ -192,17 +202,47 @@ def amount_expression_spans(text, *, domain='money'):
                 rejected.append((start, end))
                 continue
         if not (explicit or grouped or field):
-            # 千分组和整万元的 .00 写法在资金量价列占金额位。普通小数和日期不能借此成为本金。
-            if (domain != 'money' or not (',' in expr or re.fullmatch(r'[1-9]\d{2,}\.00', expr))
-                    or not re.search(r'借|出|融入|融出|隔夜|O/N|[1-9]\d*\s*(?:[DdMm天日]|个月)',
-                                     before.rsplit('\n', 1)[-1] + ' ' + after.split('\n', 1)[0])):
-                continue
+            line_start = raw.rfind('\n', 0, start) + 1
+            line_end = raw.find('\n', end)
+            line = raw[line_start:line_end if line_end >= 0 else len(raw)]
+            rest = line[:start - line_start] + ' ' + line[end - line_start:]
+            bare_sub_one = (
+                bool(re.fullmatch(r'0\.\d{1,4}', expr))
+                and 0 < float(expr) < 1
+                and not re.search(r'[+\-]\s*$', before)
+                and not _AMT_OTHER_FIELD.search(before)
+            )
+            if bare_sub_one:
+                val_f = float(expr)
+                if domain == 'money':
+                    has_funding_ctx = bool(re.search(r'借|出|融入|融出|收|隔夜|O/N|[1-9]\d*\s*(?:[DdMm天日]|个月)', line, re.I))
+                    has_other_explicit_amt = bool(re.search(rf'{AMOUNT_NUMBER_PATTERN}\s*{AMOUNT_UNIT_PATTERN}', rest, re.I))
+                    has_other_rate = bool(re.search(r'(?<![\d.])(?:[1-9]\d*\.\d+|\d+\s*%)', rest))
+                    if not (has_funding_ctx and not has_other_explicit_amt and (val_f < 0.3 or has_other_rate)):
+                        continue
+                else:
+                    # 现券无单位 0.1 等价 0.1e=1000万；>=0.3 的小数（如 0.85 bid 2000）仅当同行已有独立价格且紧跟交易动作词才视作量
+                    has_other_price = bool(re.search(r'(?<![\d.])\d{1,2}\.\d+', rest))
+                    after_trade_verb = bool(re.search(r'(?:bid|ofr|offer|成交|拿|要|给|收|出|买|卖|来)\s*$', before, re.I))
+                    if not (val_f < 0.3 or (has_other_price and after_trade_verb)):
+                        continue
+            else:
+                # 千分组和整万元的 .00 写法在资金量价列占金额位。普通小数和日期不能借此成为本金。
+                if (domain != 'money' or not (',' in expr or re.fullmatch(r'[1-9]\d{2,}\.00', expr))
+                        or not re.search(r'借|出|融入|融出|隔夜|O/N|[1-9]\d*\s*(?:[DdMm天日]|个月)',
+                                         before.rsplit('\n', 1)[-1] + ' ' + after.split('\n', 1)[0])):
+                    continue
         if ((re.match(r'[ \t]*\+', after) and not _AMT_NEXT_FIELD.match(after))
                 or re.match(r'[kwe亿万元]', after, re.I)
                 or re.search(r'\+[ \t]*-[ \t]*$', before)):
             rejected.append((start, end))
             continue
-        total, values = parse_amount_expression(expr, domain=domain, default_unit=default)
+        total, values = parse_amount_expression(
+            expr,
+            domain=domain,
+            default_unit=default,
+            explicit_default=bool(field and field[1]),
+        )
         if total is None:
             rejected.append((start, end))
         else:
@@ -276,7 +316,12 @@ def _amount(raw):
     match = re.fullmatch(r'(' + _N + r')\s*(' + _U + r')?', raw.strip(), re.I)
     if not match:
         raise ValueError('amount syntax')
-    return _wan(match[1], match[2] or 'w')
+    if match[2]:
+        value, _ = parse_amount_expression(f'{match[1]}{match[2]}')
+        if value is None:
+            raise ValueError('amount must be positive')
+        return value
+    return _wan(match[1], 'w')
 
 
 def _tenor(raw):
@@ -462,7 +507,11 @@ def _atom(text, evidence, inherited_direction=None, direction_evidence=None, for
                            (r'利率(?:[（(]%[)）])?\s*[:：]?\s*(' + _N + r')\s*%?', 'rate_pct')):
         m = re.search(pattern, before_tenor, re.I)
         if m:
-            item[field] = _wan(m[2], m[3] or m[1] or 'w') if field == 'amount_wan' else float(m[1])
+            if field == 'amount_wan':
+                u_expl = m[3] or m[1]
+                item[field] = _amount(f'{m[2]}{u_expl}') if u_expl else _wan(m[2], 'w')
+            else:
+                item[field] = float(m[1])
             work = _blank(work, m.start(), m.end())
     meta, work = _metadata(work)
     item.update(meta)
@@ -471,7 +520,8 @@ def _atom(text, evidence, inherited_direction=None, direction_evidence=None, for
     for m in list(range_pattern.finditer(work)):
         if 'amount_min_wan' in item:
             raise ValueError('multiple amount ranges')
-        item['amount_min_wan'], item['amount_max_wan'] = _wan(m[1], m[2] or m[4]), _wan(m[3], m[4])
+        item['amount_min_wan'] = _amount(f'{m[1]}{m[2] or m[4]}')
+        item['amount_max_wan'] = _amount(f'{m[3]}{m[4]}')
         if item['amount_min_wan'] > item['amount_max_wan']:
             raise ValueError('reversed amount range')
         work = _blank(work, m.start(), m.end())

@@ -391,7 +391,7 @@ def build_015() -> dict:
             'type': 'paragraph',
             'required': required,
             'default': '',
-            'max_length': 100000 if k == 'message_json' else 1000000,
+            'max_length': 1000000,
         }
         for k, label, required in [
             ('message_json', '当前消息JSON', True),
@@ -598,7 +598,12 @@ def build_015() -> dict:
         gate = branch + 'merge'
         end = 'end' + branch
 
-        args = [pre_sel(k, k) for k in ('message_json', 'state_json', 'history_json', 'security_base_state_json')]
+        args = [
+            pre_sel('message_json', 'message_json'),
+            pre_sel('state_json', 'state_json'),
+            selector('history_json', 'start', 'history_json'),
+            pre_sel('security_base_state_json', 'security_base_state_json'),
+        ]
         if branch == 'image':
             args.append(selector('ocr_output', 'ocr', 'text'))
         prompt_outputs = ['payload_json', 'message_json', 'security_blocked', *OUTPUT_NAMES]
@@ -660,7 +665,7 @@ def build_015() -> dict:
                         selector('model_output', llm, 'text'),
                         selector('message_json', prep, 'message_json'),
                         pre_sel('state_json', 'state_json'),
-                        pre_sel('master_data_json', 'master_data_json'),
+                        selector('master_data_json', 'start', 'master_data_json'),
                         pre_sel('security_base_state_json', 'security_base_state_json'),
                     ],
                     'outputs': outputs(OUTPUT_NAMES),

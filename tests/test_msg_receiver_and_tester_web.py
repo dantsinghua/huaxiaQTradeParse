@@ -559,7 +559,9 @@ class MsgReceiverAndTesterWebIntegrationTests(unittest.TestCase):
             self.assertEqual(code, 200)
             from tests.spot_market_receipt_checks import is_unsolicited_terminal_block
 
-            if is_unsolicited_terminal_block(sample['raw_text']):
+            # 2026-12-23 口径（docs/私聊报价与成交上下文实施说明-20261223.md §4，message_scope._board_ranges）：
+            # 仅对手单券纯终端播报过滤为 MARKET_SCREEN；多只券粘在一行的制式盘口（如 C4 含 6 只券）须逐券拆档为 batch_quote。
+            if exp_n == 1 and is_unsolicited_terminal_block(sample['raw_text']):
                 from huaxia.spot_bond_parser import parse_market_quotes
 
                 parsed, _ = parse_market_quotes(sample['raw_text'])

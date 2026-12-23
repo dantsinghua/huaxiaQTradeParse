@@ -242,13 +242,27 @@ class FundingNegotiationBoundaries(unittest.TestCase):
         ref = {'reply_to_message_id': 'demo-m2'}
         seq = [quote, take, ('金额改为6亿，不押利率债', 'sent', ref)]
         out = say(seq)
+        # 2026-12-23 口径（docs/私聊报价与成交上下文实施说明-20261223.md §5）：
+        # 换押/超门槛条件不满足时，候选（amendment_results）显示本次调整并清空失效候选利率，原生效询价保持不变。
+        self.assertEqual(out['processing_status'], 'needs_clarification')
+        amend, = out['amendment_results']
+        self.assertTrue(amend['applied_to_candidate'])
+        self.assertIsNone(amend['candidate_fields']['rate_pct'])
+        self.assertEqual(amend['candidate_fields']['amount_wan'], 60000)
+        self.assertNotIn('collateral_types', amend['candidate_fields'])
+        self.assertIn('QUOTE_CONDITIONS_UNMET', amend['issues'])
         i, = out['state']['inquiries']
-        self.assertIsNone(i['fields']['rate_pct'])
-        self.assertIn('QUOTE_CONDITIONS_UNMET', i['issues'])
-        out = say(seq + [('本方户名改为华夏理财合盈一号', 'sent', ref),
-                         ('云海宝', RECV)], 'confirmed_or_oral')
-        if out:
-            self.assertFalse(out['state'].get('deals'))
+        self.assertEqual((i['fields']['amount_wan'], i['fields']['rate_pct'], i['fields']['collateral_types']),
+                         (40000, 1.49, ['利率债']))
+        # 对手仅应答“好的”不得把失效候选确认成交
+        ack_out = say(seq + [('好的', RECV)], 'confirmed_or_oral')
+        if ack_out:
+            self.assertFalse(ack_out['state'].get('deals'))
+        # oral_required 下补户仍不自动成单；confirmed_or_oral 下显式引用原单补户仅按原 4 亿/1.49%/利率债，绝不按 6 亿成交
+        oral_out = say(seq + [('本方户名改为华夏理财合盈一号', 'sent', ref),
+                              ('云海宝', RECV)], 'oral_required')
+        if oral_out:
+            self.assertFalse(oral_out['state'].get('deals'))
         for lower, upper in [('5亿及以上', '小于5亿'), ('超过5亿', '5亿及以下'),
                              ('5亿以上', '5亿以下')]:
             with self.subTest(lower=lower):
@@ -257,10 +271,16 @@ class FundingNegotiationBoundaries(unittest.TestCase):
                 raised = [first, choose, ('金额改为6亿', 'sent', ref)]
                 out = say(raised)
                 self.assertIsNotNone(out)
-                self.assertIsNone(out['state']['inquiries'][0]['fields']['rate_pct'])
+                self.assertEqual(out['processing_status'], 'needs_clarification')
+                raised_amend, = out['amendment_results']
+                self.assertIsNone(raised_amend['candidate_fields']['rate_pct'])
+                self.assertEqual(raised_amend['candidate_fields']['amount_wan'], 60000)
+                self.assertIn('QUOTE_CONDITIONS_UNMET', raised_amend['issues'])
+                self.assertEqual(out['state']['inquiries'][0]['fields']['amount_wan'], 40000)
                 out = say(raised + [('金额改为3亿', 'sent', ref)])
                 self.assertIsNotNone(out)
                 i, = out['state']['inquiries']
+                self.assertEqual(i['fields']['amount_wan'], 30000)
                 self.assertEqual(i['fields']['rate_pct'], 1.50)
                 self.assertEqual(i['field_sources']['rate_pct']['quote_id'], out['state']['quotes'][1]['quote_id'])
 

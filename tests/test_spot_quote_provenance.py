@@ -83,15 +83,19 @@ class QuoteProvenanceTests(unittest.TestCase):
         self.assertEqual(self.state['deals'][0]['proposal_before_confirmation'], prior)
 
     def test_partial_fill_retains_total_and_remaining(self):
-        for amount, expected in ((1200, 1), (800, 2)):
+        # 2026-12-23 口径（AGENTS.md / docs/私聊报价与成交上下文实施说明-20261223.md）：
+        # 现券按实成量 1000 一次结案（remaining=0，原 2000 报量留于 proposal_before_confirmation），
+        # 后续无新询价的口头 done（不论 1200 或 800）均不能在已结案询价上再次成交。
+        for amount in (1200, 800):
             with self.subTest(amount=amount):
                 self.setUp()
                 self.open_order()
                 self.turn(f'{self.first} 2.30 1000 12.18+0 兴华理财 出给 华夏理财')
                 self.turn(f'{amount} done', sent=True)
                 f = self.state['inquiries'][0]['fields']
-                self.assertEqual(len(self.state['deals']), expected)
-                self.assertEqual((f['volume_wan'], f['filled_volume_wan'], f['remaining_volume_wan']), (2000, 1000, 1000))
+                self.assertEqual(len(self.state['deals']), 1)
+                self.assertEqual(self.state['deals'][0]['proposal_before_confirmation']['volume_wan'], 2000)
+                self.assertEqual((f['volume_wan'], f['filled_volume_wan'], f['remaining_volume_wan']), (1000, 1000, 0))
 
     def test_range_or_alternative_does_not_post_the_first_amount(self):
         for separator in ('至', '或', '~', '-', '到', '—'):

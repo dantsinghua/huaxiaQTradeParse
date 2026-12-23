@@ -117,7 +117,8 @@ DEFAULT_OWN_IDENTITY_PROFILE = {
     'enable_test_mask_aliases': True,
 }
 
-_TEST_MASK_STRONG_EXACT = ('中国理财', 'XX理财', '【】')
+_TEST_MASK_STRONG_EXACT = ('中国理财', 'XX理财')
+_TEST_MASK_BRACKET_RE = re.compile(r'(?:^|[,，\s:：/]|(?:本方|我方))【】(?=$|[,，\s:：/借出收正逆])')
 _TEST_MASK_SHORT_RE = re.compile(r'(?:^|[,，\s/])(?:中国|中国理)(?:$|[,，\s/])')
 _SENT_ROLE_TOKENS = frozenset({'sent', 'our', 'self', 'own', 'own_trader', 'own_colleague', 'own_bot', '我方', '本方', '发送', '发送方', 'out', 'outgoing'})
 _RECV_ROLE_TOKENS = frozenset({'received', 'recv', 'peer', 'counterparty', 'broker', '中介', '对方', '对手', '对手方', '接收', '接收方', 'in', 'incoming'})
@@ -418,7 +419,9 @@ def classify_institution_tier(name, profile=None, *, clean_fn=None):
 
     # 4. 脱敏测试语料占位词只在开启兼容时生效。显式维护的机构别名已在上方判定。
     if prof.get('enable_test_mask_aliases'):
-        if any(tok in s for tok in _TEST_MASK_STRONG_EXACT) or _TEST_MASK_SHORT_RE.search(s):
+        if (any(tok in s for tok in _TEST_MASK_STRONG_EXACT)
+                or _TEST_MASK_BRACKET_RE.search(s)
+                or _TEST_MASK_SHORT_RE.search(s)):
             return 2
 
     # 5. 受托系列弱标识（如「中诚信托汇鑫69号」；裸「中信信托」「华润信托」「中诚」「东兴」「诺德」一律返回 0）
@@ -448,7 +451,7 @@ def has_explicit_own_institution_evidence(text, profile=None):
         if acc and acc in cleaned:
             return True
     if prof.get('enable_test_mask_aliases'):
-        if any(tok in cleaned for tok in ('中国理财', 'XX理财')):
+        if any(tok in cleaned for tok in ('中国理财', 'XX理财')) or _TEST_MASK_BRACKET_RE.search(cleaned):
             return True
     return False
 

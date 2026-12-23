@@ -50,9 +50,12 @@ def test_settle_named_group_without_new_trade(words):
     assert len(out['state']['deals']) == 2
     assert all(t['version'] == old['version'] + 1 for t, old in zip(out['state']['deals'], before['deals']))
     expected = '今天+1' if '今天' in words else '明天+0'
-    for row in out['state']['deals'] + out['state']['inquiries']:
+    # 2026-12-22/23 口径（AGENTS.md / docs/私聊主数据与整组操作-20261222.md 第 2 节）：
+    # 成交阶段改清算只更新所选成交及其修订记录，保留原询价关联，不重写当时议价字段。
+    for row in out['state']['deals']:
         assert row['fields']['delivery_date'] == '2026-12-22'
         assert row['fields']['settlement_raw'] == expected
+    assert out['state']['inquiries'] == before['inquiries']
     analysis = out['message_analysis']
     revisions = analysis['deal_revisions']
     assert len({row['deal_id'] for row in revisions}) == 2
@@ -197,10 +200,17 @@ def test_unconfirmed_phrase_does_not_close_a_single_active_order(words):
 
 def test_cannot_apply_ambiguous_volume_or_price():
     s = start(QUOTES + DONES)
-    for words in ('都改成2000', '全部改成2.01', '全价改99', '都改为3000万但别改第一笔'):
+    for words in ('全部改成2.01', '全价改99', '都改为3000万但别改第一笔'):
         o = turn(s, words)
         assert o['state']['deals'] == s['deals']
         assert not o['deal_results']
+    # 2026-12-23 口径（docs/私聊报价与成交上下文实施说明-20261223.md / test_private_group_edit_priority.py）：
+    # 3–5 位整数量（如“都改成2000”）在可唯一确定的现券成交组上属于明确改量，逐笔改量且锁定价格与编号。
+    amended = turn(s, '都改成2000')
+    assert [d['deal_id'] for d in amended['state']['deals']] == [d['deal_id'] for d in s['deals']]
+    assert [d['fields']['volume_wan'] for d in amended['state']['deals']] == [2000.0, 2000.0]
+    assert [d['fields']['yield_pct'] for d in amended['state']['deals']] == [2.31, 2.32]
+    assert [d['version'] for d in amended['state']['deals']] == [2, 2]
 
 
 def test_stage_upgrade_uses_confirmations_not_unrelated_links():

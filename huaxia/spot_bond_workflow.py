@@ -956,10 +956,20 @@ def _product_resolver(index, message, *, replay=False):
     return resolve
 
 
+def _unpack_master_data_field(master_data_json):
+    if isinstance(master_data_json, str) and '_hx_archive_v1' in master_data_json:
+        try:
+            return loads_workflow_field(master_data_json, 'master_data')
+        except ValueError:
+            return loads_workflow_field(master_data_json, 'master')
+    return master_data_json
+
+
 def _build_master_data_index(master_data_json: str | list | dict) -> _SpotMasterIndex | None:
     """一次索引标准债券与独立的产品候选池，避免把产品主键当成券码。"""
     if not master_data_json:
         return None
+    master_data_json = _unpack_master_data_field(master_data_json)
     master = json.loads(master_data_json) if isinstance(master_data_json, str) else master_data_json
     if isinstance(master, dict):
         raw_rows = master.get('records')
@@ -1273,8 +1283,8 @@ def _mask_spot_text_for_numeric_evidence(
 
 
 def _volume_has_valid_evidence(f_num: float, masked_text: str) -> bool:
-    """模型只能补入唯一可核对的数量。相同数量按万元合并，低于 100 万须明示单位，非零量不低于 1 万元。"""
-    if f_num < 1.0 or f_num > 500000.0:
+    """模型只能补入唯一可核对的数量。带明确单位的正数放行，无单位小整数仍禁作数量。"""
+    if f_num <= 0.0 or f_num > 500000.0:
         return False
     engine = _spot_engine()
     text = re.sub(r'(?<![A-Za-z])(?:bid|ofr|offer)(?![A-Za-z])', ' ', masked_text, flags=re.I)
@@ -1298,7 +1308,7 @@ def _volume_has_valid_evidence(f_num: float, masked_text: str) -> bool:
         if not unit and float(number) < 100:
             continue
         amount = float(number) * 100 if unit == '千' else engine['parse_single_volume'](match[0])
-        if amount is not None and 1.0 <= amount <= 500000:
+        if amount is not None and 0.0 < amount <= 500000:
             amounts.add(amount)
     return amounts == {f_num}
 
@@ -1406,7 +1416,11 @@ def prepare_spot_context(
     master_data_json: str = '[]',
 ) -> dict:
     e = _spot_engine()
-    message = json.loads(message_json) if isinstance(message_json, str) else copy.deepcopy(message_json)
+    message = (
+        loads_workflow_field(message_json, 'message')
+        if isinstance(message_json, str)
+        else copy.deepcopy(loads_workflow_field(message_json, 'message'))
+    )
     e['validate_spot_message'](message)
     state = e['load_spot_state'](state_json, message)
     raw_state_bd = None
@@ -1428,9 +1442,20 @@ def prepare_spot_context(
         and raw_state_bd == state_bd
         and (msg_bd == '1970-01-01' or state_bd == msg_bd)
     )
-    history = json.loads(history_json or '[]') if isinstance(history_json, str) else list(history_json or [])
+    if isinstance(history_json, str):
+        history = loads_workflow_field(history_json or '[]', 'history')
+    elif history_json is None:
+        history = []
+    elif isinstance(history_json, list):
+        history = list(history_json)
+    else:
+        history = history_json
     if not isinstance(history, list):
         raise ValueError('HISTORY_ARRAY_REQUIRED')
+    if master_data_json is None or master_data_json == '':
+        master_data_json = '[]'
+    else:
+        master_data_json = _unpack_master_data_field(master_data_json)
 
     security = _spot_security_scan({'message': message, 'history': history})
     if security['verdict'] == 'block':
@@ -1510,12 +1535,18 @@ def prepare_spot_context(
                 _pre_state_cache.append(_ensure_state_under_limit(state, max_chars=72000))
         return _pre_state_cache[0]
 
+    def _safe_spot_passthrough(val, kind: str, fallback: str = '[]') -> str:
+        try:
+            return pack_workflow_field(val, kind)
+        except ValueError:
+            return fallback
+
     def _master_wire_json(*, for_slow: bool) -> str:
         if isinstance(master_data_json, str) and len(master_data_json) <= 74999:
             return master_data_json or '[]'
         if not for_slow:
             return ''
-        return pack_workflow_field(master_data_json or '[]', 'master')
+        return _safe_spot_passthrough('[]' if master_data_json in (None, '') else master_data_json, 'master', '[]')
 
     kind = message.get('content_type', 'text')
     raw = str(message.get('raw_text') or '')
@@ -1563,7 +1594,7 @@ def prepare_spot_context(
             image_mode='no',
             security_base_state_json=_pre_turn_state_json(),
             message_json=msg_json_str,
-            history_json=pack_workflow_field(history[-16:], 'history') if history else '[]',
+            history_json=_safe_spot_passthrough(history[-16:], 'history', '[]') if history else '[]',
             master_data_json=_master_wire_json(for_slow=True),
         )
 
@@ -1606,7 +1637,7 @@ def prepare_spot_context(
             'state_json': pre_turn_state_str,
             'processing_status': '',
             'message_json': msg_json_str,
-            'history_json': pack_workflow_field(history[-16:], 'history') if history else '[]',
+            'history_json': _safe_spot_passthrough(history[-16:], 'history', '[]') if history else '[]',
             'master_data_json': _master_wire_json(for_slow=True),
             'quote_results_json': '[]',
             'current_results_json': '[]',
@@ -1753,6 +1784,14 @@ def prepare_spot_prompt(
         result = engine['_ignore_spot_turn'](state, scoped, reason)
         return dict(_spot_output_pack(result), payload_json='', message_json='{}', security_blocked='yes')
     message = scope_reply(scoped, 'spot')
+    if isinstance(history, list):
+        history = [
+            old for old in history
+            if not isinstance(old, dict) or not (
+                old.get('status') in ('needs_review', 'needs_clarification', 'security_blocked')
+                or old.get('processing_status') in ('needs_clarification', 'security_blocked')
+            )
+        ][-16:]
     history = scope_history(history, 'spot', prompt_state)
     reply_snap = message.get('reply_snapshot') if isinstance(message.get('reply_snapshot'), dict) else None
     reply_ctx = message.get('reply_context') if isinstance(message.get('reply_context'), dict) else None
@@ -1862,6 +1901,32 @@ def prepare_spot_prompt(
         payload['active_inquiries'] = prompt_window(payload['active_inquiries'], recent)
         payload_json_str = _compact_spot_json(payload)
     if len(payload_json_str) >= 75000:
+        # P1-05: 渐进裁剪锚点别名、钉住条目、引文与超长正文，避免大消息触发 WORKFLOW_PROMPT_TOO_LARGE
+        payload['context_truncated'] = True
+        for anc_row in payload.get('bond_anchors') or ():
+            if isinstance(anc_row, dict) and isinstance(anc_row.get('aliases'), list):
+                anc_row['aliases'] = anc_row['aliases'][:6]
+        payload['bond_anchors'] = list(payload.get('bond_anchors') or ())[-4:]
+        payload['active_inquiries'] = list(payload.get('active_inquiries') or ())[-4:]
+        msg_obj = payload.get('message') if isinstance(payload.get('message'), dict) else {}
+        if isinstance(msg_obj.get('reply_snapshot'), dict) and isinstance(msg_obj['reply_snapshot'].get('raw_text'), str):
+            msg_obj['reply_snapshot']['raw_text'] = msg_obj['reply_snapshot']['raw_text'][:600]
+        if isinstance(msg_obj.get('reply_context'), dict):
+            for rk in ('quotes', 'inquiries', 'deals'):
+                if isinstance(msg_obj['reply_context'].get(rk), list):
+                    msg_obj['reply_context'][rk] = msg_obj['reply_context'][rk][:3]
+        payload_json_str = _compact_spot_json(payload)
+        if len(payload_json_str) >= 75000 and isinstance(msg_obj.get('raw_text'), str) and len(msg_obj['raw_text']) > 16000:
+            msg_obj['raw_text'] = msg_obj['raw_text'][:16000]
+            payload_json_str = _compact_spot_json(payload)
+        if len(payload_json_str) >= 75000:
+            payload['bond_anchors'] = []
+            payload['active_inquiries'] = []
+            payload['active_fuzzy_inquiries'] = []
+            msg_obj.pop('reply_context', None)
+            msg_obj.pop('reply_snapshot', None)
+            payload_json_str = _compact_spot_json(payload)
+    if len(payload_json_str) >= 75000:
         raise ValueError('WORKFLOW_PROMPT_TOO_LARGE')
     msg_out_str = pack_workflow_field(message, 'message')
     return {
@@ -1881,8 +1946,7 @@ def finalize_spot_context(
 ) -> dict:
     e = _spot_engine()
     message = loads_workflow_field(message_json, 'message')
-    if isinstance(master_data_json, str) and '_hx_archive_v1' in master_data_json:
-        master_data_json = loads_workflow_field(master_data_json, 'master')
+    master_data_json = _unpack_master_data_field(master_data_json)
     loaded_state = e['load_spot_state'](state_json, message)
     security_base_state = (
         e['load_spot_state'](security_base_state_json, message)

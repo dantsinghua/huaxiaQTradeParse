@@ -722,7 +722,52 @@ def sync_repo_deals(
             ):
                 continue
             # 先核对本轮是否指向该笔，再与 MQ 共用要素和确认条件。满足条件后才分配成交号。
-            oral_confirmed = is_oral_deal and iid in targets and not inq.get('issues')
+            # P1-07 防止单方自确认：若询价存在已记录的前序来源且全部来自与本条相同的单侧发言（从未有对手参与），
+            # 且本条仅为口头确认（如「好的，成交」）且未经整组/确认门闩放行，不得落账为成交。
+            _inq_sids = list(inq.get('source_message_ids') or ())
+            for _mk in ('created_message_id', 'updated_message_id', 'pledge_message_id'):
+                if inq.get(_mk):
+                    _inq_sids.append(inq.get(_mk))
+            for _h in (inq.get('history') or ()):
+                if isinstance(_h, dict) and _h.get('message_id'):
+                    _inq_sids.append(_h.get('message_id'))
+            for _fs in (inq.get('field_sources') or {}).values():
+                if isinstance(_fs, dict):
+                    _inq_sids.extend(_fs.get('message_ids') or ())
+            _src_map = state.get('sources') or {}
+            _prior_dirs = {
+                _src_map.get(str(sm), {}).get('message_direction')
+                for sm in _inq_sids
+                if str(sm) != str(mid)
+                and _src_map.get(str(sm), {}).get('message_direction') in ('sent', 'received')
+            }
+            if inq.get('counterparty_sender_id'):
+                _prior_dirs.add('received')
+            _sqid = inq.get('source_quote_id')
+            if _sqid:
+                for _q in (state.get('quotes') or ()):
+                    if isinstance(_q, dict) and _q.get('quote_id') == _sqid:
+                        if _q.get('message_direction') in ('sent', 'received'):
+                            _prior_dirs.add(_q.get('message_direction'))
+                        break
+            _ack_iids = set()
+            if ack_deal_iid:
+                _ack_iids.add(ack_deal_iid)
+            if isinstance(ack_res, dict) and ack_res.get('effect') == 'deal_confirmed':
+                _ack_iids.update(ack_res.get('inquiry_ids') or ())
+            _cur_dir = message.get('message_direction')
+            _unilateral_oral_only = bool(
+                is_oral_deal
+                and iid not in _ack_iids
+                and bool(_prior_dirs)
+                and _cur_dir in ('sent', 'received')
+                and _prior_dirs == {_cur_dir}
+                and not re.search(r'(?:隔夜|O/N|\d+\s*[dDmM天日]).*\d+(?:\.\d+)?\s*(?:万|亿|kw?|w|e)', raw_text, re.I)
+                and not re.search(r'\d+(?:\.\d+)?\s*(?:万|亿|kw?|w|e).*(?:隔夜|O/N|\d+\s*[dDmM天日])', raw_text, re.I)
+            )
+            oral_confirmed = is_oral_deal and not _unilateral_oral_only and iid in targets and not inq.get('issues')
+            if _unilateral_oral_only and st != 'confirmed':
+                continue
             if iid not in touched_non_cancel_iids and not oral_confirmed:
                 continue
             oral_candidate = {'confirmation_stage': 'oral_done'} if oral_confirmed else None

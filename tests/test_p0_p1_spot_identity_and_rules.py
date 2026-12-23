@@ -389,14 +389,17 @@ class Phase2SpotRulesTests(unittest.TestCase):
         self.assertEqual(o_exp['state']['deals'][0]['fields']['volume_wan'], 2500.0)
         self.assertEqual(len(o_exp['state']['deals']), 1)
 
-        # 3) 试图改价格/方向 -> 拒绝（DEAL_LOCKED），原价/方向/债券不动
-        o_px = process_spot_message(_msg('p13-6', '价格改为1.90', 'sent', conv='p13', minute=5, reply_to_message_id='p13-1'), o_exp['state'])
-        self.assertIn('DEAL_LOCKED', o_px['message_analysis']['gate_reasons'])
-        self.assertEqual(o_px['state']['deals'][0]['fields']['yield_pct'], 1.85)
+        # 3) 无引用试图改价格、或引用改方向 -> 拒绝（DEAL_LOCKED），原价/方向/债券不动；明确引用原成交单改价 -> 放行
+        o_px_no_ref = process_spot_message(_msg('p13-6a', '价格改为1.90', 'sent', conv='p13', minute=5), o_exp['state'])
+        self.assertIn('DEAL_LOCKED', o_px_no_ref['message_analysis']['gate_reasons'])
+        self.assertEqual(o_px_no_ref['state']['deals'][0]['fields']['yield_pct'], 1.85)
 
-        o_dir = process_spot_message(_msg('p13-7', '改为ofr', 'sent', conv='p13', minute=6, reply_to_message_id='p13-1'), o_px['state'])
+        o_dir = process_spot_message(_msg('p13-7', '改为ofr', 'sent', conv='p13', minute=6, reply_to_message_id='p13-1'), o_px_no_ref['state'])
         self.assertIn('DEAL_LOCKED', o_dir['message_analysis']['gate_reasons'])
         self.assertEqual(o_dir['state']['deals'][0]['fields']['our_direction'], 'bid')
+
+        o_px_ref = process_spot_message(_msg('p13-8', '价格改为1.90', 'sent', conv='p13', minute=7, reply_to_message_id='p13-1'), o_dir['state'])
+        self.assertEqual(o_px_ref['state']['deals'][0]['fields']['yield_pct'], 1.90)
 
     def test_rule_p1_4_reject_self_ack_and_allow_opposite_question_intent_ack(self) -> None:
         # 1) 拒绝提议方自应答

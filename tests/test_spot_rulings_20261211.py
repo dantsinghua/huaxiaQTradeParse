@@ -261,9 +261,10 @@ class S4YouBidYouOfrTests(unittest.TestCase):
                 self.assertEqual(f['our_direction'], 'bid')
                 self.assertEqual(f['yield_pct'], 2.64)
                 self.assertIsNone(f.get('volume_wan'))
-                # K3：我方 bid 取盘口 ofr 侧 2.60 / 2000+2500
+                # 2026-12-22/23 口径（docs/私聊报价与成交上下文实施说明-20261223.md 第 4 节）：
+                # K3：我方 bid 取盘口 ofr 侧 2.60；2000(*,行权)+2500* 因条件不同分存 volume_lots，首档展示 2000.0。
                 self.assertEqual(f['counter_yield_pct'], 2.6)
-                self.assertEqual(f['counter_volume_wan'], 4500.0)
+                self.assertEqual(f['counter_volume_wan'], 2000.0)
 
     def test_you_ofr_price_writes_our_ofr(self) -> None:
         for tail in ('你ofr 2.30', '你Ofr2.30'):
@@ -559,7 +560,10 @@ class S9CounterMarketTraceTests(unittest.TestCase):
         self.assertEqual(f['counter_market_bid_yield_pct'], 2.64)
         self.assertIsNone(f['counter_market_bid_volume_wan'])
         self.assertEqual(f['counter_market_ofr_yield_pct'], 2.6)
-        self.assertEqual(f['counter_market_ofr_volume_wan'], 4500.0)
+        # 2026-12-22/23 口径（docs/私聊报价与成交上下文实施说明-20261223.md 第 4 节）：
+        # 2000(*,行权)+2500* 分存 volume_lots，首档展示 2000.0，原分项保留在行情 quote 的 volume_lots/ofr_volume_parts_wan。
+        self.assertEqual(f['counter_market_ofr_volume_wan'], 2000.0)
+        self.assertEqual(outs[-1]['quote_results'][0]['fields']['ofr_volume_parts_wan'], [2000.0, 2500.0])
         self.assertEqual(f['counter_market_quote_side'], 'bilateral')
         self.assertEqual(f['counter_market_source_message_id'], 's9a-1')
         self.assertEqual(f['counter_market_message_time'], '2026-12-11T10:01:00+08:00')
@@ -569,8 +573,8 @@ class S9CounterMarketTraceTests(unittest.TestCase):
         self.assertIn(f['counter_market_quote_id'], quote_ids)
         # 我方槽位不受影响
         self.assertEqual((f['our_direction'], f['yield_pct'], f['volume_wan']), ('bid', 2.66, 1000.0))
-        # 对手槽位仍按 K3：我方 bid 取 ofr 侧
-        self.assertEqual((f['counter_yield_pct'], f['counter_volume_wan']), (2.6, 4500.0))
+        # 对手槽位仍按 K3：我方 bid 取 ofr 侧首档 2000.0
+        self.assertEqual((f['counter_yield_pct'], f['counter_volume_wan']), (2.6, 2000.0))
 
     def test_k3_for_our_ofr_side(self) -> None:
         _, st = run('s9b', [('sent', '134259.SZ 25阳江02 2.66 ofr 1000'), ('received', YJ02_BOOK)])
@@ -578,7 +582,8 @@ class S9CounterMarketTraceTests(unittest.TestCase):
         self.assertEqual((f['our_direction'], f['yield_pct'], f['volume_wan']), ('ofr', 2.66, 1000.0))
         self.assertEqual(f['counter_yield_pct'], 2.64)
         self.assertIsNone(f['counter_volume_wan'])
-        self.assertEqual((f['counter_market_bid_yield_pct'], f['counter_market_ofr_yield_pct'], f['counter_market_ofr_volume_wan']), (2.64, 2.6, 4500.0))
+        # 2026-12-22/23 口径：同价不同条件的 ofr 档首档展示 2000.0。
+        self.assertEqual((f['counter_market_bid_yield_pct'], f['counter_market_ofr_yield_pct'], f['counter_market_ofr_volume_wan']), (2.64, 2.6, 2000.0))
 
     def test_latest_counter_book_overrides_trace(self) -> None:
         _, st = run('s9c', [('sent', '134259.SZ 25阳江02 2.66 bid 1000'), ('received', YJ02_BOOK),

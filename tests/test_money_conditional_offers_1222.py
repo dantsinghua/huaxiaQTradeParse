@@ -114,10 +114,18 @@ def test_crossing_the_threshold_invalidates_the_original_price():
     new = turn('金额改为5亿', 3, accepted, 'sent')
     before, = accepted['state']['inquiries']
     after, = new['state']['inquiries']
+    # 2026-12-23 口径（docs/私聊报价与成交上下文实施说明-20261223.md §5）：
+    # 金额改出原分档条件区间时，候选（amendment_results）显示新金额并清空失效利率、标记 QUOTE_CONDITIONS_UNMET；
+    # 原生效询价保持不变，不自动承价也不产生成交。
+    assert new['processing_status'] == 'needs_clarification'
+    amend, = new['amendment_results']
+    assert amend['applied_to_candidate'] is True
+    assert amend['candidate_fields']['amount_wan'] == 50000
+    assert amend['candidate_fields']['rate_pct'] is None
+    assert 'QUOTE_CONDITIONS_UNMET' in amend['issues']
     assert after['inquiry_id'] == before['inquiry_id']
-    assert after['fields']['amount_wan'] == 50000
-    assert after['fields']['rate_pct'] is None
-    assert 'QUOTE_CONDITIONS_UNMET' in after['issues']
+    assert after['fields'] == before['fields']
+    assert after['version'] == before['version']
     assert not new['deal_results']
 
 

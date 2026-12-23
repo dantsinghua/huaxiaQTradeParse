@@ -236,7 +236,7 @@ class ReplayRegistry:
             return 200, {'turn': turn}
         except ReplayChanged as exc:
             return 409, {'error': 'REPLAY_WORKFLOW_CHANGED', 'run_id': exc.run_id, 'workflow_id': exc.workflow_id}
-        except (DifyRunError, http.client.HTTPException, ConnectionError, TimeoutError, ValueError, OSError, RuntimeError) as exc:
+        except (DifyRunError, http.client.HTTPException, ConnectionError, TimeoutError, ValueError, OSError, RuntimeError, KeyError, TypeError, AttributeError) as exc:
             run_id = workflow_error_id(getattr(exc, 'run_id', None))
             workflow_id = workflow_error_id(getattr(exc, 'workflow_id', None))
             logging.getLogger(__name__).warning('Replay failed type=%s run=%s', type(exc).__name__, run_id)

@@ -71,7 +71,7 @@ def spot_sized_action(text):
     done = '成' in act or bool(m['confirm'])
     if not done and not act.startswith('我只'):
         return None
-    if not re.fullmatch(r'\d{3,5}|\d{1,3}(?:[,，]\d{3})+(?:\.\d+)?',m['amount']) and not re.search(AMOUNT_UNIT_PATTERN,m['amount'],re.I):
+    if not re.fullmatch(r'\d{3,5}|\d{1,3}(?:[,，]\d{3})+(?:\.\d+)?|0\.\d{1,4}',m['amount']) and not re.search(AMOUNT_UNIT_PATTERN,m['amount'],re.I):
         return None
     qty = parse_amount_expression(m['amount'],domain='spot')[0]
     rates = [m[key] for key in ('before','leading','after') if m[key]]

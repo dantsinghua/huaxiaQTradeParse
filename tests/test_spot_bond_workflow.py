@@ -226,7 +226,9 @@ class SpotBondWorkflowTest(unittest.TestCase):
         self.assertIn('SUPPLEMENT', r2['message_intents'])
         self.assertEqual(r2['current_results'][0]['fields']['our_account_raw'], '西藏822')
 
-        # 第一笔分批成交 2000 -> partial_filled
+        # 2026-12-23 口径（AGENTS.md / docs/私聊报价与成交上下文实施说明-20261223.md）：
+        # 现券按本次实成量一次结案（原 5000 报量留在成交前快照），不派生或挂出差额；
+        # 后续同券另笔完整回单独立编号，不与原询价累计核量。
         r3 = process_spot_message({
             'message_id': 'd3',
             'conversation_id': conv,
@@ -234,19 +236,26 @@ class SpotBondWorkflowTest(unittest.TestCase):
             'raw_text': '【平安】1) 4.44Y + N 242580017 25农行永续债01BC 2.23行权 2000 12.03+0 兴银理财 出给 中国',
         }, st)
         st = r3['state']
-        self.assertEqual(r3['current_results'][0]['status'], 'partial_filled')
+        self.assertEqual(r3['current_results'][0]['status'], 'filled')
+        self.assertEqual(r3['current_results'][0]['fields']['volume_wan'], 2000.0)
         self.assertEqual(r3['current_results'][0]['fields']['filled_volume_wan'], 2000.0)
-        self.assertEqual(r3['current_results'][0]['fields']['remaining_volume_wan'], 3000.0)
+        self.assertEqual(r3['current_results'][0]['fields']['remaining_volume_wan'], 0.0)
+        self.assertEqual(r3['deal_results'][0]['proposal_before_confirmation']['volume_wan'], 5000.0)
+        self.assertEqual(r3['deal_results'][0]['fields']['our_account_raw'], '西藏822')
 
-        # 第二笔分批成交 3000 -> filled
+        # 第二笔 3000 独立计笔（inquiry_id=None），不改写已结案的原询价
         r4 = process_spot_message({
             'message_id': 'd4',
             'conversation_id': conv,
             'message_direction': 'received',
             'raw_text': '【平安】2) 4.44Y + N 242580017 25农行永续债01BC 2.23行权 3000 12.03+0 招银理财 出给 中国',
         }, st)
+        self.assertEqual(len(r4['state']['deals']), 2)
+        self.assertNotEqual(r4['state']['deals'][0]['deal_id'], r4['state']['deals'][1]['deal_id'])
+        self.assertIsNone(r4['deal_results'][0]['inquiry_id'])
+        self.assertEqual(r4['deal_results'][0]['fields']['volume_wan'], 3000.0)
         self.assertEqual(r4['final_results'][0]['status'], 'filled')
-        self.assertEqual(r4['final_results'][0]['fields']['filled_volume_wan'], 5000.0)
+        self.assertEqual(r4['final_results'][0]['fields']['filled_volume_wan'], 2000.0)
         self.assertEqual(r4['final_results'][0]['fields']['remaining_volume_wan'], 0.0)
 
     def test_generated_dify_dsl_manifest_and_code_execution(self):

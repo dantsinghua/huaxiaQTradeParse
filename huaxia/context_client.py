@@ -18,6 +18,7 @@ import uuid
 from huaxia.circuit_permit import CircuitPermit, CircuitPermits
 from huaxia.fuzzy_http import ThreadResourceCache
 from huaxia.workflow_wire import (
+    pack_workflow_field,
     restore_workflow_object,
     restore_workflow_side_outputs,
     validate_money_deal_changes,
@@ -84,8 +85,14 @@ def _retry_delay(attempt):
 
 
 def _business_error_code(text):
-    """A bare upper-case business code (e.g. INVALID_BUSINESS_INPUT) is deterministic and not retried."""
-    return bool(re.fullmatch(r'\s*[A-Z][A-Z0-9_]{2,}\s*', str(text or '')))
+    """A bare upper-case business code or Dify sandbox traceback ending in a business error code is deterministic and not retried."""
+    s = str(text or '').strip()
+    if not s:
+        return False
+    if re.fullmatch(r'[A-Z][A-Z0-9_]{2,}', s):
+        return True
+    last_line = s.splitlines()[-1].strip()
+    return bool(re.search(r'(?:^|(?:ValueError|ContextError|RuntimeError)\s*:\s*)[A-Z][A-Z0-9_]{2,}\s*$', last_line))
 
 
 # A succeeded run whose LLM output was not valid JSON is re-run once (the workflow input is stateless).
@@ -301,6 +308,14 @@ def is_dify_quota_exhausted(exc: Exception) -> bool:
 def _is_transient_transport_error(exc: Exception) -> bool:
     if is_dify_quota_exhausted(exc):
         return False
+    if (
+        isinstance(exc, urllib.error.HTTPError)
+        and str(getattr(exc, 'dify_code', '') or '').lower() in (
+            'workflow_not_published', 'workflow_not_found', 'payload_too_large',
+            'invalid_param', 'not_workflow_app',
+        )
+    ):
+        return False
     return (
         isinstance(exc, (TimeoutError, ssl.SSLError, json.JSONDecodeError))
         or (isinstance(exc, urllib.error.HTTPError) and exc.code in _TRANSIENT_HTTP_CODES)
@@ -345,7 +360,7 @@ def _extract_dify_http_error(exc: urllib.error.HTTPError, secrets=()) -> tuple[s
     status = int(getattr(exc, 'code', 0) or 0)
     non_json_msg = f'HTTP {status} non-JSON response' if status else 'non-JSON error response'
     try:
-        raw = exc.read(4096)
+        raw = exc.read(_MAX_DIFY_ERROR_DRAIN_BYTES)
         if raw:
             text = raw.decode('utf-8', 'replace').strip()
             if text:
@@ -373,6 +388,16 @@ def _extract_dify_http_error(exc: urllib.error.HTTPError, secrets=()) -> tuple[s
                 if isinstance(raw_msg, str):
                     clean_msg = re.sub(r'[\r\n\t]+', ' ', raw_msg).strip()
                     msg = _redact_secrets(clean_msg, secrets)[:160]
+                if (not code or code.lower() in ('internal_server_error', 'unknown')) and isinstance(raw_msg, str):
+                    if re.search(r'(?i)\bworkflow\s+(?:is\s+)?not\s+published\b', raw_msg):
+                        code = 'workflow_not_published'
+                    elif re.search(r'(?i)\bworkflow\s+not\s+(?:found|initialized)\b', raw_msg):
+                        code = 'workflow_not_found'
+                    elif re.search(
+                        r'(?i)\bmust\s+be\s+less\s+than\s+\d+\s+characters\b|\bexceeds?\s+max_length\b|\bmax_length\s+exceeded\b|\bpayload\s+too\s+large\b|\brequest\s+entity\s+too\s+large\b',
+                        raw_msg,
+                    ):
+                        code = 'payload_too_large'
     except Exception:  # noqa: BLE001
         pass
     finally:
@@ -780,13 +805,13 @@ class DifyContextClient:
                 image_evidence.append(proof)
             # 宿主专用 _repo_mq_ledger 绝不送入 Dify 工作流输入，避免扩大 state_json 与泄露内部账本。
             inputs = {
-                'message_json': json.dumps(message, ensure_ascii=False),
+                'message_json': pack_workflow_field(message, 'message', limit=900_000),
                 'state_json': workflow_state_input(state),
-                'history_json': json.dumps(history or [], ensure_ascii=False),
+                'history_json': pack_workflow_field(history or [], 'history', limit=900_000),
                 'images': files,
             }
             if master_data is not None:
-                inputs['master_data_json'] = json.dumps(master_data, ensure_ascii=False)
+                inputs['master_data_json'] = pack_workflow_field(master_data, 'master_data', limit=900_000)
             payload = json.dumps({'inputs': inputs, 'response_mode': 'blocking', 'user': 'huaxia-native-context'}, ensure_ascii=False).encode()
             model_retries = DIFY_MODEL_OUTPUT_RETRIES
             attempt = 0
@@ -842,7 +867,10 @@ class DifyContextClient:
                     json.JSONDecodeError,
                 ) as exc:
                     transient = _is_transient_parse_error(exc)
-                    is_transport = _is_transient_transport_error(exc) or (isinstance(exc, DifyRunError) and transient)
+                    is_transport = _is_transient_transport_error(exc) or (
+                        isinstance(exc, DifyRunError)
+                        and any(marker in str(exc).lower() for marker in _TRANSIENT_RUN_MARKERS)
+                    )
                     attempts.append({
                         'attempt': len(attempts) + 1,
                         'status': 'failed',

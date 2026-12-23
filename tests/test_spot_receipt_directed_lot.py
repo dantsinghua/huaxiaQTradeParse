@@ -53,8 +53,10 @@ def test_recap_then_explicit_same_price_binds_only_the_real_offer_until_receipt(
     assert state['inquiries'][0]['inquiry_id'] == original['inquiry_id']
     assert not state['inquiries'][0]['fields']['filled_volume_wan']
     order = state['inquiries'][-1]
-    assert order['status'] == 'partial_filled'
-    assert (order['fields']['filled_volume_wan'], order['fields']['remaining_volume_wan']) == (1300, 1700)
+    # 2026-12-23 口径（AGENTS.md）：正式回单 1300 即按实成量一次结案（remaining=0），原对手 3000 留于快照。
+    assert order['status'] == 'filled'
+    assert (order['fields']['filled_volume_wan'], order['fields']['remaining_volume_wan']) == (1300, 0)
+    assert final['proposal_before_confirmation']['counter_volume_wan'] == 3000
 
 
 @pytest.mark.parametrize('first', [

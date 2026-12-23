@@ -88,9 +88,10 @@ def test_p1_11_sent_tier0_external_product_never_enters_plan():
     for text in ('招银理财招睿1号 买入 240210.IB 2.15', '用招银理财招睿1号买', '我方产品：招银理财招睿1号'):
         assert all(k != 'plan' for k, _, _ in _spans('sent', text)), text
     assert [k for k, _, _ in _spans('sent', '招银理财招睿1号 买入 240210.IB 2.15')] == ['bond']
-    # 本方产品、无品牌证据的裸产品名保持原路径。
-    assert [k for k, _, _ in _spans('sent', '华夏合盈46号买入240210')] == ['plan']
-    assert [k for k, _, _ in _spans('sent', '中诚信托汇鑫69号买入240210')] == ['plan']
+    # 2026-12-23 口径（docs/私聊报价与成交上下文实施说明-20261223.md §6）：
+    # 本方产品/受托通道仍进 plan；紧贴的债券代码按原文区间拆出单独送 bond，外部 Tier-0 户仍绝不进 plan。
+    assert _spans('sent', '华夏合盈46号买入240210') == [('plan', 0, '华夏合盈46号买入'), ('bond', 9, '240210')]
+    assert _spans('sent', '中诚信托汇鑫69号买入240210') == [('plan', 0, '中诚信托汇鑫69号买入'), ('bond', 11, '240210')]
 
 
 def test_p1_11_transfer_keeps_bond_next_to_party():

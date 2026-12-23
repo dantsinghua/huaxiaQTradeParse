@@ -5180,6 +5180,19 @@ class SessionEngineHub:
             'updated_at': sess['updated_at'],
         }
 
+    @staticmethod
+    def _make_session_detail(sess: dict) -> dict:
+        return {
+            'domain': sess['domain'],
+            'session_id': sess['session_id'],
+            'our_party': sess['our_party'],
+            'counterparty': sess['counterparty'],
+            'turn_count': len(sess.get('turns') or ()),
+            'created_at': sess['created_at'],
+            'updated_at': sess['updated_at'],
+            'turns': copy.deepcopy(sess.get('turns') or []),
+        }
+
     def _evict_idle_sessions_locked(self) -> list[tuple[str, str]]:
         """仅在持有 self._registry_lock 时调用：只淘汰 active_refs == 0 的最旧空闲会话，绝不淘汰在途/争用会话。"""
         if len(self._sessions) <= self._max_sessions:
@@ -5288,6 +5301,7 @@ class SessionEngineHub:
                     'updated_at': utc_now_iso(),
                 }
             sess['_summary_snapshot'] = self._make_session_summary(sess)
+            sess['_detail_snapshot'] = self._make_session_detail(sess)
             self._sessions[key] = sess
             evicted_keys = self._evict_idle_sessions_locked()
         # 会话 LRU 淘汰后同步释放调度器里该会话的锁表与审计明细（执行中/排队中的会话由调度器自行拒绝）。
@@ -6159,19 +6173,41 @@ class SessionEngineHub:
                                 and int(live_session.get('active_refs', 0)) <= 1
                             ):
                                 self._sessions.pop((domain, session_id), None)
-                        raise StorageConflictError('QUEUE_SESSION_CHANGED')
-                    live_session.pop('money_prices_by_date', None)
-                    live_session.pop('_image_inputs', None)
-                    live_session.pop('im_last_order', None)
-                    live_session.update(loaded)
-                    with self._registry_lock:
-                        live_session['_summary_snapshot'] = self._make_session_summary(live_session)
+                        if queue_claim is not None:
+                            raise StorageConflictError('QUEUE_SESSION_CHANGED')
+                        # P1-13: 同步路径遇远端 purge=True 清库时就地重置过期内存会话并继续本轮
+                        live_session['state'] = None
+                        live_session['history'] = []
+                        live_session['states_by_date'].clear()
+                        live_session['histories_by_date'].clear()
+                        live_session.pop('money_prices_by_date', None)
+                        live_session.pop('_image_inputs', None)
+                        live_session.pop('im_last_order', None)
+                        live_session['turns'] = []
+                        live_session['total_turns'] = 0
+                        live_session['session_epoch'] = ''
+                        live_session['updated_at'] = utc_now_iso()
+                        summary_snap_r = self._make_session_summary(live_session)
+                        detail_snap_r = self._make_session_detail(live_session)
+                        with self._registry_lock:
+                            live_session['_summary_snapshot'] = summary_snap_r
+                            live_session['_detail_snapshot'] = detail_snap_r
+                            self._sessions[(domain, session_id)] = live_session
+                    else:
+                        live_session.pop('money_prices_by_date', None)
+                        live_session.pop('_image_inputs', None)
+                        live_session.pop('im_last_order', None)
+                        live_session.update(loaded)
+                        detail_snap_l = self._make_session_detail(live_session)
+                        with self._registry_lock:
+                            live_session['_summary_snapshot'] = self._make_session_summary(live_session)
+                            live_session['_detail_snapshot'] = detail_snap_l
                 # 浅拷贝会话顶层与多日索引，仅复制本日及显式引用日 / 现券状态；
                 # 引擎可能原地修改状态，只有提交成功才让其他请求看见本轮结果。
                 sess = {
                     k: v
                     for k, v in live_session.items()
-                    if k not in ('lock', 'active_refs', '_summary_snapshot')
+                    if k not in ('lock', 'active_refs', '_summary_snapshot', '_detail_snapshot')
                 }
                 sess['turns'] = list(live_session['turns'])
                 sess['states_by_date'] = OrderedDict(live_session.get('states_by_date') or ())
@@ -6817,8 +6853,10 @@ class SessionEngineHub:
                         del sess['turns'][:-self._max_turns_per_session]
                     live_session.update(sess)
                     summary_snap = self._make_session_summary(live_session)
+                    detail_snap = self._make_session_detail(live_session)
                     with self._registry_lock:
                         live_session['_summary_snapshot'] = summary_snap
+                        live_session['_detail_snapshot'] = detail_snap
                     if sync_claim and self.db_store is None:
                         self._remember_sync(sync_claim, domain, session_id, payload.get('time') or 0)
                 finally:
@@ -7199,17 +7237,16 @@ class SessionEngineHub:
     def get_session_detail(self, domain: str, session_id: str) -> dict | None:
         with self._hold_existing_session_ref(domain, session_id) as sess:
             if sess is not None:
-                with sess['lock']:
-                    return {
-                        'domain': sess['domain'],
-                        'session_id': sess['session_id'],
-                        'our_party': sess['our_party'],
-                        'counterparty': sess['counterparty'],
-                        'turn_count': len(sess['turns']),
-                        'created_at': sess['created_at'],
-                        'updated_at': sess['updated_at'],
-                        'turns': copy.deepcopy(sess['turns']),
-                    }
+                # P1-13: 非阻塞获取会话锁；若会话正在执行长耗时 Dify 调用，直接返回最新已提交快照（或回查 DB）不阻塞读接口
+                if sess['lock'].acquire(blocking=False):
+                    try:
+                        return self._make_session_detail(sess)
+                    finally:
+                        sess['lock'].release()
+                with self._registry_lock:
+                    snap = sess.get('_detail_snapshot')
+                if isinstance(snap, dict):
+                    return copy.deepcopy(snap)
         if self.db_store is not None:
             loaded = self.db_store.load_session(domain, session_id, max_turns=self._max_turns_per_session)
             if loaded is not None:
@@ -7253,8 +7290,10 @@ class SessionEngineHub:
                     sess['session_epoch'] = new_epoch if self.db_store is None or existed_db else ''
                     sess['updated_at'] = utc_now_iso()
                     summary_snap = self._make_session_summary(sess)
+                    detail_snap = self._make_session_detail(sess)
                     with self._registry_lock:
                         sess['_summary_snapshot'] = summary_snap
+                        sess['_detail_snapshot'] = detail_snap
                         # PERF-P0-1: 仅当无其他等待/在途引用（active_refs <= 1）时才从注册表删除；
                         # 若另有线程正排队等待 sess['lock']，保留同锁实例就地清空，严禁拆锁破坏串行化。
                         if purge and self._sessions.get((domain, session_id)) is sess and int(sess.get('active_refs', 0)) <= 1:
@@ -9291,9 +9330,20 @@ def make_receiver_handler(hub: SessionEngineHub, api_token: str | None = None, *
                 if path == '/v1/mq/drain':
                     return self._send_json(200, hub.mq_publisher.drain(max_items=int(body_mq_opt.get('max_items') or 100)))
                 mq_id = urllib.parse.unquote(path[len('/v1/mq/messages/') : -len('/retry')].strip('/'))
-                retried_mq = hub.mq_publisher.retry_by_id(mq_id)
+                confirm_unknown = bool(body_mq_opt.get('confirm_unknown'))
+                retried_mq = hub.mq_publisher.retry_by_id(mq_id, confirm_unknown=confirm_unknown)
                 if retried_mq is None:
                     return self._send_json(404, {'error': 'MQ_MESSAGE_NOT_FOUND'})
+                if retried_mq.get('status') == 'outcome_unknown' and not confirm_unknown:
+                    return self._send_json(
+                        409,
+                        {
+                            'retried': False,
+                            'status': 'outcome_unknown',
+                            'error': 'OUTCOME_UNKNOWN_CONFIRM_REQUIRED',
+                            'mq_message': retried_mq,
+                        },
+                    )
                 return self._send_json(200, {'retried': True, 'mq_message': retried_mq})
 
             if path == '/v1/entities/es-sync-upload':

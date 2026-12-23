@@ -46,23 +46,6 @@ def _adapt_frozen_gold_expected(raw_text, expected):
     return adapted
 
 
-def _sub_one_wan_field(expected):
-    for item in expected.get('items') or []:
-        for field in ('amount_wan', 'min_ticket_wan', 'amount_min_wan', 'amount_max_wan'):
-            val = item.get(field)
-            if isinstance(val, (int, float)) and not isinstance(val, bool) and val < 1:
-                return field
-        for val in item.get('amount_parts_wan') or []:
-            if isinstance(val, (int, float)) and not isinstance(val, bool) and val < 1:
-                return 'amount_parts_wan'
-        for bond in item.get('bond_items') or []:
-            for field in ('face_amount_wan', 'discounted_amount_wan'):
-                val = bond.get(field)
-                if isinstance(val, (int, float)) and not isinstance(val, bool) and val < 1:
-                    return field
-    return None
-
-
 class WorkflowAndGoldContractTests(unittest.TestCase):
     def _assert_dsl_graph_invariants(self, rel_path):
         dsl = yaml.safe_load((ROOT / rel_path).read_text(encoding="utf-8"))
@@ -142,11 +125,6 @@ class WorkflowAndGoldContractTests(unittest.TestCase):
                     inp["message_direction"],
                     master_data_json=inp.get("master_data_json", "[]"),
                 )
-            sub_field = _sub_one_wan_field(adapted_expected)
-            if sub_field is not None:
-                self.assertEqual(out["processing_status"], "parse_error", eid)
-                self.assertIn(f"NUMBER_OUT_OF_RANGE:{sub_field}", out["issues"], eid)
-                continue
             comparison = score(adapted_expected, out)
             self.assertTrue(comparison["exact_match"], f"{eid}: {comparison['diffs']}")
 

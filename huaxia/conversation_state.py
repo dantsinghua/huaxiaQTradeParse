@@ -155,9 +155,16 @@ def conversation_finish_units(message, before, records, domain):
             detail[k]=_cv_merge_records(analyses,k,None)
             if k.startswith('target_') or k in ('intents','intents_cn','gate_reasons'):
                 detail[k]=list(dict.fromkeys(detail[k]))
-    if objects:
+    any_blocked = any(
+        r.get('processing_status') == 'needs_clarification'
+        or (r.get('message_analysis') or {}).get('money_effect_blocked')
+        for r in results
+    )
+    if objects and not any_blocked:
         for key in ('observation_only','money_effect_blocked','ignored_reason'):
             detail.pop(key,None)
+    elif any_blocked:
+        detail['money_effect_blocked'] = True
     if domain=='spot':
         detail.update(deal_count_in_message=len(out.get('deal_results') or ()),
                       quote_count_in_message=len(out.get('quote_results') or ()),

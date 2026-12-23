@@ -1146,7 +1146,10 @@ _CW_QUESTION_FORBID_RE = re.compile(
     re.I,
 )
 _CW_GREET_PREFIX_RE = re.compile(
-    r'^(?:(?:嗯+|恩+|好[的滴嘞]?|老板|老师|朋友|姐|哥|那|请问|问下|问一下)[，,!！~\s]+)+'
+    r'^(?:(?:嗯+|恩+|好[的滴嘞]?|(?<![A-Za-z0-9])(?:ok+(?:de|la|ay|a)?|hao(?:de|d|le|da|ba|ya)?|ouke|'
+    r'xing(?:de|ba)?|keyi(?:de)?|shoudao|meiwenti|enen|1{1,6})(?![A-Za-z0-9])|'
+    r'老板|老师|朋友|姐|哥|那|请问|问下|问一下)(?:[,，](?!\d)|[!！~\s])+)+',
+    re.I,
 )
 _CW_ASK_ACCOUNT_RE = re.compile(
     r'^(?:(?:这笔|本笔|那笔|这个)\s*)?(?:'
@@ -1172,34 +1175,62 @@ _CW_ASK_RATE_RE = re.compile(
 )
 
 
+_CW_PRESENCE_1_LEAD_RE = re.compile(
+    r'^1{1,6}(?=(?:[,，](?!\d)|[、。！!？?~～]+|[\s]+(?=[\u4e00-\u9fff])))\s*(?:(?:[,，](?!\d)|[、。！!？?~～\s])+)'
+)
+_CW_PRESENCE_1_TRAIL_RE = re.compile(
+    r'(?:(?<!\d)[，,]+|[、。！!？?~～]+|\s+)1{1,6}\s*[!！?？。.~～]*$'
+)
+
+
+def _strip_money_presence_1(raw):
+    """在顶层意图判定前剥离句首/句尾在位数字 1{1,6}（如 '11，稍等'、'我看下，11'、'11，怎么发？'）。"""
+    s = (raw or '').strip()
+    changed = False
+    m = _CW_PRESENCE_1_LEAD_RE.match(s)
+    if m:
+        s = s[m.end():].strip()
+        changed = True
+    m2 = _CW_PRESENCE_1_TRAIL_RE.search(s)
+    if m2 and not re.search(r'(?:借|出|收|改|到|为|成|至|利率|价格?|金额|万|亿|k|w|[+\-])\s*$', s[:m2.start()], re.I):
+        s = s[:m2.start()].strip(' \t，,、。！!？?~～')
+        changed = True
+    return s, changed
+
+
 def _money_fast_chitchat_noop(raw, message, state, active, e):
     """保守直出无业务含义的过程语与寒暄（不吞应答、不吞追问回答、不碰含业务词句）。"""
     if not raw or len(raw) > 24 or '\n' in raw:
         return False
     if any(message.get(k) for k in ('reply_to_message_id', 'reply_reference', 'target_quote_id', 'target_ordinal', 'reply_snapshot')):
         return False
+    clean, had_presence_1 = _strip_money_presence_1(raw)
+    if not clean:
+        return False
     last = state.get('last_content') or {}
     if last.get('kind') in ('deal_intent', 'proposal'):
-        return False
+        if not (had_presence_1 and (_CW_WAIT_NOOP_RE.fullmatch(clean) or _CW_CHITCHAT_NOOP_RE.fullmatch(clean))):
+            return False
     if last.get('kind') == 'modification':
         # 唯一目标的明确修改已落账，接着的过程语不能再确认、重做或改写它。
         previous = (state.get('amendment_messages') or {}).get(last.get('message_id')) or {}
         applied = previous.get('amendment_results') or []
         if (len(applied) != 1 or applied[0].get('processing_status') != 'applied'
                 or applied[0].get('quote_id') != last.get('quote_id') or state.get('pending_question')):
-            return False
-    if (_guard_handler('CG_NUMERIC').search(raw) or _CW_NOOP_FORBID_RE.search(raw)
-            or e['_amounts'](raw) or e['_rates'](raw) or e['_source_tenors'](raw)):
+            if not (had_presence_1 and (_CW_WAIT_NOOP_RE.fullmatch(clean) or _CW_CHITCHAT_NOOP_RE.fullmatch(clean))):
+                return False
+    if (_guard_handler('CG_NUMERIC').search(clean) or _CW_NOOP_FORBID_RE.search(clean)
+            or e['_amounts'](clean) or e['_rates'](clean) or e['_source_tenors'](clean)):
         return False
-    if any(name in raw for name in _guard_handler('cg_known_accounts')(state)):
+    if any(name in clean for name in _guard_handler('cg_known_accounts')(state)):
         return False
     pending = state.get('pending_question') or {}
-    if _CW_WAIT_NOOP_RE.fullmatch(raw):
+    if _CW_WAIT_NOOP_RE.fullmatch(clean):
         return pending.get('question_field') != 'acceptance'
     if pending:
-        if active or pending.get('target_id') is not None or raw.startswith('好'):
+        if active or pending.get('target_id') is not None or clean.startswith('好'):
             return False
-    return bool(_CW_CHITCHAT_NOOP_RE.fullmatch(raw))
+    return bool(_CW_CHITCHAT_NOOP_RE.fullmatch(clean))
 
 
 def _money_fast_single_question(raw, message, state, active, e):
@@ -1208,13 +1239,16 @@ def _money_fast_single_question(raw, message, state, active, e):
         return None
     if any(message.get(k) for k in ('reply_to_message_id', 'reply_reference', 'target_quote_id', 'target_ordinal', 'reply_snapshot')):
         return None
-    if (_guard_handler('CG_NUMERIC').search(raw) or _CW_QUESTION_FORBID_RE.search(raw)
-            or e['_amounts'](raw) or e['_rates'](raw) or e['_source_tenors'](raw)):
+    clean, _ = _strip_money_presence_1(raw)
+    if not clean:
         return None
-    if any(name in raw for name in _guard_handler('cg_known_accounts')(state)):
+    if (_guard_handler('CG_NUMERIC').search(clean) or _CW_QUESTION_FORBID_RE.search(clean)
+            or e['_amounts'](clean) or e['_rates'](clean) or e['_source_tenors'](clean)):
         return None
-    topics = {m.lastgroup for m in _guard_handler('CG_FIELD').finditer(raw)}
-    q = _CW_GREET_PREFIX_RE.sub('', raw).strip()
+    if any(name in clean for name in _guard_handler('cg_known_accounts')(state)):
+        return None
+    topics = {m.lastgroup for m in _guard_handler('CG_FIELD').finditer(clean)}
+    q = _CW_GREET_PREFIX_RE.sub('', clean).strip()
     if not q:
         return None
     target = active[0] if len(active) == 1 else None
@@ -1355,15 +1389,37 @@ def _money_turn_day(message, state, history, e):
     return state, history, 'REFERENCE_UNRESOLVED'
 
 
+def _unpack_master_data_field(master_data_json):
+    if isinstance(master_data_json, str) and '_hx_archive_v1' in master_data_json:
+        try:
+            return loads_workflow_field(master_data_json, 'master_data')
+        except ValueError:
+            return loads_workflow_field(master_data_json, 'master')
+    return master_data_json
+
+
 def prepare_context(message_json, state_json='{}', history_json='[]', images_present=False, master_data_json='[]'):
     e = _engine()
     # Dify 的可选输入可能以空值传入。统一成默认空列表，非空畸形 JSON 仍交主数据校验。
     if master_data_json is None or master_data_json == '':
         master_data_json = '[]'
-    message = json.loads(message_json)
+    else:
+        master_data_json = _unpack_master_data_field(master_data_json)
+    message = (
+        loads_workflow_field(message_json, 'message')
+        if isinstance(message_json, str)
+        else copy.deepcopy(loads_workflow_field(message_json, 'message'))
+    )
     e['validate_message'](message)
     state = e['load_state'](state_json, message)
-    history = json.loads(history_json or '[]')
+    if isinstance(history_json, str):
+        history = loads_workflow_field(history_json or '[]', 'history')
+    elif history_json is None:
+        history = []
+    elif isinstance(history_json, list):
+        history = list(history_json)
+    else:
+        history = history_json
     if not isinstance(history, list):
         raise ValueError('HISTORY_ARRAY_REQUIRED')
     message.pop('historical_reference_id', None)
@@ -1427,6 +1483,21 @@ def prepare_context(message_json, state_json='{}', history_json='[]', images_pre
     plan = _money_plan(message, state, e)
     if plan:
         fast = _money_run_units(message, state, plan, e, master_data_json)
+        if fast is not None and (
+            fast.get('processing_status') == 'needs_clarification'
+            or (fast.get('message_analysis') or {}).get('money_effect_blocked')
+        ):
+            fast_issues = [
+                iss for iss in (fast.get('issues') or [])
+                if isinstance(iss, dict) and iss.get('code')
+            ]
+            if not fast_issues:
+                fast_issues = [
+                    {'code': flg.get('code')}
+                    for flg in (fast.get('review_flags') or [])
+                    if isinstance(flg, dict) and flg.get('code')
+                ]
+            fast = _money_atomic_rollback(message, state, e, master_data_json, fast_issues, plan)
     else:
         fast, message = _money_rule_turn(message, state, e, security_base_state, master_data_json, images_present)
     kind = message.get('content_type', 'text')
@@ -1455,8 +1526,8 @@ def prepare_context(message_json, state_json='{}', history_json='[]', images_pre
         'state_json': _compact_money_state(state, current_mid=message.get('message_id'), max_chars=70000),
         'processing_status': '',
         'message_json': pack_workflow_field(message, 'message'),
-        'history_json': pack_workflow_field(history, 'history'),
-        'master_data_json': pack_workflow_field(master_data_json, 'master'),
+        'history_json': _safe_money_passthrough_field(history[-16:] if isinstance(history, list) else history, 'history', '[]'),
+        'master_data_json': _safe_money_passthrough_field(master_data_json, 'master', '[]'),
         'collateral_results_json': '[]',
         'quote_results_json': '[]',
         'business_records_json': '[]',
@@ -1465,6 +1536,14 @@ def prepare_context(message_json, state_json='{}', history_json='[]', images_pre
         'deal_results_json': '[]',
         'entity_lookup_requests_json': '[]',
     }
+
+
+def _safe_money_passthrough_field(value, kind, fallback='[]'):
+    """Dify 慢路下游节点已直连 start.history_json / start.master_data_json，pre 节点透传副本超 75KB 时安全降级，避免阻断。"""
+    try:
+        return pack_workflow_field(value, kind)
+    except ValueError:
+        return fallback
 
 
 def _money_rule_turn(message, state, e, security_base_state, master_data_json, images_present, *, receipt_base=None):
@@ -1589,6 +1668,9 @@ def _money_rule_turn(message, state, e, security_base_state, master_data_json, i
         fast = e['apply_events'](message, state, [{'event_type': 'question', 'question_field': 'unknown'}])
     elif text_fast and re.search('拆\\s*[一二三四五六七八九两0-9]+\\s*笔', raw) and (not e['_amounts'](raw)):
         fast = e['apply_events'](message, state, [{'event_type': 'question', 'question_field': 'unknown'}])
+    elif text_fast and re.fullmatch(r'1{1,6}\s*[?？!！~～。.]*', raw):
+        # 单独的 1 / 11 / 111（含问号与标点）顶层意图拦截，绝不进入金额/利率槽位，即使当前 pending_question 为 amount_wan
+        fast = e['apply_events'](message, state, [{'event_type': 'ack'}])
     elif text_fast and re.fullmatch('\\d+[?？]?', raw) and (not ((state.get('pending_question') or {}).get('question_field') == 'amount_wan' and (state.get('pending_question') or {}).get('target_id'))):
         fast = e['apply_events'](message, state, [{'event_type': 'ack'}])
     elif text_fast and (_guard_handler('cg_is_ack')(raw) or _guard_handler('cg_is_invitation')(raw)
@@ -1652,6 +1734,9 @@ def _money_plan(message, state, e):
     if (not 2 <= len(plan) <= 40 or conversation_reference_issue(message)
             or e['_money_private_conflict'](message, state, message.get('reply_to_message_id'))):
         return []
+    if ({u['action'] for u in plan} <= {'amend', 'hold', 'cancel'}
+            and _amendment_handler('am_instruction_issue')(message, state, e)):
+        return []
     ref = _amendment_handler('am_reference')(message)[0]
     if ref and any(u['action'] == 'collateral' for u in plan) and any(
             ref in (c.get('source_message_ids') or []) for c in state.get('collateral_records') or []):
@@ -1679,15 +1764,19 @@ def _money_unit_master(master, raw, unit):
     return dict(value, fuzzy_matches=hits)
 
 
-def _money_unit_evidence(parsed, units, e):
+def _money_unit_evidence(parsed, units, e, *, ungrounded=None):
     """模型只请求一次。按当句独有的要素分发提议，不依据数组位置猜测所属句。"""
     answers = [{'events': [], 'collateral_items': []} for _ in units]
     if not isinstance(parsed, dict) or not isinstance(parsed.get('events'), list) or len(parsed['events']) > 40:
         return answers
     cues = [(e['_amounts'](u['text']), e['_rates'](u['text']), e['_source_tenors'](u['text'])) for u in units]
+    all_cues = [set().union(*(c[pos] for c in cues)) for pos in range(3)]
+    full_text = '\n'.join(u['text'] for u in units)
+    has_shorthand_rate = bool(re.search(r'(?:^|\s)\d{2}\s*(?:给你|给吧|给|就按)', full_text))
     roles = {'open': ('inquiry', 'take', 'quote'), 'quote': ('quote', 'inquiry'),
-             'update': ('take', 'amend', 'inquiry'), 'cancel': ('cancel',), 'collateral': ('collateral',),
-             'ack': ('ack',), 'question': ('inquiry', 'quote', 'take'), 'noop': ('other',)}
+             'update': ('take', 'amend', 'inquiry', 'quote', 'ticket'), 'cancel': ('cancel',),
+             'collateral': ('collateral',), 'ack': ('ack',), 'question': ('inquiry', 'quote', 'take'),
+             'noop': ('other',)}
     for event in parsed['events']:
         if (not isinstance(event, dict) or not isinstance(event.get('event_type'), str)
                 or not isinstance(event.get('fields') or {}, dict)
@@ -1695,18 +1784,43 @@ def _money_unit_evidence(parsed, units, e):
             continue
         actions = roles.get(event['event_type'], ())
         choices = {i for i, unit in enumerate(units) if unit['action'] in actions}
+        event_ungrounded = []
+        delta_val = event.get('amount_delta_wan')
+        has_delta = delta_val is not None
+        if has_delta:
+            try:
+                delta_abs = abs(float(delta_val))
+            except (TypeError, ValueError):
+                delta_abs = None
+            if delta_abs is None or delta_abs not in all_cues[0]:
+                event_ungrounded.append('NUMBER_NOT_IN_SOURCE')
         for key, value in (event.get('fields') or {}).items():
             if value is None:
                 continue
             if key in ('amount_wan', 'rate_pct', 'tenor'):
                 pos = ('amount_wan', 'rate_pct', 'tenor').index(key)
-                choices = {i for i in choices if type(value) in (str, int, float) and value in cues[i][pos]}
+                check_val = value
+                if key == 'tenor' and isinstance(value, str):
+                    try:
+                        check_val = e['_tenor'](value)
+                    except Exception:  # noqa: BLE001
+                        check_val = value
+                if not (type(check_val) in (str, int, float) and check_val in all_cues[pos]):
+                    if key == 'amount_wan' and not has_delta:
+                        event_ungrounded.append('NUMBER_NOT_IN_SOURCE')
+                    elif key == 'rate_pct' and not has_shorthand_rate:
+                        event_ungrounded.append('NUMBER_NOT_IN_SOURCE')
+                    elif key == 'tenor':
+                        event_ungrounded.append('TENOR_NOT_IN_SOURCE')
+                choices = {i for i in choices if type(check_val) in (str, int, float) and check_val in cues[i][pos]}
             elif key.endswith('_raw') and isinstance(value, str) and value:
                 choices = {i for i in choices if value in units[i]['text']}
         if len(choices) == 1:
             events = answers[choices.pop()]['events']
             if event not in events:
                 events.append(event)
+        elif not choices and event_ungrounded and ungrounded is not None:
+            ungrounded.extend(event_ungrounded)
     candidates = [i for i, unit in enumerate(units) if unit['action'] == 'collateral']
     if len(candidates) == 1 and isinstance(parsed.get('collateral_items'), list):
         answers[candidates[0]]['collateral_items'] = parsed['collateral_items']
@@ -1809,8 +1923,92 @@ def _money_run_units(message, state, plan, e, master, post=None):
     return _money_merged_rows(merged, records)
 
 
+def _money_atomic_rollback(message, base_state, e, master, issues, plan):
+    """P0-8 整条原子回滚：保持前态所有业务与验券账本不变，仅推进版本与已见消息号。"""
+    mid = message['message_id']
+    rolled = copy.deepcopy(base_state)
+    e['_record_source'](rolled, message)
+    rolled['version'] = int(base_state.get('version') or 0) + 1
+    rolled['last_message_id'] = mid
+    if not rolled.get('last_message_time') or e['_instant'](message) >= e['_instant']({'message_time': rolled['last_message_time']}):
+        rolled['last_message_time'] = message['message_time']
+    seen = list(rolled.get('seen_message_ids') or [])
+    if mid not in seen:
+        seen.append(mid)
+    rolled['seen_message_ids'] = seen[-200:]
+    norm_issues = []
+    for item in issues or []:
+        code = item.get('code') if isinstance(item, dict) else str(item)
+        if not code:
+            continue
+        entry = {'message_id': mid, 'code': code}
+        if entry not in norm_issues:
+            norm_issues.append(entry)
+    if not norm_issues:
+        norm_issues = [{'message_id': mid, 'code': 'MONEY_UNIT_UNRESOLVED'}]
+    st_issues = list(rolled.get('issues') or [])
+    for entry in norm_issues:
+        if entry not in st_issues:
+            st_issues.append(entry)
+    rolled['issues'] = st_issues[-20:]
+    out = e['_state_output'](rolled, [], message, 'needs_clarification')
+    out['version'] = rolled['version']
+    out['final_results'] = []
+    out['quote_results'] = []
+    out['deal_results'] = []
+    out['amendment_results'] = []
+    out['collateral_results'] = copy.deepcopy(base_state.get('collateral_records') or [])
+    out['business_records'] = copy.deepcopy(list((rolled.get('business_quotes') or {}).values()))
+    out['message_items'] = []
+    out['message_intents'] = []
+    out['issues'] = norm_issues
+    out['targets_reconciled'] = True
+    out['deals_synced'] = True
+    primary_code = norm_issues[0]['code']
+    warning = '模型输出含未接地要素或分句冲突，整条消息已原子回滚，请人工核对'
+    segments = [
+        dict(segment_id=idx, start=u['start'], end=u['end'], action=u['action'],
+             boundary_source=u.get('boundary_source', 'rules'), intent=u['action'],
+             target_ids=[], status='review')
+        for idx, u in enumerate(plan, 1)
+    ]
+    out['message_analysis'] = {
+        'intent': 'OTHER',
+        'observation_only': True,
+        'money_effect_blocked': True,
+        'target_quote_id': None,
+        'candidate_quote_ids': [],
+        'target_resolution': primary_code,
+        'fact_warning': warning,
+        'target_warning': warning,
+        'context_delta': {
+            'objects': [],
+            'segments': segments,
+            'focus': rolled.get('conversation_focus') or {},
+        },
+    }
+    out['review_flags'] = [{
+        'source': 'repo-rules',
+        'code': primary_code,
+        'reason': warning,
+        'target_ref': mid,
+    }]
+    out['business_rows'] = []
+    out['money_rows'] = []
+    out['money_row_links'] = []
+    out = _match_standard_names(out, master, message)
+    out['entity_lookup_requests'] = []
+    validate_money_deal_changes(out, out['state'], mid)
+    return out
+
+
 def _money_post_units(message, state, plan, e, master, parsed, refs, repeated):
-    answers = _money_unit_evidence(parsed, plan, e)
+    ungrounded = []
+    answers = _money_unit_evidence(parsed, plan, e, ungrounded=ungrounded)
+    if ungrounded:
+        return _money_atomic_rollback(message, state, e, master, ungrounded, plan)
+
+    rollback_issues = []
 
     def resolve(n, part, current, local):
         choice = answers[n-1]
@@ -1823,13 +2021,26 @@ def _money_post_units(message, state, plan, e, master, parsed, refs, repeated):
         except (TypeError, ValueError, AttributeError):
             code, choice = 'SOURCE_ID_INVALID', None
         if choice and (choice['events'] or choice['collateral_items']):
-            return _money_post_turn(choice, part, copy.deepcopy(current), current, local, e, repeated)
+            res = _money_post_turn(choice, part, copy.deepcopy(current), current, local, e, repeated)
+            if res.get('processing_status') == 'needs_clarification' or (res.get('message_analysis') or {}).get('money_effect_blocked'):
+                rollback_issues.extend(res.get('issues') or [{'code': 'MONEY_UNIT_UNRESOLVED'}])
+            return res
+        rollback_issues.append({'code': code})
         result = _funding_handler('fb_fact')(
             part, current, e, code, warning='本句未能确定完整要素或唯一目标，请核对')
         result = _amendment_handler('am_finalize')(result, part)
         return _finalize_money_workflow_result(result, part, current, local, fast_path=False)
 
-    return _money_run_units(message, state, plan, e, master, resolve)
+    merged = _money_run_units(message, state, plan, e, master, resolve)
+    if (rollback_issues
+            or merged.get('processing_status') == 'needs_clarification'
+            or (merged.get('message_analysis') or {}).get('money_effect_blocked')):
+        issues = rollback_issues or [
+            iss for iss in (merged.get('issues') or [])
+            if isinstance(iss, dict) and iss.get('code')
+        ]
+        return _money_atomic_rollback(message, state, e, master, issues, plan)
+    return merged
 
 
 def _money_model_view(payload):
@@ -2239,6 +2450,15 @@ def prepare_prompt(message_json, state_json, history_json='[]', ocr_output='', s
     security = _context_security_scan({'message': message, 'history': history, 'ocr_output': ocr_output})
     if security['verdict'] == 'block':
         return _security_prompt_output(message, original_state, security)
+    if isinstance(history, list):
+        history = [
+            old for old in history
+            if not isinstance(old, dict) or not (
+                old.get('status') in ('needs_review', 'needs_clarification', 'security_blocked')
+                or old.get('processing_status') in ('needs_clarification', 'security_blocked')
+            )
+        ][-16:]
+        history = scope_history(history, 'money')
     has_ocr_text = isinstance(ocr_output, str) and bool(ocr_output.strip())
     needs_ocr = (
         message.get('content_type') in ('image', 'mixed')
@@ -2341,8 +2561,7 @@ def prepare_prompt(message_json, state_json, history_json='[]', ocr_output='', s
 
 def contextual_result(model_output, message_json, state_json, master_data_json='[]', security_base_state_json='', model_refs_json=''):
     message = loads_workflow_field(message_json, 'message')
-    if isinstance(master_data_json, str) and '_hx_archive_v1' in master_data_json:
-        master_data_json = loads_workflow_field(master_data_json, 'master')
+    master_data_json = _unpack_master_data_field(master_data_json)
     e = _engine()
     state = e['load_state'](state_json, message)
     security_base_state = loads_workflow_object(security_base_state_json, 'state') if security_base_state_json else copy.deepcopy(state)

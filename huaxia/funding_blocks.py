@@ -896,7 +896,7 @@ def fb_pending_rate_turn(message, state, e, guard, raw):
         return None
     sources = state.get('sources') or {}
     origin = sources.get(inquiry.get('created_message_id')) or {}
-    requested = re.match(r'^\s*(\d{2})\s*(?:来|给我)', origin.get('raw_text') or '')
+    requested = re.match(r'^\s*(?!11(?!\d))(\d{2})\s*(?:来|给我)', origin.get('raw_text') or '')
     if (not requested or origin.get('source_text_complete') is False or e['_privacy_filtered'](origin)
             or inquiry.get('updated_message_id') != origin.get('message_id')):
         return None
@@ -928,12 +928,12 @@ def fb_pending_rate_turn(message, state, e, guard, raw):
                 and not guard('cg_deal_intent')(text) and not FB_PAYEE.search(text)
                 and not any(token in text for token in guard('CG_ACCOUNT_MARKERS'))
                 and not re.search(r'成交|撤|取消|清算|结算|[折%％]|bp|done|tkn|gvn|验券|对券|时[间点]', text, re.I)
-                and len(re.findall(r'\d+', text)) == 1 and bool(re.search(r'(?<![\d.])\d{2}(?![\d.])', text)))
+                and len(re.findall(r'\d+', text)) == 1 and bool(re.search(r'(?<![\d.])(?!11(?!\d))\d{2}(?![\d.])', text)))
 
     if previous.get('message_id') == origin.get('message_id') and unconfirmed(message, raw):
         # 已有议价状态承载不确定性，不再把口语里的数字建成空行情或整笔的持久冲突。
         return fb_fact(message, state, e, 'UNCONFIRMED_RATE_SHORTHAND', warning='简写利率待对方确认')
-    acceptance = re.fullmatch(r'(\d{2})\s*(?:给你|给吧|给|就按)(?:吧|了|哈)?[。！!~～\s]*', raw)
+    acceptance = re.fullmatch(r'(?!11(?!\d))(\d{2})\s*(?:给你|给吧|给|就按)(?:吧|了|哈)?[。！!~～\s]*', raw)
     if (not acceptance or acceptance[1] != requested[1] or message.get('sender_id') == origin.get('sender_id')
             or message.get('message_direction') == origin.get('message_direction')
             or (previous.get('message_id') != origin.get('message_id')

@@ -114,7 +114,7 @@ def parse_model_json(value):
     return json.loads(s)
 
 
-def _numeric(value, name, lower=0, upper=None):
+def _numeric(value, name, lower=0, upper=None, *, strict_lower=False):
     if value is None:
         return
     try:
@@ -123,7 +123,7 @@ def _numeric(value, name, lower=0, upper=None):
         finite = False
     if isinstance(value, bool) or not finite:
         raise ValueError('INVALID_NUMBER:' + name)
-    if value < lower or (upper is not None and value > upper):
+    if (value <= lower if strict_lower else value < lower) or (upper is not None and value > upper):
         raise ValueError('NUMBER_OUT_OF_RANGE:' + name)
 
 
@@ -141,7 +141,7 @@ def _field_shapes(obj, defaults):
             if key in ('tags', 'collateral_types', 'tenor_options') and any(not isinstance(v, str) for v in value):
                 raise ValueError('STRING_ARRAY_REQUIRED:' + key)
         elif key.endswith('_wan'):
-            _numeric(value, key, lower=1)
+            _numeric(value, key, lower=0, strict_lower=True)
         elif key in numeric:
             _numeric(value, key)
         elif key == 'perpetual_flag':
@@ -198,7 +198,7 @@ def _bond(raw):
             b['discount_ratio'] = calculated
     _numeric(b['discount_ratio'], 'discount_ratio', upper=1)
     for k in ('face_amount_wan', 'discounted_amount_wan'):
-        _numeric(b[k], k, lower=1)
+        _numeric(b[k], k, lower=0, strict_lower=True)
     _numeric(b['quantity'], 'quantity')
     if b['perpetual_flag'] is not None and not isinstance(b['perpetual_flag'], bool):
         raise ValueError('PERPETUAL_FLAG_INVALID')
@@ -317,7 +317,7 @@ def _repo(raw, source_text, message_direction, identity_profile=None):
     for k in ('tenor_min', 'tenor_max'):
         r[k] = normalize_tenor(r[k])
     for k in ('amount_wan', 'amount_min_wan', 'amount_max_wan', 'min_ticket_wan'):
-        _numeric(r[k], k, lower=1)
+        _numeric(r[k], k, lower=0, strict_lower=True)
     _numeric(r['rate_pct'], 'rate_pct')
     spans = globals().get('financial_amount_spans')
     if spans is None:
@@ -329,7 +329,7 @@ def _repo(raw, source_text, message_direction, identity_profile=None):
         if abs(r['amount_wan'] - amounts[0][2]) > 1e-8:
             raise ValueError('AMOUNT_UNIT_EVIDENCE_CONFLICT')
     for amount in r['amount_parts_wan']:
-        _numeric(amount, 'amount_parts_wan', lower=1)
+        _numeric(amount, 'amount_parts_wan', lower=0, strict_lower=True)
     if r['amount_parts_wan'] and r['amount_wan'] is not None:
         if sum(Decimal(str(a)) for a in r['amount_parts_wan']) != Decimal(str(r['amount_wan'])):
             raise ValueError('AMOUNT_PARTS_TOTAL_CONFLICT')
@@ -337,7 +337,7 @@ def _repo(raw, source_text, message_direction, identity_profile=None):
         if not isinstance(condition, dict) or not condition or set(condition) - set(c['pricing_condition_fields']):
             raise ValueError('PRICING_CONDITION_INVALID')
         for key in ('amount_lt_wan', 'amount_gte_wan'):
-            _numeric(condition.get(key), key, lower=1)
+            _numeric(condition.get(key), key, lower=0, strict_lower=True)
         _numeric(condition.get('rate_pct'), 'rate_pct')
         _numeric(condition.get('add_bp'), 'add_bp', lower=-10000)
         if 'collateral_types' in condition and (not isinstance(condition['collateral_types'], list) or any(not isinstance(v, str) for v in condition['collateral_types'])):

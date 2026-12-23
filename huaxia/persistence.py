@@ -731,6 +731,47 @@ SCHEMA_INDEX_MIGRATIONS: tuple[tuple[str, str, str, str], ...] = tuple(
         f"CREATE INDEX {name} ON hx_qidian_messages ({', '.join(columns)})",
     )
     for name, columns in REQUIRED_QUEUE_INDEXES.items()
+) + (
+    (
+        'hx_messages', 'ix_hx_messages_msgid',
+        'CREATE INDEX IF NOT EXISTS ix_hx_messages_msgid ON hx_messages(message_id)',
+        'CREATE INDEX ix_hx_messages_msgid ON hx_messages (message_id)',
+    ),
+    (
+        'hx_messages', 'ix_hx_messages_review',
+        'CREATE INDEX IF NOT EXISTS ix_hx_messages_review ON hx_messages(domain, review_status, created_at)',
+        'CREATE INDEX ix_hx_messages_review ON hx_messages (domain, review_status, created_at)',
+    ),
+    (
+        'hx_inquiries', 'ix_hx_inquiries_bond',
+        'CREATE INDEX IF NOT EXISTS ix_hx_inquiries_bond ON hx_inquiries(bond_code, updated_at)',
+        'CREATE INDEX ix_hx_inquiries_bond ON hx_inquiries (bond_code, updated_at)',
+    ),
+    (
+        'hx_downstream_outbox', 'ix_hx_outbox_msg',
+        'CREATE INDEX IF NOT EXISTS ix_hx_outbox_msg ON hx_downstream_outbox(domain, session_id, session_epoch, message_id)',
+        'CREATE INDEX ix_hx_outbox_msg ON hx_downstream_outbox (domain, session_id, session_epoch, message_id)',
+    ),
+    (
+        'hx_message_images', 'ix_hx_message_images_msg',
+        'CREATE INDEX IF NOT EXISTS ix_hx_message_images_msg ON hx_message_images(domain, session_id, message_id)',
+        'CREATE INDEX ix_hx_message_images_msg ON hx_message_images (domain, session_id, message_id)',
+    ),
+    (
+        'hx_mq_outbox', 'ix_hx_mq_outbox_due',
+        'CREATE INDEX IF NOT EXISTS ix_hx_mq_outbox_due ON hx_mq_outbox(status, next_retry_at_ms, send_time_ms)',
+        'CREATE INDEX ix_hx_mq_outbox_due ON hx_mq_outbox (status, next_retry_at_ms, send_time_ms)',
+    ),
+    (
+        'hx_mq_outbox', 'ix_hx_mq_outbox_topic',
+        'CREATE INDEX IF NOT EXISTS ix_hx_mq_outbox_topic ON hx_mq_outbox(topic, status, send_time_ms)',
+        'CREATE INDEX ix_hx_mq_outbox_topic ON hx_mq_outbox (topic, status, send_time_ms)',
+    ),
+    (
+        'hx_mq_outbox', 'ix_hx_mq_outbox_sendtime',
+        'CREATE INDEX IF NOT EXISTS ix_hx_mq_outbox_sendtime ON hx_mq_outbox(send_time_ms, turn_no)',
+        'CREATE INDEX ix_hx_mq_outbox_sendtime ON hx_mq_outbox (send_time_ms, turn_no)',
+    ),
 )
 
 
@@ -1218,6 +1259,7 @@ class _MySQLDriver:
         *,
         connection_factory=None,
         pool_size: int = 12,
+        max_connections: int | None = None,
         legacy_odku_values: bool | None = None,
         compat_mode: str | None = None,
         ping_idle_seconds: float | None = None,
@@ -1250,7 +1292,18 @@ class _MySQLDriver:
         self.server_version: str = ''
         self.server_vendor: str = 'unknown'
         self._version_probed = False
-        self._pool: queue.LifoQueue = queue.LifoQueue(maxsize=max(2, int(pool_size)))
+        eff_pool = max(2, int(pool_size))
+        if max_connections is not None:
+            eff_max_conns = max(eff_pool, int(max_connections))
+        else:
+            raw_mc = (os.environ.get('MYSQL_MAX_CONNECTIONS') or '').strip()
+            try:
+                eff_max_conns = max(eff_pool, int(raw_mc)) if raw_mc else max(eff_pool * 2, 24)
+            except ValueError:
+                eff_max_conns = max(eff_pool * 2, 24)
+        self._max_connections = eff_max_conns
+        self._conn_sem = threading.BoundedSemaphore(eff_max_conns)
+        self._pool: queue.LifoQueue = queue.LifoQueue(maxsize=eff_pool)
         self._all_conns: list = []
         self._conn_last_used: dict[int, float] = {}
         self._lock = threading.Lock()
@@ -1301,7 +1354,7 @@ class _MySQLDriver:
             else:
                 self._use_row_alias = supports_mysql_odku_row_alias(ver_str)
 
-    def _discard_conn(self, conn) -> None:
+    def _discard_conn(self, conn, *, release_permit: bool = False) -> None:
         with self._lock:
             self._conn_last_used.pop(id(conn), None)
             try:
@@ -1312,58 +1365,79 @@ class _MySQLDriver:
             conn.close()
         except Exception:
             pass
+        if release_permit:
+            try:
+                self._conn_sem.release()
+            except ValueError:
+                pass
 
     def _checkout(self):
-        while True:
-            with self._lock:
-                if self._closed:
-                    raise RuntimeError('MYSQL_POOL_CLOSED')
-                try:
-                    conn = self._pool.get_nowait()
-                except queue.Empty:
-                    conn = None
-            if conn is None:
-                conn = self._factory()
+        if not self._conn_sem.acquire(timeout=30.0):
+            raise TimeoutError('MYSQL_POOL_EXHAUSTED')
+        try:
+            while True:
                 with self._lock:
-                    closed = self._closed
-                    if not closed:
-                        self._all_conns.append(conn)
-                        self._conn_last_used[id(conn)] = time.monotonic()
-                if closed:
-                    conn.close()
-                    raise RuntimeError('MYSQL_POOL_CLOSED')
-                try:
-                    self._probe_version_once(conn)
-                except BaseException:
-                    self._discard_conn(conn)
-                    raise
-                return conn
-            if getattr(conn, 'open', True) is False or bool(getattr(conn, 'closed', False)):
-                self._discard_conn(conn)
-                continue
-            with self._lock:
-                last_used = self._conn_last_used.get(id(conn), 0.0)
-            idle_s = time.monotonic() - last_used
-            if idle_s >= self._ping_idle_seconds:
-                ping_fn = getattr(conn, 'ping', None)
-                if callable(ping_fn):
+                    if self._closed:
+                        raise RuntimeError('MYSQL_POOL_CLOSED')
                     try:
-                        ping_fn(False)
-                    except Exception:
-                        self._discard_conn(conn)
-                        continue
-            return conn
+                        conn = self._pool.get_nowait()
+                    except queue.Empty:
+                        conn = None
+                if conn is None:
+                    conn = self._factory()
+                    with self._lock:
+                        closed = self._closed
+                        if not closed:
+                            self._all_conns.append(conn)
+                            self._conn_last_used[id(conn)] = time.monotonic()
+                    if closed:
+                        conn.close()
+                        raise RuntimeError('MYSQL_POOL_CLOSED')
+                    try:
+                        self._probe_version_once(conn)
+                    except BaseException:
+                        self._discard_conn(conn, release_permit=False)
+                        raise
+                    return conn
+                if getattr(conn, 'open', True) is False or bool(getattr(conn, 'closed', False)):
+                    self._discard_conn(conn, release_permit=False)
+                    continue
+                with self._lock:
+                    last_used = self._conn_last_used.get(id(conn), 0.0)
+                idle_s = time.monotonic() - last_used
+                if idle_s >= self._ping_idle_seconds:
+                    ping_fn = getattr(conn, 'ping', None)
+                    if callable(ping_fn):
+                        try:
+                            ping_fn(False)
+                        except Exception:
+                            self._discard_conn(conn, release_permit=False)
+                            continue
+                return conn
+        except BaseException:
+            try:
+                self._conn_sem.release()
+            except ValueError:
+                pass
+            raise
 
     def _checkin(self, conn) -> None:
+        pooled = False
         with self._lock:
             if not self._closed:
                 self._conn_last_used[id(conn)] = time.monotonic()
                 try:
                     self._pool.put_nowait(conn)
-                    return
+                    pooled = True
                 except queue.Full:
                     pass
-        self._discard_conn(conn)
+        if pooled:
+            try:
+                self._conn_sem.release()
+            except ValueError:
+                pass
+            return
+        self._discard_conn(conn, release_permit=True)
 
     def init_schema(self) -> None:
         ddl_text = MYSQL_SCHEMA_PATH.read_text(encoding='utf-8')
@@ -1468,12 +1542,14 @@ class _MySQLDriver:
                 begin_fn()
             cur = conn.cursor()
         except BaseException:
-            self._discard_conn(conn)
+            self._discard_conn(conn, release_permit=True)
             raise
+        discard = False
         try:
             yield _MySQLCursorAdapter(cur)
             conn.commit()
         except BaseException:
+            discard = True
             try:
                 conn.rollback()
             except Exception:
@@ -1484,7 +1560,10 @@ class _MySQLDriver:
                 cur.close()
             except Exception:
                 pass
-            self._checkin(conn)
+            if discard:
+                self._discard_conn(conn, release_permit=True)
+            else:
+                self._checkin(conn)
 
     def upsert_sql(
         self,
@@ -3857,26 +3936,35 @@ class UnifiedRelationalStore:
             return 0
         now_s = utc_now_iso()
         now_ms = epoch_ms_now()
-        lock_sfx = self._driver.for_update_suffix()
-        released = 0
-        with self._driver.transaction(write=True) as cur:
+        # P0-10: 严禁在 DB 写事务内调用磁盘 verify_fn（锁顺序反转/长事务）。
+        # 分为：1) 短只读查询候选集 -> 2) 事务外磁盘校验 -> 3) 短写事务 CAS 更新。
+        with self._driver.transaction(write=False) as cur:
             cur.execute(
-                f"SELECT message_id, required_files_json FROM hx_qidian_messages "
-                f"WHERE status='awaiting_file' AND dispatch_json IS NOT NULL{lock_sfx}",
+                "SELECT message_id, required_files_json FROM hx_qidian_messages "
+                "WHERE status='awaiting_file' AND dispatch_json IS NOT NULL "
+                "ORDER BY occurred_at_ms ASC LIMIT 200",
             )
             rows = cur.fetchall()
-            for r in rows:
-                req_ids = _json_loads(r.get('required_files_json'), [])
-                if not isinstance(req_ids, list) or file_id not in req_ids:
-                    continue
-                if all(bool((verify_fn(fid) or {}).get('ok')) for fid in req_ids):
-                    cur.execute(
-                        "UPDATE hx_qidian_messages SET status='queued', available_at_ms=?, "
-                        "lease_id=NULL, last_error=NULL, required_files_json=NULL, updated_at=? "
-                        "WHERE message_id=?",
-                        (now_ms, now_s, r['message_id']),
-                    )
-                    released += 1
+        ready_mids: list[str] = []
+        for r in rows:
+            req_ids = _json_loads(r.get('required_files_json'), [])
+            if not isinstance(req_ids, list) or file_id not in req_ids:
+                continue
+            if all(bool((verify_fn(fid) or {}).get('ok')) for fid in req_ids):
+                ready_mids.append(r['message_id'])
+        if not ready_mids:
+            return 0
+        released = 0
+        with self._driver.transaction(write=True) as cur:
+            for mid_r in ready_mids:
+                cur.execute(
+                    "UPDATE hx_qidian_messages SET status='queued', available_at_ms=?, "
+                    "lease_id=NULL, last_error=NULL, required_files_json=NULL, updated_at=? "
+                    "WHERE message_id=? AND status='awaiting_file'",
+                    (now_ms, now_s, mid_r),
+                )
+                if cur.rowcount:
+                    released += int(cur.rowcount)
         return released
 
     def record_file(self, meta: dict) -> bool:
@@ -4561,14 +4649,18 @@ class UnifiedRelationalStore:
     MQ_OUTBOX_DEFAULT_LEASE_MS = 60_000
 
     @staticmethod
-    def _mq_claim_condition(*, force: bool) -> str:
+    def _mq_claim_condition(*, force: bool, allow_unknown: bool = False) -> str:
         # 存量 pending 行（迁移前写入，lease_until_ms=0）按 updated_at 早于 now-lease 视为租约过期
         lease_expired = (
             "(status IN ('pending', 'sending') AND ("
             "(lease_until_ms > 0 AND lease_until_ms <= ?) OR (lease_until_ms = 0 AND updated_at < ?)))"
         )
         if force:
-            ready = "status IN ('retry_pending', 'staged', 'dead_letter')"
+            ready = (
+                "status IN ('retry_pending', 'staged', 'dead_letter', 'outcome_unknown')"
+                if allow_unknown
+                else "status IN ('retry_pending', 'staged', 'dead_letter')"
+            )
             return f"route <> 'staging' AND ({ready} OR {lease_expired})"
         ready = "(status IN ('retry_pending', 'staged') AND next_retry_at_ms <= ?)"
         return f"route <> 'staging' AND ({ready} OR {lease_expired})"
@@ -4653,16 +4745,18 @@ class UnifiedRelationalStore:
         lease_ms: int | None = None,
         claim_token: str | None = None,
         force: bool = True,
+        allow_unknown: bool = False,
     ) -> dict | None:
         """按编号原子领取一行（手工补投 / 同一 mq_message_id 再次入队）。
 
         `force=True` 时 retry_pending / staged / dead_letter 不看退避时间立即可领；pending/sending 仍须租约过期。
+        `outcome_unknown` 仅在显式 `allow_unknown=True`（人工确认重投）时才允许领取。
         已 published 或正被他人持有租约时返回 None（调用方不得发送）。
         """
         now_ms = epoch_ms_now()
         lease = self._mq_lease_ms(lease_ms)
         token = str(claim_token or uuid.uuid4().hex)[:64]
-        cond = self._mq_claim_condition(force=force)
+        cond = self._mq_claim_condition(force=force, allow_unknown=allow_unknown)
         cond_params = self._mq_claim_params(now_ms, lease, force=force)
         with self._driver.transaction(write=True) as cur:
             cur.execute(

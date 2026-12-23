@@ -94,7 +94,8 @@ class _ReferenceChecks:
     def check_reoffer(self, text):
         old = self.two_closed()
         self.lookup.candidates['星桥'] = [_hit(('102699877.IB', '26星桥机场MTN003'), 99)]
-        row = self.check_offer(self.send(text), FIRST, 2.135, 5000, expected_side='bid')
+        # 2026-12-23 业务裁决（原第 246 条）：本方“退xxx再出yyy”对应本方 OFR，不带走原成交编号。
+        row = self.check_offer(self.send(text), FIRST, 2.135, 5000, expected_side='ofr')
         self.assertNotIn('星桥', self.lookup.queries())
         self.assertEqual(self.state['deals'], old)
         self.assertEqual(len(self.state['inquiries']), 3)
@@ -115,10 +116,13 @@ class _ReferenceChecks:
         self.send(f'{" ".join(FIRST)} 2.1375 出3000')
         self.send('done', 'received')
         old = deepcopy(self.state['deals'])
-        first = self.check_offer(self.send('星桥退135再出5000'), FIRST, 2.135, 5000, expected_side='bid')
-        update = self.check_offer(self.send('星桥退132再出6000'), FIRST, 2.132, 6000, expected_side='bid')
-        self.assertEqual(update['inquiry_id'], first['inquiry_id'])
-        self.assertEqual(len(self.state['inquiries']), 2)
+        # 2026-12-23 口径：本方“退xxx再出yyy”为独立新卖盘（OFR）；继续出/再出形成新询价编号且不改动原成交与前笔询价。
+        first = self.check_offer(self.send('星桥退135再出5000'), FIRST, 2.135, 5000, expected_side='ofr')
+        second = self.check_offer(self.send('星桥退132再出6000'), FIRST, 2.132, 6000, expected_side='ofr')
+        self.assertNotEqual(second['inquiry_id'], first['inquiry_id'])
+        self.assertEqual(len(self.state['inquiries']), 3)
+        self.assertEqual(self.state['inquiries'][1]['fields']['yield_pct'], 2.135)
+        self.assertEqual(self.state['inquiries'][2]['fields']['yield_pct'], 2.132)
         self.assertEqual(self.state['deals'], old)
 
     def test_tab_separated_offer_keeps_four_decimals(self):
@@ -243,7 +247,8 @@ class PipelineReferenceTests(_ReferenceChecks, unittest.TestCase):
             self.assertFalse(self.state.get('deals'))
             self.assertTrue(any(i.get('code') == 'UNRESOLVED_DEAL_REFERENCE' for i in self.state['issues']))
         else:
-            self.check_offer(rows, FIRST, 2.135, 5000, expected_side='bid')
+            # 2026-12-23 业务裁决（原第 246 条）：本方“退135再出5000”对应本方 OFR。
+            self.check_offer(rows, FIRST, 2.135, 5000, expected_side='ofr')
             self.assertEqual(self.state['deals'], previous)
         self.assertNotIn('星桥', self.lookup.queries())
 
@@ -358,9 +363,10 @@ class WorkbookContinuationTests(unittest.TestCase):
             self.assertFalse({'bond_code', 'yield_pct', 'our_direction', 'deal_id', 'prior_ticket'} & set(prior))
         records, _ = parser(payload)
         record, = records
+        # 2026-12-23 业务裁决（原第 246 条）：本方“退135再出5000”对应本方 OFR。
         self.assertEqual(
             tuple(record[k] for k in ('intent', 'code', 'name', 'side', 'own_price', 'own_qty')),
-            ('询价', *FIRST, 'bid', 2.135, 5000),
+            ('询价', *FIRST, 'ofr', 2.135, 5000),
         )
         current = parser.sessions[target['session']][0]
         self.assertEqual(current['deals'], [])

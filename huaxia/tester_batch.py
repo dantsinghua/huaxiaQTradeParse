@@ -182,7 +182,12 @@ def _classify_batch_exception(exc):
 
     diag_tag = ''
     if http_status:
-        diag_tag = f'（HTTP {http_status}{(" " + dify_code) if dify_code else ""}）'
+        code_hint = {
+            'workflow_not_published': '，Dify 工作流尚未发布',
+            'workflow_not_found': '，Dify 工作流未初始化或不存在',
+            'payload_too_large': '，输入超出工作流字段长度上限',
+        }.get(dify_code, '')
+        diag_tag = f'（HTTP {http_status}{(" " + dify_code) if dify_code else ""}{code_hint}）'
     elif category == 'money_deal_proof_invalid':
         diag_tag = '（MONEY_DEAL_PROOF_INVALID，成交回执不完整或与本轮账本不一致）'
     elif isinstance(exc, DifyRunError):
@@ -280,6 +285,67 @@ def _workflow_records(turn):
         if row.get('risk_flags_text'):
             rec['risk'] = row['risk_flags_text']
         records.append(rec)
+    # P1-03: 补齐同消息内的只读重复回执与修订确认展示行（counts_as_deal=False），按 deal_id 去重
+    analysis = engine.get('message_analysis') or {}
+    if engine.get('message_intents') != ['DUPLICATE_IGNORED']:
+        seen_dids = {str(r.get('deal_id')) for r in records if r.get('deal_id')}
+        state_deals = {
+            str(d.get('deal_id')): d
+            for d in ((engine.get('state') or {}).get('deals') or ())
+            if isinstance(d, dict) and d.get('deal_id')
+        }
+        ro_entries = []
+        for rc in analysis.get('receipt_confirmations') or ():
+            if isinstance(rc, dict) and rc.get('counts_as_deal') is False:
+                ro_entries.append(rc)
+        for rev in analysis.get('deal_revisions') or ():
+            if isinstance(rev, dict) and rev.get('status') == 'confirmed' and rev.get('deal_id'):
+                rdid = str(rev.get('deal_id'))
+                dsnap = state_deals.get(rdid) or {}
+                ro_entries.append({
+                    'deal_id': rdid,
+                    'original_deal_id': rdid,
+                    'inquiry_id': rev.get('inquiry_id') or dsnap.get('inquiry_id'),
+                    'status': 'confirmed',
+                    'counts_as_deal': False,
+                    'version': rev.get('version') or dsnap.get('version', 1),
+                    'fields': dict(dsnap.get('fields') or {}),
+                })
+        for rc in ro_entries:
+            did = str(rc.get('original_deal_id') or rc.get('deal_id') or '')
+            if not did or did in seen_dids:
+                continue
+            seen_dids.add(did)
+            rf = rc.get('fields') if isinstance(rc.get('fields'), dict) else {}
+            row_in = {
+                **rf,
+                'intent_category': '成交',
+                'deal_id': did,
+                'deal_yield_pct': rf.get('yield_pct'),
+                'deal_net_price': rf.get('net_price'),
+                'deal_full_price': rf.get('full_price'),
+                'deal_volume_wan': rf.get('volume_wan'),
+                'counts_as_deal': False,
+            }
+            rec = convert(row_in, '成交')
+            rec.update(
+                deal_id=did,
+                agreement_no=rf.get('agreement_no'),
+                deal_price_form=rf.get('price_form'),
+                deal_yield_pct=rf.get('yield_pct'),
+                deal_net_price=rf.get('net_price'),
+                deal_full_price=rf.get('full_price'),
+                deal_volume_wan=rf.get('volume_wan'),
+                our_account=rf.get('our_account_raw'),
+                counter_account=rf.get('counterparty_account_raw'),
+                deal_version=rc.get('version', 1),
+                deal_status='confirmed',
+                counts_as_deal=False,
+                exercise_type=rf.get('exercise_type') or rf.get('exercise_flag'),
+                seller_raw=rf.get('seller_raw'),
+                buyer_raw=rf.get('buyer_raw'),
+            )
+            records.append(rec)
     return records
 
 
@@ -465,16 +531,41 @@ class WorkflowParser:
         workflow_rows = result.get('business_rows') if isinstance(result.get('business_rows'), list) else None
         builder.fuzzy_service = None if workflow_rows is not None else self.fuzzy_service
         records = _project(builder, payload, result, after)
-        if workflow_rows == []:
+        analysis = result.get('message_analysis') or {}
+        has_readonly_receipts = bool(
+            result.get('message_intents') != ['DUPLICATE_IGNORED']
+            and (any(isinstance(rc, dict) and rc.get('counts_as_deal') is False
+                     for rc in analysis.get('receipt_confirmations') or ())
+                 or any(isinstance(rv, dict) and rv.get('status') == 'confirmed'
+                        for rv in analysis.get('deal_revisions') or ()))
+        )
+        if workflow_rows == [] and not has_readonly_receipts:
             records = []
             self.last_business_rows = []
         else:
             context = projection_context(payload, result, after, inquiry_ids(result, after, sid))
-            self.last_business_rows = business_rows({'records': records, **context})
+            if workflow_rows == [] and not context.get('receipt_confirmations'):
+                records = []
+                self.last_business_rows = []
+            else:
+                self.last_business_rows = business_rows({'records': records, **context})
+                if has_readonly_receipts:
+                    if workflow_rows == []:
+                        records = list(self.last_business_rows)
+                    else:
+                        seen_dids = {str(r.get('deal_id')) for r in records if isinstance(r, dict) and r.get('deal_id')}
+                        for br in self.last_business_rows:
+                            if not isinstance(br, dict) or br.get('counts_as_deal') is not False:
+                                continue
+                            bdid = str(br.get('deal_id') or '')
+                            if bdid and bdid not in seen_dids:
+                                seen_dids.add(bdid)
+                                records.append(br)
         self.last_used_llm = ev.get('used_llm') if 'used_llm' in ev else workflow_used_model(result, ev)
         self.last_workflow_id = str(ev.get('workflow_id') or '')
         with self._state_lock:
-            history.append(payload)
+            hist_entry = {k: v for k, v in payload.items() if k not in ('identity_profile', 'preceding_private_messages')}
+            history.append(hist_entry)
             self.sessions[sid] = after, history, builder
         return records, ev.get('workflow_run_id', '')
 
@@ -520,6 +611,8 @@ def _project(builder, payload, result, after):
         builder.quote_rows.clear()
         builder.inquiry_rows.clear()
         builder.deal_rows.clear()
+        if hasattr(builder, 'receipt_rows'):
+            builder.receipt_rows.clear()
         builder.coverage_rows.clear()
         builder.legacy_rows.clear()
 
@@ -847,7 +940,8 @@ class MoneyWorkflowParser:
                 self.price_memory[key] = memory_copy
                 self.session_days.setdefault(sid, set()).add(day)
                 _, cur_hist = self.sessions.get(key, ({}, deque(maxlen=16)))
-                cur_hist.append(msg)
+                hist_entry = {k: v for k, v in msg.items() if k not in ('identity_profile', 'preceding_private_messages')}
+                cur_hist.append(hist_entry)
                 self.sessions[key] = result['state'], cur_hist
         return rows, ev.get('workflow_run_id', '')
 
@@ -1010,6 +1104,13 @@ def configured_parser(*, tester_gateway=None, domain='spot_bond'):
     # 新版接收器会在读取测试配置时声明共享回放能力。旧版带独立地址的工具仅兼容旧表。
     if _probe_gateway_replay(tester_gateway):
         return ReceiverReplayParser(tester_gateway, domain)
+    if getattr(tester_gateway, 'private_test_backend', False) is True and domain in (MONEY_DOMAIN, 'spot_bond'):
+        url_key = 'MSG_TESTER_MONEY_BATCH_DIFY_URL' if domain == MONEY_DOMAIN else 'MSG_TESTER_BATCH_DIFY_URL'
+        if not os.environ.get(url_key, '').strip():
+            raise BatchError(
+                503,
+                '测试接收器内部通道（18185）未就绪或尚未配置已发布的 Dify 工作流，请检查 18181/18185 服务状态与工作流配置。',
+            )
     if domain == MONEY_DOMAIN:
         mode = _batch_mode(domain)
         if mode != 'dify':
@@ -1685,6 +1786,7 @@ class BatchJob:
                 msg.update(message(
                     msg['message_id'], self.id + '-' + sess_key, item['sender'], item['our'], item['peer'],
                     item['direction'], item['time'], item['text'], item['seq'],
+                    org=msg.get('our_institution', ''),
                     peer_type=item['peer_type'], peer_org=item['peer_org'],
                 ))
         elif self.receiver_replay:
@@ -1714,6 +1816,7 @@ class BatchJob:
         error = ''
         fatal = None
         rejected_workflow = ''
+        is_blocked = False
         try:
             if isinstance(parser, WorkflowParser) and item.get('prior_ticket'):
                 records, rid = parser(msg, prior_ticket=item['prior_ticket'])
@@ -1783,6 +1886,8 @@ class BatchJob:
         match_warn = getattr(self.fuzzy_service, 'match_warning', '') if match_unavail else ''
         # 评分与行方复核在锁外执行，避免大消息评分阻塞其他并发会话与状态轮询
         row_patch: dict = {'state': 'failed' if error else 'done', 'seconds': seconds, 'error': error}
+        if is_blocked:
+            row_patch['security_blocked'] = True
         local_totals = Counter()
         if self.mode == 'gold':
             try:
@@ -1850,7 +1955,7 @@ class BatchJob:
                 session_groups.setdefault(item['session'], []).append((ordinal, item))
             abort_event = threading.Event()
             fatal_holder: list[Exception | None] = [None]
-            max_workers = max(1, min(8, int(os.environ.get('BATCH_MAX_WORKERS') or 4)))
+            max_workers = max(1, min(8, int(os.environ.get('BATCH_MAX_WORKERS') or 2)))
             raw_client = getattr(parser, 'client', None)
             is_real_dify = (
                 isinstance(DifyContextClient, type)

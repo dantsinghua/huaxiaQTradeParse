@@ -103,32 +103,38 @@ class UserRule1UnitKAndMinAmountTests(unittest.TestCase):
 
     def test_amounts_below_one_wan_rejected_everywhere(self):
         eng = vars(ce)
-        self.assertEqual(ce._amounts('出隔夜 5000元'), [])
-        self.assertEqual(ce._amounts('出隔夜 0.5万'), [])
-        self.assertEqual(ce._amounts('出隔夜 0.3万'), [])
-        self.assertIsNone(cfr.fast_number('5000元', eng))
-        self.assertIsNone(cfr.fast_number('0.5万', eng))
-        self.assertIsNone(ca.am_amount('0.5', '万', eng))
-        with self.assertRaises(ValueError):
-            guard.amount_to_wan('5000元')
-        with self.assertRaises(ValueError):
-            guard.amount_to_wan('0.5万')
-        with self.assertRaises(ValueError):
-            guard.amount_to_wan('0.00005亿')
-        self.assertIsNone(repo_rules.parse_repo('出隔夜 5000元 1.50%'))
-        self.assertIsNone(collateral_rules.parse_collateral('102101540 21湖南发展MTN002 5000元 95折'))
+        # 2026-12-23 业务裁决：原文明确带单位的正数金额（5000元=0.5万、0.5万、0.1万）一律放行；
+        # 仅 0/负数/无单位越界被拦截；无单位裸小数 0.1=1000万（0.1e）。
+        self.assertEqual(ce._amounts('出隔夜 5000元'), [0.5])
+        self.assertEqual(ce._amounts('出隔夜 0.5万'), [0.5])
+        self.assertEqual(ce._amounts('出隔夜 0.3万'), [0.3])
+        self.assertEqual(cfr.fast_number('5000元', eng), 0.5)
+        self.assertEqual(cfr.fast_number('0.5万', eng), 0.5)
+        self.assertEqual(ca.am_amount('0.5', '万', eng), 0.5)
+        self.assertEqual(guard.amount_to_wan('5000元'), 0.5)
+        self.assertEqual(guard.amount_to_wan('0.5万'), 0.5)
+        self.assertEqual(guard.amount_to_wan('0.00005亿'), 0.5)
+        for bad in ('0元', '0万', '-1万'):
+            with self.assertRaises(ValueError):
+                guard.amount_to_wan(bad)
+        parsed_sub = repo_rules.parse_repo('出隔夜 5000元 1.50%')
+        self.assertIsNotNone(parsed_sub)
+        self.assertEqual(parsed_sub['items'][0]['amount_wan'], 0.5)
+        parsed_col = collateral_rules.parse_collateral('102101540 21湖南发展MTN002 5000元 95折')
+        self.assertIsNotNone(parsed_col)
+        self.assertEqual(parsed_col['items'][0]['bond_items'][0]['face_amount_wan'], 0.5)
 
-        # 利率 (<1%) 与折扣率 (<1) 不受 >=1万 限制
+        # 利率 (<1%) 与折扣率 (<1) 不受干扰
         parsed_repo = repo_rules.parse_repo('出隔夜 5000万 0.85%')
         self.assertIsNotNone(parsed_repo)
         self.assertEqual(parsed_repo['items'][0]['rate_pct'], 0.85)
         self.assertEqual(parsed_repo['items'][0]['amount_wan'], 5000.0)
 
-        # 模型误给 <1 万金额被拒绝落地
-        m1 = _msg('m-sub', '出隔夜 0.5万 1.50%')
+        # 模型误给 0 金额被拒绝落地
+        m1 = _msg('m-sub', '出隔夜 0万 1.50%')
         out = ce.apply_events(m1, None, [{
             'event_type': 'open',
-            'fields': {'funding_direction': '出', 'tenor': '1D', 'amount_wan': 0.5, 'rate_pct': 1.5},
+            'fields': {'funding_direction': '出', 'tenor': '1D', 'amount_wan': 0, 'rate_pct': 1.5},
         }])
         self.assertTrue(
             out['processing_status'] != 'ok'
@@ -136,7 +142,7 @@ class UserRule1UnitKAndMinAmountTests(unittest.TestCase):
             or out['current_results'][0]['fields'].get('amount_wan') is None
         )
 
-        # 改量 < 1 万明确拦截，不得静默改写其他字段
+        # 改量 <= 0 明确拦截，不得静默改写其他字段
         st1 = ce.apply_events(
             _msg('s1', '华夏合盈46号 出 7D 5000万 1.80%', 'sent', 1, conv='c-sub2'),
             None,
@@ -145,7 +151,7 @@ class UserRule1UnitKAndMinAmountTests(unittest.TestCase):
                 'tenor': '7D', 'amount_wan': 5000, 'rate_pct': 1.80,
             }}],
         )['state']
-        res_bad = ca.am_special(_msg('s2', '金额改为0.5万，利率改为1.99%', 'sent', 2, conv='c-sub2'), st1, eng)
+        res_bad = ca.am_special(_msg('s2', '金额改为0万，利率改为1.99%', 'sent', 2, conv='c-sub2'), st1, eng)
         self.assertIsNotNone(res_bad)
         self.assertEqual(res_bad['processing_status'], 'needs_clarification')
         self.assertEqual(res_bad['state']['inquiries'][0]['fields']['amount_wan'], 5000.0)
@@ -921,7 +927,7 @@ class AdversarialAuditClosureTests(unittest.TestCase):
                 for inq in st.get('inquiries') or []:
                     amt = (inq.get('fields') or {}).get('amount_wan')
                     if amt is not None:
-                        self.assertGreaterEqual(amt, 1.0)
+                        self.assertGreater(amt, 0.0)
 
     def test_p0_3_fb_account_terms_blocks_external_peer_and_non_trader_words(self):
         def _base_state(conv):
@@ -1050,12 +1056,13 @@ class AdversarialAuditClosureTests(unittest.TestCase):
                 self.assertEqual(f.get('our_account_raw'), exp_acct)
                 self.assertEqual(f.get('rate_pct'), exp_rate)
 
-        # 3) 含 <1万 子项的非法加总式整体遮罩，尾项 1亿 不得漏网
+        # 3) 含 0/无效子项的非法加总式整体遮罩，尾项 1亿 不得漏网；明示单位 0.5万+1亿 正常放行
         self.assertEqual(ce._amounts('出隔夜 0.00005+1亿'), [])
         self.assertEqual(ce._rates('出隔夜 0.00005+1亿'), [])
         self.assertFalse(ce._exact_money_terms('出隔夜 0.00005+1亿'))
-        self.assertEqual(ce._amounts('出隔夜 0.5万+1亿'), [])
-        self.assertFalse(ce._exact_money_terms('出隔夜 0.5万+1亿'))
+        self.assertEqual(ce._amounts('出隔夜 0万+1亿'), [])
+        self.assertFalse(ce._exact_money_terms('出隔夜 0万+1亿'))
+        self.assertEqual(ce._amounts('出隔夜 0.5万+1亿'), [10000.5])
 
     def test_p1_8_meiyouwenti_not_negated_without_comma(self):
         for ok_txt in ('没有问题 改为2亿', '没有问题 成交', '没有毛病 成交', '没有关系 成交', '没事 改为2亿'):

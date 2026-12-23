@@ -160,7 +160,7 @@ def parse_evidence_volume_wan(evidence: str) -> float | None:
             return val
     if re.fullmatch(r'\d+(?:\.\d+)?', ev):
         val = float(ev)
-        return val if (val == 0.0 or val >= 1.0) else None
+        return val if val >= 0.0 else None
     return None
 
 
@@ -507,7 +507,7 @@ def gate_g4(patch: CandidatePatch, ctx: MergeContext) -> GateVerdict:
         if by is not None and oy is not None and float(by) < float(oy):
             return GateVerdict(False, 'G4_OUT_OF_RANGE', f'swapped quote yields: bid {by} < ofr {oy}')
         for v in (bv, ov):
-            if v is not None and (not isinstance(v, (int, float)) or not math.isfinite(float(v)) or not (100.0 <= float(v) <= 500000.0)):
+            if v is not None and (not isinstance(v, (int, float)) or not math.isfinite(float(v)) or not (0.0 < float(v) <= 500000.0)):
                 return GateVerdict(False, 'G4_OUT_OF_RANGE', f'quote volume out of range: {v!r}')
         return GateVerdict(True)
 
@@ -527,8 +527,10 @@ def gate_g4(patch: CandidatePatch, ctx: MergeContext) -> GateVerdict:
             return GateVerdict(False, 'G4_OUT_OF_RANGE', f'non-finite volume: {val!r}')
         if re.fullmatch(r'\d{1,3}', ev) and float(val) < 500.0:
             return GateVerdict(False, 'G4_BARE_SMALL_INT', f'bare small integer {ev!r} forbidden as volume_wan')
-        if not (100.0 <= float(val) <= 500000.0):
-            return GateVerdict(False, 'G4_OUT_OF_RANGE', f'volume {val} outside [100, 500000]')
+        has_vol_unit = bool(re.search(r'(?:kw|ed|k|w|e|千万|百万|亿|万|元)', ev, re.I))
+        lower_v = 0.0 if has_vol_unit else 100.0
+        if not (lower_v < float(val) <= 500000.0 if has_vol_unit else (lower_v <= float(val) <= 500000.0)):
+            return GateVerdict(False, 'G4_OUT_OF_RANGE', f'volume {val} outside [{lower_v:g}, 500000]')
 
     elif field in ('settlement_raw', 'our_account_raw'):
         sval = str(val or '').strip()

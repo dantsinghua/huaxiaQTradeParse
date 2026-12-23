@@ -436,7 +436,7 @@ def pristine(before, result):
 @pytest.mark.parametrize('text', [
     '改量为-4800万', '本方产品改为华夏合盈61号，量改为0万',
     '量改为-4800万，清算改为今天+0', '清算改为今天+0，量改为-5万',
-    '量改为4800万，价格改为2.49', '成交量改为0万', '改量为0.5万',
+    '量改为4800万，价格改为2.49', '成交量改为0万', '改量为0元',
     '如果改量为1800万', '改量为1800万可以吗？',
 ])
 def test_reject_one_no_legacy_write(text):
@@ -496,7 +496,7 @@ def test_unambiguous_bare_resize_exceeds_original_without_reference(side):
 @pytest.mark.parametrize('text', [
     '第一笔改量为1600万，第二笔改量为0万', '第一笔改量为1900万，第二笔改量为-2000万',
     '全部改量为-2000万', '这两笔都改量为0万', '第一笔改量为1600万，第三笔改量为1000万',
-    '第一笔改量为1600万，第二笔改量为0.5万', '第一笔改量为1600万，第二笔改量为未知',
+    '第一笔改量为1600万，第二笔改量为0元', '第一笔改量为1600万，第二笔改量为未知',
 ])
 def test_reject_group_no_legacy_write(text):
     s = strip(step(start(), ticket(1300) + '\n' + ticket(900)), idx=0)

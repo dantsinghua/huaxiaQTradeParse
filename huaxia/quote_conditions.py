@@ -158,8 +158,13 @@ def qc_wan(text):
     m=re.fullmatch(r'('+QC_NUM+r')\s*(kw|k|w|e|亿元|万元|亿|万|元)?',text.strip(),re.I)
     if not m:raise ValueError('CONDITION_AMOUNT_INVALID')
     units={'k':'1000','kw':'1000','w':'1','e':'10000','万元':'1','亿元':'10000','万':'1','亿':'10000','元':'.0001'}
-    val=Decimal(m[1].replace(',',''))*Decimal(units[(m[2] or 'w').lower()])
-    if val<Decimal('1'):raise ValueError('AMOUNT_BELOW_MIN')
+    raw_num = Decimal(m[1].replace(',',''))
+    if m[2]:
+        val = raw_num * Decimal(units[m[2].lower()])
+        if val <= Decimal('0'):raise ValueError('AMOUNT_BELOW_MIN')
+    else:
+        val = raw_num * (Decimal('10000') if '.' in m[1] and Decimal('0') < raw_num < Decimal('1') else Decimal('1'))
+        if val < Decimal('1'):raise ValueError('AMOUNT_BELOW_MIN')
     return float(val)
 
 
@@ -272,7 +277,7 @@ def _qc_subject(name, profile):
     # 产品户虽然能证明归属，仍须保留给询价的账户字段，不能按机构行情吞掉。
     if name in profile['org_aliases'] and has_explicit_own_institution_evidence(name, profile):
         return 'huaxia'
-    if name in _TEST_MASK_STRONG_EXACT or _TEST_MASK_SHORT_RE.fullmatch(name):
+    if name in _TEST_MASK_STRONG_EXACT or name == '【】' or _TEST_MASK_SHORT_RE.fullmatch(name):
         return 'huaxia' if profile['enable_test_mask_aliases'] else 'counterparty'
     if name + '银行' in profile['external_lookalikes']:
         return 'counterparty'

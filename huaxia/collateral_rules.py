@@ -117,11 +117,15 @@ def _amount(raw, unit=None, *, min_wan=1):
         raise ValueError('unknown amount')
     units = {'k': '1000', 'kw': '1000', 'w': '1', '万': '1', '万元': '1',
              'e': '10000', '亿': '10000', '亿元': '10000', '元': '.0001'}
+    has_explicit_unit = bool(match[2] or unit)
     value = Decimal(match[1]) * Decimal(units.get((match[2] or unit or '').lower(), '1'))
     result = float(value)
     if result == float('inf'):
         raise ValueError('amount overflow')
-    if min_wan is not None and Decimal('0') <= value < Decimal(str(min_wan)):
+    if has_explicit_unit:
+        if value <= Decimal('0'):
+            raise ValueError('amount must be positive')
+    elif min_wan is not None and Decimal('0') <= value < Decimal(str(min_wan)):
         raise ValueError('amount below minimum 1 wan')
     return result
 

@@ -4818,8 +4818,34 @@ class EsFuzzyService:
                     delete_ids.extend(sorted(old_ids))
                 all_new_docs.extend(new_map.values())
 
-            remote_result = {'mode': 'local_index_only'}
+            # P1-19: 后台 SWR 刷新时若业务库拉回的主数据指纹与上次成功推送完全一致，跳过无意义的远端 ES /_bulk?refresh=true
+            db_digest = None
             if push_remote and has_remote:
+                h_db = hashlib.sha256()
+                for etype in ENABLED_ENTITY_TYPES:
+                    for eid in sorted(merged_docs_by_type[etype]):
+                        doc = merged_docs_by_type[etype][eid]
+                        h_db.update(
+                            f"{etype}|{eid}|{doc.get('name','')}|{doc.get('short_name','')}|"
+                            f"{doc.get('code','')}|{doc.get('active',True)}|{doc.get('reviewed',True)}\n".encode('utf-8')
+                        )
+                db_digest = h_db.hexdigest()
+
+            remote_result = {'mode': 'local_index_only'}
+            skip_unchanged_bulk = bool(
+                not force_refresh
+                and _for_match
+                and push_remote
+                and has_remote
+                and db_digest
+                and not delete_ids
+                and db_digest == getattr(self, '_last_db_remote_digest', None)
+                and isinstance(self._last_remote_sync_status, dict)
+                and self._last_remote_sync_status.get('mode') in ('es_http_bulk', 'es_http_bulk_unchanged')
+            )
+            if skip_unchanged_bulk:
+                remote_result = {'mode': 'es_http_bulk_unchanged', 'skipped': True, 'indexed': 0}
+            elif push_remote and has_remote:
                 respect_cb = bool(_for_match and getattr(getattr(self, '_match_tls', None), 'db_refresh_respect_cb', False))
                 cb = self.circuit_breaker if respect_cb else None
                 push_permit = None
@@ -4834,6 +4860,7 @@ class EsFuzzyService:
                     with self._db_publish_lock:
                         check_generation()
                         remote_result = {'mode': 'es_http_bulk', **self._push_docs_to_remote_es(all_new_docs, delete_ids, **options)}
+                    self._last_db_remote_digest = db_digest
                     if cb is not None and push_permit is not None:
                         push_permit.finish(cb.record_success)
                 except (OSError, http.client.HTTPException, RuntimeError, json.JSONDecodeError, UnicodeDecodeError) as exc:
@@ -5669,10 +5696,15 @@ class EsFuzzyService:
 
         def _rank(m: dict) -> tuple:
             if eff_types == ('plan',):
-                score = m.get('es_score', m.get('_score', m.get('score')))
-                if type(score) not in (int, float) or not 0 <= score < float('inf'):
-                    score = -1
-                return (score,)
+                es_sc = m.get('es_score', m.get('_score', m.get('score')))
+                if type(es_sc) not in (int, float) or not 0 <= es_sc < float('inf'):
+                    es_sc = -1
+                return (
+                    1 if m.get('match_stage') == 'exact' else 0,
+                    m.get('score', 0.0),
+                    m.get('end', 0) - m.get('start', 0),
+                    es_sc,
+                )
             return (
                 1 if m.get('match_stage') == 'exact' else 0,
                 m.get('score', 0.0),
@@ -5681,13 +5713,15 @@ class EsFuzzyService:
             )
 
         best = max(matches, key=_rank)
-        best_key = _rank(best)[:3]
-        if eff_types == ('plan',) and best_key[0] < 0:
+        best_rank = _rank(best)
+        if eff_types == ('plan',) and best_rank[3] < 0:
             return None
+        best_key = best_rank[:4] if eff_types == ('plan',) else best_rank[:3]
         tied: dict[tuple, dict] = {}
         org_keys: dict[tuple, dict] = {}
         for m in matches:
-            if _rank(m)[:3] == best_key:
+            cand_key = _rank(m)[:4] if eff_types == ('plan',) else _rank(m)[:3]
+            if cand_key == best_key:
                 # 文件同步(type-code)与DB同步(type:pk)在 preserve_existing 下指向同一标准实体时按业务三元组去重，避免误判 ambiguous
                 sig = (
                     m.get('entity_type', ''),
@@ -6061,6 +6095,8 @@ class EsFuzzyService:
             return warmed
         except (MatchDeadline, EsResponseError) as exc:
             reason = getattr(exc, 'reason', '')
+            if reason in ('ES_IO_TIMEOUT', 'ES_UNREACHABLE', 'ES_CIRCUIT_OPEN'):
+                self._local_tls.prefetch_timed_out = True
             if reason != 'ES_CIRCUIT_OPEN':
                 permit.finish(cb.record_failure, reason, probe_owned=permit.probe)
             return warmed
@@ -6232,8 +6268,12 @@ class EsFuzzyService:
             else:
                 deadline = None
 
+        self_dict = getattr(self, '__dict__', None)
+        tls = self_dict.setdefault('_local_tls', threading.local()) if isinstance(self_dict, dict) else threading.local()
+
         def _budget_exceeded(query: str = '', *, source: str = 'es_corpus', ref: str = '') -> bool:
-            if deadline is None or time.monotonic() < deadline:
+            prefetch_short = bool(getattr(tls, 'prefetch_timed_out', False))
+            if not prefetch_short and (deadline is None or time.monotonic() < deadline):
                 return False
             wkey = (source, query or ref)
             if wkey not in budget_warned_keys:
@@ -6248,6 +6288,44 @@ class EsFuzzyService:
                     warn_obj['ref'] = ref
                 es_warnings.append(warn_obj)
             return True
+
+        prev_turn_deadline = getattr(tls, 'turn_deadline', None)
+        prev_prefetch_to = getattr(tls, 'prefetch_timed_out', False)
+        tls.turn_deadline = deadline
+        tls.prefetch_timed_out = False
+        try:
+            return EsFuzzyService._resolve_corpus_entities_body(
+                self,
+                domain=domain, message=message, engine_out=engine_out,
+                precomputed_fuzzy=precomputed_fuzzy, entity_lookup_requests=entity_lookup_requests,
+                bond_cache=bond_cache, deadline=deadline, t0=t0, es_base=es_base,
+                recognitions=recognitions, seen_keys=seen_keys, slots=slots,
+                bond_lookup=bond_lookup, es_warnings=es_warnings,
+                _budget_exceeded=_budget_exceeded,
+            )
+        finally:
+            tls.turn_deadline = prev_turn_deadline
+            tls.prefetch_timed_out = prev_prefetch_to
+
+    def _resolve_corpus_entities_body(
+        self,
+        *,
+        domain: str,
+        message: dict,
+        engine_out: dict,
+        precomputed_fuzzy: dict | None,
+        entity_lookup_requests: list[dict] | None,
+        bond_cache: dict[tuple[str, str, str], tuple[dict | None, dict | None]] | None,
+        deadline: float | None,
+        t0: float,
+        es_base: str,
+        recognitions: list[dict],
+        seen_keys: set[tuple[str, str]],
+        slots: dict[str, dict | None],
+        bond_lookup: dict[str, dict],
+        es_warnings: list[dict],
+        _budget_exceeded,
+    ) -> dict:
 
         def _is_unambiguous(rec_obj: dict | None) -> bool:
             return bool(isinstance(rec_obj, dict) and rec_obj.get('match_status') != 'ambiguous' and rec_obj.get('entity_id'))
@@ -6738,7 +6816,15 @@ class EsFuzzyService:
 
     def _search_remote_es(self, spans: list[dict], requested_types: list[str], size: int = 5, *, full_text: str = '') -> list[dict]:
         """精确搜索、定向召回和必要的容错共用一次远程匹配的时间预算。"""
-        budget = _SearchBudget(self.es_timeout)
+        eff_timeout = float(self.es_timeout)
+        tls = getattr(self, '_local_tls', None)
+        turn_deadline = getattr(tls, 'turn_deadline', None) if tls is not None else None
+        if turn_deadline is not None:
+            rem = turn_deadline - time.monotonic()
+            if rem <= 0.0:
+                raise MatchDeadline('TURN_BUDGET_EXCEEDED')
+            eff_timeout = min(eff_timeout, max(0.08, rem))
+        budget = _SearchBudget(eff_timeout)
         started = time.perf_counter()
         outcome = 'ok'
         try:

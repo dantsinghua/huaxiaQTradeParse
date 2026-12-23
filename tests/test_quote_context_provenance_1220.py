@@ -148,7 +148,11 @@ class QuoteContextProvenanceTests(unittest.TestCase):
         fills = _turn(_turn(order, _ticket() + ' 约定号: 91357001'), _ticket() + ' 约定号: 91357002')
         inquiry, = fills['inquiries']
         self.assertEqual({d['fields']['agreement_no'] for d in fills['deals']}, {'91357001', '91357002'})
-        self.assertEqual([d['inquiry_id'] for d in fills['deals']], [inquiry['inquiry_id']] * 2)
+        # 2026-12-23 裁决：现券按首笔实成量一次结案且不派生余额，t2 以 1300 万结案原 2600 万询价，t3 另条消息的回单独立计笔。
+        self.assertEqual([d['inquiry_id'] for d in fills['deals']], [inquiry['inquiry_id'], None])
+        self.assertEqual(fills['deals'][0]['proposal_before_confirmation']['volume_wan'], 2600)
+        self.assertEqual(inquiry['status'], 'filled')
+        self.assertEqual(inquiry['fields']['remaining_volume_wan'], 0)
         corrected = _turn(fills, '交易对手改为青石银行', reply_to_message_id='t2')
         self.assertEqual(corrected['deals'], fills['deals'])
         self.assertIn('DEAL_COUNTERPARTY_CONFLICT', [i['code'] for i in corrected['issues']])
@@ -159,7 +163,8 @@ class QuoteContextProvenanceTests(unittest.TestCase):
         fields = corrected['inquiries'][0]['fields']
         self.assertEqual(fields['counterparty_institution_raw'], _SELLER)
         self.assertIs(fields['counterparty_institution_from_session'], False)
-        self.assertEqual(fields['filled_volume_wan'], 2600)
+        self.assertEqual(fields['filled_volume_wan'], 1300)
+        self.assertEqual(fields['remaining_volume_wan'], 0)
 
     def test_two_explicit_institutions_on_one_contact_match_their_own_numbers(self):
         first = _turn(_turn(None, f'{_BOND} 2.37 bid 1300', 'sent'), 'gvn')

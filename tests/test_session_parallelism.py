@@ -166,8 +166,17 @@ class SessionParallelismTest(unittest.TestCase):
         self.assertEqual(by_id['sb-a1-b2-3']['current_results'][0]['fields']['bond_code'], '232380034')
         self.assertEqual(by_id['sb-a1-b2-3']['current_results'][0]['status'], 'matched')
 
-        # a1-b3: 两笔分批成交 2000 + 3000 = 5000 -> filled
-        self.assertEqual(by_id['sb-a1-b3-2']['current_results'][0]['status'], 'partial_filled')
+        # a1-b3: 2026-12-23 口径（AGENTS.md）：询价量不构成成交额度，5000 万询价首笔成交 2000 万按实际量一次结案（filled，余量归零），
+        # 后续 3000 万另笔成交独立编号，不与旧量相减或保持 partial_filled。
+        inq_b3_2 = by_id['sb-a1-b3-2']['current_results'][0]
+        self.assertEqual(inq_b3_2['status'], 'filled')
+        self.assertEqual(inq_b3_2['fields']['filled_volume_wan'], 2000.0)
+        self.assertEqual(inq_b3_2['fields']['remaining_volume_wan'], 0.0)
+        deal_b3_2 = by_id['sb-a1-b3-2']['deal_results'][0]
+        deal_b3_3 = by_id['sb-a1-b3-3']['deal_results'][0]
+        self.assertEqual(deal_b3_2['fields']['volume_wan'], 2000.0)
+        self.assertEqual(deal_b3_3['fields']['volume_wan'], 3000.0)
+        self.assertNotEqual(deal_b3_2['deal_id'], deal_b3_3['deal_id'])
         self.assertEqual(by_id['sb-a1-b3-3']['final_results'][0]['status'], 'filled')
 
     def test_derive_session_key_variants(self):

@@ -87,7 +87,7 @@ def test_new_allocation_replaces_same_total_then_single_amount_clears_old_parts(
 
 
 @pytest.mark.parametrize('raw', [
-    '金额改为3,50万', '金额改成1,23,456万', '金额改为3,500.25元', '金额改为1e+0.5万',
+    '金额改为3,50万', '金额改成1,23,456万', '金额改为0元', '金额改为1e+0万',
     '金额改为2k++', '金额改为1e+-500万', '金额改为2.50，利率1.25', '收款账号尾号改为5566，金额不变',
     '押券面额改成3000万', '票面利率改为2.5%', '质押率改为89%', '产品编号改为3701',
 ])
@@ -170,9 +170,10 @@ def test_same_party_confirmation_with_demonstrative_is_blocked():
 
 
 def test_amount_guard_rejects_bad_grouping_and_below_min_part():
-    for raw in ('3,50万', '1,23,456万', '1.5亿+0.5万'):
+    for raw in ('3,50万', '1,23,456万', '1.5亿+0万'):
         with pytest.raises(ValueError):
             amount_to_wan(raw)
+    assert amount_to_wan('1.5亿+0.5万') == 15000.5
     assert amount_to_wan('1e+8000++2.4') == 42000
 
 

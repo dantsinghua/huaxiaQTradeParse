@@ -264,7 +264,10 @@ def test_recall_copy_leaves_booking_untouched_but_explicit_cancel_is_effective()
     _check_credit(kept, _only(booked['inquiries'])['inquiry_id'])
     _, active = _spot(5, SECOND, kept)
     new = active['inquiries'][-1]
-    response, cancelled = _spot(6, '撤单', active)
+    bare_resp, bare_state = _spot(6, '撤单', active)
+    assert 'NO_TARGET' in bare_resp['message_analysis']['gate_reasons']
+    assert next(i for i in bare_state['inquiries'] if i['inquiry_id'] == new['inquiry_id'])['status'] != 'cancelled'
+    response, cancelled = _spot(7, '撤单', active, reply_to_message_id='i5')
     assert not response['message_analysis'].get('ignored_reason')
     assert next(i for i in cancelled['inquiries'] if i['inquiry_id'] == new['inquiry_id'])['status'] == 'cancelled'
     assert cancelled['deals'] == booked['deals']
@@ -412,7 +415,8 @@ def test_next_day_private_reply_keeps_trade_instant_on_both_outputs(reference, i
     ('本方户名改为' + REVISED, {'reply_reference': {'message_id': 'other'}}),
     ('本方户名改为' + REVISED, {'reply_to_message_id': 'i1',
                                 'reply_snapshot': {'message_id': 'i1', 'raw_text': '另一笔委托'}}),
-    ('净价改为101.9', {'reply_to_message_id': 'i1'}),
+    ('净价改为101.9', {}),
+    ('方向改为ofr', {'reply_to_message_id': 'i1'}),
 ])
 def test_next_day_implicit_or_invalid_reference_cannot_edit_trade(instruction, reference):
     _, before = _spot(1, TICKET, message_time=TRADE_STAMP)
@@ -493,16 +497,28 @@ SCREEN = '3.8Y 252731.SH 25海泽03 --/2.27 3000万 AAA 中债估值2.23 10:17:0
 def test_formatted_counter_market_screen_does_not_mutate_live_quote(screen, opening):
     _, active = _spot(1, opening)
     result, state = _spot(2, screen, active)
-    assert not any(result.get(k) for k in BUSINESS_KEYS)
-    assert result['message_analysis'].get('ignored_reason')
+    multi_bond = '\n' in screen
+    if multi_bond:
+        # 2026-12-23 口径：多券制式盘口分档保留为行情，但后到的独立行情不得改写原有议价。
+        assert not result['message_analysis'].get('ignored_reason')
+        assert len(result['quote_results']) == 2
+        assert not result['deal_results'] and not result['amendment_results']
+        assert len(state['quotes']) == len(active['quotes']) + 2
+    else:
+        assert not any(result.get(k) for k in BUSINESS_KEYS)
+        assert result['message_analysis'].get('ignored_reason') == 'MARKET_SCREEN'
+        assert state['quotes'] == active['quotes']
     assert not result['message_analysis'].get('target_inquiry_ids')
-    assert state['quotes'] == active['quotes']
     assert state['inquiries'] == active['inquiries']
     assert 'i2' in state['seen_message_ids']
     message = _message(3, PLAIN_OFR)
     replay = prepare_spot_context(json.dumps(message), history_json=json.dumps([_message(2, screen)]))
     _, restored = _decode(replay)
-    assert _only(restored['quotes'])['source_message_id'] == 'i3'
+    if multi_bond:
+        assert len(restored['quotes']) == 3
+        assert restored['quotes'][-1]['source_message_id'] == 'i3'
+    else:
+        assert _only(restored['quotes'])['source_message_id'] == 'i3'
     assert _only(restored['inquiries'])['fields']['counter_market_source_message_id'] == 'i3'
 
 
@@ -592,13 +608,14 @@ def test_private_short_name_reopens_non_last_ticket_as_new_bid(source):
     assert result['message_analysis']['target_inquiry_ids'] == [inquiry['inquiry_id']]
     fields = inquiry['fields']
     assert (fields['bond_name'], fields['bond_code'], fields['market']) == (FULL, '252731', 'SH')
-    assert (fields['our_direction'], fields['yield_pct'], fields['volume_wan']) == ('bid', 2.245, 2000)
+    # 2026-12-23 业务裁决（原第 246 条）：本方“退245再出2000”从原成交取券与锚点价，产生新的本方 OFR。
+    assert (fields['our_direction'], fields['yield_pct'], fields['volume_wan']) == ('ofr', 2.245, 2000)
     assert not fields.get('filled_volume_wan')
     assert not result['deal_results']
     assert not any(a.get('target_type') == 'deal' for a in result['amendment_results'])
     assert after['deals'] == state.get('deals', [])
     row = _only(result['business_rows'])
-    assert (row['our_direction'], row['our_price'], row['our_volume_wan']) == ('bid', 2.245, 2000)
+    assert (row['our_direction'], row['our_price'], row['our_volume_wan']) == ('ofr', 2.245, 2000)
 
 
 @pytest.mark.parametrize('invalid', ['other_counterparty', 'other_day', 'future', 'ambiguous', 'interruption'])
@@ -672,7 +689,8 @@ def test_short_reference_uses_trade_evidence_even_when_only_deals_remain(stage):
     result, after = _spot(3, REOPEN, retained, 'sent', **PRIVATE_PAIR)
     inquiry = _only(after['inquiries'])
     assert (inquiry['fields']['bond_code'], inquiry['fields']['bond_name']) == ('252731', FULL)
+    # 2026-12-23 业务裁决（原第 246 条）：本方“退245再出2000”对应本方 OFR。
     assert (inquiry['fields']['our_direction'], inquiry['fields']['yield_pct'],
-            inquiry['fields']['volume_wan']) == ('bid', 2.245, 2000)
+            inquiry['fields']['volume_wan']) == ('ofr', 2.245, 2000)
     assert inquiry['inquiry_id'] != previous.get('inquiry_id')
     assert after['deals'] == booked['deals'] and not result['deal_results']

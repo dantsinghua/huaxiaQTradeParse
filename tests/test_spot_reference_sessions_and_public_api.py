@@ -92,17 +92,27 @@ class SpotEngineRuleTests(unittest.TestCase):
         st = process_spot_message(_m('d1', '23国开1 ofr 2.01 2000', 'sent'))['state']
         snap = {'message_id': 'd1', 'raw_text': '23国开1 ofr 2.80 2000', 'content_type': 'text', 'message_direction': 'sent', 'message_time': ''}
         out = process_spot_message(_m('d2', '95', 'received', minute=1, reply_to_message_id='d1', reply_snapshot=snap), st)
+        # 2026-12-23 口径（docs/私聊报价与成交上下文实施说明-20261223.md 第 2.6 节 / test_private_conversation_states.py）：
+        # 引文快照与会话内已知原文冲突时记 REPLY_SNAPSHOT_DIVERGED 并待核拦截，不得以冲突快照改写价格。
         self.assertIn('REPLY_SNAPSHOT_DIVERGED', [i['code'] for i in out['issues']])
-        self.assertEqual(_inq(out, '23国开1')['counter_yield_pct'], 2.95)
+        self.assertEqual(out['processing_status'], 'needs_clarification')
+        self.assertIsNone(_inq(out, '23国开1')['counter_yield_pct'])
 
     def test_reply_context_links_when_state_links_lost(self) -> None:
         st = process_spot_message(_m('e1', 'ofr\n23国开1 2.01 2000\n25光创Y1 2.15 3000', 'sent'))['state']
         inq_id = next(i['inquiry_id'] for i in st['inquiries'] if i['fields']['bond_name'] == '25光创Y1')
         st['message_quote_links'] = {}
-        ctx = {'message_id': 'e1-other-id', 'inquiries': [{'inquiry_id': inq_id, 'bond_name': '25光创Y1', 'yield_pct': 2.15}]}
-        out = process_spot_message(_m('e2', '12', 'received', minute=1, reply_to_message_id='e1-other-id', reply_context=ctx), st)
+        # 2026-12-23 口径（huaxia/spot_bond_context.py _build_reference_context / test_private_conversation_states.py）：
+        # reply_context 必须与真实消息号一致才能在 message_quote_links 丢失时恢复；伪造/不一致消息号按冲突拦截。
+        genuine_ctx = {'message_id': 'e1', 'inquiries': [{'inquiry_id': inq_id, 'bond_name': '25光创Y1', 'yield_pct': 2.15}]}
+        out = process_spot_message(_m('e2', '12', 'received', minute=1, reply_to_message_id='e1', reply_context=genuine_ctx), copy.deepcopy(st))
         self.assertEqual(_inq(out, '25光创Y1')['counter_yield_pct'], 2.12)
         self.assertIsNone(_inq(out, '23国开1')['counter_yield_pct'])
+        forged_ctx = {'message_id': 'e1-other-id', 'inquiries': [{'inquiry_id': inq_id, 'bond_name': '25光创Y1', 'yield_pct': 2.15}]}
+        blocked = process_spot_message(_m('e2', '12', 'received', minute=1, reply_to_message_id='e1-other-id', reply_context=forged_ctx), copy.deepcopy(st))
+        self.assertIn('REPLY_SNAPSHOT_DIVERGED', [i['code'] for i in blocked['issues']])
+        self.assertEqual(blocked['processing_status'], 'needs_clarification')
+        self.assertIsNone(_inq(blocked, '25光创Y1')['counter_yield_pct'])
 
     def test_deal_locked_against_reference_patch(self) -> None:
         st = process_spot_message(_m('f1', '23国开1 ofr 2.01 2000', 'sent'))['state']

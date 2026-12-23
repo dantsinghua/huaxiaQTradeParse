@@ -82,8 +82,17 @@ class MoneyExportTests(TestCase):
         self.assertTrue(lookup.match_warning)
         self.assertTrue(lookup.unavailable)
         parser = MoneyWorkflowParser(SimpleNamespace(parse=fail), fuzzy_service=lookup)
-        with self.assertRaises(TimeoutError):
+        # 2026-12-23 口径（tester_batch.py）：缺少幂等键 message_id 直接拒收 MESSAGE_ID_REQUIRED，且同样清除上一轮检索告警。
+        from huaxia.context_client import DifyRunError
+        with self.assertRaises(DifyRunError):
             parser({'message_time': '', 'conversation_id': 'sim'})
+        self.assertFalse(lookup.unavailable)
+        self.assertFalse(lookup.match_warning)
+
+        lookup.unavailable = True
+        lookup.match_warning = 'stale'
+        with self.assertRaises(TimeoutError):
+            parser({'message_id': 'm-fail-1', 'message_time': '', 'conversation_id': 'sim'})
         self.assertFalse(lookup.unavailable)
         self.assertFalse(lookup.match_warning)
 

@@ -677,7 +677,7 @@ class PrivateSpotState(unittest.TestCase):
         self.assertEqual(s['deals'][0]['inquiry_id'], s['inquiries'][0]['inquiry_id'])
         self.assertTrue(s['inquiries'][0]['deal_locked'])
         for last in ('只要审批通过，先成交1000万','先成1000万吗','不是成交1000万','先成3000万',
-                     '先成1000万，按2.32','农行我拿1000万，2.18成交','先成5000元'):
+                     '先成1000万，按2.32','农行我拿1000万，2.18成交','先成0万'):
             with self.subTest(last=last):
                 self.assertFalse(run(base[0],msg(last,2,True))['state']['deals'])
         self.assertFalse(run(base[0],'先成1000万')['state']['deals'])
@@ -905,7 +905,7 @@ class PrivateSpotState(unittest.TestCase):
         self.assertEqual(len(z['message_analysis']['context_delta']['segments']),2)
         self.assertEqual([c['target_ids'][0] for c in z['message_analysis']['context_delta']['segments']],
                          [d['deal_id']for d in z['state']['deals']])
-        for bad in ('农行改2500万，招行改0.5万','农行改2500万，浦发改3000万','农行改2500万，农行改3000万'):
+        for bad in ('农行改2500万，招行改0万','农行改2500万，浦发改3000万','农行改2500万，农行改3000万'):
             self.assertEqual(volumes(run(m,bad)['state']),[2000,1000])
 
     def test_mixed_quote_and_receipt_have_separate_roots(self):
@@ -1156,7 +1156,7 @@ class PrivateSpotState(unittest.TestCase):
     def test_negative_and_relative_amount_on_deal(self):
         first=msg(TICKET,1,True)
         for phrase,total in [('量不增加300万',1500),('增加300万',1800),('减少300万',1200),('减到300万',300),
-                             ('改为3,500.25万',3500.25),('改0.5万',1500),('改3000，量不变',1500)]:
+                             ('改为3,500.25万',3500.25),('改0.5万',0.5),('改0万',1500),('改3000，量不变',1500)]:
             with self.subTest(phrase=phrase):
                 result=run(first,msg(phrase,2,False,1))
                 self.assertEqual(volumes(result['state']),[total])

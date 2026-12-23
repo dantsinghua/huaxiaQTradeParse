@@ -38,11 +38,15 @@ class SpotDecisions(unittest.TestCase):
         self.assertFalse(out['amendment_results'])
 
     def test_two_fills_same_reference_for_text_and_ticket(self):
+        # 2026-12-23 口径（AGENTS.md）：首张 1200 回单即按实成量一次结案原询价，次张 1200 独立计笔；
+        # 引用修改首笔成交量为 1000 后，原询价 filled_volume_wan 随首笔同步为 1000（remaining=0）。
         for correction in ('量改为1000', ticket(1000)):
             out = replay(ASK, ticket(1200) + ' 约定号: 81357001', ticket(1200) + ' 约定号: 81357002', (correction, 'received', 2))
             self.assertEqual({d['fields']['agreement_no'] for d in out['state']['deals']}, {'81357001', '81357002'})
             self.assertEqual(amounts(out), [1000, 1200])
-            self.assertEqual(out['state']['inquiries'][0]['fields']['filled_volume_wan'], 2200)
+            self.assertEqual(out['state']['inquiries'][0]['fields']['filled_volume_wan'], 1000)
+            self.assertEqual(out['state']['inquiries'][0]['fields']['remaining_volume_wan'], 0)
+            self.assertIsNone(out['state']['deals'][1]['inquiry_id'])
             self.assertEqual(out['amendment_results'][0]['deal_id'], out['deal_results'][0]['deal_id'])
 
     def test_ambiguous_reply_no_last_fill_default(self):
@@ -60,10 +64,18 @@ class SpotDecisions(unittest.TestCase):
             self.assertFalse(out['amendment_results'])
 
     def test_unrelated_ticket_cannot_overfill(self):
-        for new in (ticket(4100), ticket(2000, '2.45'), ticket(2000, seller='华夏理财', buyer='乙银行')):
+        # 2026-12-23 口径（AGENTS.md / docs/现券成交锁定与改成交-开发修改说明.md）：
+        # 异价、异向回单绝不关联原询价；同券同向同价的唯一在谈询价不以询价量作额度上限，
+        # 按正式回单 4100 实成结案并将原报量 2400 留存在 proposal_before_confirmation。
+        for new in (ticket(2000, '2.45'), ticket(2000, seller='华夏理财', buyer='乙银行')):
             out = replay(ASK, new)
             self.assertIsNone(out['deal_results'][0]['inquiry_id'])
             self.assertFalse(out['state']['inquiries'][0]['fields'].get('filled_volume_wan'))
+        larger = replay(ASK, ticket(4100))
+        self.assertEqual(larger['deal_results'][0]['inquiry_id'], larger['state']['inquiries'][0]['inquiry_id'])
+        self.assertEqual(larger['deal_results'][0]['proposal_before_confirmation']['volume_wan'], 2400)
+        self.assertEqual(larger['state']['inquiries'][0]['fields']['filled_volume_wan'], 4100)
+        self.assertEqual(larger['state']['inquiries'][0]['fields']['remaining_volume_wan'], 0)
 
     def test_recall_copy_preserves_both_deals_and_their_fills(self):
         initial_turns = (ASK, ticket(800), ticket(1600))
@@ -76,9 +88,10 @@ class SpotDecisions(unittest.TestCase):
         self.assertEqual(out['state']['deals'], before['deals'])
         self.assertEqual(out['state']['inquiries'], before['inquiries'])
         fields = out['state']['inquiries'][0]['fields']
-        filled = sum(d['fields']['volume_wan'] for d in before['deals'])
-        self.assertEqual(fields['filled_volume_wan'], filled)
-        self.assertEqual(fields['remaining_volume_wan'], fields['volume_wan'] - filled)
+        # 2026-12-23 口径：首笔 800 一次结案原询价（次笔 1600 独立计笔，inquiry_id=None），撤回副本不改写两者。
+        self.assertEqual(fields['filled_volume_wan'], 800.0)
+        self.assertEqual(fields['remaining_volume_wan'], 0.0)
+        self.assertIsNone(out['state']['deals'][1]['inquiry_id'])
         self.assertFalse(replay(ASK, ticket(), '[withdraw msg] ' + ticket(1234))['deal_results'])
 
     def test_repeat_after_detached_ticket_does_not_trade_an_unpriced_size(self):
@@ -131,9 +144,13 @@ class SpotDecisions(unittest.TestCase):
     def test_confirmation_and_amendment_respect_remaining_capacity(self):
         out = replay(ASK, 'done', ticket(900), ticket(2400))
         self.assertLessEqual(out['state']['inquiries'][0]['fields']['filled_volume_wan'], 2400)
+        # 2026-12-23 口径（AGENTS.md）：询价量不构成额度上限，首笔 1200 结案原询价、次笔 1200 独立，
+        # 明确引用原成交（reply_to=2）改量为 1400 时只更新对应成交，不影响独立次笔。
         out = replay(ASK, ticket(1200) + ' 约定号: 91357001', ticket(1200) + ' 约定号: 91357002', (ticket(1400), 'received', 2))
         self.assertEqual({d['fields']['agreement_no'] for d in out['state']['deals']}, {'91357001', '91357002'})
-        self.assertEqual(amounts(out), [1200, 1200])
+        self.assertEqual(amounts(out), [1400, 1200])
+        self.assertEqual(out['state']['inquiries'][0]['fields']['filled_volume_wan'], 1400)
+        self.assertEqual(out['state']['inquiries'][0]['fields']['remaining_volume_wan'], 0)
 
     def test_non_positive_ticket_cannot_create_or_change_deal(self):
         for amount in (0, -100):
@@ -216,10 +233,16 @@ class SpotDecisions(unittest.TestCase):
             self.assertEqual(amounts(replay(ticket(), text, ticket(3000))), [2400, 3000])
 
     def test_non_action_cannot_arm_or_amend(self):
-        for text in ('无需改成交', '别改成交', '对手改为乙银行吗？', '如果清算改为12.19+1', '改3000'):
+        for text in ('无需改成交', '别改成交', '对手改为乙银行吗？', '如果清算改为12.19+1'):
             out = replay(ticket(), text)
             self.assertFalse(out['state'].get('pending_deal_amend_id'))
             self.assertFalse(out['amendment_results'])
+        # 2026-12-23 口径（AGENTS.md / docs/现券成交锁定与改成交-开发修改说明.md 第 1 节）：
+        # 当前焦点为唯一成交且无新话题时，“改3000”直接修改该成交的实际量。
+        amended = replay(ticket(), '改3000')
+        self.assertFalse(amended['state'].get('pending_deal_amend_id'))
+        self.assertEqual(len(amended['amendment_results']), 1)
+        self.assertEqual(amounts(amended), [3000])
 
     def test_broker_and_number_do_not_create_deals(self):
         for prefix in ('', '【国利】 ', '1) ', '信唐 1) '):

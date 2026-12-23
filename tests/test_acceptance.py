@@ -223,12 +223,13 @@ class NumbersAndImagesAcceptance(unittest.TestCase):
 
     def test_contract_amount_table(self):
         for raw, expected in [('5k', 5000), ('1.25kw', 1250), ('2e', 20000), ('3亿', 30000),
-                              ('3000', 3000), ('10000元', 1), ('5万元', 5), ('0.5亿元', 5000), ('１，０００Ｗ', 1000)]:
+                              ('3000', 3000), ('10000元', 1), ('5000元', 0.5), ('1000元', 0.1), ('0.1万', 0.1),
+                              ('5万元', 5), ('0.5亿元', 5000), ('１，０００Ｗ', 1000)]:
             with self.subTest(raw=raw):
                 self.assertEqual(guard.amount_to_wan(raw), expected)
 
     def test_amount_negative_or_ambiguous_rejected(self):
-        for raw in ('-1万', '1000元', '5000元', '3000+1+3亿', 'nan', 'inf'):
+        for raw in ('-1万', '0万', '3000+1+3亿', 'nan', 'inf'):
             with self.subTest(raw=raw), self.assertRaises(ValueError):
                 guard.amount_to_wan(raw)
 

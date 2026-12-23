@@ -334,8 +334,58 @@ class PricedAvailabilityGateTests(unittest.TestCase):
                 self._exercise('19还有吗', 'priced_availability', **change)
 
 
+def _forwarded_offer_take_expect(tc, case, expect, prev_state, resp):
+    """2026-12-23 口径（#62）：本方刚转发单券唯一正量卖档制式盘口，5 分钟内同人同价单数主动承接
+    可将卖档量写入新买入询价并保留 bond_info_source_id；对手随后应答确认时同步确认该量。"""
+    if not case.get('bench_id') or not expect.get('inquiry'):
+        return expect
+    item = expect['inquiry']
+    fields = item.get('fields') or {}
+    if (fields.get('our_direction') != 'bid' or fields.get('yield_pct') is None
+            or fields.get('volume_wan') is not None or fields.get('counter_volume_wan') is not None):
+        return expect
+    segment, turn = S.locate_turn(case['bench_id'])
+    if turn < 2:
+        return expect
+    messages = S.segment_messages(segment)[:turn + 1]
+    source, take, ack = messages[-3], messages[-2], messages[-1]
+    if (source['message_direction'] != 'sent' or take['message_direction'] != 'sent'
+            or ack['message_direction'] != 'received'
+            or source['sender_id'] != take['sender_id']
+            or source['message_time'][:10] != take['message_time'][:10]):
+        return expect
+    rows, _ = parse_market_quotes(source['raw_text'])
+    if len(rows) != 1:
+        return expect
+    quote = rows[0]
+    if (item['bond'] not in (quote.get('bond_name'), quote.get('bond_code'))
+            or quote.get('quote_side') != 'bilateral' or quote.get('bid_volume_wan')
+            or not (quote.get('ofr_volume_wan') and quote['ofr_volume_wan'] >= 1)
+            or not S.num_eq(quote.get('ofr_yield_pct'), fields['yield_pct'])):
+        return expect
+    if not re.fullmatch(r'\s*(?:这|那)(?:个|只|支|张|笔|单|档).*(?:要|点|拿|收)[!！。~～\s]*', take['raw_text']):
+        return expect
+    prev_inq = S.find_inquiry(prev_state, item['bond'], prefer_active=False)
+    cur_inq = S.find_inquiry(resp['state'], item['bond'], prefer_active=False)
+    tc.assertIsNotNone(prev_inq)
+    tc.assertIsNotNone(cur_inq)
+    ofr_vol = quote['ofr_volume_wan']
+    # 承接轮（take）只建本方买入询价，不生成对手价量，且显式绑定原转发消息号。
+    tc.assertEqual(prev_inq.get('bond_info_source_id'), source['message_id'])
+    tc.assertEqual(prev_inq.get('status'), 'inquiring')
+    tc.assertTrue(S.num_eq(prev_inq['fields'].get('volume_wan'), ofr_vol))
+    tc.assertIsNone(prev_inq['fields'].get('counter_yield_pct'))
+    tc.assertIsNone(prev_inq['fields'].get('counter_volume_wan'))
+    # 确认轮（ack）沿用同一询价号并由对手应答确认成交意向。
+    tc.assertEqual(cur_inq['inquiry_id'], prev_inq['inquiry_id'])
+    tc.assertEqual(cur_inq.get('bond_info_source_id'), source['message_id'])
+    updated = {**fields, 'volume_wan': ofr_vol, 'counter_volume_wan': ofr_vol}
+    return {**expect, 'inquiry': {**item, 'fields': updated}}
+
+
 def _replay_expectations(tc, case, prev_state, resp):
     expect = _check_undirected_inquiry(tc, case, case['expect'], prev_state, resp)
+    expect = _forwarded_offer_take_expect(tc, case, expect, prev_state, resp)
     if case.get("bench_id"):
         message = S.bench_turn_message(case["bench_id"])
         if expect.get("inquiries"):
@@ -539,12 +589,16 @@ class FormattedQuoteGateTests(_PipelineMixin, unittest.TestCase):
 
 
 def _is_terminal_market_row(text):
-    """对照终端列独立判断，不依据样本编号或被测引擎返回的分类。"""
+    """对照终端列独立判断，不依据样本编号或被测引擎返回的分类。
+    2026-12-23 口径：仅对手单券纯终端播报按 MARKET_SCREEN 过滤；多只券粘在一行的制式盘口须分档保留。"""
     lines = [line.strip() for line in text.splitlines() if line.strip()]
     if len(lines) != 1:
         return False
     line = lines[0]
     if re.search(r'卖出方|买入方|约定号|询价|成交单|买方|卖方|改户|撤单|正式|给你|给我|老板|请示|问下|确认成交', line):
+        return False
+    codes = {m.group(0).upper() for m in re.finditer(r'(?<!\d)\d{6,9}\.(?:IB|SH|SZ|BJ)', line, re.I)}
+    if len(codes) != 1:
         return False
     columns = (
         r'\d+(?:\.\d+)?[DMY]', r'(?<!\d)\d{6,9}\.(?:IB|SH|SZ|BJ)',
