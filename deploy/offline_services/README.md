@@ -1,13 +1,13 @@
-# 华夏理财现券与资金解析离线包（20261218 R3 候选）
+# 华夏理财现券与资金解析离线包（20261223 R4）
 
-适用于 Linux x86_64。同机运行两个程序：接收服务监听 `18181`，测试台监听 `18182`，接收服务另在回环地址 `127.0.0.1:18185` 开放内部测试通道（不对外暴露）。版本、依赖轮包和 Dify 工作流摘要见 `VERSION.json`。
+适用于 Linux x86_64（CentOS/RHEL 7，GLIBC ≥ 2.17）。同机运行两个程序：接收服务监听 `18181`（并在回环地址 `127.0.0.1:18185` 开放内部测试通道，不对外暴露），测试台监听 `18182`。包内自带便携 Python 3.12.12（含 `libgcc_s.so.1`）、全部锁定依赖轮包（`vendor/`）以及零外网 CDN 的完整前后端资源。版本、依赖和工作流摘要见 `VERSION.json`。
 
-## 从 R2 升级前先核对
+## 本版升级要点（免改 Dify · 免重配 crontab）
 
-1. 18181、18182 和两份 Dify 1.18 工作流需要配套切换。长会话状态和结果可能带有 `_hx_archive_v1`。旧处理器只读取外层摘要会漏掉早期档位。先备份现行应用并将新工作流导入隔离应用，验收后再一起切换。
-2. 资金和现券的代码节点使用 Python 标准库。现场先核对沙箱版本，分别执行两份工作流的文本、图片、长会话和重复消息。资金跟踪页需展开“验证会话与来源”和“校验事件并更新要素版本”，确认有实际输出且没有位置参数警告。若节点仍失败，保留节点编号、发布版本、运行号及脱敏错误类型。
-3. 本包更新长会话引用、资金报价编号、押券匹配提示、重试与连接释放、共享跑批预算和文件校验。此包包含双服务及运行依赖。独立数据同步器、命令行跑批工具、Dify 和沙箱镜像单独管理。
-4. 不需要重建 ES，也不需要迁移数据库。确认现用索引、配置及数据目录。升级前结束在途跑批，先导出未下载的结果。回退时两份应用和服务一起恢复，使用升级前的状态备份，避免用旧程序读取新版长会话。
+1. **零 Dify 新配置 / 零 Dify 修改依赖**：本包升级仅替换 `18181`、`18182`、`18185` 服务程序与前端资源，**不依赖行内 Dify 改动任何配置、容器或数据库**。即使行内 Dify 仍运行旧版（如 2026-12-16 R2）已发布工作流，`18181/18185` 会自动裁剪超长 `preceding_private_messages` 保持 `message_json < 100,000` 字符并在宿主侧兼容旧工作流输出；若运行中遇到 Dify 不通或执行异常，`18182` 跑批会自动切换本地纯规则「降级跑批」并给出状态提示。
+2. **完全兼容既有 `/data/huaxia_runtime/current` + `ctl.sh` + `crontab` 守护**：不改动包内任何文件（`SHA256SUMS` 保持完整），进程命令行、PID/回执路径（`run/`）及 `./status.sh` 退出码（`0`/`3`/`1`）与上一版完全一致。已配置 `crontab` 自愈的环境，升级时只需切换 `/data/huaxia_runtime/current` 软链并执行 `/data/huaxia_runtime/ctl.sh restart`，**无需重新配置 `crontab` 或修改 `ctl.sh`**。
+3. **本版核心新增与修复**：新增跑批任务列表页、三合一新增跑批弹窗、模糊匹配跑批（1 列/2 列模板、`top_k` 1–10、实体类型多选与双下载）、Dify 异常自动切换本地纯规则「降级跑批」（严格区分程序异常「已出错」与标注对比「不一致」）、ES 内置机构简称固化映射（仅 `institution`）与全类型通用字数差排序、本方交易员 UIN 配置与双模板（旧 5 列 + 终端 7/8/9 列）支持、消息时间正序，以及现券/资金全量 P0/P1 规则收敛和 Linux 3.10 停服 `PermissionError` 竞态修复。
+4. **旧版数据完整留存**：不需要重建 ES，也不需要迁移数据库。保留旧版本目录与既有持久化目录（`outputs/`、`logs/`、`run/` 或外置 `/data/huaxia_runtime/` 软链），升级前先导出内存中尚未下载的跑批结果。
 
 ## 首次安装
 
@@ -54,24 +54,31 @@ cd huaxia-services
 
 等效入口均为 `./service-ctl.sh <action>`。日志位于 `logs/`，PID 位于 `run/`，运行数据位于 `outputs/msg_receiver_runtime/` 与 `outputs/msg_tester_runtime/`。
 
-## 从旧版升级
+## 从旧版升级（已配 `ctl.sh` + `crontab` 场景免重配定时任务）
 
-1. **停前备份**：导出测试台内存中尚未下载的跑批结果；备份旧目录的 `msg_receiver.env`、`msg_tester_web.env`、密钥文件（`*.key`）、`outputs/`、`run/tester-internal.key`（如有）。如需文件级备份 SQLite，先停写并关闭服务，同时保留 WAL 配套文件。
-2. **导入新版 Dify 1.18 工作流**：在 Dify 1.18 控制台分别导入随包 `dify/huaxia-spot-bond-context.yml`（现券）与 `dify/huaxia-context.yml`（资金），核对各 LLM 节点模型（预置 `Qwen3.8-27B`，按行内实际名称调整）并**点击发布**，记录应用 Base URL（含 `/v1`）与 API Key。
-3. **解压新版并校验**。解压到独立新目录（如 `$HOME/hx90/20261218-r3`），保留旧目录。在新目录依次执行 `./verify.sh`、`./selftest.sh`。
-4. **停旧服务**：在旧目录（或新目录）执行 `./stop.sh`，随后执行 `./status.sh` 确认 18181/18182/18185 均已停止（退出码 3）。
-5. **迁移并更新配置**：
-   - 将旧版 `msg_receiver.env`、`msg_tester_web.env`、密钥文件复制到新目录，并按需迁移 `outputs/msg_receiver_runtime`、`outputs/msg_tester_runtime`（注意核对 `tester.env` 与密钥相对路径）。
-   - **配置核对（`msg_tester_web.env`）**：删除或替换遗留的 `MSG_TESTER_BATCH_MODE=dsl` / `MSG_TESTER_MONEY_BATCH_MODE=dsl`，保持 `MSG_TESTER_BATCH_MODE=dify`（`MSG_TESTER_MONEY_BATCH_MODE` 留空继承 `dify` 或显式设为 `dify`）。同机部署且已配对 `MSG_TESTER_INTERNAL_PORT` 与 `MSG_TESTER_INTERNAL_KEY` 时，测试台的模拟、联网与跑批测试（`/batch`、`/batch#money`）统一经私有回放通道复用接收端 `tester.env` / `msg_receiver.env` 的 `DIFY_SPOT_BOND_*` 与 `DIFY_MONEY_*` 配置，**无需**在 `msg_tester_web.env` 重复填写第二套 `MSG_TESTER_*BATCH_DIFY_URL` / `KEY_FILE`（仅当作为独立离线开发工具或不走私有回放通道兼容旧表时才按需配置）。
-   - **必核项（`msg_receiver.env` / `tester.env`）**：确认 `DIFY_SPOT_BOND_BASE_URL` / `DIFY_SPOT_BOND_API_KEY`、`DIFY_MONEY_BASE_URL` / `DIFY_MONEY_API_KEY` 已指向刚刚发布的新版 Dify 1.18 工作流。
-6. **配置校验与启动**：在新目录执行 `./check-config.sh` → `./dify-check.sh` → `./es-check.sh` → `./start.sh` → `./status.sh`。
-7. **页面回归验收**：打开 `http://<主机>:18182/`，分别在「现券解析」「资金解析」「跑批测试」抽样验证一条消息，确认页面显示真实 Dify 运行号（`run_id`）且无 503 报错。
+1. **停前备份**：导出测试台内存中尚未下载的跑批结果；保留旧版本目录不覆盖，备份旧目录的 `msg_receiver.env`、`msg_tester_web.env`、密钥文件（`*.key`）及数据库/运行数据目录。
+2. **解压新版并离线自检**（旧服务保持运行，零中断）：解压到全新目录（如 `$HOME/hx90/r20261223`），依次执行 `./verify.sh`、`./selftest.sh`。
+3. **迁移配置与外置数据软链**：
+   - 将旧版 `msg_receiver.env`、`msg_tester_web.env`、密钥文件复制到新目录；若现场使用 `/data/huaxia_runtime/` 存放持久化数据，按既有方式建立 `logs`、`outputs`、`run` 软链（确保目标目录已存在，旧版数据 100% 留存）。
+   - **配置核对（`msg_tester_web.env`）**：若由 R2 旧模板升级，删除或替换遗留的 `MSG_TESTER_BATCH_MODE=dsl` / `MSG_TESTER_MONEY_BATCH_MODE=dsl`（可执行 `sed -i 's/^MSG_TESTER_BATCH_MODE=dsl$/MSG_TESTER_BATCH_MODE=dify/; s/^MSG_TESTER_MONEY_BATCH_MODE=dsl$/MSG_TESTER_MONEY_BATCH_MODE=/' msg_tester_web.env`），保持 `MSG_TESTER_BATCH_MODE=dify`。同机部署且已配对 `MSG_TESTER_INTERNAL_PORT` 与 `MSG_TESTER_INTERNAL_KEY` 时，测试台的模拟、联网与跑批测试（`/batch`）统一经私有回放通道 `18185` 复用接收端 `tester.env` / `msg_receiver.env` 的 `DIFY_SPOT_BOND_*` 与 `DIFY_MONEY_*` 配置，**无需**修改 Dify 或重复填写第二套跑批密钥。
+   - **必核项（`msg_receiver.env` / `tester.env`）**：保持既有 `DIFY_SPOT_BOND_BASE_URL` / `DIFY_SPOT_BOND_API_KEY`、`DIFY_MONEY_BASE_URL` / `DIFY_MONEY_API_KEY` 指向行内现有 Dify 1.18 应用（若未来由 Dify 团队按需更新工作流，再导入随包 `dify/` 中默认模型名 `Qwen3.8-27B` 的 YAML 并发布即可；本次升级非必选）。
+4. **切流前预检**：在新目录执行 `./verify.sh && ./check-config.sh && ./dify-check.sh && ./es-check.sh`。
+5. **2 行原子切流（已部署 `/data/huaxia_runtime/ctl.sh` 与 `crontab` 时）**：
+   ```sh
+   ln -sfn "$HOME/hx90/r20261223/huaxia-services" /data/huaxia_runtime/current
+   /data/huaxia_runtime/ctl.sh restart && /data/huaxia_runtime/ctl.sh status
+   ```
+   确认输出 `watchdog=active`、`ready=yes` 且 `crontab -l` 未变更。未使用 `ctl.sh` 时，在旧目录执行 `./stop.sh` 后在新目录执行 `./start.sh && ./status.sh`。
+6. **页面回归验收**：打开 `http://<主机>:18182/` 与 `http://<主机>:18182/batch`，验证「模糊匹配」（如机构查 `工银南京`）、「跑批测试」默认列表与新增弹窗、「现券解析」「资金解析」。
 
 ## 回退步骤
 
-1. 在新版目录执行 `./stop.sh`，运行 `./status.sh` 确认端口完全释放。
-2. 若在 Dify 上覆盖了旧工作流，在 Dify 控制台切回旧版发布版本或重新导入旧版 DSL 并发布。
-3. 切回保留的旧安装目录执行 `./start.sh` 与 `./status.sh`。新旧实例严禁同时写同一数据库。
+- **已部署 `ctl.sh` 时（2 行秒级回退）**：
+  ```sh
+  ln -sfn "$HOME/hx90/<旧版本目录>/huaxia-services" /data/huaxia_runtime/current
+  /data/huaxia_runtime/ctl.sh restart && /data/huaxia_runtime/ctl.sh status
+  ```
+- **未使用 `ctl.sh` 时**：在新目录执行 `./stop.sh` 确认端口释放，再切回保留的旧目录执行 `./start.sh && ./status.sh`。新旧实例严禁同时写同一数据库。
 
 ## ES 检查与数据安全说明
 

@@ -558,7 +558,7 @@ def locate(name, port):
 def unchanged(name, identity):
     try:
         return identify(name, identity.pid) == identity
-    except (FileNotFoundError, ProcessLookupError):
+    except (FileNotFoundError, ProcessLookupError, PermissionError, OSError):
         return False
 
 

@@ -63,12 +63,20 @@ from huaxia.msg_receiver_service import load_env_file
 from huaxia.bond_identity import bond_lookup_key
 from huaxia.money_fields import MONEY_DOMAIN, money_view_rows
 from huaxia.repo_parser.money_rows import project_money_rows
-from huaxia.tester_batch import BatchError, BatchRowBudget, BatchService, configured_parser
+from huaxia.tester_batch import (
+    BatchError,
+    BatchRowBudget,
+    BatchService,
+    configured_fuzzy_parser,
+    configured_parser,
+    validate_fuzzy_options,
+)
 from huaxia.tester_ui_assets import render_batch_page
 from huaxia.tester_batch_export import export_batch
+from huaxia.tester_batch_io import FUZZY_DOMAIN
 from huaxia.tester_batch_io import MAX_BYTES as BATCH_MAX_BYTES
 from huaxia.tester_batch_io import _MAX_RECORD_TEXT_CHARS as BATCH_MAX_RECORD_TEXT_CHARS
-from huaxia.tester_batch_io import import_workbook, template_bytes
+from huaxia.tester_batch_io import fuzzy_template_bytes, import_fuzzy_workbook, import_workbook, template_bytes
 from huaxia.terminal_messages import cap_session_id, terminal_session_id
 from huaxia.ws_hub import (
     SimpleWebSocketClient,
@@ -91,10 +99,17 @@ def _operation(path):
     path = path.partition('?')[0]
     if path.startswith('/api/sessions/') and path != '/api/sessions/reset':
         return 'sessions/history'
+    if path == '/api/batch/tasks':
+        return 'batch/tasks'
     if path.startswith('/api/batch/'):
-        domain = 'money' if path.startswith('/api/batch/money/') else 'spot'
+        if path.startswith('/api/batch/money/'):
+            domain = 'money'
+        elif path.startswith(('/api/batch/fuzzy/', '/api/batch/es/')):
+            domain = 'fuzzy'
+        else:
+            domain = 'spot'
         action = path.rsplit('/', 1)[-1]
-        if action not in ('import', 'template.xlsx', 'labels', 'start', 'export.xlsx'):
+        if action not in ('import', 'template.xlsx', 'labels', 'start', 'stop', 'rerun', 'export.xlsx'):
             action = 'detail' if '/rows/' in path else 'status'
         return f'batch/{domain}/{action}'
     if path.startswith('/api/mq/messages/'):
@@ -422,20 +437,55 @@ def make_tester_handler(
     web_config: dict | None = None,
     batch_service: BatchService | None = None,
     money_batch_service: BatchService | None = None,
+    fuzzy_batch_service: BatchService | None = None,
 ):
-    if batch_service is None and money_batch_service is None:
-        shared_budget = BatchRowBudget()
-        spot_batches = BatchService(row_budget=shared_budget)
-        money_batches = BatchService(domain=MONEY_DOMAIN, row_budget=shared_budget)
-    elif batch_service is not None and money_batch_service is None:
-        spot_batches = batch_service
-        money_batches = BatchService(domain=MONEY_DOMAIN, row_budget=batch_service._row_budget)
-    elif batch_service is None and money_batch_service is not None:
-        spot_batches = BatchService(row_budget=money_batch_service._row_budget)
-        money_batches = money_batch_service
-    else:
-        spot_batches = batch_service
-        money_batches = money_batch_service
+    def _real_budget(svc):
+        budget = getattr(svc, '_row_budget', None)
+        return budget if isinstance(budget, BatchRowBudget) else None
+
+    shared_budget = (
+        _real_budget(batch_service)
+        or _real_budget(money_batch_service)
+        or _real_budget(fuzzy_batch_service)
+        or BatchRowBudget()
+    )
+    spot_batches = batch_service if batch_service is not None else BatchService(row_budget=shared_budget)
+    money_batches = (
+        money_batch_service
+        if money_batch_service is not None
+        else BatchService(domain=MONEY_DOMAIN, row_budget=shared_budget)
+    )
+    fuzzy_batches = (
+        fuzzy_batch_service
+        if fuzzy_batch_service is not None
+        else BatchService(domain=FUZZY_DOMAIN, row_budget=shared_budget, replay_gateway=gateway)
+    )
+
+    def _list_all_tasks() -> list[dict]:
+        seen_budgets: set[int] = set()
+        seen_ids: set[str] = set()
+        tasks: list[dict] = []
+        for svc in (spot_batches, money_batches, fuzzy_batches):
+            budget = _real_budget(svc)
+            if budget is not None:
+                if id(budget) not in seen_budgets:
+                    seen_budgets.add(id(budget))
+                    for item in budget.list_tasks():
+                        tid = item.get('id')
+                        if tid and tid not in seen_ids:
+                            seen_ids.add(tid)
+                            tasks.append(item)
+            elif isinstance(svc, BatchService):
+                with svc.lock:
+                    svc._evict_expired_locked()
+                    for job in svc.jobs.values():
+                        summary = job.list_summary()
+                        tid = summary.get('id')
+                        if tid and tid not in seen_ids:
+                            seen_ids.add(tid)
+                            tasks.append(summary)
+        tasks.sort(key=lambda item: item.get('created_seq', 0), reverse=True)
+        return tasks
     export_sem = threading.Semaphore(2)
     catalog = preset_catalog if preset_catalog is not None else build_preset_catalog()
     ui_cfg = dict(web_config or {})
@@ -487,9 +537,6 @@ def make_tester_handler(
                     or not prof['canonical_name'].strip() or not isinstance(prof.get('own_traders'), list)
                     or not isinstance(prof.get('org_aliases'), list)):
                 raise BatchError(503, '身份配置响应不完整，本次导入未开始。')
-            if (getattr(gateway, 'supports_replay', False) is not True
-                    and getattr(gateway, 'legacy_batch_tool', False) is not True):
-                raise BatchError(503, '当前测试接收器未启用共享 Dify 工作流，本次导入未开始。')
         elif not isinstance(prof, dict) or not any(
             k in prof for k in ('canonical_name', 'org_aliases', 'own_traders', 'own_trader_uins', 'schema_version')
         ):
@@ -619,14 +666,7 @@ def make_tester_handler(
             return self.rfile.read(length)
 
         def _batch(self, path, qs):
-            money = path.startswith('/api/batch/money/')
-            domain = MONEY_DOMAIN if money else 'spot_bond'
-            batches = money_batches if money else spot_batches
-            prefix = 'money' if money else 'spot'
-            if money:
-                path = '/api/batch/' + path[len('/api/batch/money/'):]
-            elif path.startswith('/api/batch/spot/'):
-                path = '/api/batch/' + path[len('/api/batch/spot/'):]
+            domain = 'spot_bond'
 
             def param(name, default=''):
                 values = qs.get(name, [default])
@@ -653,10 +693,37 @@ def make_tester_handler(
 
             try:
                 is_get = self.command == 'GET'
+                if path == '/api/batch/tasks':
+                    if not is_get:
+                        raise BatchError(405, '此操作不适用于本批次。')
+                    return reply(200, {'tasks': _list_all_tasks()})
+                money = path.startswith('/api/batch/money/')
+                fuzzy = path.startswith(('/api/batch/fuzzy/', '/api/batch/es/'))
+                if money:
+                    domain = MONEY_DOMAIN
+                    batches = money_batches
+                    prefix = 'money'
+                    path = '/api/batch/' + path[len('/api/batch/money/'):]
+                elif fuzzy:
+                    domain = FUZZY_DOMAIN
+                    batches = fuzzy_batches
+                    prefix = 'fuzzy'
+                    if path.startswith('/api/batch/fuzzy/'):
+                        path = '/api/batch/' + path[len('/api/batch/fuzzy/'):]
+                    else:
+                        path = '/api/batch/' + path[len('/api/batch/es/'):]
+                else:
+                    domain = 'spot_bond'
+                    batches = spot_batches
+                    prefix = 'spot'
+                    if path.startswith('/api/batch/spot/'):
+                        path = '/api/batch/' + path[len('/api/batch/spot/'):]
                 if is_get and path == '/api/batch/template.xlsx':
                     mode = param('mode', 'raw')
                     if mode not in ('raw', 'gold'):
                         raise BatchError(400, '请选择原始或带标注模板。')
+                    if domain == FUZZY_DOMAIN:
+                        return workbook(fuzzy_template_bytes(mode), 'fuzzy-' + mode)
                     layout = param('layout', 'legacy')
                     if layout not in ('terminal', 'legacy'):
                         raise BatchError(400, '未知的模板版本。')
@@ -681,32 +748,70 @@ def make_tester_handler(
                     name = param('filename')
                     raw = self._read_bytes(max_bytes=BATCH_MAX_BYTES)
                     try:
-                        own_identity = _fetch_own_identity()
-                        options = {'domain': domain}
-                        if own_identity is not None:
-                            options['identity_profile'] = own_identity
-                        if path == '/api/batch/import':
-                            mode, trader = param('mode', 'auto'), param('trader')
-                            if getattr(batches.load, '__func__', None) is BatchService.load:
-                                obj = batches.register(
-                                    *import_workbook(name, raw, mode, trader, **options),
-                                    trader=trader,
-                                    identity_profile=own_identity,
-                                )
+                        if domain == FUZZY_DOMAIN:
+                            if path == '/api/batch/import':
+                                mode = param('mode', 'auto')
+                                top_k_raw = param('top_k') or param('size') or '5'
+                                entity_types_vals = qs.get('entity_types')
+                                top_k, entity_types = validate_fuzzy_options(top_k_raw, entity_types_vals)
+                                if getattr(batches.load, '__func__', None) is BatchService.load:
+                                    obj = batches.register(
+                                        *import_fuzzy_workbook(name, raw, mode),
+                                        filename=name,
+                                        fuzzy_top_k=top_k,
+                                        fuzzy_entity_types=entity_types,
+                                    )
+                                else:
+                                    load_params = inspect.signature(batches.load).parameters
+                                    if 'top_k' in load_params or 'entity_types' in load_params:
+                                        obj = batches.load(name, raw, mode, '', top_k=top_k, entity_types=entity_types)
+                                    else:
+                                        obj = batches.load(name, raw, mode, '')
                             else:
-                                obj = batches.load(name, raw, mode, trader)
+                                match = re.fullmatch(r'/api/batch/([0-9a-f]{32})/labels', path)
+                                if not match:
+                                    raise BatchError(404, '找不到批次，请重新上传。')
+                                job = batches.get(match[1])
+                                _, labels = import_fuzzy_workbook(name, raw, 'gold')
+                                obj = job.attach(labels)
                         else:
-                            match = re.fullmatch(r'/api/batch/([0-9a-f]{32})/labels', path)
-                            if not match:
-                                raise BatchError(404, '找不到批次，请重新上传。')
-                            job = batches.get(match[1])
-                            trader = param('trader') or getattr(job, 'trader', '') or ''
-                            _, labels = import_workbook(name, raw, 'gold', trader, **options)
-                            obj = job.attach(labels)
+                            own_identity = _fetch_own_identity()
+                            options = {'domain': domain}
+                            if own_identity is not None:
+                                options['identity_profile'] = own_identity
+                            if path == '/api/batch/import':
+                                mode, trader = param('mode', 'auto'), param('trader')
+                                if getattr(batches.load, '__func__', None) is BatchService.load:
+                                    obj = batches.register(
+                                        *import_workbook(name, raw, mode, trader, **options),
+                                        trader=trader,
+                                        identity_profile=own_identity,
+                                        filename=name,
+                                    )
+                                else:
+                                    obj = batches.load(name, raw, mode, trader)
+                            else:
+                                match = re.fullmatch(r'/api/batch/([0-9a-f]{32})/labels', path)
+                                if not match:
+                                    raise BatchError(404, '找不到批次，请重新上传。')
+                                job = batches.get(match[1])
+                                trader = param('trader') or getattr(job, 'trader', '') or ''
+                                _, labels = import_workbook(name, raw, 'gold', trader, **options)
+                                obj = job.attach(labels)
                     except ValueError as exc:
                         raise BatchError(400, str(exc)) from None
+                    if path == '/api/batch/import' and param('auto_start') == '1':
+                        try:
+                            obj = batches.start(obj['id'])
+                        except BatchError as exc:
+                            job = batches.get(obj['id'])
+                            job.mark_start_failed(exc)
+                            obj = job.snapshot()
                     return reply(200, obj)
-                match = re.fullmatch(r'/api/batch/([0-9a-f]{32})(?:/(start|export[.]xlsx|rows/([A-Za-z0-9_-]+)))?', path)
+                match = re.fullmatch(
+                    r'/api/batch/([0-9a-f]{32})(?:/(start|stop|rerun|export[.]xlsx|rows/([A-Za-z0-9_-]+)))?',
+                    path,
+                )
                 if not match:
                     raise BatchError(404, '找不到批次，请重新上传。')
                 ident, action, key = match.groups()
@@ -732,6 +837,11 @@ def make_tester_handler(
                     detail, version = job.detail_with_version(key)
                     return reply(200, detail, version)
                 if is_get and action == 'export.xlsx':
+                    export_fmt = param('format').strip().lower()
+                    if export_fmt and export_fmt not in ('raw', 'gold'):
+                        raise BatchError(400, '导出格式无效，仅支持 raw 或 gold。')
+                    if export_fmt == 'gold' and job.mode != 'gold':
+                        raise BatchError(400, '当前批次无标注数据，无法导出准确率结果。')
                     if not export_sem.acquire(blocking=False):
                         raise BatchError(429, '当前导出任务较多，请稍后再试。')
                     spooled = tempfile.SpooledTemporaryFile(max_size=4 * 1024 * 1024)
@@ -739,8 +849,13 @@ def make_tester_handler(
                         # 名额只覆盖 CPU 密集的快照与压缩，文件建好即释放，不跨慢速网络传输。
                         try:
                             snap = job.export_snapshot()
+                            if export_fmt == 'gold' and snap.mode != 'gold':
+                                raise BatchError(400, '当前批次无标注数据，无法导出准确率结果。')
                             version = snap.version
-                            export_batch(snap, sink=spooled)
+                            if export_fmt:
+                                export_batch(snap, sink=spooled, export_mode=export_fmt)
+                            else:
+                                export_batch(snap, sink=spooled)
                         finally:
                             export_sem.release()
                         spooled.seek(0, os.SEEK_END)
@@ -767,6 +882,10 @@ def make_tester_handler(
                         spooled.close()
                 if not is_get and action == 'start':
                     return reply(200, batches.start(ident))
+                if not is_get and action == 'stop':
+                    return reply(200, batches.stop(ident))
+                if not is_get and action == 'rerun':
+                    return reply(200, batches.rerun(ident))
                 raise BatchError(405, '此操作不适用于本批次。')
             except BatchError as exc:
                 return reply(exc.status, {'error': str(exc)})
@@ -1306,19 +1425,35 @@ def main(argv: list[str] | None = None) -> int:
     # 显式启用旧独立工具的测试环境可以回读旧批，不给终端八列提供第二套配置。
     gateway.legacy_batch_tool = os.getenv('ENGINE_MODE', '').strip().lower() == 'dsl'
     row_budget = BatchRowBudget()
+    spot_replay_gw = (
+        tester_gateway
+        if tester_gateway is not None
+        else (None if os.environ.get('MSG_TESTER_BATCH_DIFY_URL', '').strip() else gateway)
+    )
+    money_replay_gw = (
+        tester_gateway
+        if tester_gateway is not None
+        else (None if os.environ.get('MSG_TESTER_MONEY_BATCH_DIFY_URL', '').strip() else gateway)
+    )
     batches = BatchService(
         lambda: configured_parser(tester_gateway=tester_gateway), row_budget=row_budget,
-        replay_gateway=tester_gateway,
+        replay_gateway=spot_replay_gw,
     )
     money_batches = BatchService(
         lambda: configured_parser(tester_gateway=tester_gateway, domain=MONEY_DOMAIN),
         domain=MONEY_DOMAIN,
-        row_budget=row_budget, replay_gateway=tester_gateway,
+        row_budget=row_budget, replay_gateway=money_replay_gw,
+    )
+    fuzzy_batches = BatchService(
+        domain=FUZZY_DOMAIN,
+        row_budget=row_budget,
+        replay_gateway=gateway,
     )
     server = TesterWebHTTPServer(
         (host, port),
         make_tester_handler(gateway, mock_ds, presets, preset_catalog=catalog, web_config=web_cfg,
-                            batch_service=batches, money_batch_service=money_batches),
+                            batch_service=batches, money_batch_service=money_batches,
+                            fuzzy_batch_service=fuzzy_batches),
     )
     actual_host, actual_port = server.server_address
     def _on_signal(signum, _frame):

@@ -144,7 +144,7 @@ class FuzzyMatchTests(unittest.TestCase):
         result = self.catalog(ES_FIELDS_BOND='code').match({'entity_types': ['bond'], 'text': '买入1121'})
         self.assertEqual(
             [item['entity_id'] for item in result['matches']],
-            ['bond-11121', 'bond-111211', 'bond-11211'])
+            ['bond-11121', 'bond-11211', 'bond-111211'])
         for item in result['matches']:
             self.assertEqual(item['text'], '1121')
             self.assertEqual(item['matched_on'], 'code')

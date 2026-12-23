@@ -142,7 +142,7 @@ class WorkflowStateTest(unittest.TestCase):
             patch.object(context_client, 'DIFY_MAX_ATTEMPTS', 2),
             patch.object(context_client, '_retry_delay', return_value=0),
         ):
-            service = BatchService(parser_factory=lambda: WorkflowParser(client, 'pinned'))
+            service = BatchService(parser_factory=lambda: WorkflowParser(client, 'pinned'), allow_dify_fallback=False)
             first = service.load('test.xlsx', raw)
             job = service.get(first['id'])
             service.start(job.id)

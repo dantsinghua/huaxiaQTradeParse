@@ -803,9 +803,30 @@ class DifyContextClient:
                     raise
                 files.append(file_item)
                 image_evidence.append(proof)
+            # 兼容行内未升级的旧版 Dify Start 节点（message_json max_length=100000）：
+            # 若仅因历史 preceding_private_messages 膨胀超 90,000 字符，优先按时间截断最旧条数保持明文 JSON；
+            # 其余无 preceding_private_messages 的超长输入仍交由 pack_workflow_field (>900KB) 封包。
+            msg_for_wire = message
+            if (
+                isinstance(message, dict)
+                and isinstance(message.get('preceding_private_messages'), list)
+                and message['preceding_private_messages']
+            ):
+                if len(json.dumps(message, ensure_ascii=False)) > 90_000:
+                    prev_list = message['preceding_private_messages']
+                    lo, hi, best_keep = 0, len(prev_list), 0
+                    while lo <= hi:
+                        mid = (lo + hi) // 2
+                        cand = dict(message, preceding_private_messages=prev_list[-mid:] if mid else [])
+                        if len(json.dumps(cand, ensure_ascii=False)) <= 90_000:
+                            best_keep = mid
+                            lo = mid + 1
+                        else:
+                            hi = mid - 1
+                    msg_for_wire = dict(message, preceding_private_messages=prev_list[-best_keep:] if best_keep else [])
             # 宿主专用 _repo_mq_ledger 绝不送入 Dify 工作流输入，避免扩大 state_json 与泄露内部账本。
             inputs = {
-                'message_json': pack_workflow_field(message, 'message', limit=900_000),
+                'message_json': pack_workflow_field(msg_for_wire, 'message', limit=900_000),
                 'state_json': workflow_state_input(state),
                 'history_json': pack_workflow_field(history or [], 'history', limit=900_000),
                 'images': files,

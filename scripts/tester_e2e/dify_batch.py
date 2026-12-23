@@ -85,7 +85,7 @@ def _domain(batch, key):
     assert before.get('engine') != 'dsl' and before['phase'] == 'ready'
     started = time.monotonic()
     batch.start(before['id'])
-    expect(batch.loc('#phase')).to_have_text(re.compile('已完成|批次失败'), timeout=900000)
+    expect(batch.loc('#phase')).to_have_text(re.compile('已完成|批次失败|已出错'), timeout=900000)
     elapsed = round(1000 * (time.monotonic() - started))
     snap = batch.snapshot()
     assert snap['id'] == before['id'] and snap.get('engine') != 'dsl'

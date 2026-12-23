@@ -274,6 +274,7 @@ class BatchDifyUnificationTests(unittest.TestCase):
             parser_factory=lambda: WorkflowParser(client, 'wf-spot_bond-v2'),
             limit=8,
             halt_session_on_error=True,
+            allow_dify_fallback=False,
         )
         # 10 次连续 load（完成/就绪可正常淘汰，不报 409 死锁）
         last_snap = None

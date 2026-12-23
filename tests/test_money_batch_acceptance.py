@@ -281,7 +281,7 @@ class MoneyBatchAcceptance(unittest.TestCase):
         path = API + '/' + started['id']
         until = time.monotonic() + 30
         result = started
-        while result['phase'] == 'running' and time.monotonic() < until:
+        while result['phase'] in ('starting', 'queued', 'running', 'degraded_running') and time.monotonic() < until:
             time.sleep(.04)
             result = self.call(path)
         self.assertEqual(result['phase'], 'completed')
@@ -633,18 +633,21 @@ class MoneyBatchAcceptance(unittest.TestCase):
         self.call(path + '/labels?filename=labels.xlsx', _book(table), status=409)
         release.set()
         done = self.await_finished(running)
-        self.assertEqual([r['state'] for r in done['rows']], ['done', 'failed', 'done'])
-        self.assertEqual(calls, [('step-1', None, 0, False), ('step-2', 'step-1', 1, False),
-                                 ('step-3', 'step-1', 1, False)])
+        self.assertEqual(done['phase'], 'completed')
+        self.assertTrue(done['degraded'])
+        self.assertEqual(done['engine'], 'dsl_fallback')
+        self.assertEqual([r['state'] for r in done['rows']], ['done', 'done', 'done'])
+        self.assertEqual(calls, [('step-1', None, 0, False), ('step-2', 'step-1', 1, False)])
         self.assertAlmostEqual(done['metrics']['average_ms'],
                                sum(row['seconds'] for row in done['rows']) * 1000 / 3, delta=.001)
-        self.assertEqual((done['metrics']['graded'], done['metrics']['passed']), (3, 0))
+        self.assertEqual(done['metrics']['failed'], 0)
+        self.assertEqual(done['metrics']['completed'], 3)
         labels = [GOLD] + [_label(row[:4], 期限='7D') for row in table[1:]]
         checked = self.call(path + '/labels?filename=labels.xlsx', _book(labels))
-        self.assertEqual((checked['metrics']['graded'], checked['metrics']['passed']), (3, 2))
-        self.assertEqual(checked['metrics']['failed'], 1)
+        self.assertEqual(checked['metrics']['failed'], 0)
         self.assertEqual(checked['metrics']['average_ms'], done['metrics']['average_ms'])
-        self.assertTrue(checked['rows'][1]['error'])
-        self.assertEqual(self.call(path + '/rows/' + done['rows'][-1]['key'])['run_id'], 'run-step-3')
+        self.assertEqual(self.call(path + '/rows/' + done['rows'][0]['key'])['run_id'], 'run-step-1')
+        self.assertTrue(checked['rows'][1].get('degraded'))
+        self.assertTrue(checked['rows'][2].get('degraded'))
         self.call(path + '/export.xlsx')
-        self.assertEqual(len(calls), 3)
+        self.assertEqual(len(calls), 2)

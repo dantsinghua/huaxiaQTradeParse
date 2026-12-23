@@ -189,15 +189,23 @@ class BatchModeTest(_BatchCase):
         self.assertEqual(service.get(ready["id"]).snapshot(), ready)
         self.client.assert_not_called()
 
-    def test_failed_dify_request_does_not_run_local_parser(self):
+    def test_failed_dify_request_degrades_to_local_pure_rules(self):
         self.client.return_value.parse.side_effect = OSError("synthetic")
-        with patch.object(receiver, "get_or_compile_dsl_executor") as compiler:
-            job = self.execute(batch.BatchService())
-            task = job.snapshot()
-            self.assertEqual(task["rows"][0]["state"], "failed")
-            self.assertEqual(task["metrics"]["failed"], 1)
-            self.assertEqual(task["metrics"]["completed"], 0)
-            compiler.assert_not_called()
+        job = self.execute(batch.BatchService(), [api.msg(1, text=TEXT)])
+        task = job.snapshot()
+        self.assertEqual(task["phase"], "completed")
+        self.assertTrue(task["degraded"])
+        self.assertEqual(task["engine"], "dsl_fallback")
+        self.assertTrue(task["degraded_reason"])
+        self.assertEqual(task["rows"][0]["state"], "done")
+        self.assertTrue(task["rows"][0].get("degraded"))
+        self.assertEqual(task["metrics"]["failed"], 0)
+        self.assertEqual(task["metrics"]["completed"], 1)
+        detail = self.detail(job)
+        self.assertEqual(detail["run_id"], "")
+        self.assertIs(detail["used_llm"], False)
+        self.assertEqual(detail["workflow_id"], "local-pure-rules")
+        self.assertTrue(detail.get("turn", {}).get("degraded_to_rules"))
 
 
 class PrivateBondLookupTest(_BatchCase):

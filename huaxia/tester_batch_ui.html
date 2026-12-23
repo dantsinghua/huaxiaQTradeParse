@@ -43,14 +43,16 @@
     h3 { font-size: 14px; }
     small,.muted { color: var(--muted); font-size: 12px; }
     strong { font-weight: 600; }
-    a,button,input,select { color: inherit; font: inherit; }
+    a,button,input,select,textarea { color: inherit; font: inherit; }
     a { text-decoration: none; }
     button { cursor: pointer; background: transparent; border: 0; padding: 0; }
-    input,select { border: 1px solid var(--line); background: var(--shade); border-radius: 9px; padding: 9px 11px; min-width: 0; }
-    input::placeholder { color: #8497b4; }
+    input,select,textarea { border: 1px solid var(--line); background: var(--shade); border-radius: 9px; padding: 9px 11px; min-width: 0; }
+    input[type="checkbox"] { padding: 0; width: auto; height: auto; accent-color: #38bdf8; }
+    input::placeholder,textarea::placeholder { color: #8497b4; }
     :focus-visible { outline: 2px solid var(--cyan); outline-offset: 2px; }
     button:disabled { opacity: .45; cursor: not-allowed; }
     svg { width: 17px; height: 17px; fill: none; stroke: currentColor; stroke-width: 1.8; stroke-linecap: round; stroke-linejoin: round; flex-shrink: 0; }
+    .mono { font-family: var(--mono); }
     .row,.between,.btn { display: flex; align-items: center; gap: 10px; min-width: 0; }
     .row,.between { flex-wrap: wrap; }
     .between { justify-content: space-between; }
@@ -66,18 +68,20 @@
       white-space: nowrap;
       font-size: 13px;
       font-weight: 500;
-      transition: background-color .16s,border-color .16s;
+      transition: background-color .16s,border-color .16s,color .16s;
     }
     .btn:not(:disabled):hover { color: white; background-color: #fff1; border-color: #a5b4fc66; }
     .btn.primary { background: linear-gradient(112deg,#137ba6,#4f54da); border-color: #8ed5ff59; box-shadow: 0 4px 14px #1d4ed82b; color: white; font-weight: 600; }
     .btn.primary:not(:disabled):hover { filter: brightness(1.15); }
+    .btn.danger { color: var(--rose); border-color: #f43f5e4d; background: #f43f5e14; }
+    .btn.danger:not(:disabled):hover { color: #ffe4e6; background: #f43f5e2e; border-color: #fb718580; }
     .btn.bare { border-color: transparent; background-color: transparent; }
     .btn.small { font-size: 12px; padding: 5px 9px; border-radius: 8px; }
     .btn.small svg { width: 15px; height: 15px; }
     .btn[aria-pressed=true] { background: #3b82f629; border-color: #60a5fa57; color: #bae6fd; }
     .topbar {
       display: grid;
-      grid-template-columns: auto auto 1fr;
+      grid-template-columns: auto auto 1fr auto;
       align-items: center;
       gap: 8px 12px;
       border-bottom: 1px solid var(--line);
@@ -85,7 +89,23 @@
       min-height: 60px;
       background: #090e1cf5;
     }
-    .brand { font-size: 15px; font-weight: 600; }
+    .topbar-actions {
+      justify-self: end;
+      display: flex;
+      align-items: center;
+      gap: 10px;
+    }
+    #identity-config-open {
+      border-color: rgba(103,232,249,.32);
+      background: rgba(15,23,42,.86);
+      color: var(--text);
+    }
+    #identity-config-open:hover {
+      border-color: rgba(103,232,249,.65);
+      background: rgba(59,130,246,.2);
+      color: #fff;
+    }
+    .brand { font-size: 15px; font-weight: 600; justify-self: end; }
     .brand::before {
       content: "华"; display: grid; place-items: center; width: 28px; height: 28px;
       border-radius: 8px; font-size: 13px; background: linear-gradient(135deg,#3b82f6,#10b981);
@@ -109,24 +129,293 @@
     #batch-tabs [aria-selected=true] { color: var(--cyan); }
     #batch-tabs [aria-selected=true]::after { content: ""; position: absolute; inset: auto 0 0; height: 2px; background: var(--accent); }
     #batch-tools .btn { font-size: 12px; padding: 6px 9px; }
-    #batch-pending { flex: 1; display: grid; place-items: center; color: var(--muted); }
-    #batch-pending h2 { font-size: 20px; font-weight: 500; }
     .shell { display: flex; flex-direction: column; height: 100vh; height: 100dvh; min-height: 560px; }
+    #batch-detail-view { flex: 1; display: flex; flex-direction: column; min-height: 0; }
     main { flex: 1; display: flex; flex-direction: column; gap: 14px; width: min(100%,1920px); margin: 0 auto; padding: 16px 22px 18px; min-height: 0; }
     .panel { background: var(--panel); border: 1px solid var(--line); border-radius: 18px; box-shadow: 0 18px 36px -16px #0009,inset 0 1px 0 #ffffff0a; }
     .notice { padding: 10px 14px; border: 1px solid #60a5fa55; background: #122444; border-radius: 11px; font-size: 13px; color: #bfdbfe; overflow-wrap: anywhere; }
+    .notice.warn { color: #fde68a; background: rgba(120,53,15,.34); border-color: rgba(245,158,11,.45); }
     .notice.error { color: #fecdd3; background: #3a1929; border-color: #f43f5e55; }
     .notice:empty { display: none; }
+    .status-badges { display: inline-flex; align-items: center; justify-content: center; gap: 6px; flex-wrap: wrap; }
+    /* 图1：跑批任务列表页 */
+    #batch-list-view {
+      flex: 1;
+      display: flex;
+      flex-direction: column;
+      gap: 14px;
+      width: min(100%,1920px);
+      margin: 0 auto;
+      padding: 20px 22px 24px;
+      min-height: 0;
+      overflow: auto;
+    }
+    .list-toolbar { gap: 12px; }
+    #open-create-modal {
+      padding: 9px 18px;
+      font-size: 13.5px;
+      font-weight: 600;
+      color: var(--ink);
+      background: linear-gradient(135deg,#17284a,#1e294b);
+      border: 1.5px solid #60a5fa99;
+      box-shadow: 0 4px 16px #0f172a80, inset 0 1px 0 #93c5fd33;
+      border-radius: 10px;
+    }
+    #open-create-modal:not(:disabled):hover {
+      background: linear-gradient(112deg,#137ba6,#4f54da);
+      border-color: #67e8f9bb;
+      box-shadow: 0 6px 20px #1d4ed844;
+    }
+    .list-card {
+      border-radius: 14px;
+      overflow: hidden;
+      border: 1px solid rgba(180,202,235,.22);
+      background: rgba(11,19,38,.92);
+    }
+    .list-table-wrap { overflow-x: auto; }
+    #batch-task-table {
+      width: 100%;
+      border-collapse: collapse;
+      table-layout: auto;
+      font-size: 13px;
+    }
+    #batch-task-table th,
+    #batch-task-table td {
+      border: 1px solid rgba(180,202,235,.16);
+      padding: 11px 12px;
+      text-align: center;
+      vertical-align: middle;
+      white-space: nowrap;
+    }
+    #batch-task-table thead th {
+      background: #13203b;
+      color: #dbeafe;
+      font-weight: 600;
+      font-size: 12.5px;
+      letter-spacing: .01em;
+    }
+    #batch-task-table th.col-file,
+    #batch-task-table td.col-file {
+      text-align: left;
+      max-width: 280px;
+      min-width: 160px;
+      overflow: hidden;
+      text-overflow: ellipsis;
+      white-space: nowrap;
+    }
+    #batch-task-table tbody tr { transition: background-color .14s; }
+    #batch-task-table tbody tr:hover { background: rgba(59,130,246,.08); }
+    #batch-task-table td.mono-cell { font-family: var(--mono); font-size: 12.5px; color: var(--text); }
+    #batch-task-table td.col-actions { white-space: nowrap; }
+    #batch-task-table .op-actions {
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      gap: 6px;
+    }
+    #batch-task-table .op-btn {
+      padding: 4px 10px;
+      font-size: 12px;
+      border-radius: 7px;
+      border: 1px solid rgba(180,202,235,.22);
+      background: rgba(255,255,255,.04);
+      color: #e2e8f0;
+      font-weight: 500;
+      transition: background-color .15s,border-color .15s,color .15s;
+    }
+    #batch-task-table .op-btn:not(:disabled):hover {
+      background: rgba(59,130,246,.22);
+      border-color: rgba(103,232,249,.55);
+      color: #fff;
+    }
+    #batch-task-table .op-btn.stop {
+      color: var(--rose);
+      border-color: rgba(244,63,94,.38);
+      background: rgba(244,63,94,.1);
+    }
+    #batch-task-table .op-btn.stop:not(:disabled):hover {
+      color: #ffe4e6;
+      background: rgba(244,63,94,.26);
+      border-color: rgba(251,113,133,.7);
+    }
+    #batch-task-table .op-btn.rerun {
+      color: var(--cyan);
+      border-color: rgba(34,211,238,.36);
+      background: rgba(8,145,178,.14);
+    }
+    #batch-task-table .op-btn.rerun:not(:disabled):hover {
+      color: #ecfeff;
+      background: rgba(8,145,178,.3);
+      border-color: rgba(103,232,249,.75);
+    }
+    #batch-task-table td.list-empty {
+      padding: 48px 18px;
+      color: var(--muted);
+      text-align: center;
+      white-space: normal;
+    }
+    /* 图2：新增跑批任务模态框 & 本方交易员弹窗 */
+    .modal-mask {
+      position: fixed;
+      inset: 0;
+      z-index: 1000;
+      display: grid;
+      place-items: center;
+      padding: 20px;
+      background: rgba(2,6,18,.74);
+      backdrop-filter: blur(8px);
+      overflow: auto;
+    }
+    #identity-modal { z-index: 1100; }
+    .modal-dialog {
+      width: min(1060px,100%);
+      max-height: calc(100vh - 40px);
+      display: flex;
+      flex-direction: column;
+      overflow: hidden;
+      border-radius: 18px;
+      background: rgba(11,19,38,.96);
+      border: 1px solid rgba(148,163,184,.24);
+      box-shadow: 0 28px 64px -16px #000c, inset 0 1px 0 #ffffff14;
+    }
+    .modal-dialog.identity-dialog { width: min(940px,100%); }
+    .modal-head {
+      padding: 0 18px 0 22px;
+      min-height: 50px;
+      background: #0d162be6;
+      border-bottom: 1px solid var(--line);
+      flex-shrink: 0;
+    }
+    .modal-head h3 { font-size: 14.5px; color: var(--ink); }
+    .modal-close {
+      width: 32px;
+      height: 32px;
+      padding: 0;
+      border-radius: 8px;
+      font-size: 16px;
+      color: var(--muted);
+    }
+    .modal-close:hover { color: #fff; background: #ffffff14; }
+    .modal-body {
+      padding: 18px 22px 22px;
+      overflow: auto;
+      display: flex;
+      flex-direction: column;
+      gap: 14px;
+    }
+    /* 本方交易员弹窗内部表单（沿用 tester_ui.html 深色毛玻璃风格） */
+    .id-banner {
+      padding: 10px 13px;
+      border-radius: 11px;
+      background: rgba(59,130,246,.12);
+      border: 1px solid rgba(96,165,250,.34);
+      font-size: 12px;
+      line-height: 1.65;
+      color: #dbeafe;
+    }
+    .wf-section {
+      display: flex;
+      flex-direction: column;
+      gap: 10px;
+      padding: 14px 16px;
+      border-radius: 14px;
+      border: 1px solid var(--line);
+      background: rgba(15,23,42,.72);
+    }
+    .wf-grid {
+      display: grid;
+      grid-template-columns: repeat(2,minmax(0,1fr));
+      gap: 10px 14px;
+    }
+    .wf-field {
+      display: flex;
+      flex-direction: column;
+      gap: 5px;
+      min-width: 0;
+    }
+    .wf-field > span { font-size: 12px; color: var(--muted); line-height: 1.5; }
+    .dark-input, .dark-textarea {
+      width: 100%;
+      padding: 7px 10px;
+      border-radius: 8px;
+      border: 1px solid var(--line);
+      background: var(--shade);
+      color: var(--ink);
+      font-size: 12.5px;
+    }
+    .dark-textarea { resize: vertical; line-height: 1.5; }
+    .id-table-scroll {
+      max-height: 220px;
+      overflow: auto;
+      border: 1px solid var(--line);
+      border-radius: 10px;
+      background: rgba(6,11,24,.7);
+    }
+    .glass-tbl {
+      width: 100%;
+      border-collapse: collapse;
+      font-size: 12.5px;
+    }
+    .glass-tbl th, .glass-tbl td {
+      padding: 7px 8px;
+      border-bottom: 1px solid var(--line);
+      text-align: left;
+      vertical-align: middle;
+    }
+    .glass-tbl thead th {
+      position: sticky;
+      top: 0;
+      z-index: 1;
+      background: #13203b;
+      color: var(--muted);
+      font-size: 12px;
+      font-weight: 600;
+    }
+    .glass-tbl tbody tr:hover { background: rgba(59,130,246,.07); }
+    .id-switches {
+      display: flex;
+      flex-direction: column;
+      gap: 7px;
+      margin-top: 4px;
+      font-size: 12px;
+      color: var(--text);
+    }
+    .id-switches label {
+      display: inline-flex;
+      align-items: center;
+      gap: 7px;
+      cursor: pointer;
+    }
+    .id-switches code { color: var(--cyan); font-family: var(--mono); font-size: 11.5px; }
+    #id-save-output {
+      min-height: 18px;
+      font-size: 12px;
+      color: var(--amber);
+      overflow-wrap: anywhere;
+    }
+    #id-save-output.error { color: var(--rose); }
+    #id-save-output.ok { color: var(--mint); }
+    .identity-inline-bar {
+      display: flex;
+      align-items: flex-start;
+      justify-content: space-between;
+      gap: 10px;
+      padding: 10px 12px;
+      border-radius: 11px;
+      border: 1px solid rgba(96,165,250,.24);
+      background: rgba(15,28,54,.65);
+    }
+    .identity-inline-bar .tip { flex: 1; }
     /* 文件选择和导入说明 */
-    #setup { margin: auto; padding: 20px 0 7vh; width: min(100%,1040px); }
-    .intro { margin: 0 0 24px; }
-    .intro h2 { font-size: clamp(22px,3vw,30px); margin-bottom: 6px; }
-    .intro p { color: var(--muted); }
+    #setup { margin: 0; padding: 0; width: 100%; }
+    .intro { margin: 0 0 18px; }
+    .intro h2 { font-size: clamp(20px,2.2vw,26px); margin-bottom: 5px; }
+    .intro p { color: var(--muted); font-size: 13px; }
     .setup-grid { display: grid; grid-template-columns: 1.25fr 1fr; gap: 16px; }
-    .settings,.guide { padding: clamp(18px,2.1vw,28px); min-width: 0; }
-    .settings { display: flex; flex-direction: column; gap: 18px; }
+    .settings,.guide { padding: clamp(16px,1.8vw,24px); min-width: 0; }
+    .settings { display: flex; flex-direction: column; gap: 16px; }
     .drop {
-      flex: 1; min-height: 205px; display: flex; flex-direction: column;
+      flex: 1; min-height: 185px; display: flex; flex-direction: column;
       gap: 7px; justify-content: center; align-items: center; text-align: center;
       padding: 18px 10px; border: 1px dashed #60a5fa88; border-radius: 14px;
       background: radial-gradient(ellipse at 50% 0%,#3b82f61e,transparent 70%),#0c152b;
@@ -136,12 +425,56 @@
     .drop .btn { margin-top: 8px; padding: 8px 25px; }
     .upload-symbol { width: 43px; height: 43px; color: var(--cyan); stroke-width: 1.4; margin-bottom: 3px; }
     .options { display: grid; grid-template-columns: 2fr 3fr; gap: 14px; }
+    .options.single-col { grid-template-columns: 1fr; }
     .options label { font-size: 13px; color: var(--text); min-width: 0; }
     .options input,.options select { display: block; width: 100%; margin-top: 7px; height: 40px; color: var(--ink); }
+    /* 模糊匹配参数区 */
+    #fuzzy-options {
+      display: flex;
+      flex-direction: column;
+      gap: 12px;
+      padding: 12px 14px;
+      border-radius: 12px;
+      border: 1px solid var(--line);
+      background: #0d183180;
+    }
+    .fuzzy-opt-row {
+      display: grid;
+      grid-template-columns: 140px 1fr;
+      gap: 12px;
+      align-items: start;
+    }
+    .fuzzy-opt-row > label { font-size: 13px; color: var(--text); }
+    .fuzzy-opt-row select { display: block; width: 100%; margin-top: 6px; height: 38px; color: var(--ink); }
+    .fuzzy-types-field { display: flex; flex-direction: column; gap: 7px; min-width: 0; }
+    .fuzzy-types-field > span { font-size: 13px; color: var(--text); }
+    #fuzzy-entity-types { display: flex; flex-wrap: wrap; gap: 7px; }
+    .es-filter-chip {
+      display: inline-flex;
+      align-items: center;
+      gap: 5px;
+      padding: 6px 12px;
+      border-radius: 999px;
+      border: 1px solid var(--line);
+      background: rgba(255,255,255,.04);
+      color: var(--muted);
+      font-size: 12.5px;
+      font-weight: 500;
+      transition: all .15s;
+    }
+    .es-filter-chip:hover { color: #fff; border-color: #60a5fa66; }
+    .es-filter-chip.active,
+    .es-filter-chip[aria-pressed=true] {
+      background: rgba(59,130,246,.24);
+      border-color: rgba(96,165,250,.65);
+      color: #e0f2fe;
+      box-shadow: 0 0 0 1px rgba(103,232,249,.18) inset;
+    }
     .tip { display: flex; gap: 7px; align-items: flex-start; color: var(--muted); font-size: 12px; line-height: 1.7; }
     .tip svg { margin-top: 2px; width: 15px; height: 15px; }
     .guide { display: flex; flex-direction: column; gap: 14px; }
     .guide h3 { font-size: 16px; }
+    .guide-group { display: flex; flex-direction: column; gap: 13px; flex: 1; }
     .template { text-align: left; padding: 14px; border-radius: 12px; border: 1px solid var(--line); background: #17243e80; flex-wrap: nowrap; }
     .template:hover { border-color: #67e8f966; background: #1a2b46; }
     .template p { flex: 1; }
@@ -152,7 +485,7 @@
     .icon.purple { color: var(--violet); background: #8b5cf626; }
     .icon svg { width: 20px; height: 20px; }
     .guide .tip { padding-top: 14px; border-top: 1px solid var(--line); margin-top: auto; }
-    /* 任务与进度 */
+    /* 任务与进度（图3） */
     #desk { display: flex; flex-direction: column; gap: 14px; min-height: 0; flex: 1; }
     .job { border-radius: 15px; }
     .job-head { padding: 12px 18px; border-bottom: 1px solid var(--line); }
@@ -160,18 +493,21 @@
     .file h2 { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
     .tag { display: inline-flex; align-items: center; justify-content: center; font-size: 12px; line-height: 1.6; color: var(--text); border: 1px solid #9cb5d32b; background: #94a3b815; border-radius: 6px; padding: 1px 7px; white-space: nowrap; }
     .tag.good { color: var(--mint); border-color: #34d39947; background: #10b9811a; }
+    .tag.info { color: var(--blue); border-color: #60a5fa4d; background: #3b82f61c; }
     .tag.live { color: var(--cyan); border-color: #22d3ee55; background: #0891b223; }
     .tag.warn { color: var(--amber); border-color: #fbbf2440; background: #f59e0b19; }
+    .tag.warn.live { color: var(--amber); border-color: #fbbf2466; background: #f59e0b24; }
     .tag.row-warning { max-width: 100%; white-space: normal; overflow-wrap: anywhere; }
     .tag.bad { color: var(--rose); border-color: #f43f5e55; background: #f43f5e19; }
     .tag.live::before { content: ""; width: 6px; height: 6px; border-radius: 50%; background: currentColor; margin-right: 6px; box-shadow: 0 0 8px #22d3ee77; }
+    .tag.warn.live::before { box-shadow: 0 0 8px #fbbf2488; }
     .metrics { display: flex; padding: 12px 18px; gap: clamp(10px,2vw,28px); align-items: center; }
     .metric { min-width: 0; display: flex; flex-direction: column; flex: 1; color: var(--muted); font-size: 12px; }
     .metric strong { color: var(--ink); font-size: 18px; line-height: 1.4; }
     .metric strong span { color: var(--muted); font-size: 12px; font-weight: 400; margin-left: 7px; }
     .metric #success { color: var(--mint); }
     .metric #fails:not(.zero) { color: var(--rose); }
-    .metric #accuracy { color: var(--cyan); }
+    .metric #accuracy, .metric #messageAccuracy { color: var(--cyan); }
     .metric.score { flex: 1.6; }
     .progress { flex: 2; }
     .progress strong { font-size: 14px; }
@@ -212,6 +548,15 @@
     .message .body { display: -webkit-box; -webkit-line-clamp: 3; -webkit-box-orient: vertical; overflow: hidden; margin-top: 7px; color: #e3eafa; white-space: pre-wrap; }
     .message .status { gap: 6px; margin-top: 8px; }
     .status .tag { font-size: 11px; }
+    .fuzzy-gold-preview {
+      display: block;
+      margin-top: 6px;
+      font-size: 11.5px;
+      color: var(--violet);
+      overflow: hidden;
+      text-overflow: ellipsis;
+      white-space: nowrap;
+    }
     .pager { gap: 6px; padding: 9px 14px; border-top: 1px solid var(--line); }
     .pager label { font-size: 12px; color: var(--muted); }
     .pager input { width: 62px; color: var(--ink); margin: 0 4px; padding: 4px; text-align: center; }
@@ -230,14 +575,17 @@
     .facts div { background: #101c31; padding: 10px 13px; }
     dt { font-size: 12px; color: var(--muted); }
     dd { margin: 3px 0 0; white-space: pre-wrap; }
-    table { width: 100%; table-layout: fixed; border-collapse: collapse; font-size: 13px; }
-    th,td { border-bottom: 1px solid var(--line); vertical-align: top; text-align: left; padding: 8px 12px; white-space: pre-wrap; }
-    th { width: 25%; color: var(--muted); font-weight: 500; }
-    thead th:not(:first-child) { width: 37.5%; color: var(--violet); }
-    thead th:last-child { color: var(--cyan); }
-    td + td { border-left: 1px solid var(--line); }
-    tr.diff { background: #e11d481f; }
-    tr.diff th,tr.diff td { color: #fecdd3; }
+    .fuzzy-gold-card { margin-top: 14px; }
+    .fuzzy-gold-card .facts { grid-template-columns: repeat(2,minmax(0,1fr)); }
+    .fuzzy-gold-card .facts .gold-status-cell { grid-column: 1 / -1; display: flex; align-items: center; gap: 10px; }
+    #details .record table { width: 100%; table-layout: fixed; border-collapse: collapse; font-size: 13px; }
+    #details .record th,#details .record td { border-bottom: 1px solid var(--line); vertical-align: top; text-align: left; padding: 8px 12px; white-space: pre-wrap; }
+    #details .record th { width: 25%; color: var(--muted); font-weight: 500; }
+    #details .record thead th:not(:first-child) { width: 37.5%; color: var(--violet); }
+    #details .record thead th:last-child { color: var(--cyan); }
+    #details .record td + td { border-left: 1px solid var(--line); }
+    #details .record tr.diff { background: #e11d481f; }
+    #details .record tr.diff th,#details .record tr.diff td { color: #fecdd3; }
     .used { color: var(--cyan); display: block; margin-top: 4px; font-size: 12px; }
     .note { font-size: 13px; padding: 9px 13px; color: var(--muted); white-space: pre-wrap; }
     .note.reason { color: var(--amber); background: #f59e0b0d; }
@@ -248,18 +596,16 @@
       .metrics { gap: 12px; }
       .metric strong { font-size: 16px; }
       .metric.score { flex: 1.45; }
-      main { padding: 12px; }
+      main,#batch-list-view { padding: 12px; }
       .panel-head { padding: 11px 12px; }
-      #setup { padding-bottom: 20px; }
     }
     @media (max-width: 900px), (max-height: 640px) {
       .shell { height: auto; min-height: 100vh; }
       #desk { flex: auto; }
       .column { height: max(440px,68vh); }
-      #setup { margin: 0 auto; }
     }
     @media (max-width: 900px) {
-      .workspace,.setup-grid { grid-template-columns: minmax(0,1fr); }
+      .workspace,.setup-grid,.wf-grid { grid-template-columns: minmax(0,1fr); }
       .topbar { padding: 10px 14px; }
       .metrics { display: grid; grid-template-columns: repeat(4,minmax(0,1fr)); }
       .metric.score,.progress { grid-column: span 2; }
@@ -268,12 +614,14 @@
       .job-head .file { flex-basis: 100%; }
       .job-head,.metrics { padding: 12px; }
       .row.actions { gap: 6px; }
-      #setup { width: min(100%,640px); }
+      .fuzzy-opt-row { grid-template-columns: 1fr; }
+      .fuzzy-gold-card .facts { grid-template-columns: 1fr; }
     }
-    @media (max-width: 780px) {
-      .topbar { grid-template-columns: auto 1fr; gap: 8px; padding: 9px 12px; }
+    @media (max-width: 860px) {
+      .topbar { grid-template-columns: auto 1fr auto; gap: 8px; padding: 9px 12px; }
       .domain-switcher { grid-column: 1/-1; justify-self: start; }
-      .brand { grid-column: 2; grid-row: 1; justify-self: end; }
+      .topbar-actions { grid-column: 2; grid-row: 1; justify-self: end; }
+      .brand { grid-column: 3; grid-row: 1; justify-self: end; }
       .topbar a { font-size: 12px; padding: 6px 8px; }
       .subbar { padding: 0 12px; gap: 0; }
     }
@@ -286,10 +634,13 @@
       #batch-tools { padding: 7px 0; }
       #batch-tools .btn { padding: 6px; }
       #batch-tools svg { width: 14px; }
-      main { padding: 10px; }
+      main,#batch-list-view { padding: 10px; }
+      .modal-mask { padding: 10px; }
+      .modal-body { padding: 12px; }
       .settings,.guide { padding: 14px; }
-      .intro { margin-bottom: 15px; }
+      .intro { margin-bottom: 12px; }
       .options { grid-template-columns: 1fr; }
+      .identity-inline-bar { flex-direction: column; }
       .file { gap: 6px; }
       .file .icon { display: none; }
       .actions .btn { font-size: 12px; padding: 7px 8px; }
@@ -300,7 +651,7 @@
       .filters { gap: 4px; padding: 7px; }
       .filters button { padding: 5px; }
       #details { padding: 11px; }
-      th,td { font-size: 12px; padding: 7px; }
+      #details .record th,#details .record td { font-size: 12px; padding: 7px; }
       .panel-head,.pager { gap: 6px; padding: 9px; }
       .panel-head .row { gap: 4px; }
       .panel-head h2 { font-size: 14px; gap: 5px; }
@@ -317,6 +668,8 @@
     <symbol id="compare" viewBox="0 0 24 24"><rect x="3" y="4" width="18" height="16" rx="2"/><path d="M12 4v16M6 9h3m-3 4h3m6-4h3m-3 4h3"/></symbol>
     <symbol id="info" viewBox="0 0 24 24"><circle cx="12" cy="12" r="9"/><path d="M12 11v5m0-9v.5"/></symbol>
     <symbol id="play" viewBox="0 0 24 24"><path d="m6 4 13 8-13 8z"/></symbol>
+    <symbol id="stop" viewBox="0 0 24 24"><rect x="6" y="6" width="12" height="12" rx="2"/></symbol>
+    <symbol id="refresh" viewBox="0 0 24 24"><path d="M21 12a9 9 0 1 1-2.64-6.36L21 8m0-5v5h-5"/></symbol>
     <symbol id="chat" viewBox="0 0 24 24"><path d="M5 4h14a2 2 0 0 1 2 2v10a2 2 0 0 1-2 2H9l-5 3v-3H3V6a2 2 0 0 1 2-2ZM7 9h10M7 13h5"/></symbol>
     <symbol id="target" viewBox="0 0 24 24"><circle cx="12" cy="12" r="7"/><path d="M12 2v4m0 12v4M2 12h4m12 0h4"/><circle cx="12" cy="12" r="2"/></symbol>
   </svg>
@@ -332,137 +685,354 @@
         <a id="tab-es" href="/#es">模糊匹配</a>
         <a class="batch-link" href="/batch" aria-current="page">跑批测试</a>
       </nav>
+      <div class="topbar-actions">
+        <button class="btn small" id="identity-config-open" type="button">🪪 本方交易员配置</button>
+      </div>
       <div class="brand row">华夏理财<h1>跑批测试</h1></div>
     </header>
-    <div class="subbar between">
-      <div class="row" id="batch-tabs" role="tablist" aria-label="跑批业务">
-        <button id="batch-spot" role="tab" aria-selected="true" aria-controls="batch-workspace">现券批量测试</button>
-        <button id="batch-money" role="tab" aria-selected="false" aria-controls="batch-pending" tabindex="-1">资金批量测试</button>
-        <button id="batch-es" role="tab" aria-selected="false" aria-controls="batch-pending" tabindex="-1">模糊匹配跑批</button>
+
+    <!-- 图1：默认跑批任务列表页 -->
+    <section id="batch-list-view" aria-label="跑批任务列表">
+      <div class="between list-toolbar">
+        <div class="row">
+          <button class="btn" id="open-create-modal" type="button">+新增跑批任务</button>
+          <span class="muted" id="list-summary"></span>
+        </div>
+        <div class="row">
+          <button class="btn small" id="refresh-task-list" type="button"><svg aria-hidden="true"><use href="#refresh"/></svg>刷新列表</button>
+          <a class="btn bare small" href="/"><svg aria-hidden="true"><use href="#back"/></svg>实时测试台</a>
+        </div>
       </div>
-      <nav class="row" id="batch-tools" aria-label="工作台和模板">
-        <a class="btn bare" href="/"><svg aria-hidden="true"><use href="#back"/></svg>实时测试台</a>
-        <a class="btn" href="/api/batch/template.xlsx?mode=raw&amp;layout=terminal" download><svg aria-hidden="true"><use href="#download"/></svg>原始模板</a>
-        <a class="btn" href="/api/batch/template.xlsx?mode=gold&amp;layout=terminal" download><svg aria-hidden="true"><use href="#download"/></svg>带标注模板</a>
-      </nav>
-    </div>
-    <section id="batch-pending" role="tabpanel" hidden><h2>待完善</h2></section>
-    <main id="batch-workspace" role="tabpanel" aria-labelledby="batch-spot">
-      <div class="notice" id="notice" role="status" aria-live="polite"></div>
-      <input type="file" id="file" accept=".xlsx,.xls" aria-label="选择现券语料" hidden>
-      <input type="file" id="labelFile" accept=".xlsx,.xls" aria-label="选择后补标注" hidden>
-      <section id="setup" hidden>
-        <div class="intro between">
-          <div>
-            <h2 id="import-title">导入现券语料</h2>
-            <p>终端消息按时间从早到晚排列，同一会话逐轮解析。已有标注可一同导入，也可跑完后再核对。</p>
-          </div>
-          <button class="btn" id="backToJob" hidden>返回当前批次</button>
+      <div class="notice" id="list-notice" role="status" aria-live="polite"></div>
+      <div class="panel list-card">
+        <div class="list-table-wrap">
+          <table id="batch-task-table">
+            <thead>
+              <tr>
+                <th class="col-file">文件名</th>
+                <th>任务类型</th>
+                <th>开始时间</th>
+                <th>结束时间</th>
+                <th>任务状态</th>
+                <th>成功</th>
+                <th>失败</th>
+                <th>进度</th>
+                <th>耗时</th>
+                <th>单条平均耗时</th>
+                <th>操作</th>
+              </tr>
+            </thead>
+            <tbody id="batch-task-tbody">
+              <tr><td colspan="11" class="list-empty">正在加载跑批任务列表…</td></tr>
+            </tbody>
+          </table>
         </div>
-        <div class="setup-grid">
-          <section class="panel settings" aria-label="选择文件">
-            <button class="drop" id="choose">
-              <svg class="upload-symbol" aria-hidden="true"><use href="#upload"/></svg>
-              <strong>将 Excel 文件拖到这里</strong>
-              <small>单个 .xlsx 或 .xls 文件，最大 16 MiB</small>
-              <span class="btn primary">选择文件</span>
-            </button>
-            <div class="options">
-              <label>导入格式
-                <select id="mode"><option value="auto">自动识别</option><option value="raw">原始语料</option><option value="gold">带标注语料</option></select>
-              </label>
-              <label id="trader-label">旧表本方发言人
-                <input id="trader" type="text" autocomplete="off" placeholder="选填，填写本方姓名或账号">
-              </label>
-            </div>
-            <p class="tip"><svg aria-hidden="true"><use href="#info"/></svg><span id="role-hint">八列的消息角色填发送或接收，姓名固定为本方，对方姓名固定为对方。旧五列的发送方、接收方随发言人切换。使用真实姓名时，请先配置本方交易员，或在上方指定本方发言人。</span></p>
-          </section>
-          <section class="panel guide">
-            <h3>下载空白模板</h3>
-            <a class="template row" href="/api/batch/template.xlsx?mode=raw&amp;layout=terminal" download>
-              <span class="icon"><svg aria-hidden="true"><use href="#sheet"/></svg></span>
-              <p><strong>原始语料 · 8 列</strong><small>消息角色、姓名、对方用户类型、对方姓名|昵称、备注名、对方机构、消息时间、消息内容。也接受“对方姓名”表头。</small></p>
-              <svg aria-hidden="true"><use href="#download"/></svg>
-            </a>
-            <a class="template row" href="/api/batch/template.xlsx?mode=gold&amp;layout=terminal" download>
-              <span class="icon purple"><svg aria-hidden="true"><use href="#compare"/></svg></span>
-              <p><strong id="gold-title">带标注语料 · 21 列（兼容旧版 18 列）</strong><small id="gold-hint">原始八列之后追加 13 个业务字段，备注名可空。</small></p>
-              <svg aria-hidden="true"><use href="#download"/></svg>
-            </a>
-            <p class="tip"><svg aria-hidden="true"><use href="#info"/></svg><span id="columns-hint">两人会话分别保留历史，同一时间按工作表和行号排序。加入「行方反馈（三类核对）」列后，本方误报行情、上文给价未承接、退价未识别三类按消息固定计错，其余含空白计正确。复跑结果单列。旧「行方标注复核」中的三类反馈单独核对，其余复核文字仍按档排除。</span></p>
-            <p class="muted">同一消息有多档标注时，续行留空前八列。旧版留空原有消息列。所有工作表合计最多 50,000 个非空数据行，最多 128 列。</p>
-            <p class="muted legacy">旧版模板　<a href="/api/batch/template.xlsx?mode=raw&amp;layout=legacy" download>原始 5 列</a>　<a href="/api/batch/template.xlsx?mode=gold" download>带标注</a></p>
-            <p class="muted">旧五列依次为发送方、接收方、序号、发送时间、消息内容。也接受“消息时间”，无需批注。</p>
-          </section>
+      </div>
+    </section>
+
+    <!-- 图3：三业务任务详情页 -->
+    <div id="batch-detail-view" hidden>
+      <div class="subbar between">
+        <div class="row">
+          <button id="back-to-list" class="btn bare" type="button">← 跑批列表</button>
+          <span class="tag info" id="detail-domain-badge">现券批量测试</span>
         </div>
-      </section>
-      <div id="desk" hidden>
-        <section class="panel job" aria-label="批次摘要">
-          <div class="between job-head">
-            <div class="row file">
-              <span class="icon"><svg aria-hidden="true"><use href="#sheet"/></svg></span>
-              <h2 id="filename"></h2><span class="tag" id="jobMode"></span><span class="tag" id="phase"></span>
-            </div>
-            <div class="row actions">
-              <button id="change" class="btn">重新导入</button>
-              <button id="start" class="btn primary"><svg aria-hidden="true"><use href="#play"/></svg>开始解析</button>
-              <button id="labels" class="btn" hidden><svg aria-hidden="true"><use href="#upload"/></svg>导入标注核对</button>
-              <a id="export" class="btn primary" hidden download><svg aria-hidden="true"><use href="#download"/></svg>下载结果</a>
-            </div>
-          </div>
-          <div class="metrics">
-            <div class="metric progress">
-              <div class="between">已处理<strong id="progress"></strong></div>
-              <div class="track" role="progressbar" id="track" aria-label="解析进度" aria-valuemin="0" aria-valuemax="100"><div id="fill"></div></div>
-            </div>
-            <div class="metric">成功<strong id="success"></strong></div>
-            <div class="metric">失败<strong id="fails"></strong></div>
-            <div class="metric" id="skippedMetric" hidden>同会话跳过<strong id="skipped"></strong></div>
-            <div class="metric" title="包括已结束的成功和失败消息，含重试耗时">平均耗时<strong id="average"></strong></div>
-            <div class="metric">批次耗时<strong id="elapsed"></strong></div>
-            <div class="metric score" id="detailScore" title="全部指定字段一致的明细数 / 可核标注明细数">明细准确率<strong id="accuracy"></strong></div>
-            <div class="metric score" id="messageScore" title="全部可核档一致的消息数 / 可核消息数">消息准确率<strong id="messageAccuracy"></strong></div>
-          </div>
-          <div class="row" id="matchSummary" hidden></div>
-        </section>
-        <div class="workspace">
-          <section class="panel column" aria-label="消息列表">
-            <div class="between panel-head">
-              <h2><svg aria-hidden="true"><use href="#chat"/></svg>消息列表<small id="count"></small></h2>
-              <button id="follow" class="btn small" aria-pressed="true"><svg aria-hidden="true"><use href="#target"/></svg>跟随解析</button>
-            </div>
-            <div id="filters" class="row filters" role="group" aria-label="按核对结论筛选">
-              <button data-filter="all">全部</button>
-              <button data-filter="matched">已关联</button>
-              <button data-filter="fail">不一致</button>
-              <button id="bankFilter" data-filter="bank" hidden>行方计错</button>
-              <button id="remainingFilter" data-filter="remaining" hidden>复跑仍有差异</button>
-              <button data-filter="unlabeled">未标注</button>
-              <button data-filter="unparsed">未解析</button>
-            </div>
-            <input id="row-search" type="search" aria-label="检索消息" placeholder="检索姓名、机构、时间或消息内容">
-            <div id="rows" class="scroll"></div>
-            <div id="pager" class="between pager" hidden>
-              <button id="prevPage" class="btn small">上一页</button>
-              <label>第<input id="page" type="number" min="1" value="1" aria-label="页码">/ <span id="pages"></span> 页</label>
-              <button id="nextPage" class="btn small">下一页</button>
-            </div>
-          </section>
-          <section class="panel column" aria-label="消息详情">
-            <div class="between panel-head">
-              <h2><svg aria-hidden="true"><use href="#compare"/></svg>消息详情</h2>
-              <div class="row">
-                <button class="btn small" id="prev">上一条</button>
-                <small id="position"></small>
-                <button class="btn small" id="next">下一条</button>
+        <nav class="row" id="batch-tools" aria-label="工作台和模板">
+          <a class="btn bare" href="/"><svg aria-hidden="true"><use href="#back"/></svg>实时测试台</a>
+          <a id="tool-tpl-raw" class="btn" href="/api/batch/template.xlsx?mode=raw&amp;layout=terminal" download><svg aria-hidden="true"><use href="#download"/></svg><span>原始模板</span></a>
+          <a id="tool-tpl-gold" class="btn" href="/api/batch/template.xlsx?mode=gold&amp;layout=terminal" download><svg aria-hidden="true"><use href="#download"/></svg><span>带标注模板</span></a>
+        </nav>
+      </div>
+      <main id="batch-workspace" role="tabpanel">
+        <div class="notice" id="notice" role="status" aria-live="polite"></div>
+        <div class="notice warn" id="degradedNotice" role="status" aria-live="polite" hidden></div>
+        <input type="file" id="labelFile" accept=".xlsx,.xls" aria-label="选择后补标注" hidden>
+        <div id="desk">
+          <section class="panel job" aria-label="批次摘要">
+            <div class="between job-head">
+              <div class="row file">
+                <span class="icon"><svg aria-hidden="true"><use href="#sheet"/></svg></span>
+                <h2 id="filename"></h2><span class="tag" id="jobMode"></span><span class="tag" id="phase"></span><span class="tag warn" id="degradedBadge" hidden>降级纯规则</span>
+              </div>
+              <div class="row actions">
+                <button id="stopJob" class="btn danger" type="button" hidden><svg aria-hidden="true"><use href="#stop"/></svg>停止</button>
+                <button id="rerunJob" class="btn" type="button" hidden><svg aria-hidden="true"><use href="#refresh"/></svg>重新执行</button>
+                <button id="change" class="btn" type="button">重新导入</button>
+                <button id="start" class="btn primary" type="button" hidden><svg aria-hidden="true"><use href="#play"/></svg>开始解析</button>
+                <button id="labels" class="btn" type="button" hidden><svg aria-hidden="true"><use href="#upload"/></svg>导入标注核对</button>
+                <a id="exportRaw" class="btn" hidden download><svg aria-hidden="true"><use href="#download"/></svg>下载跑批结果</a>
+                <a id="export" class="btn primary" hidden download><svg aria-hidden="true"><use href="#download"/></svg><span id="exportLabel">下载结果</span></a>
               </div>
             </div>
-            <div class="scroll" id="details" aria-busy="false"></div>
+            <div class="metrics">
+              <div class="metric progress">
+                <div class="between">已处理<strong id="progress"></strong></div>
+                <div class="track" role="progressbar" id="track" aria-label="解析进度" aria-valuemin="0" aria-valuemax="100"><div id="fill"></div></div>
+              </div>
+              <div class="metric">成功<strong id="success"></strong></div>
+              <div class="metric">失败<strong id="fails"></strong></div>
+              <div class="metric" id="skippedMetric" hidden>同会话跳过<strong id="skipped"></strong></div>
+              <div class="metric" title="包括已结束的成功和失败消息，含重试耗时">平均耗时<strong id="average"></strong></div>
+              <div class="metric">批次耗时<strong id="elapsed"></strong></div>
+              <div class="metric score" id="detailScore" title="全部指定字段一致的明细数 / 可核标注明细数">明细准确率<strong id="accuracy"></strong></div>
+              <div class="metric score" id="messageScore" title="全部可核档一致的消息数 / 可核消息数"><span id="messageScoreLabel">消息准确率</span><strong id="messageAccuracy"></strong></div>
+            </div>
+            <div class="row" id="matchSummary" hidden></div>
           </section>
+          <div class="workspace">
+            <section class="panel column" aria-label="消息列表">
+              <div class="between panel-head">
+                <h2><svg aria-hidden="true"><use href="#chat"/></svg><span id="listTitle">消息列表</span><small id="count"></small></h2>
+                <button id="follow" class="btn small" type="button" aria-pressed="true"><svg aria-hidden="true"><use href="#target"/></svg>跟随解析</button>
+              </div>
+              <div id="filters" class="row filters" role="group" aria-label="按核对结论筛选">
+                <button type="button" data-filter="all">全部</button>
+                <button type="button" id="matchedFilter" data-filter="matched">已关联</button>
+                <button type="button" id="passFilter" data-filter="pass" hidden>一致</button>
+                <button type="button" data-filter="fail">不一致</button>
+                <button type="button" id="bankFilter" data-filter="bank" hidden>行方计错</button>
+                <button type="button" id="remainingFilter" data-filter="remaining" hidden>复跑仍有差异</button>
+                <button type="button" data-filter="unlabeled">未标注</button>
+                <button type="button" data-filter="unparsed">未解析</button>
+              </div>
+              <input id="row-search" type="search" aria-label="检索消息" placeholder="检索姓名、机构、时间或消息内容">
+              <div id="rows" class="scroll"></div>
+              <div id="pager" class="between pager" hidden>
+                <button id="prevPage" class="btn small" type="button">上一页</button>
+                <label>第<input id="page" type="number" min="1" value="1" aria-label="页码">/ <span id="pages"></span> 页</label>
+                <button id="nextPage" class="btn small" type="button">下一页</button>
+              </div>
+            </section>
+            <section class="panel column" aria-label="消息详情">
+              <div class="between panel-head">
+                <h2><svg aria-hidden="true"><use href="#compare"/></svg><span id="detailTitle">消息详情</span></h2>
+                <div class="row">
+                  <button class="btn small" id="prev" type="button">上一条</button>
+                  <small id="position"></small>
+                  <button class="btn small" id="next" type="button">下一条</button>
+                </div>
+              </div>
+              <div class="scroll" id="details" aria-busy="false"></div>
+            </section>
+          </div>
+        </div>
+      </main>
+    </div>
+  </div>
+
+  <!-- 图2：新增跑批任务模态框 -->
+  <div id="create-batch-modal" class="modal-mask" role="dialog" aria-modal="true" aria-labelledby="import-title" hidden>
+    <div class="modal-dialog">
+      <div class="modal-head between">
+        <div class="row" id="batch-tabs" role="tablist" aria-label="跑批业务">
+          <button id="batch-spot" role="tab" aria-selected="true" aria-controls="setup" type="button">现券批量测试</button>
+          <button id="batch-money" role="tab" aria-selected="false" aria-controls="setup" tabindex="-1" type="button">资金批量测试</button>
+          <button id="batch-es" role="tab" aria-selected="false" aria-controls="setup" tabindex="-1" type="button">模糊匹配跑批</button>
+        </div>
+        <button id="close-create-modal" class="btn small bare modal-close" type="button" aria-label="关闭弹窗">✕</button>
+      </div>
+      <div class="modal-body">
+        <div class="notice" id="modal-notice" role="status" aria-live="polite"></div>
+        <input type="file" id="file" accept=".xlsx,.xls" aria-label="选择现券语料" hidden>
+        <section id="setup">
+          <div class="intro">
+            <h2 id="import-title">导入现券语料</h2>
+            <p id="import-desc">支持双模板：终端角色模板（含 8 列及带本方机构列，无需维护本方）与旧五列发送方/接收方模板（可维护本方交易员）。消息按时间从早到晚排列，同一会话逐轮解析。</p>
+          </div>
+          <div class="setup-grid">
+            <section class="panel settings" aria-label="选择文件">
+              <button class="drop" id="choose" type="button">
+                <svg class="upload-symbol" aria-hidden="true"><use href="#upload"/></svg>
+                <strong>将 Excel 文件拖到这里</strong>
+                <small>单个 .xlsx 或 .xls 文件，最大 16 MiB</small>
+                <span class="btn primary">选择文件</span>
+              </button>
+              <div id="fuzzy-options" hidden>
+                <div class="fuzzy-opt-row">
+                  <label>结果集数量
+                    <select id="fuzzy-top-k">
+                      <option value="1">1</option>
+                      <option value="2">2</option>
+                      <option value="3">3</option>
+                      <option value="4">4</option>
+                      <option value="5" selected>5</option>
+                      <option value="6">6</option>
+                      <option value="7">7</option>
+                      <option value="8">8</option>
+                      <option value="9">9</option>
+                      <option value="10">10</option>
+                    </select>
+                  </label>
+                  <div class="fuzzy-types-field">
+                    <span>匹配实体类型（多选）</span>
+                    <div id="fuzzy-entity-types" role="group" aria-label="匹配实体类型">
+                      <button type="button" class="es-filter-chip active" data-etype="ALL" aria-pressed="true">全选</button>
+                      <button type="button" class="es-filter-chip active" data-etype="institution" aria-pressed="true">机构</button>
+                      <button type="button" class="es-filter-chip active" data-etype="bond" aria-pressed="true">债券</button>
+                      <button type="button" class="es-filter-chip active" data-etype="plan" aria-pressed="true">资管计划</button>
+                      <button type="button" class="es-filter-chip active" data-etype="product" aria-pressed="true">产品</button>
+                    </div>
+                  </div>
+                </div>
+              </div>
+              <div class="options" id="import-options-row">
+                <label>导入格式
+                  <select id="mode">
+                    <option value="auto">自动识别</option>
+                    <option value="raw">原始语料</option>
+                    <option value="gold">带标注语料</option>
+                  </select>
+                </label>
+                <label id="trader-label">旧表本方发言人
+                  <input id="trader" type="text" autocomplete="off" placeholder="选填，填写本方姓名或账号">
+                </label>
+              </div>
+              <div class="identity-inline-bar" id="role-tip">
+                <p class="tip"><svg aria-hidden="true"><use href="#info"/></svg><span id="role-hint">使用终端角色模板（发送/接收 + 姓名/机构）时无需维护本方，使用旧五列发送方/接收方模板填真实姓名时可在此维护本方交易员，或在上方指定本方发言人。</span></p>
+                <button type="button" class="btn small" id="modal-open-identity">🪪 维护本方交易员</button>
+              </div>
+            </section>
+            <section class="panel guide">
+              <h3>下载空白模板</h3>
+              <div id="standard-guide" class="guide-group">
+                <a class="template row" id="tpl-std-raw" href="/api/batch/template.xlsx?mode=raw&amp;layout=terminal" download>
+                  <span class="icon"><svg aria-hidden="true"><use href="#sheet"/></svg></span>
+                  <p><strong>终端角色模板 · 原始语料 8 列</strong><small>消息角色、姓名、对方用户类型、对方姓名|昵称、备注名、对方机构、消息时间、消息内容（支持带本方机构列，无需维护本方）。</small></p>
+                  <svg aria-hidden="true"><use href="#download"/></svg>
+                </a>
+                <a class="template row" id="tpl-std-gold" href="/api/batch/template.xlsx?mode=gold&amp;layout=terminal" download>
+                  <span class="icon purple"><svg aria-hidden="true"><use href="#compare"/></svg></span>
+                  <p><strong id="gold-title">带标注语料 · 21 列（兼容旧版 18 列）</strong><small id="gold-hint">原始八列之后追加 13 个业务字段，备注名可空。</small></p>
+                  <svg aria-hidden="true"><use href="#download"/></svg>
+                </a>
+                <p class="tip"><svg aria-hidden="true"><use href="#info"/></svg><span id="columns-hint">支持双模板：终端角色模板（含 8 列及带本方机构列，无需维护本方）与旧五列发送方/接收方模板（可维护本方交易员）。两人会话分别保留历史，按消息发送时间严格正序排列。加入「行方反馈（三类核对）」列后，本方误报行情、上文给价未承接、退价未识别三类按消息固定计错，其余含空白计正确。</span></p>
+                <p class="muted">同一消息有多档标注时，续行留空前八列。旧版留空原有消息列。所有工作表合计最多 50,000 个非空数据行，最多 128 列。</p>
+                <p class="muted legacy">旧五列模板　<a id="tpl-legacy-raw" href="/api/batch/template.xlsx?mode=raw&amp;layout=legacy" download>原始 5 列</a>　<a id="tpl-legacy-gold" href="/api/batch/template.xlsx?mode=gold" download>带标注</a></p>
+                <p class="muted">旧五列依次为发送方、接收方、序号、发送时间、消息内容（也接受“消息时间”，填真实姓名时可在左侧「维护本方交易员」登记）。</p>
+              </div>
+              <div id="fuzzy-guide" class="guide-group" hidden>
+                <a class="template row" id="tpl-fuzzy-raw" href="/api/batch/fuzzy/template.xlsx?mode=raw" download>
+                  <span class="icon"><svg aria-hidden="true"><use href="#sheet"/></svg></span>
+                  <p><strong>跑批模板 · 1 列</strong><small>输入文本。仅做批量模糊匹配，下载结果包含「输入文本、匹配结果」（多条命中以逗号分隔）。</small></p>
+                  <svg aria-hidden="true"><use href="#download"/></svg>
+                </a>
+                <a class="template row" id="tpl-fuzzy-gold" href="/api/batch/fuzzy/template.xlsx?mode=gold" download>
+                  <span class="icon purple"><svg aria-hidden="true"><use href="#compare"/></svg></span>
+                  <p><strong>带标注准确率模板 · 2 列</strong><small>输入文本、匹配结果。自动计算匹配准确率，只要前 N 条命中任一匹配标注即判为一致。</small></p>
+                  <svg aria-hidden="true"><use href="#download"/></svg>
+                </a>
+                <p class="tip"><svg aria-hidden="true"><use href="#info"/></svg><span>每行一条待匹配语料，按上方所选「结果集数量」与「匹配实体类型」批量调用模糊匹配接口。上传后自动启动跑批并跳转至任务详情页。</span></p>
+              </div>
+            </section>
+          </div>
+        </section>
+      </div>
+    </div>
+  </div>
+
+  <!-- 弹窗：本方机构与本方交易员配置（深色毛玻璃风格，同款 tester_ui.html） -->
+  <div id="identity-modal" class="modal-mask" role="dialog" aria-modal="true" aria-labelledby="identity-modal-title" hidden>
+    <div class="modal-dialog identity-dialog">
+      <div class="modal-head between">
+        <h3 id="identity-modal-title">🪪 本方机构与本方交易员配置（在测交易员，均为本方交易员）</h3>
+        <button id="close-identity-modal" class="btn small bare modal-close" type="button" aria-label="关闭弹窗">✕</button>
+      </div>
+      <div class="modal-body">
+        <div class="id-banner">
+          <strong>本方机构与本方交易员清单（在测交易员，均为本方交易员）</strong>：
+          维护的本方交易员 UIN/姓名（含在测交易员）、本方机构别名与机器人清单保存后实时热生效并持久化；所有实时消息解析、企点采集及 Excel 跑批导入均实时按此口径识别本方与对手方。旧五列模板如无数字 UIN，仅填写「交易员姓名」即可保存生效。
+        </div>
+
+        <div class="wf-section">
+          <div class="between">
+            <div class="row">
+              <strong style="font-size:13px;color:var(--blue);">👤 本方交易员清单</strong>
+              <span class="tag mono" id="id-traders-count">0 人</span>
+            </div>
+            <button class="btn small" type="button" id="id-add-trader-btn">+ 新增交易员</button>
+          </div>
+          <div class="id-table-scroll">
+            <table class="glass-tbl">
+              <thead>
+                <tr>
+                  <th style="width:24%;">UIN / 标识</th>
+                  <th style="width:20%;">交易员姓名</th>
+                  <th style="width:24%;">部门/备注</th>
+                  <th style="width:12%;text-align:center;">在测交易员</th>
+                  <th style="width:10%;text-align:center;">启用</th>
+                  <th style="width:10%;text-align:center;">操作</th>
+                </tr>
+              </thead>
+              <tbody id="id-traders-tbody"></tbody>
+            </table>
+          </div>
+          <div class="row" style="align-items:flex-end;">
+            <div class="wf-field" style="flex:1;min-width:240px;">
+              <span>批量粘贴 UIN 或姓名（逗号、分号或换行分隔，一次批量追加，自动去重）</span>
+              <textarea id="id-bulk-uins" class="dark-textarea" style="height:56px;font-size:12px;" placeholder="例如：10086, 10087&#10;20001 张三 固收一部&#10;李四"></textarea>
+            </div>
+            <button class="btn small" type="button" id="id-bulk-append-btn" style="height:36px;">＋ 批量追加</button>
+          </div>
+        </div>
+
+        <div class="wf-section">
+          <strong style="font-size:13px;color:var(--mint);">🏦 本方机构与防误判配置</strong>
+          <div class="wf-grid">
+            <div class="wf-field">
+              <span>本方机构主名称</span>
+              <input type="text" id="id-canonical-name" class="dark-input" value="华夏理财" placeholder="华夏理财">
+            </div>
+            <div class="wf-field">
+              <span>本方机构全称、简称及别名（逗号分隔）</span>
+              <input type="text" id="id-org-aliases" class="dark-input" value="华夏理财, 华夏理财有限责任公司, 华理" placeholder="华夏理财, 华夏理财有限责任公司, 华理">
+            </div>
+            <div class="wf-field">
+              <span>本方产品前缀（逗号分隔）</span>
+              <input type="text" id="id-product-prefixes" class="dark-input" placeholder="华夏合盈, 华夏固收, 华夏龙盈, 华夏悦享...">
+            </div>
+            <div class="wf-field">
+              <span>本方精确产品户名（逗号分隔，可补充挂在外部信托通道下的本方专户全称）</span>
+              <input type="text" id="id-account-names" class="dark-input" placeholder="例如：XX信托-华夏专户1号">
+            </div>
+            <div class="wf-field">
+              <span>本方机器人 UIN（逗号分隔）</span>
+              <input type="text" id="id-bot-uins" class="dark-input mono" placeholder="例如：900001, 900002">
+            </div>
+            <div class="wf-field">
+              <span>本方机器人名称关键词（逗号分隔）</span>
+              <input type="text" id="id-bot-name-patterns" class="dark-input" value="华夏理财机器人" placeholder="华夏理财机器人">
+            </div>
+          </div>
+          <div class="wf-field">
+            <span>外部同名近邻排除名单（逗号分隔，严防华夏银行/华夏基金等外部机构误判为本方）</span>
+            <input type="text" id="id-external-lookalikes" class="dark-input" placeholder="华夏银行, 华夏基金, 华夏久盈, 华夏人寿...">
+          </div>
+          <div class="id-switches">
+            <label>
+              <input type="checkbox" id="id-treat-test-as-own" checked>
+              <strong>在测交易员均为本方交易员</strong> (<code>treat_active_test_traders_as_own</code>)
+            </label>
+            <label>
+              <input type="checkbox" id="id-enable-test-masks" checked>
+              兼容脱敏测试语料占位词 <code>中国理财/中国/XX理财</code> (<code>enable_test_mask_aliases</code>，生产建议关闭)
+            </label>
+            <label>
+              <input type="checkbox" id="id-persist-env" checked>
+              同时写回后端配置文件 (<code>persist_env</code>)
+            </label>
+          </div>
+        </div>
+
+        <div id="id-save-output" class="mono"></div>
+
+        <div class="row" style="justify-content:flex-end;">
+          <button class="btn" type="button" id="id-cancel-btn">取消</button>
+          <button class="btn primary" type="button" id="id-save-btn">💾 保存并热生效</button>
         </div>
       </div>
-    </main>
+    </div>
   </div>
+
   <template id="batch-inspector">
     <!-- batch-inspector-template -->
     <style>
@@ -477,102 +1047,1082 @@
   <script>
   'use strict';
   const $ = id => document.getElementById(id);
-  const tabs = Array.from($('batch-tabs').children);
-  const spotPanel = $('batch-workspace');
-  const moneyPanel = spotPanel.cloneNode(true);
-  // 资金工作区由脚本创建，创建后再将页签从静态占位区关联到工作区。
-  $('batch-money').setAttribute('aria-controls', moneyPanel.id);
-  const panels = new Map();
+  const doc = $;
+
+  // ==================== 严格前后端分离运行时配置 ====================
+  const DEFAULT_BATCH_CONFIG = { apiBaseUrl: '', apiKey: '' };
+  function getBatchConfig() {
+    const custom = (typeof window !== 'undefined' && window.HUAXIA_BATCH_CONFIG) || {};
+    return {
+      apiBaseUrl: String(custom.apiBaseUrl ?? DEFAULT_BATCH_CONFIG.apiBaseUrl ?? '').trim().replace(/\/+$/, ''),
+      apiKey: String(custom.apiKey ?? DEFAULT_BATCH_CONFIG.apiKey ?? '').trim(),
+    };
+  }
+  function apiUrl(path) {
+    if (/^https?:\/\//i.test(path)) return path;
+    const base = getBatchConfig().apiBaseUrl;
+    const normalized = path.startsWith('/') ? path : '/' + path;
+    return base ? base + normalized : normalized;
+  }
+  function downloadUrl(path) {
+    return apiUrl(path);
+  }
+  function authHeaders(extra = {}) {
+    const key = getBatchConfig().apiKey;
+    return key ? { ...extra, Authorization: 'Bearer ' + key } : { ...extra };
+  }
+
+  const FUZZY_ENTITY_KEYS = ['institution', 'bond', 'plan', 'product'];
+  const FUZZY_TYPE_LABELS = { institution: '机构', bond: '债券', plan: '资管计划', product: '产品', org: '机构', prod: '产品' };
+  const DOMAIN_META = {
+    spot_bond: { label: '现券批量测试', taskTypeLabel: '现券解析', api: '/api/batch', hash: 'spot', prefix: 'spot' },
+    money_market: { label: '资金批量测试', taskTypeLabel: '资金解析', api: '/api/batch/money', hash: 'money', prefix: 'money' },
+    es_fuzzy: { label: '模糊匹配跑批', taskTypeLabel: '模糊匹配', api: '/api/batch/fuzzy', hash: 'es', prefix: 'fuzzy' },
+  };
+  function normalizeDomain(domain) {
+    if (domain === 'money_market' || domain === 'money') return 'money_market';
+    if (domain === 'es_fuzzy' || domain === 'fuzzy' || domain === 'es') return 'es_fuzzy';
+    return 'spot_bond';
+  }
+  function domainMeta(domain) {
+    return DOMAIN_META[normalizeDomain(domain)];
+  }
   function batchReviewLink(hash) {
-    const route = /^#(spot|money)\/(.*)$/.exec(hash);
+    const route = /^#(spot|money|es|fuzzy)\/(.*)$/.exec(hash);
     if (!route) return null;
     const match = /^([0-9a-f]{32})(?:\/(m[1-9]\d*))?$/.exec(route[2]);
-    return {money:route[1] === 'money', id:match?.[1] || null, key:match?.[2] || null};
+    const id = match?.[1] || null;
+    const key = match?.[2] || null;
+    if (route[1] === 'es' || route[1] === 'fuzzy') return {money:false, fuzzy:true, id, key};
+    return {money:route[1] === 'money', id, key};
   }
   const initialReview = batchReviewLink(location.hash);
-  function tabForHash() {
-    if (location.hash === '#es') return $('batch-es');
-    if (location.hash === '#money' || batchReviewLink(location.hash)?.money) return $('batch-money');
-    return $('batch-spot');
-  }
-  let visible = null;
 
-  // 各业务持有自己的工作区。切页只暂停查询，既不终止执行也不重发请求。
-  function openBatchTab(tab) {
-    if (visible?.tab === tab && $('batch-pending').hidden) return;
-    visible?.leave();
-    for (const button of tabs) {
-      button.setAttribute('aria-selected',button === tab);
-      button.tabIndex = button === tab ? 0 : -1;
-    }
-    const money = tab === $('batch-money');
-    const pending = tab === $('batch-es');
-    const target = new URL(location.href);
-    if (pending || batchReviewLink(target.hash)?.money !== money) {
-      target.hash = money ? 'money' : pending ? 'es' : '';
-    }
-    if (target.href !== location.href) history.replaceState(history.state,'',target);
-    $('batch-tools').hidden = pending;
-    $('batch-pending').hidden = !pending;
-    if (pending) {
-      $('batch-pending').setAttribute('aria-labelledby',tab.id);
-      $('batch-workspace').hidden = true;
-      return;
-    }
-    if (money && !window.TesterMoney) {
-      // 离线升级漏装脚本时不允许把资金语料误发到现券接口。
-      $('batch-tools').hidden = true;
-      $('batch-workspace').replaceWith(moneyPanel);
-      moneyPanel.setAttribute('aria-labelledby',tab.id);
-      moneyPanel.hidden = false;
-      $('setup').hidden = $('desk').hidden = true;
-      $('notice').classList.add('error');
-      $('notice').textContent = '资金展示组件未加载，请刷新或核对测试台离线包中的 tester_money.js。';
-      visible = null;
-      return;
-    }
-    if (!panels.has(tab)) panels.set(tab, createBatchPanel(tab, money ? moneyPanel : spotPanel, money));
-    visible = panels.get(tab);
-    const previous = $('batch-workspace');
-    if (previous !== visible.panel) previous.replaceWith(visible.panel);
-    visible.panel.hidden = false;
-    visible.panel.setAttribute('aria-labelledby',tab.id);
-    updateTemplates($('batch-tools'),visible.api);
-    visible.open();
-  }
-
-  function updateTemplates(container,api) {
-    for (const link of container.querySelectorAll('a[href*="template.xlsx"]')) {
-      link.href = api + '/template.xlsx' + link.search;
-    }
-  }
-
-  for (const tab of tabs) tab.onclick = () => openBatchTab(tab);
-  $('batch-tabs').onkeydown = event => {
-    const i = tabs.indexOf(event.target);
-    const next = {ArrowLeft:i-1, ArrowRight:i+1, Home:0, End:tabs.length-1}[event.key];
-    if (next == null) return;
+  // 带 apiKey 鉴权时的模板链接走 fetch + Blob，确保前后端分离鉴权不丢头。
+  document.addEventListener('click', async event => {
+    const link = event.target.closest('a[download][href*="template.xlsx"]');
+    if (!link || !getBatchConfig().apiKey) return;
     event.preventDefault();
-    const tab = tabs[(next + tabs.length) % tabs.length];
-    openBatchTab(tab);
-    tab.focus();
+    try {
+      const resp = await fetch(link.href, { headers: authHeaders(), cache: 'no-store' });
+      if (!resp.ok) throw new Error('模板下载失败，请检查接口配置。');
+      const blob = await resp.blob();
+      const url = URL.createObjectURL(blob);
+      const a = document.createElement('a');
+      a.href = url;
+      a.download = 'template.xlsx';
+      a.click();
+      setTimeout(() => URL.revokeObjectURL(url), 30000);
+    } catch (err) {
+      if (!$('create-batch-modal').hidden) setModalNotice(err?.message || '模板下载失败。', true);
+      else setListNotice(err?.message || '模板下载失败。', true);
+    }
+  });
+
+  // 三个业务面板各持有一套工作区节点；一次仅挂载当前查看的任务面板。
+  const workspaceTemplate = $('batch-workspace');
+  const workspaceNodes = {
+    spot_bond: workspaceTemplate,
+    money_market: workspaceTemplate.cloneNode(true),
+    es_fuzzy: workspaceTemplate.cloneNode(true),
   };
+  const panels = new Map();
+  let visiblePanel = null;
+
+  // ==================== 跑批任务列表页（图1） ====================
+  const listStatusMap = {
+    uploading: ['正在上传', 'live'],
+    starting: ['正在跑批', 'live'],
+    queued: ['正在跑批', 'live'],
+    running: ['正在跑批', 'live'],
+    degraded_running: ['降级跑批', 'warn live'],
+    completed: ['已完成', 'good'],
+    failed: ['已出错', 'bad'],
+    stopped: ['已停止', 'warn'],
+    ready: ['待开始', ''],
+  };
+  const isListActivePhase = p => p === 'uploading' || p === 'starting' || p === 'queued' || p === 'running' || p === 'degraded_running';
+  let uploadingTasks = [];
+  let backendTasks = [];
+  let listPollTimer = 0;
+  let listPollId = 0;
+  let listFetchController = null;
+  const listActionBusy = new Set();
+  let uploadSeq = 0;
+
+  function formatNowTime() {
+    const d = new Date();
+    const pad = n => String(n).padStart(2, '0');
+    return `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())} ${pad(d.getHours())}:${pad(d.getMinutes())}:${pad(d.getSeconds())}`;
+  }
+  function setListNotice(message = '', error = false) {
+    $('list-notice').textContent = message;
+    $('list-notice').classList.toggle('error', error);
+  }
+  function stopListPolling() {
+    clearTimeout(listPollTimer);
+    listPollTimer = 0;
+    ++listPollId;
+    listFetchController?.abort();
+    listFetchController = null;
+  }
+  function formatListMetrics(task) {
+    const m = task.metrics;
+    const phase = task.phase;
+    if (phase === 'uploading' || !m?.total || (phase === 'failed' && (m.completed + m.failed) === 0)) {
+      return { success: '-', failed: '-', progress: '-', elapsed: '-', average: '-' };
+    }
+    const done = m.completed + m.failed;
+    const progress = done === m.total ? '100%' : ((done / m.total) * 100).toFixed(2) + '%';
+    const elapsed = m.elapsed_ms != null
+      ? (m.elapsed_ms >= 10000 ? Math.round(m.elapsed_ms / 1000) + 's' : (m.elapsed_ms / 1000).toFixed(2) + 's')
+      : '-';
+    const average = m.average_ms != null ? (m.average_ms / 1000).toFixed(2) + 's' : '-';
+    return {
+      success: `${m.completed}/${m.total}`,
+      failed: `${m.failed}/${m.total}`,
+      progress,
+      elapsed,
+      average,
+    };
+  }
+  function makeEl(tagName, cls, text) {
+    const el = document.createElement(tagName);
+    if (cls) el.className = cls;
+    if (text != null) el.textContent = String(text);
+    return el;
+  }
+  function renderTaskList() {
+    const tbody = $('batch-task-tbody');
+    const merged = [...uploadingTasks, ...backendTasks];
+    const activeCount = merged.filter(t => isListActivePhase(t.phase)).length;
+    $('list-summary').textContent = merged.length
+      ? `共 ${merged.length} 个任务` + (activeCount ? ` · ${activeCount} 个运行中` : '')
+      : '';
+    if (!merged.length) {
+      const tr = document.createElement('tr');
+      const td = makeEl('td', 'list-empty', '暂无跑批任务，点击左上方「+新增跑批任务」上传语料开始测试。');
+      td.colSpan = 11;
+      tr.append(td);
+      tbody.replaceChildren(tr);
+      return;
+    }
+    const frag = document.createDocumentFragment();
+    for (const task of merged) {
+      const tr = document.createElement('tr');
+      tr.dataset.taskId = task.id;
+      tr.dataset.domain = normalizeDomain(task.domain);
+      const fname = task.filename || '-';
+      const fileCell = makeEl('td', 'col-file', fname);
+      fileCell.title = fname;
+      const typeLabel = task.task_type_label || task.domain_label || domainMeta(task.domain).taskTypeLabel;
+      const startTime = task.started_at || task.created_at || '-';
+      const endTime = task.finished_at || '-';
+      const [statusText, statusTone] = listStatusMap[task.phase] || [task.phase || '-', ''];
+      const statusCell = document.createElement('td');
+      const statusTag = makeEl('span', 'tag ' + statusTone, statusText);
+      if (task.phase === 'degraded_running' && task.degraded_reason) statusTag.title = task.degraded_reason;
+      else if (task.phase === 'failed' && task.error) statusTag.title = task.error;
+      if (task.degraded && task.phase !== 'degraded_running') {
+        const badgeWrap = makeEl('div', 'status-badges');
+        const degTag = makeEl('span', 'tag warn', '降级纯规则');
+        degTag.title = task.degraded_reason || 'Dify 执行异常，已切换本地纯规则（无大模型）完成跑批';
+        badgeWrap.append(statusTag, degTag);
+        statusCell.append(badgeWrap);
+      } else {
+        statusCell.append(statusTag);
+      }
+      const fmt = formatListMetrics(task);
+      const actionsCell = makeEl('td', 'col-actions');
+      const wrap = makeEl('div', 'op-actions');
+      const busy = listActionBusy.has(task.id);
+      const detailBtn = makeEl('button', 'op-btn', '详情');
+      detailBtn.type = 'button';
+      detailBtn.dataset.action = 'detail';
+      detailBtn.dataset.id = task.id;
+      detailBtn.dataset.domain = normalizeDomain(task.domain);
+      detailBtn.disabled = busy;
+      wrap.append(detailBtn);
+      if (isListActivePhase(task.phase)) {
+        const stopBtn = makeEl('button', 'op-btn stop', '停止');
+        stopBtn.type = 'button';
+        stopBtn.dataset.action = 'stop';
+        stopBtn.dataset.id = task.id;
+        stopBtn.dataset.domain = normalizeDomain(task.domain);
+        stopBtn.disabled = busy;
+        wrap.append(stopBtn);
+      } else {
+        const rerunBtn = makeEl('button', 'op-btn rerun', '重新执行');
+        rerunBtn.type = 'button';
+        rerunBtn.dataset.action = 'rerun';
+        rerunBtn.dataset.id = task.id;
+        rerunBtn.dataset.domain = normalizeDomain(task.domain);
+        rerunBtn.disabled = busy;
+        wrap.append(rerunBtn);
+      }
+      actionsCell.append(wrap);
+      tr.append(
+        fileCell,
+        makeEl('td', '', typeLabel),
+        makeEl('td', 'mono-cell', startTime),
+        makeEl('td', 'mono-cell', endTime),
+        statusCell,
+        makeEl('td', 'mono-cell', fmt.success),
+        makeEl('td', 'mono-cell', fmt.failed),
+        makeEl('td', 'mono-cell', fmt.progress),
+        makeEl('td', 'mono-cell', fmt.elapsed),
+        makeEl('td', 'mono-cell', fmt.average),
+        actionsCell,
+      );
+      frag.append(tr);
+    }
+    tbody.replaceChildren(frag);
+  }
+  function scheduleListPollIfNeeded() {
+    clearTimeout(listPollTimer);
+    listPollTimer = 0;
+    if ($('batch-list-view').hidden) return;
+    const hasActive = uploadingTasks.length > 0 || backendTasks.some(t => isListActivePhase(t.phase));
+    if (hasActive) {
+      listPollTimer = setTimeout(() => fetchTaskList({ silent: true }), 1000);
+    }
+  }
+  async function fetchTaskList({ silent = false } = {}) {
+    if ($('batch-list-view').hidden) return;
+    const ticket = ++listPollId;
+    listFetchController?.abort();
+    listFetchController = new AbortController();
+    try {
+      const resp = await fetch(apiUrl('/api/batch/tasks'), {
+        cache: 'no-store',
+        headers: authHeaders(),
+        signal: listFetchController.signal,
+      });
+      const data = await resp.json().catch(() => null);
+      if (ticket !== listPollId || $('batch-list-view').hidden) return;
+      if (!resp.ok || !data) {
+        throw new Error(data?.error || '获取跑批任务列表失败，请稍后重试。');
+      }
+      backendTasks = Array.isArray(data) ? data : (Array.isArray(data.tasks) ? data.tasks : []);
+      if (!silent) setListNotice();
+      renderTaskList();
+      scheduleListPollIfNeeded();
+    } catch (err) {
+      if (err?.name === 'AbortError' || ticket !== listPollId) return;
+      setListNotice(err?.message || '暂时无法连接测试服务。', true);
+      if (!backendTasks.length && !uploadingTasks.length) {
+        const tr = document.createElement('tr');
+        const td = makeEl('td', 'list-empty', '无法加载跑批任务列表，请稍后点击刷新。');
+        td.colSpan = 11;
+        tr.append(td);
+        $('batch-task-tbody').replaceChildren(tr);
+      }
+      if (uploadingTasks.length > 0 || backendTasks.some(t => isListActivePhase(t.phase))) {
+        clearTimeout(listPollTimer);
+        listPollTimer = setTimeout(() => fetchTaskList({ silent: true }), 3000);
+      }
+    } finally {
+      if (ticket === listPollId) listFetchController = null;
+    }
+  }
+  function showListView({ clearHash = true } = {}) {
+    closeCreateModal();
+    visiblePanel?.leave();
+    visiblePanel = null;
+    $('batch-detail-view').hidden = true;
+    $('batch-list-view').hidden = false;
+    if (clearHash && location.hash) {
+      const target = new URL(location.href);
+      target.hash = '';
+      history.replaceState(history.state, '', target);
+    }
+    renderTaskList();
+    fetchTaskList();
+  }
+  function updateDetailChrome(domain) {
+    const meta = domainMeta(domain);
+    $('detail-domain-badge').textContent = meta.label;
+    const rawLink = $('tool-tpl-raw');
+    const goldLink = $('tool-tpl-gold');
+    if (domain === 'es_fuzzy') {
+      rawLink.href = downloadUrl('/api/batch/fuzzy/template.xlsx?mode=raw');
+      rawLink.querySelector('span').textContent = '跑批模板';
+      goldLink.href = downloadUrl('/api/batch/fuzzy/template.xlsx?mode=gold');
+      goldLink.querySelector('span').textContent = '带标注模板';
+    } else {
+      rawLink.href = downloadUrl(meta.api + '/template.xlsx?mode=raw&layout=terminal');
+      rawLink.querySelector('span').textContent = '原始模板';
+      goldLink.href = downloadUrl(meta.api + '/template.xlsx?mode=gold&layout=terminal');
+      goldLink.querySelector('span').textContent = '带标注模板';
+    }
+  }
+  function mountDetailDomain(domain) {
+    const normalized = normalizeDomain(domain);
+    stopListPolling();
+    visiblePanel?.leave();
+    $('batch-list-view').hidden = true;
+    $('batch-detail-view').hidden = false;
+    updateDetailChrome(normalized);
+    if (normalized === 'money_market' && !window.TesterMoney) {
+      const currentWs = $('batch-workspace');
+      const mp = workspaceNodes.money_market;
+      if (currentWs !== mp) currentWs.replaceWith(mp);
+      mp.querySelector('#desk').hidden = true;
+      const n = mp.querySelector('#notice');
+      n.classList.add('error');
+      n.textContent = '资金展示组件未加载，请刷新或核对测试台离线包中的 tester_money.js。';
+      visiblePanel = null;
+      return null;
+    }
+    if (!panels.has(normalized)) {
+      panels.set(normalized, createBatchPanel(normalized, workspaceNodes[normalized]));
+    }
+    const ctrl = panels.get(normalized);
+    const currentWs = $('batch-workspace');
+    if (currentWs !== ctrl.panel) currentWs.replaceWith(ctrl.panel);
+    ctrl.panel.querySelector('#desk').hidden = false;
+    visiblePanel = ctrl;
+    return ctrl;
+  }
+  function openTaskDetail(domain, id, key = null, filename = '') {
+    const normalized = normalizeDomain(domain);
+    const target = new URL(location.href);
+    target.hash = domainMeta(normalized).hash + '/' + id + (key ? '/' + key : '');
+    if (target.href !== location.href) history.replaceState(history.state, '', target);
+    const ctrl = mountDetailDomain(normalized);
+    if (ctrl) ctrl.openTask(id, key, filename);
+  }
+  function openTaskDetailFromSnapshot(domain, snapshot, filename = '') {
+    const normalized = normalizeDomain(domain);
+    if (snapshot?.id) {
+      const target = new URL(location.href);
+      target.hash = domainMeta(normalized).hash + '/' + snapshot.id;
+      if (target.href !== location.href) history.replaceState(history.state, '', target);
+    }
+    const ctrl = mountDetailDomain(normalized);
+    if (ctrl) ctrl.openSnapshot(snapshot, filename);
+  }
+  $('batch-task-tbody').onclick = async event => {
+    const btn = event.target.closest('button[data-action]');
+    if (!btn || btn.disabled) return;
+    const action = btn.dataset.action;
+    const id = btn.dataset.id;
+    const domain = normalizeDomain(btn.dataset.domain);
+    const uploading = uploadingTasks.find(t => t.id === id);
+    if (action === 'detail') {
+      if (uploading) {
+        setListNotice('文件正在上传中，上传完成后将自动打开任务详情。');
+        return;
+      }
+      const item = backendTasks.find(t => t.id === id);
+      openTaskDetail(domain, id, null, item?.filename || '');
+      return;
+    }
+    if (action === 'stop') {
+      if (uploading) {
+        uploading.aborted = true;
+        uploading.controller.abort();
+        uploadingTasks = uploadingTasks.filter(t => t.id !== id);
+        renderTaskList();
+        scheduleListPollIfNeeded();
+        setListNotice('已取消文件上传。');
+        return;
+      }
+      if (listActionBusy.has(id)) return;
+      listActionBusy.add(id);
+      renderTaskList();
+      try {
+        const resp = await fetch(apiUrl(`${domainMeta(domain).api}/${encodeURIComponent(id)}/stop`), {
+          method: 'POST', cache: 'no-store', headers: authHeaders(),
+        });
+        const data = await resp.json().catch(() => null);
+        if (!resp.ok) throw new Error(data?.error || '停止任务失败，请稍后重试。');
+        setListNotice();
+      } catch (err) {
+        setListNotice(err?.message || '停止任务失败。', true);
+      } finally {
+        listActionBusy.delete(id);
+        await fetchTaskList({ silent: true });
+      }
+      return;
+    }
+    if (action === 'rerun') {
+      if (listActionBusy.has(id)) return;
+      listActionBusy.add(id);
+      renderTaskList();
+      try {
+        const resp = await fetch(apiUrl(`${domainMeta(domain).api}/${encodeURIComponent(id)}/rerun`), {
+          method: 'POST', cache: 'no-store', headers: authHeaders(),
+        });
+        const data = await resp.json().catch(() => null);
+        if (!resp.ok) throw new Error(data?.error || '重新执行任务失败，请稍后重试。');
+        setListNotice();
+      } catch (err) {
+        setListNotice(err?.message || '重新执行任务失败。', true);
+      } finally {
+        listActionBusy.delete(id);
+        await fetchTaskList({ silent: true });
+      }
+    }
+  };
+  $('refresh-task-list').onclick = () => fetchTaskList();
+  $('back-to-list').onclick = () => showListView();
   document.querySelector('.batch-link').onclick = event => {
     event.preventDefault();
-    openBatchTab($('batch-spot'));
+    showListView();
   };
-  window.addEventListener('hashchange', () => {
-    // 同一个标签页粘贴另一条复核链接，重新创建工作区，隔离旧行的异步回执。
-    if (batchReviewLink(location.hash)) return location.reload();
-    openBatchTab(tabForHash());
+
+  // ==================== 新增跑批任务模态框（图2） ====================
+  const modalTabs = Array.from($('batch-tabs').children);
+  const TAB_DOMAIN = { 'batch-spot': 'spot_bond', 'batch-money': 'money_market', 'batch-es': 'es_fuzzy' };
+  const DOMAIN_TAB = { spot_bond: 'batch-spot', money_market: 'batch-money', es_fuzzy: 'batch-es' };
+  let modalDomain = 'spot_bond';
+  const modalUploadingByDomain = new Set();
+  const fuzzySelectedTypes = new Set(FUZZY_ENTITY_KEYS);
+
+  function isModalDomainUploading(domain = modalDomain) {
+    return modalUploadingByDomain.has(domain);
+  }
+  function setModalNotice(message = '', error = false) {
+    $('modal-notice').textContent = message;
+    $('modal-notice').classList.toggle('error', error);
+  }
+  function updateModalControls() {
+    const busy = isModalDomainUploading(modalDomain) || (modalDomain === 'money_market' && !window.TesterMoney);
+    for (const id of ['choose', 'mode', 'trader', 'fuzzy-top-k', 'modal-open-identity']) $(id).disabled = busy;
+    for (const chip of $('fuzzy-entity-types').querySelectorAll('button')) chip.disabled = busy;
+  }
+  function syncFuzzyTypeChips() {
+    const allSelected = FUZZY_ENTITY_KEYS.every(k => fuzzySelectedTypes.has(k));
+    for (const btn of $('fuzzy-entity-types').querySelectorAll('button[data-etype]')) {
+      const k = btn.dataset.etype;
+      const on = k === 'ALL' ? allSelected : fuzzySelectedTypes.has(k);
+      btn.classList.toggle('active', on);
+      btn.setAttribute('aria-pressed', String(on));
+    }
+  }
+  $('fuzzy-entity-types').onclick = event => {
+    const btn = event.target.closest('button[data-etype]');
+    if (!btn || btn.disabled) return;
+    const k = btn.dataset.etype;
+    if (k === 'ALL') {
+      for (const t of FUZZY_ENTITY_KEYS) fuzzySelectedTypes.add(t);
+    } else if (fuzzySelectedTypes.has(k)) {
+      fuzzySelectedTypes.delete(k);
+    } else {
+      fuzzySelectedTypes.add(k);
+    }
+    syncFuzzyTypeChips();
+    if (fuzzySelectedTypes.size > 0 && $('modal-notice').textContent.includes('实体类型')) {
+      setModalNotice();
+    }
+  };
+  function setModalTab(domain) {
+    modalDomain = normalizeDomain(domain);
+    const activeTabId = DOMAIN_TAB[modalDomain];
+    for (const btn of modalTabs) {
+      const sel = btn.id === activeTabId;
+      btn.setAttribute('aria-selected', String(sel));
+      btn.tabIndex = sel ? 0 : -1;
+    }
+    const isMoney = modalDomain === 'money_market';
+    const isFuzzy = modalDomain === 'es_fuzzy';
+    const api = domainMeta(modalDomain).api;
+    if (isMoney && !window.TesterMoney) {
+      $('setup').hidden = true;
+      setModalNotice('资金展示组件未加载，请刷新或核对测试台离线包中的 tester_money.js。', true);
+      updateModalControls();
+      return;
+    }
+    $('setup').hidden = false;
+    setModalNotice();
+    $('fuzzy-options').hidden = !isFuzzy;
+    $('trader-label').hidden = isFuzzy;
+    $('role-tip').hidden = isFuzzy;
+    $('import-options-row').classList.toggle('single-col', isFuzzy);
+    $('standard-guide').hidden = isFuzzy;
+    $('fuzzy-guide').hidden = !isFuzzy;
+    const modeSelect = $('mode');
+    modeSelect.options[1].textContent = isFuzzy ? '仅跑批' : '原始语料';
+    modeSelect.options[2].textContent = isFuzzy ? '带标注准确率' : '带标注语料';
+    if (isFuzzy) {
+      $('file').setAttribute('aria-label', '选择模糊匹配语料');
+      $('import-title').textContent = '导入模糊匹配语料';
+      $('import-desc').textContent = '上传含「输入文本」或「输入文本、匹配结果」的 Excel 文件，批量执行分词与主数据模糊匹配并统计准确率。';
+      updateTemplates($('fuzzy-guide'), api);
+    } else if (isMoney) {
+      $('file').setAttribute('aria-label', '选择资金语料');
+      $('import-title').textContent = '导入资金语料';
+      $('import-desc').textContent = '支持双模板：终端角色模板（含 8 列及带本方机构列，无需维护本方）与旧五列发送方/接收方模板（可维护本方交易员）。消息按时间从早到晚排列，同一会话逐轮解析。';
+      $('gold-title').textContent = '带标注语料 · 26 列（兼容旧版 23 列）';
+      $('gold-hint').textContent = '追加 18 个业务字段，支持行情、询价、成交、验券、对券。多笔分行，兼容旧版原始和带标注文件。';
+      $('columns-hint').textContent = '支持双模板：终端角色模板（含 8 列及带本方机构列，无需维护本方）与旧五列发送方/接收方模板（可维护本方交易员）。只核对已填字段，意图用于配对，数量填万元，利率/折扣按百分数填，消息按发送时间严格正序排列。';
+      updateTemplates($('standard-guide'), api);
+    } else {
+      $('file').setAttribute('aria-label', '选择现券语料');
+      $('import-title').textContent = '导入现券语料';
+      $('import-desc').textContent = '支持双模板：终端角色模板（含 8 列及带本方机构列，无需维护本方）与旧五列发送方/接收方模板（可维护本方交易员）。消息按时间从早到晚排列，同一会话逐轮解析。';
+      $('gold-title').textContent = '带标注语料 · 21 列（兼容旧版 18 列）';
+      $('gold-hint').textContent = '原始八列之后追加 13 个业务字段，备注名可空。';
+      $('columns-hint').textContent = '支持双模板：终端角色模板（含 8 列及带本方机构列，无需维护本方）与旧五列发送方/接收方模板（可维护本方交易员）。两人会话分别保留历史，按消息发送时间严格正序排列。加入「行方反馈（三类核对）」列后，本方误报行情、上文给价未承接、退价未识别三类按消息固定计错，其余含空白计正确。';
+      updateTemplates($('standard-guide'), api);
+    }
+    updateModalControls();
+  }
+  function updateTemplates(container, api) {
+    for (const link of container.querySelectorAll('a[href*="template.xlsx"]')) {
+      const search = link.search || '';
+      link.href = downloadUrl(api + '/template.xlsx' + search);
+    }
+  }
+  function openCreateModal(domain = 'spot_bond') {
+    setModalTab(domain);
+    $('create-batch-modal').hidden = false;
+    updateModalControls();
+  }
+  function closeCreateModal() {
+    $('create-batch-modal').hidden = true;
+    setModalNotice();
+  }
+  for (const tab of modalTabs) {
+    tab.onclick = () => setModalTab(TAB_DOMAIN[tab.id]);
+  }
+  $('batch-tabs').onkeydown = event => {
+    const i = modalTabs.indexOf(event.target);
+    const next = { ArrowLeft: i - 1, ArrowRight: i + 1, Home: 0, End: modalTabs.length - 1 }[event.key];
+    if (next == null) return;
+    event.preventDefault();
+    const tab = modalTabs[(next + modalTabs.length) % modalTabs.length];
+    setModalTab(TAB_DOMAIN[tab.id]);
+    tab.focus();
+  };
+  $('open-create-modal').onclick = () => openCreateModal('spot_bond');
+  $('close-create-modal').onclick = () => closeCreateModal();
+  $('create-batch-modal').onclick = event => {
+    if (event.target === $('create-batch-modal')) closeCreateModal();
+  };
+  async function uploadNewBatch(file) {
+    const domain = modalDomain;
+    if (isModalDomainUploading(domain)) return;
+    if (domain === 'money_market' && !window.TesterMoney) {
+      setModalNotice('资金展示组件未加载，请刷新或核对测试台离线包中的 tester_money.js。', true);
+      return;
+    }
+    if (!file || !/\.xlsx?$/i.test(file.name) || !file.size || file.size > 16 * 1024 * 1024) {
+      setModalNotice('请选择非空的 .xlsx 或 .xls 文件，最大 16 MiB。', true);
+      return;
+    }
+    const isFuzzy = domain === 'es_fuzzy';
+    if (isFuzzy && fuzzySelectedTypes.size === 0) {
+      setModalNotice('请至少选择一种匹配的实体类型。', true);
+      return;
+    }
+    const query = new URLSearchParams();
+    query.set('filename', file.name);
+    query.set('mode', $('mode').value);
+    query.set('auto_start', '1');
+    if (isFuzzy) {
+      query.set('top_k', $('fuzzy-top-k').value || '5');
+      query.set('entity_types', FUZZY_ENTITY_KEYS.filter(k => fuzzySelectedTypes.has(k)).join(','));
+    } else {
+      const trader = $('trader').value.trim();
+      if (trader) query.set('trader', trader);
+    }
+    const controller = new AbortController();
+    const tempId = 'upload-' + (++uploadSeq);
+    const uploadingItem = {
+      id: tempId,
+      filename: file.name,
+      domain,
+      task_type_label: domainMeta(domain).taskTypeLabel,
+      domain_label: domainMeta(domain).label,
+      phase: 'uploading',
+      created_at: formatNowTime(),
+      started_at: formatNowTime(),
+      finished_at: '',
+      metrics: null,
+      controller,
+      aborted: false,
+    };
+    uploadingTasks = [uploadingItem, ...uploadingTasks];
+    if (!$('batch-list-view').hidden) {
+      renderTaskList();
+      scheduleListPollIfNeeded();
+    }
+    modalUploadingByDomain.add(domain);
+    updateModalControls();
+    if (modalDomain === domain) setModalNotice('正在上传并校验工作簿…');
+    const timeout = setTimeout(() => controller.abort(), 600000);
+    try {
+      const resp = await fetch(apiUrl(`${domainMeta(domain).api}/import?${query}`), {
+        method: 'POST',
+        headers: authHeaders({ 'Content-Type': 'application/octet-stream' }),
+        body: file,
+        cache: 'no-store',
+        signal: controller.signal,
+      });
+      const data = await resp.json().catch(() => null);
+      if (!resp.ok || !data) {
+        const err = new Error(data?.error || '测试服务返回异常，请稍后重试。');
+        err.status = resp.status;
+        throw err;
+      }
+      const snapDomain = data.domain || 'spot_bond';
+      if (snapDomain !== domain) {
+        const err = new Error('批次业务不匹配，请重新导入。');
+        err.status = 409;
+        throw err;
+      }
+      uploadingTasks = uploadingTasks.filter(t => t.id !== tempId);
+      const modalOpenForThisDomain = !$('create-batch-modal').hidden && modalDomain === domain;
+      const idleOnList = $('batch-detail-view').hidden && modalDomain === domain;
+      if (modalOpenForThisDomain || idleOnList) {
+        closeCreateModal();
+        openTaskDetailFromSnapshot(domain, data, file.name);
+      } else if (!$('batch-list-view').hidden) {
+        loadTaskList(true);
+      }
+    } catch (err) {
+      uploadingTasks = uploadingTasks.filter(t => t.id !== tempId);
+      if (!$('batch-list-view').hidden) {
+        renderTaskList();
+        scheduleListPollIfNeeded();
+      }
+      if (!uploadingItem.aborted) {
+        const msg = err?.status ? err.message : '暂时无法连接测试服务。';
+        if (!$('create-batch-modal').hidden && modalDomain === domain) setModalNotice(msg, true);
+        else if ($('batch-detail-view').hidden) setListNotice(msg, true);
+      }
+    } finally {
+      clearTimeout(timeout);
+      modalUploadingByDomain.delete(domain);
+      updateModalControls();
+    }
+  }
+  $('choose').onclick = () => $('file').click();
+  $('file').onchange = e => {
+    const file = e.target.files[0];
+    e.target.value = '';
+    if (file) uploadNewBatch(file);
+  };
+  $('choose').ondragover = e => {
+    e.preventDefault();
+    if (!isModalDomainUploading(modalDomain)) $('choose').classList.add('over');
+  };
+  $('choose').ondragleave = () => $('choose').classList.remove('over');
+  $('choose').ondrop = e => {
+    e.preventDefault();
+    $('choose').classList.remove('over');
+    if (e.dataTransfer.files.length !== 1) return setModalNotice('一次只能导入一个 Excel 文件。', true);
+    uploadNewBatch(e.dataTransfer.files[0]);
+  };
+
+  // ==================== 本方交易员配置弹窗（#identity-modal） ====================
+  const DEFAULT_IDENTITY_CONFIG = {
+    canonical_name: '华夏理财',
+    org_aliases: ['华夏理财', '华夏理财有限责任公司', '华理'],
+    own_product_prefixes: [
+      '华夏合盈', '华夏固收', '华夏龙盈', '华夏悦享', '华夏稳健',
+      '华夏现金', '华夏添益', '华夏惠盈', '华夏增盈', '华夏纯债',
+    ],
+    own_account_names: [],
+    own_bot_uins: [],
+    own_bot_name_patterns: ['华夏理财机器人'],
+    external_lookalikes: [
+      '华夏银行', '华夏基金', '华夏基金管理', '华夏久盈', '华夏人寿', '华夏保险',
+      '华夏证券', '华夏期货', '华夏资管', '华夏信托', '华夏金融租赁',
+    ],
+    own_traders: [],
+    own_trader_uins: [],
+    treat_active_test_traders_as_own: true,
+    enable_test_mask_aliases: true,
+  };
+  let identityRead = 0;
+  let identityReady = false;
+
+  function setIdentityOutput(message = '', tone = '') {
+    const el = $('id-save-output');
+    el.textContent = message;
+    el.className = 'mono' + (tone ? ' ' + tone : '');
+  }
+  function parseIdentityCsvList(raw) {
+    const out = [];
+    const seen = new Set();
+    String(raw || '').split(/[,，;；\n]+/).forEach(part => {
+      const s = part.trim();
+      if (s && !seen.has(s)) {
+        seen.add(s);
+        out.push(s);
+      }
+    });
+    return out;
+  }
+  function formatIdentityCsvList(arr) {
+    return Array.isArray(arr) ? arr.map(v => String(v ?? '').trim()).filter(Boolean).join(', ') : '';
+  }
+  function buildIdentityTraderRowEl(row = {}) {
+    const tr = document.createElement('tr');
+    tr.className = 'id-trader-row';
+    const tdUin = document.createElement('td');
+    const inUin = document.createElement('input');
+    inUin.type = 'text';
+    inUin.className = 'dark-input mono id-tr-uin';
+    inUin.value = String(row.uin || '');
+    inUin.placeholder = 'UIN（旧表可留空填姓名）';
+    tdUin.append(inUin);
+
+    const tdName = document.createElement('td');
+    const inName = document.createElement('input');
+    inName.type = 'text';
+    inName.className = 'dark-input id-tr-name';
+    inName.value = String(row.name || '');
+    inName.placeholder = '交易员姓名';
+    tdName.append(inName);
+
+    const tdNote = document.createElement('td');
+    const inNote = document.createElement('input');
+    inNote.type = 'text';
+    inNote.className = 'dark-input id-tr-note';
+    inNote.value = String(row.note || '');
+    inNote.placeholder = '部门/备注（可选）';
+    tdNote.append(inNote);
+
+    const tdTest = document.createElement('td');
+    tdTest.style.textAlign = 'center';
+    const cbTest = document.createElement('input');
+    cbTest.type = 'checkbox';
+    cbTest.className = 'id-tr-test';
+    cbTest.checked = row.is_test !== false;
+    cbTest.title = '在测交易员';
+    tdTest.append(cbTest);
+
+    const tdEnabled = document.createElement('td');
+    tdEnabled.style.textAlign = 'center';
+    const cbEnabled = document.createElement('input');
+    cbEnabled.type = 'checkbox';
+    cbEnabled.className = 'id-tr-enabled';
+    cbEnabled.checked = row.enabled !== false;
+    cbEnabled.title = '启用';
+    tdEnabled.append(cbEnabled);
+
+    const tdOp = document.createElement('td');
+    tdOp.style.textAlign = 'center';
+    const delBtn = makeEl('button', 'btn small danger', '删除');
+    delBtn.type = 'button';
+    delBtn.onclick = () => {
+      tr.remove();
+      updateIdentityTraderCount();
+    };
+    tdOp.append(delBtn);
+
+    tr.append(tdUin, tdName, tdNote, tdTest, tdEnabled, tdOp);
+    return tr;
+  }
+  function updateIdentityTraderCount() {
+    const tbody = $('id-traders-tbody');
+    const rows = tbody.querySelectorAll('tr.id-trader-row');
+    $('id-traders-count').textContent = `${rows.length} 人`;
+    if (!rows.length && !tbody.querySelector('tr.id-trader-empty')) {
+      const tr = document.createElement('tr');
+      tr.className = 'id-trader-empty';
+      const td = makeEl('td', '', '暂未配置本方交易员，点击「+ 新增交易员」或在下方批量粘贴添加');
+      td.colSpan = 6;
+      td.style.textAlign = 'center';
+      td.style.color = 'var(--muted)';
+      td.style.padding = '14px';
+      tr.append(td);
+      tbody.append(tr);
+    }
+  }
+  function renderIdentityTraders(traders) {
+    const tbody = $('id-traders-tbody');
+    tbody.replaceChildren();
+    const list = Array.isArray(traders) ? traders : [];
+    for (const item of list) {
+      const normalized = typeof item === 'string'
+        ? { uin: item, name: /[\u4e00-\u9fff]/.test(item) ? item : '', note: '', is_test: true, enabled: true }
+        : (item || {});
+      tbody.append(buildIdentityTraderRowEl(normalized));
+    }
+    updateIdentityTraderCount();
+  }
+  function addIdentityTraderRow(row = {}) {
+    const tbody = $('id-traders-tbody');
+    tbody.querySelector('tr.id-trader-empty')?.remove();
+    const tr = buildIdentityTraderRowEl(row);
+    tbody.append(tr);
+    updateIdentityTraderCount();
+    if (!row.uin && !row.name) tr.querySelector('.id-tr-uin')?.focus();
+  }
+  function bulkAppendIdentityUins() {
+    const ta = $('id-bulk-uins');
+    const raw = (ta.value || '').trim();
+    if (!raw) {
+      setIdentityOutput('请先在批量输入框粘贴一个或多个交易员 UIN 或姓名。');
+      return;
+    }
+    const existing = new Set();
+    $('id-traders-tbody').querySelectorAll('tr.id-trader-row').forEach(tr => {
+      const u = (tr.querySelector('.id-tr-uin')?.value || '').trim();
+      const n = (tr.querySelector('.id-tr-name')?.value || '').trim();
+      if (u) existing.add(u);
+      else if (n) existing.add(n);
+    });
+    const added = [];
+    raw.split(/\r?\n/).forEach(line => {
+      const trimmed = line.trim();
+      if (!trimmed) return;
+      if (/[,，;；]/.test(trimmed)) {
+        trimmed.split(/[,，;；]+/).forEach(tok => {
+          const val = tok.trim();
+          if (val && !existing.has(val)) {
+            existing.add(val);
+            added.push({
+              uin: val,
+              name: /[\u4e00-\u9fff]/.test(val) ? val : '',
+              note: '',
+              is_test: true,
+              enabled: true,
+            });
+          }
+        });
+      } else {
+        const cols = trimmed.split(/[\t\s]+/);
+        const first = (cols[0] || '').trim();
+        if (first && !existing.has(first)) {
+          existing.add(first);
+          const second = (cols[1] || '').trim();
+          added.push({
+            uin: first,
+            name: second || (/[\u4e00-\u9fff]/.test(first) ? first : ''),
+            note: cols.slice(2).join(' ').trim(),
+            is_test: true,
+            enabled: true,
+          });
+        }
+      }
+    });
+    if (!added.length) {
+      setIdentityOutput('ℹ️ 粘贴的交易员均已存在于清单中，未重复追加。');
+      return;
+    }
+    const tbody = $('id-traders-tbody');
+    tbody.querySelector('tr.id-trader-empty')?.remove();
+    for (const item of added) tbody.append(buildIdentityTraderRowEl(item));
+    ta.value = '';
+    updateIdentityTraderCount();
+    setIdentityOutput(`✅ 已批量追加 ${added.length} 条本方交易员（默认标记为在测交易员并启用），请点击「保存并热生效」。`, 'ok');
+  }
+  function populateIdentityForm(raw) {
+    const prof = (raw && (raw.identity_profile || raw.profile || raw.own_identity)) || raw || {};
+    const merged = { ...DEFAULT_IDENTITY_CONFIG, ...prof };
+    $('id-canonical-name').value = merged.canonical_name || '华夏理财';
+    $('id-org-aliases').value = formatIdentityCsvList(merged.org_aliases);
+    $('id-product-prefixes').value = formatIdentityCsvList(merged.own_product_prefixes);
+    $('id-account-names').value = formatIdentityCsvList(merged.own_account_names);
+    $('id-bot-uins').value = formatIdentityCsvList(merged.own_bot_uins);
+    $('id-bot-name-patterns').value = formatIdentityCsvList(merged.own_bot_name_patterns);
+    $('id-external-lookalikes').value = formatIdentityCsvList(merged.external_lookalikes);
+    $('id-treat-test-as-own').checked = merged.treat_active_test_traders_as_own !== false;
+    $('id-enable-test-masks').checked = merged.enable_test_mask_aliases !== false;
+    let traders = Array.isArray(merged.own_traders) ? merged.own_traders : [];
+    if (!traders.length && Array.isArray(merged.own_trader_uins) && merged.own_trader_uins.length) {
+      traders = merged.own_trader_uins.map(u => ({ uin: String(u), name: '', note: '', is_test: true, enabled: true }));
+    }
+    renderIdentityTraders(traders);
+  }
+  async function openIdentityModal() {
+    const read = ++identityRead;
+    identityReady = false;
+    $('id-save-btn').disabled = true;
+    $('id-bulk-uins').value = '';
+    setIdentityOutput('正在读取本方身份配置…');
+    $('identity-modal').hidden = false;
+    try {
+      const resp = await fetch(apiUrl('/api/identity/config'), { cache: 'no-store', headers: authHeaders() });
+      const data = await resp.json().catch(() => null);
+      if (read !== identityRead) return;
+      const prof = (data && (data.identity_profile || data.profile || data.own_identity)) || data;
+      if (!resp.ok || !prof || typeof prof.canonical_name !== 'string' || !Array.isArray(prof.own_traders)) {
+        setIdentityOutput('未能读取当前配置，已禁用保存。请稍后重新打开。', 'error');
+        return;
+      }
+      populateIdentityForm(data);
+      identityReady = true;
+      $('id-save-btn').disabled = false;
+      setIdentityOutput('');
+    } catch {
+      if (read === identityRead) setIdentityOutput('身份配置读取失败，已禁用保存。请重新打开。', 'error');
+    }
+  }
+  function closeIdentityModal() {
+    ++identityRead;
+    identityReady = false;
+    $('identity-modal').hidden = true;
+  }
+  async function saveIdentityConfig() {
+    const saveBtn = $('id-save-btn');
+    if (!identityReady || saveBtn.disabled) return;
+    const read = identityRead;
+    const ownTraders = [];
+    const seenUins = new Set();
+    const rows = $('id-traders-tbody').querySelectorAll('tr.id-trader-row');
+    for (const tr of rows) {
+      const uin = (tr.querySelector('.id-tr-uin')?.value || '').trim();
+      const name = (tr.querySelector('.id-tr-name')?.value || '').trim();
+      const note = (tr.querySelector('.id-tr-note')?.value || '').trim();
+      const is_test = Boolean(tr.querySelector('.id-tr-test')?.checked);
+      const enabled = Boolean(tr.querySelector('.id-tr-enabled')?.checked);
+      if (!uin && !name && !note) continue;
+      // 旧五列语料仅填姓名未填数字 UIN 时，自动以姓名作为 uin 标识，确保后端实时识别。
+      const finalUin = uin || name;
+      if (!finalUin) {
+        setIdentityOutput('❌ 存在未填写 UIN 或姓名的交易员行，请补全或删除该行。', 'error');
+        tr.querySelector('.id-tr-uin')?.focus();
+        return;
+      }
+      if (seenUins.has(finalUin)) {
+        setIdentityOutput(`❌ 检测到重复交易员标识：${finalUin}，请去重后再保存。`, 'error');
+        tr.querySelector('.id-tr-uin')?.focus();
+        return;
+      }
+      seenUins.add(finalUin);
+      ownTraders.push({ uin: finalUin, name, note, is_test, enabled });
+    }
+    const canonicalName = ($('id-canonical-name').value || '').trim() || '华夏理财';
+    const payload = {
+      canonical_name: canonicalName,
+      org_aliases: parseIdentityCsvList($('id-org-aliases').value),
+      own_product_prefixes: parseIdentityCsvList($('id-product-prefixes').value),
+      own_account_names: parseIdentityCsvList($('id-account-names').value),
+      own_bot_uins: parseIdentityCsvList($('id-bot-uins').value),
+      own_bot_name_patterns: parseIdentityCsvList($('id-bot-name-patterns').value),
+      external_lookalikes: parseIdentityCsvList($('id-external-lookalikes').value),
+      own_traders: ownTraders,
+      own_trader_uins: ownTraders.filter(t => t.enabled).map(t => t.uin),
+      treat_active_test_traders_as_own: Boolean($('id-treat-test-as-own').checked),
+      enable_test_mask_aliases: Boolean($('id-enable-test-masks').checked),
+      persist_env: Boolean($('id-persist-env').checked),
+    };
+    saveBtn.disabled = true;
+    setIdentityOutput('⏳ 正在保存本方机构与交易员配置并热生效...');
+    try {
+      const resp = await fetch(apiUrl('/api/identity/config'), {
+        method: 'POST',
+        headers: authHeaders({ 'Content-Type': 'application/json' }),
+        body: JSON.stringify(payload),
+        cache: 'no-store',
+      });
+      const data = await resp.json().catch(() => ({}));
+      if (read !== identityRead) return;
+      if (!resp.ok) {
+        setIdentityOutput(`❌ 保存失败: ${data.error || resp.status}`, 'error');
+        return;
+      }
+      populateIdentityForm(data);
+      const activeCnt = data.active_trader_count ?? ownTraders.filter(t => t.enabled).length;
+      setIdentityOutput(`✅ 本方交易员配置已热生效并持久化（启用 ${activeCnt} 人）！`, 'ok');
+      setTimeout(() => { if (read === identityRead) closeIdentityModal(); }, 800);
+    } catch (err) {
+      setIdentityOutput(`❌ 保存异常: ${err?.message || err}`, 'error');
+    } finally {
+      if (read === identityRead) saveBtn.disabled = !identityReady;
+    }
+  }
+  $('identity-config-open').onclick = () => openIdentityModal();
+  $('modal-open-identity').onclick = () => openIdentityModal();
+  $('close-identity-modal').onclick = () => closeIdentityModal();
+  $('id-cancel-btn').onclick = () => closeIdentityModal();
+  $('id-add-trader-btn').onclick = () => addIdentityTraderRow();
+  $('id-bulk-append-btn').onclick = () => bulkAppendIdentityUins();
+  $('id-save-btn').onclick = () => saveIdentityConfig();
+  $('identity-modal').onclick = event => {
+    if (event.target === $('identity-modal')) closeIdentityModal();
+  };
+
+  document.addEventListener('keydown', event => {
+    if (event.key !== 'Escape') return;
+    if (!$('identity-modal').hidden) {
+      event.preventDefault();
+      closeIdentityModal();
+    } else if (!$('create-batch-modal').hidden) {
+      event.preventDefault();
+      closeCreateModal();
+    }
   });
-  openBatchTab(tabForHash());
+
+  window.addEventListener('hashchange', () => {
+    const rev = batchReviewLink(location.hash);
+    if (rev) {
+      if (rev.id) return location.reload();
+      showListView({ clearHash: false });
+      setListNotice('复核链接中的批次编号或消息位置无效。', true);
+      return;
+    }
+    showListView({ clearHash: false });
+  });
 
   // 每次只挂载本轮的一套空卡片。视图在影子树中，选择询价只读快照。
   function mountBatchInspector(host, turn, history = []) {
     /* batch-inspector-functions */
     const root = host.attachShadow({mode:'open'});
     const template = $('batch-inspector').content;
+    if (turn?.domain === 'es_fuzzy') {
+      const cards = template.getElementById('es-inspector-group').cloneNode(true);
+      cards.style.display = 'flex';
+      cards.querySelectorAll('[onclick]').forEach(button => button.removeAttribute('onclick'));
+      for (const style of template.querySelectorAll('style')) root.append(style.cloneNode(true));
+      root.append(cards);
+      const esData = turn.es_result || {matches: []};
+      const copyBtn = root.getElementById('btn-copy-es-json');
+      if (copyBtn) copyBtn.onclick = () => copyPreJson('es-raw-json', 'btn-copy-es-json', root);
+      const tabJson = root.getElementById('es-tab-json');
+      if (tabJson) tabJson.onclick = () => switchEsBottomTab('json', root);
+      const tabCatalog = root.getElementById('es-tab-catalog');
+      let catalogTicket = 0;
+      if (tabCatalog) {
+        tabCatalog.onclick = async () => {
+          switchEsBottomTab('catalog', root);
+          const ticket = ++catalogTicket;
+          const type = esData.matches?.[0]?.entity_type || 'bond';
+          const tbody = root.getElementById('es-catalog-preview-tbody');
+          const lbl = root.getElementById('es-preview-type-lbl');
+          if (lbl) lbl.textContent = ES_TYPE_NAMES_CN[type] || type;
+          if (tbody) {
+            tbody.replaceChildren();
+            const cell = tbody.insertRow().insertCell();
+            cell.colSpan = 5;
+            cell.style.textAlign = 'center';
+            cell.style.color = 'var(--text-muted)';
+            cell.style.padding = '16px';
+            cell.textContent = '正在加载已同步主数据预览…';
+          }
+          try {
+            const cfg = (typeof window !== 'undefined' && window.HUAXIA_BATCH_CONFIG) || {};
+            const base = String(cfg.apiBaseUrl || '').trim().replace(/\/+$/, '');
+            const key = String(cfg.apiKey || '').trim();
+            const url = (base ? base : '') + '/api/es/status?preview=20';
+            const headers = key ? { Authorization: 'Bearer ' + key } : {};
+            const response = await fetch(url, {cache:'no-store', headers});
+            if (!response.ok) throw new Error('ES_UNAVAILABLE');
+            const catalog = await response.json();
+            if (ticket === catalogTicket) renderEsCatalogPreviewTable(type, root, catalog);
+          } catch {
+            if (ticket === catalogTicket && tbody) {
+              tbody.replaceChildren();
+              const cell = tbody.insertRow().insertCell();
+              cell.colSpan = 5;
+              cell.style.textAlign = 'center';
+              cell.style.color = 'var(--text-muted)';
+              cell.style.padding = '16px';
+              cell.textContent = '主数据预览暂不可用，当前匹配结果已保留。';
+            }
+          }
+        };
+      }
+      renderEsFuzzyResult(turn.query_text || '', esData, root);
+      return;
+    }
     const group = turn.domain === 'money_market' ? 'money-inspector-group' : 'spot-inspector-group';
     const cards = template.getElementById(group).cloneNode(true);
     cards.style.display = 'flex';
@@ -586,23 +2136,33 @@
     });
   }
 
-  function createBatchPanel(tab, panel, money) {
+  function createBatchPanel(domain, panel) {
+    const normalized = normalizeDomain(domain);
+    const money = normalized === 'money_market';
+    const fuzzy = normalized === 'es_fuzzy';
     const $ = id => panel.querySelector('#' + id);
-    const API = money ? '/api/batch/money' : '/api/batch';
-    const storageKey = money ? 'huaxia.money.batch.id' : 'huaxia.spot.batch.id';
-    let review = initialReview?.money === money ? initialReview : null;
-    if (money) {
-      updateTemplates(panel, API);
-      $('file').setAttribute('aria-label','选择资金语料');
-      $('import-title').textContent = '导入资金语料';
-      $('gold-title').textContent = '带标注语料 · 26 列（兼容旧版 23 列）';
-      $('gold-hint').textContent = '追加 18 个业务字段，支持行情、询价、成交、验券、对券。多笔分行，兼容旧版原始和带标注文件。';
-      $('columns-hint').textContent = '只核对已填字段，意图用于配对。数量填万元，利率、折扣按百分数填。同一会话按时间接续，同一时间按工作表和行号排序。';
+    const API = domainMeta(normalized).api;
+    if (fuzzy) {
+      $('listTitle').textContent = '语料列表';
+      $('detailTitle').textContent = '匹配详情';
+      $('row-search').placeholder = '检索输入文本、标注或匹配结果';
+      $('row-search').setAttribute('aria-label', '检索语料');
+      $('messageScoreLabel').textContent = '匹配准确率';
+      $('messageScore').title = '前 N 条命中任一匹配标注的语料数 / 可核语料数';
+      $('matchedFilter').hidden = true;
+      $('passFilter').hidden = false;
+    } else {
+      $('listTitle').textContent = '消息列表';
+      $('detailTitle').textContent = '消息详情';
+      $('row-search').placeholder = '检索姓名、机构、时间或消息内容';
+      $('messageScoreLabel').textContent = '消息准确率';
+      $('matchedFilter').hidden = false;
+      $('passFilter').hidden = true;
     }
     const pageSize = 100;
     const rows = new Map();
-    const isActivePhase = p => p === 'starting' || p === 'running' || p === 'queued';
-    const phases = {ready:['待开始',''], starting:['启动中','live'], queued:['排队中','live'], running:['解析中','live'], completed:['已完成','good'], failed:['批次失败','bad']};
+    const isActivePhase = p => p === 'starting' || p === 'running' || p === 'queued' || p === 'degraded_running';
+    const phases = {ready:['待开始',''], starting:['正在跑批','live'], queued:['正在跑批','live'], running:['正在跑批','live'], degraded_running:['降级跑批','warn live'], completed:['已完成','good'], failed:['已出错','bad'], stopped:['已停止','warn']};
     const states = {pending:['未开始',''], running:['解析中','live'], done:['已完成','good'], failed:['失败','bad'], skipped_after_error:['已跳过','bad'], missing:['未解析','warn']};
     const verdicts = {pass:['一致','good'], fail:['不一致','bad'], unlabeled:['未标注','warn'], unparsed:['未解析','warn'], excluded:['不计分','']};
     const bankVerdicts = {passed:['行方计正确','good'], failed:['行方计错','bad'], unparsed:['行方未关联','warn']};
@@ -613,11 +2173,15 @@
     const fields = money ? window.TesterMoney.fields : ['意图','证券代码','证券简称','本方方向','本方价格','本方数量','市场bid','市场bid量','市场ofr','市场ofr量','成交价','清算日期','对手方'];
     let task = null, filter = 'all', following = true, current = null, pollRetryCount = 0;
     let keys = [], pageKeys = [], page = 0, activeKey = null;
+    let pendingFocusKey = null, currentFilename = '';
     const rowIndex = {
       terminal: false, search: '',
       order: new Map(),
+      timeMs: new Map(),
+      missing: new Map(),
       allKeys: [],
       matched: new Set(),
+      pass: new Set(),
       unlabeled: new Set(),
       unparsed: new Set(),
       fail: new Set(),
@@ -630,16 +2194,17 @@
       initialized: false,
       keysFilter: null,
       keysPhase: null,
+      allKeysDirty: false,
     };
     let busy = false, checking = null, timer = 0, detailId = 0, detailRequest;
     let deferredPoll = null, deferredDetails = false;
 
-    let active = false, initialized = false, pollId = 0, pollRequest;
+    let active = false, pollId = 0, pollRequest;
     let listTop = 0, detailTop = 0;
 
     // 原始字段和核对信息只作为纯文本插入，复用的解析卡片在其渲染器内转义。
-    function node(tag, cls, value) {
-      const element = document.createElement(tag);
+    function node(tagName, cls, value) {
+      const element = document.createElement(tagName);
       if (cls) element.className = cls;
       if (value != null) element.textContent = String(value);
       return element;
@@ -668,70 +2233,173 @@
       el.textContent = rate == null ? '—' : (rate * 100).toFixed(2) + '%';
       el.append(node('span', '', rate == null ? '暂无可核数据' : passed + ' / ' + graded));
     }
-    function showSetup(show) {
-      $('setup').hidden = !show;
-      $('backToJob').hidden = !task;
-      $('desk').hidden = show;
+    function joinLabelValue(v) {
+      if (Array.isArray(v)) return v.map(x => String(x ?? '').trim()).filter(Boolean).join(', ');
+      return present(v) ? String(v).trim() : '';
+    }
+    function fuzzyGoldText(row, result) {
+      for (const candidate of [
+        result?.gold_text, result?.expected_text, result?.expected, result?.gold,
+        row?.gold_text, row?.expected_text, row?.expected, row?.gold,
+        result?.details?.[0]?.gold?.['匹配结果'], result?.details?.[0]?.gold,
+      ]) {
+        if (candidate && typeof candidate === 'object' && !Array.isArray(candidate)) continue;
+        const text = joinLabelValue(candidate);
+        if (text) return text;
+      }
+      return '';
+    }
+    function fuzzyMatchedText(row, result) {
+      for (const candidate of [
+        result?.matched_text, result?.actual_text, result?.matched_names, result?.actual,
+        row?.matched_text, row?.actual_text, row?.matched_names,
+        result?.details?.[0]?.actual?.['匹配结果'], result?.details?.[0]?.actual,
+      ]) {
+        if (candidate && typeof candidate === 'object' && !Array.isArray(candidate)) continue;
+        const text = joinLabelValue(candidate);
+        if (text) return text;
+      }
+      const matches = result?.es_result?.matches;
+      if (Array.isArray(matches) && matches.length) {
+        return matches.map(m => m.full_name || m.short_name || m.code || m.text || '').filter(Boolean).join(', ');
+      }
+      return '';
+    }
+    function fuzzyHitCount(row, result) {
+      if (typeof result?.es_result?.matches?.length === 'number') return result.es_result.matches.length;
+      for (const n of [row?.match_count, row?.hit_count, row?.matched_count]) {
+        if (typeof n === 'number' && !Number.isNaN(n)) return n;
+      }
+      if (Array.isArray(row?.matches)) return row.matches.length;
+      const mt = fuzzyMatchedText(row, result);
+      return mt ? mt.split(/[,，]/).map(s => s.trim()).filter(Boolean).length : 0;
+    }
+    function fuzzyTypeLabels(t) {
+      const fopts = t?.fuzzy_options;
+      if (Array.isArray(fopts?.entity_type_labels) && fopts.entity_type_labels.length) return fopts.entity_type_labels;
+      if (Array.isArray(t?.entity_type_labels) && t.entity_type_labels.length) return t.entity_type_labels;
+      const rawTypes = fopts?.entity_types || t?.entity_types || t?.config?.entity_types || t?.options?.entity_types;
+      if (Array.isArray(rawTypes) && rawTypes.length) {
+        return rawTypes.map(k => FUZZY_TYPE_LABELS[k] || k);
+      }
+      return FUZZY_ENTITY_KEYS.map(k => FUZZY_TYPE_LABELS[k]);
     }
     function controls() {
       const locked = busy || checking !== null;
-      for (const id of ['choose','mode','trader','backToJob','labels','start','change']) $(id).disabled = locked;
+      for (const id of ['labels','start','change','stopJob','rerunJob']) $(id).disabled = locked;
       if (!task) return;
-      $('change').disabled = locked || isActivePhase(task.phase);
+      const running = isActivePhase(task.phase);
+      $('change').disabled = locked || running;
+      $('stopJob').hidden = !running;
+      $('rerunJob').hidden = running || task.phase === 'ready';
       $('start').hidden = task.phase !== 'ready';
-      $('follow').hidden = !['ready','starting','queued','running'].includes(task.phase);
+      $('follow').hidden = !['ready','starting','queued','running','degraded_running'].includes(task.phase);
       $('labels').hidden = task.phase !== 'completed';
       $('export').hidden = task.phase !== 'completed' || locked;
-      $('export').href = pathFor(task.id) + '/export.xlsx';
+      $('export').href = downloadUrl(pathFor(task.id) + '/export.xlsx');
+      if (fuzzy) {
+        const isGold = task.mode === 'gold';
+        $('exportRaw').hidden = !isGold || task.phase !== 'completed' || locked;
+        $('exportRaw').href = downloadUrl(pathFor(task.id) + '/export.xlsx?format=raw');
+        $('exportLabel').textContent = isGold ? '下载准确率结果' : '下载跑批结果';
+      } else {
+        $('exportRaw').hidden = true;
+        $('exportLabel').textContent = '下载结果';
+      }
     }
     function summary() {
       const {metrics:m, phase, mode} = task;
       const gold = mode === 'gold';
       const done = m.completed + m.failed;
       const percent = m.total ? Math.min(100, 100 * done / m.total) : 0;
-      $('jobMode').textContent = (gold ? '带标注' : '原始语料') + ' · Dify 工作流' +
-        (m.sessions != null ? ' · ' + m.sessions + ' 个会话' : '');
+      if (fuzzy) {
+        const topK = task.fuzzy_options?.top_k ?? task.top_k ?? task.config?.top_k ?? task.options?.top_k ?? m.top_k ?? 5;
+        $('jobMode').textContent = (gold ? '带标注' : '原始语料') + ' · 结果集 Top ' + topK + ' · ' + fuzzyTypeLabels(task).join(' / ');
+      } else if (task.degraded) {
+        $('jobMode').textContent = (gold ? '带标注' : '原始语料') + ' · 本地纯规则降级（无大模型）' +
+          (m.sessions != null ? ' · ' + m.sessions + ' 个会话' : '');
+      } else {
+        $('jobMode').textContent = (gold ? '带标注' : '原始语料') + ' · Dify 工作流' +
+          (m.sessions != null ? ' · ' + m.sessions + ' 个会话' : '');
+      }
       const phaseTag = phases[phase] || [phase || '—', ''];
       $('phase').textContent = phaseTag[0];
       $('phase').className = 'tag ' + phaseTag[1];
+      const degBadge = $('degradedBadge');
+      const degNotice = $('degradedNotice');
+      if (task.degraded) {
+        const reason = task.degraded_reason || 'Dify 工作流不可用或执行异常';
+        degBadge.hidden = phase === 'degraded_running';
+        degBadge.title = reason;
+        degNotice.hidden = false;
+        degNotice.textContent = phase === 'degraded_running'
+          ? `⚠️ 检测到 Dify 执行异常（${reason}），已自动切换为「降级跑批」：使用本地纯规则引擎（不依赖大模型）继续解析并产出结果。`
+          : `⚠️ 本批执行中遇到 Dify 异常（${reason}），已自动切换本地纯规则引擎（不依赖大模型）跑批；实测与标注对比不一致仅计入准确率，不计为任务出错。`;
+      } else {
+        degBadge.hidden = true;
+        degNotice.hidden = true;
+        degNotice.textContent = '';
+      }
       $('progress').textContent = done + ' / ' + m.total;
       $('fill').style.width = percent + '%';
       $('track').setAttribute('aria-valuenow', Math.round(percent));
       $('success').textContent = m.completed;
       $('average').textContent = done ? duration(m.average_ms) : '—';
       $('elapsed').textContent = phase === 'ready' ? '—' : duration(m.elapsed_ms);
-      $('detailScore').hidden = $('messageScore').hidden = $('filters').hidden = !gold;
+      $('detailScore').hidden = !gold || fuzzy;
+      $('messageScore').hidden = $('filters').hidden = !gold;
       $('matchSummary').hidden = !gold;
-      const bank = gold && !money && m.bank_counted != null;
+      const bank = gold && !money && !fuzzy && m.bank_counted != null;
       $('bankFilter').hidden = $('remainingFilter').hidden = !bank;
       if (!bank && ['bank','remaining'].includes(filter)) filter = 'all';
+      if (fuzzy && filter === 'matched') filter = 'all';
+      if (!fuzzy && filter === 'pass') filter = 'all';
       if (gold) {
-        score('accuracy', m.accuracy, m.passed, m.graded);
-        score('messageAccuracy', m.message_accuracy, m.passed_messages, m.graded_messages);
-        $('matchSummary').replaceChildren();
-        if (bank) {
-          const result = node('span', 'bank-score', '行方准确率（按消息） ');
-          const rate = m.bank_accuracy == null ? '—' : (m.bank_accuracy * 100).toFixed(2) + '%';
-          result.append(node('b', '', rate + '（' + m.bank_passed + ' / ' + m.bank_counted + '）'));
-          result.title = '三类反馈固定计错，其余含空白计正确。单条消息只计一次，复跑结果不改变行方原判。';
-          $('matchSummary').append(result, node('span', '', '行方计错 ' + m.bank_failed),
-            node('span', '', '复跑已符合 ' + m.bank_recovered),
-            node('span', '', '仍有差异 ' + m.bank_remaining));
-          if (m.bank_technical_failures) $('matchSummary').append(node('span', '', '复跑失败 ' + m.bank_technical_failures));
-          if (m.bank_unparsed) $('matchSummary').append(node('span', '', '行方未关联 ' + m.bank_unparsed));
-        }
-        if (m.original_counted || m.original_excluded) {
-          const original = node('span', '', '原消息准确率 ');
-          const value = m.original_accuracy == null ? '—' : (m.original_accuracy * 100).toFixed(2) + '%';
-          original.append(node('b', '', value + '（' + m.original_passed + ' / ' + m.original_counted + '）'));
-          original.title = '未标注计正确，存疑仍核对，明确错标整条排除 ' + m.original_excluded + ' 条。解析失败不计正确。';
-          $('matchSummary').append(original);
-        }
-        for (const [label, count] of [['已关联',m.matched], ['未标注',m.unlabeled], ['未解析',m.unparsed],
-                                      ['差异明细',m.failed_details], ['复核排除',m.excluded]]) {
-          const item = node('span', '', label + ' ');
-          item.append(node('b', '', count));
-          $('matchSummary').append(item);
+        if (fuzzy) {
+          const fRate = m.accuracy ?? m.message_accuracy;
+          const fPassed = m.passed ?? m.passed_messages ?? 0;
+          const fGraded = m.graded ?? m.graded_messages ?? 0;
+          score('messageAccuracy', fRate, fPassed, fGraded);
+          $('matchSummary').replaceChildren();
+          const fFailed = m.failed_matches ?? m.failed_details ?? Math.max(0, fGraded - fPassed);
+          for (const [label, count] of [
+            ['一致', fPassed],
+            ['不一致', fFailed],
+            ['未标注', m.unlabeled ?? 0],
+            ['未解析', m.unparsed ?? 0],
+          ]) {
+            const item = node('span', '', label + ' ');
+            item.append(node('b', '', count));
+            $('matchSummary').append(item);
+          }
+        } else {
+          score('accuracy', m.accuracy, m.passed, m.graded);
+          score('messageAccuracy', m.message_accuracy, m.passed_messages, m.graded_messages);
+          $('matchSummary').replaceChildren();
+          if (bank) {
+            const result = node('span', 'bank-score', '行方准确率（按消息） ');
+            const rate = m.bank_accuracy == null ? '—' : (m.bank_accuracy * 100).toFixed(2) + '%';
+            result.append(node('b', '', rate + '（' + m.bank_passed + ' / ' + m.bank_counted + '）'));
+            result.title = '三类反馈固定计错，其余含空白计正确。单条消息只计一次，复跑结果不改变行方原判。';
+            $('matchSummary').append(result, node('span', '', '行方计错 ' + m.bank_failed),
+              node('span', '', '复跑已符合 ' + m.bank_recovered),
+              node('span', '', '仍有差异 ' + m.bank_remaining));
+            if (m.bank_technical_failures) $('matchSummary').append(node('span', '', '复跑失败 ' + m.bank_technical_failures));
+            if (m.bank_unparsed) $('matchSummary').append(node('span', '', '行方未关联 ' + m.bank_unparsed));
+          }
+          if (m.original_counted || m.original_excluded) {
+            const original = node('span', '', '原消息准确率 ');
+            const value = m.original_accuracy == null ? '—' : (m.original_accuracy * 100).toFixed(2) + '%';
+            original.append(node('b', '', value + '（' + m.original_passed + ' / ' + m.original_counted + '）'));
+            original.title = '未标注计正确，存疑仍核对，明确错标整条排除 ' + m.original_excluded + ' 条。解析失败不计正确。';
+            $('matchSummary').append(original);
+          }
+          for (const [label, count] of [['已关联',m.matched], ['未标注',m.unlabeled], ['未解析',m.unparsed],
+                                        ['差异明细',m.failed_details], ['复核排除',m.excluded]]) {
+            const item = node('span', '', label + ' ');
+            item.append(node('b', '', count));
+            $('matchSummary').append(item);
+          }
         }
       }
       controls();
@@ -740,10 +2408,47 @@
     function group(row) {
       return ['unlabeled','unparsed'].includes(row.verdict) ? row.verdict : 'matched';
     }
+    function parseRowTimeMs(raw) {
+      if (raw == null) return Infinity;
+      const text = String(raw).trim();
+      if (!text) return Infinity;
+      const full = /^(\d{4})[-/](\d{1,2})[-/](\d{1,2})(?:[T\s]+(\d{1,2}):(\d{2})(?::(\d{2})(?:\.(\d+))?)?(?:([+-]\d{2}):?(\d{2})|(Z))?)?$/.exec(text);
+      if (full) {
+        const y = Number(full[1]), mo = Number(full[2]) - 1, d = Number(full[3]);
+        const h = Number(full[4] || 0), mi = Number(full[5] || 0), s = Number(full[6] || 0);
+        const ms = full[7] ? Number(full[7].slice(0, 3).padEnd(3, '0')) : 0;
+        let offsetMin = 8 * 60;
+        if (full[10]) offsetMin = 0;
+        else if (full[8]) {
+          const sign = full[8][0] === '-' ? -1 : 1;
+          offsetMin = sign * (Number(full[8].slice(1)) * 60 + Number(full[9] || 0));
+        }
+        return Date.UTC(y, mo, d, h, mi, s, ms) - offsetMin * 60000;
+      }
+      const timeOnly = /^(\d{1,2}):(\d{2})(?::(\d{2})(?:\.(\d+))?)?(?:[+-]\d{2}:?\d{2}|Z)?$/.exec(text);
+      if (timeOnly) {
+        const h = Number(timeOnly[1]), mi = Number(timeOnly[2]), s = Number(timeOnly[3] || 0);
+        const ms = timeOnly[4] ? Number(timeOnly[4].slice(0, 3).padEnd(3, '0')) : 0;
+        return (((h * 60) + mi) * 60 + s) * 1000 + ms;
+      }
+      const parsed = Date.parse(text);
+      return Number.isFinite(parsed) ? parsed : Infinity;
+    }
+    function compareRowKeys(a, b) {
+      if (task?.domain === 'es_fuzzy') return rowIndex.order.get(a) - rowIndex.order.get(b);
+      const ma = rowIndex.missing.get(a) ?? 0, mb = rowIndex.missing.get(b) ?? 0;
+      if (ma !== mb) return ma - mb;
+      const ta = rowIndex.timeMs.get(a) ?? Infinity, tb = rowIndex.timeMs.get(b) ?? Infinity;
+      if (ta !== tb) return ta - tb;
+      return rowIndex.order.get(a) - rowIndex.order.get(b);
+    }
     function resetRowIndex() {
       rowIndex.order.clear();
+      rowIndex.timeMs.clear();
+      rowIndex.missing.clear();
       rowIndex.allKeys = [];
       rowIndex.matched.clear();
+      rowIndex.pass.clear();
       rowIndex.unlabeled.clear();
       rowIndex.unparsed.clear();
       rowIndex.fail.clear();
@@ -756,6 +2461,7 @@
       rowIndex.initialized = false;
       rowIndex.keysFilter = null;
       rowIndex.keysPhase = null;
+      rowIndex.allKeysDirty = false;
     }
     function syncSet(set, key, include) {
       if (include) {
@@ -767,7 +2473,7 @@
     }
     function orderedKeys(set) {
       const arr = Array.from(set);
-      if (arr.length > 1) arr.sort((a, b) => rowIndex.order.get(a) - rowIndex.order.get(b));
+      if (arr.length > 1) arr.sort(compareRowKeys);
       return arr;
     }
     function indexSingleRow(row) {
@@ -778,11 +2484,18 @@
         rowIndex.allKeys.push(k);
         added = true;
       }
+      const nextTime = task?.domain === 'es_fuzzy' ? Infinity : parseRowTimeMs(row.time);
+      const nextMissing = row.state === 'missing' ? 1 : 0;
+      const sortChanged = added || rowIndex.timeMs.get(k) !== nextTime || rowIndex.missing.get(k) !== nextMissing;
+      rowIndex.timeMs.set(k, nextTime);
+      rowIndex.missing.set(k, nextMissing);
+      if (sortChanged) rowIndex.allKeysDirty = true;
       const g = group(row);
       const groupChanged =
         syncSet(rowIndex.matched, k, g === 'matched') |
         syncSet(rowIndex.unlabeled, k, g === 'unlabeled') |
         syncSet(rowIndex.unparsed, k, g === 'unparsed');
+      const passChanged = syncSet(rowIndex.pass, k, row.verdict === 'pass');
       const failChanged = syncSet(rowIndex.fail, k, row.verdict === 'fail');
       const bankChanged = syncSet(rowIndex.bank, k, row.bank_review?.status === 'failed');
       const remChanged = syncSet(rowIndex.remaining, k, row.bank_review?.replay === '仍有差异');
@@ -802,9 +2515,10 @@
         }
         rowIndex.lastFinished = best;
       }
-      if (added) return true;
-      if (filter === 'all') return task.phase === 'completed' && Boolean(groupChanged);
+      if (added || sortChanged) return true;
+      if (filter === 'all') return false;
       if (filter === 'matched' || filter === 'unlabeled' || filter === 'unparsed') return Boolean(groupChanged);
+      if (filter === 'pass') return passChanged;
       if (filter === 'fail') return failChanged;
       if (filter === 'bank') return bankChanged;
       if (filter === 'remaining') return remChanged;
@@ -824,6 +2538,11 @@
         rowIndex.initialized = true;
         keysDirty = true;
       }
+      if (rowIndex.allKeysDirty) {
+        if (rowIndex.allKeys.length > 1) rowIndex.allKeys.sort(compareRowKeys);
+        rowIndex.allKeysDirty = false;
+        keysDirty = true;
+      }
       let firstRunning = null, firstOrd = Infinity;
       for (const rk of rowIndex.running) {
         const ord = rowIndex.order.get(rk);
@@ -833,17 +2552,16 @@
       activeKey = (current && rows.get(current)?.state === 'running') ? current : (firstRunning ?? rowIndex.lastFinished);
       const completed = task.phase === 'completed';
       if (keysDirty || rowIndex.keysFilter !== filter || rowIndex.keysPhase !== completed) {
+        // 现券与资金统一按消息发送时间严格正序排列，不按 matched/unlabeled/unparsed 拆组打乱时间序。
         if (filter !== 'all') {
           keys = orderedKeys(rowIndex[filter]);
-        } else if (!rowIndex.terminal && completed && (rowIndex.unlabeled.size || rowIndex.unparsed.size)) {
-          keys = orderedKeys(rowIndex.matched).concat(orderedKeys(rowIndex.unlabeled), orderedKeys(rowIndex.unparsed));
         } else {
           keys = rowIndex.allKeys;
         }
         if (rowIndex.search) {
           keys = keys.filter(key => {
             const r = rows.get(key);
-            return [r.sender,r.receiver,r.peer_remark,r.peer_org,r.time,r.text].some(
+            return [r.sender,r.receiver,r.peer_remark,r.peer_org,r.time,r.text,r.gold_text,r.expected_text,r.expected,r.matched_text,r.actual_text].some(
               text => text != null && String(text).toLowerCase().includes(rowIndex.search));
           });
         }
@@ -855,6 +2573,13 @@
     }
     function rowMeta(row) {
       const meta = node('span', 'row meta');
+      if (fuzzy) {
+        meta.append(node('span', 'number', '#' + valueOf(row.seq)));
+        const loc = [row.sheet, row.row != null ? '第 ' + row.row + ' 行' : ''].filter(Boolean).join(' · ');
+        if (loc) meta.append(node('span', '', loc));
+        if (row.seconds != null) meta.append(node('span', 'duration', duration(row.seconds * 1000)));
+        return meta;
+      }
       const receiver = money ? window.TesterMoney.recipient(row.sender,row.receiver) : row.receiver;
       const from = node('strong','sender',valueOf(row.sender));
       const to = node('strong','receiver',valueOf(receiver));
@@ -866,9 +2591,21 @@
       if (row.seconds != null) meta.append(node('span','duration',duration(row.seconds * 1000)));
       return meta;
     }
-    function rowStatus(row) {
+    function rowStatus(row, result = null) {
       const status = node('span', 'row status');
-      status.append(tag(states[row.state]));
+      status.append(tag(states[row.state] || [row.state || '—', '']));
+      if (fuzzy) {
+        if (row.state === 'done') {
+          const hits = fuzzyHitCount(row, result);
+          status.append(tag(hits > 0 ? ['命中 ' + hits + ' 条', 'info'] : ['未命中', 'warn']));
+        }
+        if (task?.mode === 'gold' && row.verdict && row.state !== 'missing') {
+          const [text, tone] = verdicts[row.verdict] || [row.verdict, ''];
+          status.append(tag([text, tone]));
+        }
+        if (present(row.warning)) status.append(tag([row.warning, 'warn row-warning']));
+        return status;
+      }
       if (row.bank_review) {
         const review = row.bank_review;
         const [label, tone] = bankVerdicts[review.status];
@@ -881,14 +2618,24 @@
         const [text, tone] = verdicts[row.verdict];
         status.append(tag([row.bank_review ? '逐档' + text : text,tone]));
       }
+      if (row.degraded) status.append(tag(['纯规则降级','warn']));
       if (present(row.warning)) status.append(tag([row.warning,'warn row-warning']));
       if (present(row.label_warning)) status.append(tag([row.label_warning,'warn row-warning']));
       return status;
     }
     function message(row) {
       const button = node('button','message');
+      button.type = 'button';
       button.dataset.key = row.key;
       button.append(rowMeta(row), node('span','body',row.text), rowStatus(row));
+      if (fuzzy && task?.mode === 'gold') {
+        const goldPreview = fuzzyGoldText(row, null);
+        if (goldPreview) {
+          const gp = node('span', 'fuzzy-gold-preview', '标注：' + goldPreview);
+          gp.title = goldPreview;
+          button.append(gp);
+        }
+      }
       return button;
     }
     // 列表至多挂载一页。相同页内只替换有变动的消息，避免轮询打断阅读。
@@ -899,18 +2646,10 @@
       const rebuild = !updated || slice.length !== pageKeys.length || slice.some((k,i) => k !== pageKeys[i]);
       if (rebuild) {
         const content = document.createDocumentFragment();
-        let previous = '';
-        const grouped = !rowIndex.terminal && filter === 'all' && task.phase === 'completed' && task.mode === 'gold' && (task.metrics.unparsed || task.metrics.unlabeled);
         for (const key of slice) {
-          const row = rows.get(key);
-          const name = group(row);
-          if (grouped && name !== previous) {
-            content.append(node('h3','group',name === 'matched' ? '已关联' : verdicts[name][0]));
-          }
-          previous = name;
-          content.append(message(row));
+          content.append(message(rows.get(key)));
         }
-        if (!slice.length) content.append(node('p','empty','当前筛选下暂无消息'));
+        if (!slice.length) content.append(node('p','empty', fuzzy ? '当前筛选下暂无语料' : '当前筛选下暂无消息'));
         list.replaceChildren(content);
         list.scrollTop = 0;
         pageKeys = slice;
@@ -1063,14 +2802,15 @@
         };
         const status = turn?.engine_result?.processing_status ?? view?.processing_status;
         const label = status === 'needs_clarification' ? '待澄清' : status === 'ok' ? '已完成' : status;
+        const isDegradedRow = Boolean(row.degraded || turn?.degraded_to_rules || (workflow === 'local-pure-rules' && !runId));
         fact('本轮状态', row.state === 'failed' ? '失败' : label || states[row.state][0]);
         fact('处理耗时', view?.elapsed_ms != null ? view.elapsed_ms + ' ms' : duration(row.seconds == null ? null : row.seconds * 1000));
-        fact('调用大模型', typeof model === 'boolean' ? (model ? '是' : '否') : '未记录');
+        fact('调用大模型', isDegradedRow ? '否（纯规则降级）' : (typeof model === 'boolean' ? (model ? '是' : '否') : '未记录'));
         if (turn?.workflow_attempts?.length > 1) fact('本轮调用次数',turn.workflow_attempts.length);
-        fact('工作流编号',workflow,'wide');
-        fact('运行号',runId || '未返回运行号','wide');
+        fact('工作流编号', isDegradedRow ? 'local-pure-rules（本地纯规则降级）' : workflow, 'wide');
+        fact('运行号', isDegradedRow ? '本地纯规则执行（不依赖大模型）' : (runId || '未返回运行号'), 'wide');
         box.append(facts);
-        if (!runId && row.state === 'done') box.append(node('p','note reason','本轮缺少运行号，无法核实 Dify 执行结果。'));
+        if (!runId && !isDegradedRow && row.state === 'done') box.append(node('p','note reason','本轮缺少运行号，无法核实 Dify 执行结果。'));
         panel.append(box);
       }
       if (row.state !== 'done') return;
@@ -1086,9 +2826,58 @@
       panel.append(heading,host);
       mountBatchInspector(host, turn, result.inquiry_history || []);
     }
+    function renderFuzzyDetails(panel, row, error, result) {
+      const origin = node('div', 'origin');
+      origin.append(rowMeta(row), node('p', 'original', row.text), rowStatus(row, result));
+      panel.append(origin);
+      if (error || row.error) panel.append(node('p', 'notice error', row.error || error));
+      if (task.mode === 'gold') {
+        const card = node('section', 'record fuzzy-gold-card');
+        const head = node('div', 'between record-head');
+        const verdictTuple = row.verdict ? (verdicts[row.verdict] || [row.verdict, '']) : ['待核对', ''];
+        head.append(node('h3', '', '标注核对'), tag(verdictTuple));
+        card.append(head);
+        const facts = node('dl', 'facts');
+        const goldCell = node('div');
+        goldCell.append(node('dt', '', '标注结果'), node('dd', '', valueOf(fuzzyGoldText(row, result))));
+        const actualCell = node('div');
+        actualCell.append(node('dt', '', '匹配结果（逗号分隔）'), node('dd', '', valueOf(fuzzyMatchedText(row, result))));
+        const statusCell = node('div', 'gold-status-cell');
+        statusCell.append(node('dt', '', '是否一致'), tag(verdictTuple));
+        facts.append(goldCell, actualCell, statusCell);
+        card.append(facts);
+        if (present(result?.reason || row.reason)) {
+          card.append(node('p', 'note reason', '核对说明　' + (result?.reason || row.reason)));
+        }
+        panel.append(card);
+      }
+      const esResult = result?.es_result || row.es_result;
+      if (row.state === 'done' && esResult) {
+        const heading = node('div', 'between detail-top');
+        heading.append(node('h3', '', '模糊匹配详情'), node('span', '', '分词定位高亮、匹配明细与接口响应 JSON'));
+        const host = node('section', 'turn-inspector');
+        host.dataset.key = row.key;
+        host.setAttribute('aria-label', '模糊匹配详情卡片');
+        panel.append(heading, host);
+        mountBatchInspector(host, { domain: 'es_fuzzy', query_text: row.text || '', es_result: esResult });
+        return;
+      }
+      const stopped = (task.phase === 'failed' || task.phase === 'stopped') && ['pending','running'].includes(row.state);
+      const hint = {
+        pending: '等待开始模糊匹配',
+        running: '正在执行模糊匹配…',
+        failed: '本条模糊匹配失败',
+        missing: '未找到对应的输入语料',
+      };
+      panel.append(node('p', 'empty', stopped ? '批次已停止，本条未完成' : (hint[row.state] || '暂无匹配详情')));
+    }
     function renderDetails(row, details, error, result = null) {
       const panel = $('details');
       panel.replaceChildren();
+      if (fuzzy) {
+        renderFuzzyDetails(panel, row, error, result);
+        return;
+      }
       const origin = node('div','origin');
       const info = rowMeta(row);
       info.append(node('span','',[row.sheet, row.row != null ? '第 ' + row.row + ' 行' : ''].filter(Boolean).join(' · ')));
@@ -1132,7 +2921,7 @@
           skipped_after_error: '前序消息解析失败，同会话后续消息已跳过',
           missing: '未找到对应的原始消息',
         };
-        const stopped = task.phase === 'failed' && ['pending','running'].includes(row.state);
+        const stopped = (task.phase === 'failed' || task.phase === 'stopped') && ['pending','running'].includes(row.state);
         const turn = result?.turn;
         const view = turn?.ui_view;
         const hasOutput = turn?.business_rows?.length || view?.deal_list?.length || view?.deal_info ||
@@ -1145,8 +2934,8 @@
       const actuals = details.filter(detail => hasFields(detail.actual)).length;
       title.append(node('span','','实测 ' + actuals + ' 档' + (references ? ' · 核对参考 ' + references + ' 档' : '')));
       if (money) {
-        const result = node('section');
-        panel.append(result);
+        const resultNode = node('section');
+        panel.append(resultNode);
         // 消息级警告已在原文处显示，只去掉明细中相同的风险项，保留其他风险和实测原值。
         if (present(row.warning)) {
           details = details.map(detail => {
@@ -1157,11 +2946,12 @@
             return {...detail, actual:{...detail.actual, _risk:remaining}};
           });
         }
-        window.TesterMoney.render(result,details,{message:row,compare:task.mode==='gold'});
+        window.TesterMoney.render(resultNode,details,{message:row,compare:task.mode==='gold'});
         return;
       }
       let offset = 0;
       const more = node('button','btn more');
+      more.type = 'button';
       function appendDetails() {
         more.remove();
         const end = Math.min(details.length,offset + 20);
@@ -1189,22 +2979,22 @@
       panel.setAttribute('aria-busy','false');
       panel.scrollTop = 0;
       if (!row) {
-        panel.replaceChildren(node('p','empty','请选择有消息的分组'));
+        panel.replaceChildren(node('p','empty', fuzzy ? '请选择有语料的分组' : '请选择有消息的分组'));
         return;
       }
       renderDetails(row,[],null);
       if (task.mode === 'raw' && ['pending','running'].includes(row.state)) return;
       panel.setAttribute('aria-busy','true');
-      if (row.state === 'done') panel.lastChild.textContent = '正在读取解析明细…';
+      if (row.state === 'done' && panel.lastChild) panel.lastChild.textContent = fuzzy ? '正在读取模糊匹配详情…' : '正在读取解析明细…';
       detailRequest = new AbortController();
       try {
         const result = await request(pathFor(id) + '/rows/' + encodeURIComponent(row.key),{},detailRequest);
         if (ticket !== detailId || task?.id !== id || current !== row.key) return;
         const turn = result.turn;
-        if (result.row?.key !== row.key || (turn && turn.domain !== (money ? 'money_market' : 'spot_bond')) ||
-            (turn && row.terminal && (turn.session_id !== row.session ||
+        if (result.row?.key !== row.key || (turn && turn.domain && turn.domain !== normalized) ||
+            (!fuzzy && turn && row.terminal && (turn.session_id !== row.session ||
               (turn.message?.source_sequence != null && turn.message.source_sequence !== row.seq)))) {
-          throw new Error('详情与选中消息不匹配，请重新读取。');
+          throw new Error('详情与选中记录不匹配，请重新读取。');
         }
         // 另一页可能已补标。用任务快照同步汇总和行列表，再读取当前行的详情。
         if (!isActivePhase(task.phase) && result.batchVersion > task.version) {
@@ -1215,8 +3005,9 @@
       } catch (err) {
         if (ticket !== detailId || task?.id !== id) return;
         renderDetails(row,[],null);
-        panel.lastChild.remove();
+        if (panel.lastChild) panel.lastChild.remove();
         const retry = node('button','btn','重新读取详情');
+        retry.type = 'button';
         retry.onclick = showDetails;
         const note = node('div','empty',err.message);
         note.append(retry);
@@ -1232,20 +3023,15 @@
     }
 
     const pathFor = id => API + '/' + encodeURIComponent(id);
-    function remember(id) {
-      // 从报告只读打开的批次不能顶替当前标签页原先的任务，失效也不清空它。
-      if (review) return;
-      try {
-        if (id) sessionStorage.setItem(storageKey,id);
-        else sessionStorage.removeItem(storageKey);
-      } catch {
-        if (id) notice('当前浏览器无法保存任务编号，刷新页面后可能无法恢复。',true);
-      }
-    }
     async function request(path, {download = false, ...options} = {}, controller = new AbortController()) {
       const timeout = setTimeout(() => controller.abort(), options.method === 'POST' || download ? 600000 : 120000);
       try {
-        const response = await fetch(path,{...options, cache:'no-store', signal:controller.signal});
+        const response = await fetch(apiUrl(path),{
+          ...options,
+          headers: authHeaders(options.headers || {}),
+          cache:'no-store',
+          signal:controller.signal,
+        });
         const batchVersion = Number(response.headers?.get?.('X-Batch-Version'));
         if (download && response.ok) {
           const mime = response.headers.get('Content-Type')?.split(';')[0];
@@ -1272,34 +3058,27 @@
       }
     }
     function apply(snapshot, action, filename) {
-      // 资金与现券可在同一浏览器中并行。旧版现券快照无 domain，按原入口兼容。
-      if (money ? snapshot.domain !== 'money_market' : snapshot.domain === 'money_market') {
+      const snapDomain = snapshot.domain ? normalizeDomain(snapshot.domain) : 'spot_bond';
+      if (snapDomain !== normalized) {
         const error = new Error('批次业务不匹配，请重新导入。');
         error.status = 409;
         throw error;
       }
-      const fresh = action === 'import' || action === 'restore';
+      const fresh = action === 'import' || action === 'restore' || action === 'rerun';
       const reset = snapshot.reset || fresh || action === 'labels';
-      if (!fresh && (task.id !== snapshot.id || snapshot.version < task.version)) return;
+      if (!fresh && (!task || task.id !== snapshot.id || snapshot.version < task.version)) return;
       const {rows:changes, ...metadata} = snapshot;
       const wasRunning = isActivePhase(task?.phase);
-      const stopped = snapshot.phase === 'failed' && task?.phase !== snapshot.phase;
+      const stopped = (snapshot.phase === 'failed' || snapshot.phase === 'stopped') && task?.phase !== snapshot.phase;
       const previous = current;
       if (reset) {
         rows.clear();
-        rowIndex.terminal = changes.some(row => row.terminal && row.state !== 'missing');
+        rowIndex.terminal = !fuzzy && changes.some(row => row.terminal && row.state !== 'missing');
       }
       for (const row of changes) rows.set(row.key,row);
       task = metadata;
       if (fresh) {
-        // 旧批次的详情可能在重新导入期间才失效。新批次不继承其回查和按钮锁定。
-        if (action === 'import') {
-          if (review) {
-            review = null;
-            const target = new URL(location.href);
-            target.hash = money ? 'money' : '';
-            history.replaceState(history.state,'',target);
-          }
+        if (action === 'import' || action === 'rerun') {
           ++pollId;
           pollRequest?.abort();
           pollRequest = null;
@@ -1307,17 +3086,18 @@
         checking = deferredPoll = null;
         pollRetryCount = 0;
         clearTimeout(timer);
-        $('filename').textContent = filename || (money ? '资金解析批次' : '现券解析批次');
-        $('filename').title = filename || '';
+        const displayName = filename || snapshot.filename || currentFilename ||
+          (fuzzy ? '模糊匹配跑批任务' : money ? '资金解析批次' : '现券解析批次');
+        currentFilename = displayName;
+        $('filename').textContent = displayName;
+        $('filename').title = displayName;
         filter = 'all';
         rowIndex.search = $('row-search').value = '';
         current = null;
         following = true;
-        showSetup(false);
-        remember(task.id);
       }
       if (action === 'labels') {
-        filter = rowIndex.terminal ? 'all' : 'matched';
+        filter = (rowIndex.terminal || fuzzy) ? 'all' : 'matched';
         rowIndex.search = $('row-search').value = '';
         current = null;
         following = false;
@@ -1332,8 +3112,10 @@
       // failed 在批次汇总中包括因前序失败而跳过的消息。
       $('fails').textContent = task.metrics.failed - skipped;
       $('fails').classList.toggle('zero', task.metrics.failed === skipped);
-      if (action === 'restore' && review?.key) {
-        pick(review.key);
+      if (action === 'restore' && pendingFocusKey) {
+        const focus = pendingFocusKey;
+        pendingFocusKey = null;
+        pick(focus);
         return;
       }
       const track = following && (isActivePhase(task.phase) || wasRunning) && activeKey;
@@ -1365,14 +3147,16 @@
       ++detailId;
       detailRequest?.abort();
       detailRequest = null;
-      remember(null);
       task = current = null;
       rows.clear();
       resetRowIndex();
       $('rows').replaceChildren();
       $('details').replaceChildren();
+      $('exportRaw').removeAttribute('href');
       $('export').removeAttribute('href');
-      showSetup(true);
+      $('degradedBadge').hidden = true;
+      $('degradedNotice').hidden = true;
+      $('degradedNotice').textContent = '';
       controls();
       notice(message,true);
     }
@@ -1389,8 +3173,9 @@
         if (snapshot.id !== id || (task && snapshot.version < task.version)) {
           throw new Error('任务编号或版本与当前批次不一致。');
         }
-        if (restore && review?.key && !snapshot.rows.some(row => row.key === review.key)) {
-          expire('复核链接中的消息不在该批次中，请核对来源行。');
+        if (restore && pendingFocusKey && !snapshot.rows.some(row => row.key === pendingFocusKey)) {
+          pendingFocusKey = null;
+          expire('复核链接中的记录不在该批次中，请核对来源行。');
           return;
         }
         pollRetryCount = 0;
@@ -1407,7 +3192,7 @@
         if (ticket !== pollId || (task && task.id !== id)) return;
         if (err.status === 404 || err.status === 410 || err.status === 409) {
           pollRetryCount = 0;
-          expire(err.status===409 ? err.message : '当前批次不存在或已失效，请重新上传文件。');
+          expire(err.status === 409 ? err.message : '当前批次不存在或已失效，请返回列表或重新上传文件。');
         } else {
           pollRetryCount = Math.min((pollRetryCount || 0) + 1, 5);
           const backoffMs = Math.min(30000, 3000 * Math.pow(2, pollRetryCount - 1));
@@ -1419,7 +3204,7 @@
       }
     }
     async function submit(action,file) {
-      if (busy || checking || isActivePhase(task?.phase)) return;
+      if (busy || checking || (action !== 'stop' && isActivePhase(task?.phase))) return;
       if (file && (!/\.xlsx?$/i.test(file.name) || !file.size || file.size > 16 * 1024 * 1024)) {
         notice('请选择非空的 .xlsx 或 .xls 文件，最大 16 MiB。',true);
         return;
@@ -1434,23 +3219,32 @@
         query.set('filename',file.name);
         options.headers = {'Content-Type':'application/octet-stream'};
         options.body = file;
-        if (creating) {
-          query.set('mode',$('mode').value);
-        }
-        const trader = $('trader').value.trim();
-        if (trader) query.set('trader',trader);
+        if (creating) query.set('mode',doc('mode').value);
+        const trader = doc('trader').value.trim();
+        if (!fuzzy && trader) query.set('trader',trader);
       }
       busy = true;
       controls();
-      notice({import:'正在校验工作簿…', start:'正在启动解析…', labels:'正在关联标注并核对已有结果…'}[action]);
+      notice({
+        import:'正在校验工作簿…',
+        start:'正在启动解析…',
+        labels:'正在关联标注并核对已有结果…',
+        stop:'正在停止当前批次…',
+        rerun:'正在重新执行当前批次…',
+      }[action] || '正在提交操作…');
       try {
         const snapshot = await request(path + (file ? '?' + query : ''),options);
-        if (!creating && task?.id !== id) return;
-        if (!creating && (snapshot.id !== id || snapshot.version < task.version)) {
+        if (!creating && action !== 'rerun' && task?.id !== id) return;
+        if (!creating && action !== 'rerun' && (snapshot.id !== id || snapshot.version < task.version)) {
           return recheck(id,'任务编号或版本已变化。');
         }
         notice();
         apply(snapshot,action,file?.name);
+        if (action === 'rerun' && snapshot.id && snapshot.id !== id) {
+          const target = new URL(location.href);
+          target.hash = domainMeta(normalized).hash + '/' + snapshot.id;
+          history.replaceState(history.state, '', target);
+        }
         if (isActivePhase(task.phase)) schedule(task.id);
       } catch (err) {
         // 已受理但回执丢失、其他页已启动、批次被淘汰时都只读原任务，绝不重发。
@@ -1462,7 +3256,7 @@
         controls();
       }
     }
-    $('export').onclick = async event => {
+    async function triggerExport(event, query = '', nameSuffix = '') {
       event.preventDefault();
       if (busy || checking || task?.phase !== 'completed') return;
       const id = task.id;
@@ -1470,11 +3264,11 @@
       controls();
       notice('正在下载结果…');
       try {
-        const {file,batchVersion} = await request(pathFor(id) + '/export.xlsx',{download:true});
+        const {file,batchVersion} = await request(pathFor(id) + '/export.xlsx' + query,{download:true});
         if (task?.id !== id) return;
         const link = node('a');
         link.href = URL.createObjectURL(file);
-        link.download = (money ? 'money' : 'spot') + '-batch-' + id.slice(0,8) + '.xlsx';
+        link.download = domainMeta(normalized).prefix + '-batch-' + id.slice(0,8) + nameSuffix + '.xlsx';
         link.click();
         setTimeout(() => URL.revokeObjectURL(link.href),30000);
         notice();
@@ -1486,56 +3280,89 @@
         busy = false;
         controls();
       }
-    };
-    $('change').onclick = () => { notice(); showSetup(true); };
-    $('backToJob').onclick = () => { notice(task.error,Boolean(task.error)); showSetup(false); };
-    $('start').onclick = () => submit('start');
-    $('choose').onclick = () => $('file').click();
-    $('labels').onclick = () => $('labelFile').click();
-    for (const id of ['file','labelFile']) {
-      $(id).onchange = e => {
-        const file = e.target.files[0];
-        e.target.value = '';
-        if (file) submit(id === 'file' ? 'import' : 'labels',file);
-      };
     }
-    $('choose').ondragover = e => {
-      e.preventDefault();
-      if (!busy) $('choose').classList.add('over');
-    };
-    $('choose').ondragleave = () => $('choose').classList.remove('over');
-    $('choose').ondrop = e => {
-      e.preventDefault();
-      $('choose').classList.remove('over');
-      if (e.dataTransfer.files.length !== 1) return notice('一次只能导入一个 Excel 文件。',true);
-      submit('import',e.dataTransfer.files[0]);
+    $('export').onclick = event => triggerExport(event, '', '');
+    $('exportRaw').onclick = event => triggerExport(event, '?format=raw', '-raw');
+    $('change').onclick = () => openCreateModal(normalized);
+    $('start').onclick = () => submit('start');
+    $('stopJob').onclick = () => submit('stop');
+    $('rerunJob').onclick = () => submit('rerun');
+    $('labels').onclick = () => $('labelFile').click();
+    $('labelFile').onchange = e => {
+      const file = e.target.files[0];
+      e.target.value = '';
+      if (file) submit('labels',file);
     };
 
-    function open() {
+    function resetForNewTask(filename = '') {
+      clearTimeout(timer);
+      ++pollId;
+      pollRequest?.abort();
+      pollRequest = null;
+      ++detailId;
+      detailRequest?.abort();
+      detailRequest = null;
+      deferredPoll = checking = null;
+      pollRetryCount = 0;
+      deferredDetails = false;
+      task = current = null;
+      currentFilename = filename || '';
+      rows.clear();
+      resetRowIndex();
+      $('rows').replaceChildren();
+      $('details').replaceChildren();
+      $('filename').textContent = currentFilename || '加载中…';
+      $('jobMode').textContent = '';
+      $('phase').textContent = '加载中';
+      $('phase').className = 'tag live';
+      $('progress').textContent = '—';
+      $('fill').style.width = '0%';
+      $('success').textContent = '—';
+      $('fails').textContent = '—';
+      $('average').textContent = '—';
+      $('elapsed').textContent = '—';
+      $('detailScore').hidden = $('messageScore').hidden = $('filters').hidden = $('matchSummary').hidden = true;
+      $('skippedMetric').hidden = true;
+      $('degradedBadge').hidden = true;
+      $('degradedNotice').hidden = true;
+      $('degradedNotice').textContent = '';
+      for (const id of ['stopJob','rerunJob','start','labels','exportRaw','export']) $(id).hidden = true;
+    }
+    function openTask(id, key = null, filename = '') {
       active = true;
-      if (!initialized) {
-        initialized = true;
-        let saved = null;
-        if (review) {
-          if (!review.id) {
-            showSetup(true);
-            notice('复核链接中的批次编号或消息位置无效。',true);
-            return;
-          }
-          saved = review.id;
-        } else {
-          try { saved = sessionStorage.getItem(storageKey); } catch {}
+      pendingFocusKey = key || null;
+      if (task?.id === id) {
+        if (filename) {
+          currentFilename = filename;
+          $('filename').textContent = filename;
+          $('filename').title = filename;
         }
-        if (saved) {
-          notice('正在恢复当前批次…');
-          refresh(saved);
-        } else showSetup(true);
+        $('rows').scrollTop = listTop;
+        $('details').scrollTop = detailTop;
+        if (key && rows.has(key)) {
+          pendingFocusKey = null;
+          pick(key);
+        } else if (deferredDetails) {
+          showDetails();
+        }
+        refresh(id);
         return;
       }
-      $('rows').scrollTop = listTop;
-      $('details').scrollTop = detailTop;
-      if (deferredDetails) showDetails();
-      if (deferredPoll) schedule(deferredPoll,0);
+      resetForNewTask(filename);
+      notice('正在读取批次详情…');
+      refresh(id);
+    }
+    function openSnapshot(snapshot, filename = '') {
+      active = true;
+      pendingFocusKey = null;
+      resetForNewTask(filename || snapshot?.filename || '');
+      notice();
+      try {
+        apply(snapshot, 'import', filename || snapshot?.filename || '');
+        if (isActivePhase(task.phase)) schedule(task.id);
+      } catch (err) {
+        notice(err?.message || '批次快照解析失败。', true);
+      }
     }
     function leave() {
       if (!active) return;
@@ -1553,7 +3380,28 @@
         deferredDetails = true;
       }
     }
-    return {tab,panel,api:API,open,leave};
+    return {domain:normalized, panel, api:API, openTask, openSnapshot, leave};
+  }
+
+  // 初始化模板链接（支持独立 apiBaseUrl）
+  updateTemplates($('standard-guide'), DOMAIN_META.spot_bond.api);
+  updateTemplates($('fuzzy-guide'), DOMAIN_META.es_fuzzy.api);
+  const hashDomain = location.hash === '#money' ? 'money_market'
+    : (location.hash === '#es' || location.hash === '#fuzzy') ? 'es_fuzzy' : 'spot_bond';
+  setModalTab(hashDomain);
+  updateDetailChrome(hashDomain);
+
+  // 页面启动入口：复核直链直接打开详情页；否则默认展示跑批任务列表页（图1）。
+  if (initialReview) {
+    if (initialReview.id) {
+      const targetDomain = initialReview.fuzzy ? 'es_fuzzy' : (initialReview.money ? 'money_market' : 'spot_bond');
+      openTaskDetail(targetDomain, initialReview.id, initialReview.key);
+    } else {
+      showListView({ clearHash: false });
+      setListNotice('复核链接中的批次编号或消息位置无效。', true);
+    }
+  } else {
+    showListView({ clearHash: false });
   }
   </script>
 </body>

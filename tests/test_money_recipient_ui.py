@@ -40,6 +40,7 @@ const response=data=>({ok:true,status:200,json:async()=>structuredClone(data)});
 const service={enabled:true,stream_id:'test',mode:'money_market',version:1,busy:0,can_switch:true};
 window.WebSocket=class{close(){}};
 window.fetch=async path=>{
+ if(path==='/api/batch/tasks')return response({tasks:[]});
  if(path.startsWith('/api/batch/')){
   const money=path.includes('/money/'),row=money?moneyMessage:spotMessage;
   const details=[first,second].map(actual=>({actual,gold:actual,status:'passed',used:{},reason:'',bad:[]}));
@@ -55,6 +56,11 @@ window.fetch=async path=>{
  if(path==='/api/presets')return response({presets:[]});
  return response({});
 };
+async function openModal(tabId){
+ const modal=getEl('create-batch-modal');
+ if(modal&&modal.hidden){getEl('open-create-modal').click();await waitPage();}
+ if(tabId){getEl(tabId).click();await waitPage();}
+}
 async function uploadSample(){
  const input=getEl('file');
  Object.defineProperty(input,'files',{configurable:true,value:[new File(['ok'],'demo.xlsx')]});
@@ -90,6 +96,7 @@ class RecipientUI(unittest.TestCase):
 
     def test_five_original_columns_and_spot_receiver(self):
         self.browse(r"""
+        await openModal('batch-spot');
         check(getEl('setup').textContent.includes('5 列')&&getEl('gold-title').textContent.includes('18 列'),'SPOT_COLUMNS');
         await uploadSample();
         for (const sel of ['#rows .message','#details .origin']){
@@ -100,7 +107,7 @@ class RecipientUI(unittest.TestCase):
 
     def test_money_receiver_both_sides_and_multi_inquiry(self):
         self.browse(r"""
-        getEl('batch-money').click();
+        await openModal('batch-money');
         check(getEl('gold-title').textContent.includes('23 列')&&getEl('role-hint').textContent.includes('接收方'),'MONEY_COLUMNS');
         await uploadSample();
         for(const sel of ['#rows .message','#details .origin']) check(document.querySelector(sel).textContent.includes('对方'),'MONEY_RECEIVER');

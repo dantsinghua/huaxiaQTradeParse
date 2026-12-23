@@ -40,16 +40,41 @@ _ROLES = {
 }
 
 
+_TERMINAL_HEADER_SLOTS = (
+    ('message_role', True, ('消息角色', '角色')),
+    ('our', True, ('姓名', '本方姓名')),
+    ('our_org', False, ('机构', '本方机构')),
+    ('peer_type', False, ('对方用户类型',)),
+    ('peer', True, ('对方姓名|昵称', '对方姓名')),
+    ('peer_remark', False, ('备注名',)),
+    ('peer_org', True, ('对方机构',)),
+    ('time', True, ('消息时间', '发送时间')),
+    ('text', True, ('消息内容',)),
+)
+
+
+def parse_terminal_header(names) -> tuple[dict[str, int], int] | None:
+    items = list(names)
+    if len(items) < 6:
+        return None
+    col_map: dict[str, int] = {}
+    col_idx = 0
+    for key, required, aliases in _TERMINAL_HEADER_SLOTS:
+        if col_idx < len(items):
+            cell = str(items[col_idx] or '').strip().replace('｜', '|')
+            if col_idx == 0:
+                cell = cell.lstrip('\ufeff').strip()
+            if cell in aliases:
+                col_map[key] = col_idx
+                col_idx += 1
+                continue
+        if required:
+            return None
+    return col_map, col_map['text'] + 1
+
+
 def is_terminal_header(names) -> bool:
-    if len(names) < len(TERMINAL_HEADERS):
-        return False
-    first = [str(x or '').strip().replace('｜', '|') for x in names[:8]]
-    first[0] = first[0].lstrip('\ufeff')
-    if first[3] == '对方姓名':
-        first[3] = TERMINAL_HEADERS[3]
-    if first[6] == '发送时间':
-        first[6] = '消息时间'
-    return tuple(first) == TERMINAL_HEADERS
+    return parse_terminal_header(names) is not None
 
 
 def direction_for_role(role: str) -> str:
@@ -434,13 +459,16 @@ def legacy_playback_messages(items: list[dict]) -> list[dict]:
 
 def playback_message(item: dict) -> dict:
     """只传原始消息元数据，不携带任何标注、解析结果或旧批次 ID。"""
-    return {
+    msg = {
         'role': item['direction'], 'our_party': item['our'], 'counterparty': item['peer'],
         'session_id': item['session'], 'message_time': item['time'], 'raw_text': item['text'],
-        'counterparty_type': item['peer_type'], 'counterparty_institution': item['peer_org'],
-        'counterparty_remark': item['peer_remark'], 'source_sequence': item['seq'],
+        'counterparty_type': item.get('peer_type', ''), 'counterparty_institution': item.get('peer_org', ''),
+        'counterparty_remark': item.get('peer_remark', ''), 'source_sequence': item['seq'],
         'terminal_import': True,
     }
+    if item.get('our_org'):
+        msg['our_institution'] = item['our_org']
+    return msg
 
 
 _HISTORY_KEYS = ('message_id', 'source_account_id', 'conversation_id', 'conversation_type', 'sender_id',

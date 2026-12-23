@@ -4864,39 +4864,47 @@ workflow:
           '国君期货':('国泰君安','期货',('国泰君安',)),\n'申万':('申万宏源','证券',('申万宏源',)),\n'申万证券':('申万宏源','证券',('申万宏源',)),\n'申银万国':('申万宏源','证券',('申万宏源',)),\n\
           '申银万国证券':('申万宏源','证券',('申万宏源',)),\n'申万资管':('申万宏源','资管',('申万宏源',)),\n'中金':('中金','证券',('中国国际金融','中金公司')),\n'中金公司':('中金','证券',('中国国际金融','中金公司')),\n\
           '建投':('中信建投','证券',('中信建投',)),\n'建投证券':('中信建投','证券',('中信建投',)),\n'中建投':('中信建投','证券',('中信建投',)),\n'东财':('东方财富','证券',('东方财富','西藏东方财富')),\n\
-          '东财证券':('东方财富','证券',('东方财富','西藏东方财富')),\n'兴证':('兴业','证券',('兴业证券',)),\n'工行':('工商','银行',('中国工商银行','工商银行')),\n'农行':('农业','银行',('中国农业银行','农业银行')),\n\
-          '中行':('中国','银行',('中国银行',)),\n'建行':('建设','银行',('中国建设银行','建设银行')),\n'交行':('交通','银行',('交通银行','中国交通银行')),\n'招行':('招商','银行',('招商银行',)),\n\
-          '邮储':('邮政储蓄','银行',('中国邮政储蓄银行','邮储银行')),\n'浦发':('浦发','银行',('上海浦东发展银行','浦发银行')),\n'国开':('国家开发','银行',('国家开发银行','国开行')),\n\
-          '国开行':('国家开发','银行',('国家开发银行','国开行')),\n'口行':('进出口','银行',('中国进出口银行','进出口行')),\n'进出口行':('进出口','银行',('中国进出口银行','进出口行')),\n\
-          '农发':('农业发展','银行',('中国农业发展银行','农发行')),\n'农发行':('农业发展','银行',('中国农业发展银行','农发行')),\n}\n KNOWN_COMPOUND_MANAGER_PREFIXES:tuple[str,...]=tuple(\n\
-          sorted(\n{\n'国海富兰克林','光大保德信','交银施罗德','国泰海通','国泰君安','中信建投','中信保诚',\n'申万宏源','申万菱信','东方财富','兴证全球','华泰柏瑞','华泰保兴','华泰紫金','光大阳光',\n\
-          '国联民生','工银瑞信','农银汇理','民生加银','创金合信','浙商汇金','方正富邦','汇丰晋信',\n'国寿安保','国投瑞银','东证融汇','红土创新','国新国证','华润元大',\n'东方红','汇添富','易方达','海富通','国联安','富安达',\n\
-          '招银','信银','兴银','南银','杭银','宁银','苏银','徽银','青银','渝银',\n'中银','工银','建信','农银','交银','华夏','博时','嘉实','富国','南方','广发',\n'招商','鹏华','银华','天弘','大成','诺安','华安','长信','海通','国泰','中信',\n\
+          '东财证券':('东方财富','证券',('东方财富','西藏东方财富')),\n'兴证':('兴业','证券',('兴业证券',)),\n'工行':('工商','银行',('中国工商银行','工商银行')),\n'工银':('工商','银行',('中国工商银行','工商银行')),\n\
+          '农行':('农业','银行',('中国农业银行','农业银行')),\n'农银':('农业','银行',('中国农业银行','农业银行')),\n'中行':('中国','银行',('中国银行',)),\n'中银':('中国','银行',('中国银行',)),\n\
+          '建行':('建设','银行',('中国建设银行','建设银行')),\n'建银':('建设','银行',('中国建设银行','建设银行')),\n'交行':('交通','银行',('交通银行','中国交通银行')),\n\
+          '交银':('交通','银行',('交通银行','中国交通银行')),\n'招行':('招商','银行',('招商银行',)),\n'邮储':('邮政储蓄','银行',('中国邮政储蓄银行','邮储银行')),\n'浦发':('浦发','银行',('上海浦东发展银行','浦发银行')),\n\
+          '国开':('国家开发','银行',('国家开发银行','国开行')),\n'国开行':('国家开发','银行',('国家开发银行','国开行')),\n'口行':('进出口','银行',('中国进出口银行','进出口行')),\n\
+          '进出口行':('进出口','银行',('中国进出口银行','进出口行')),\n'农发':('农业发展','银行',('中国农业发展银行','农发行')),\n'农发行':('农业发展','银行',('中国农业发展银行','农发行')),\n\
+          }\n KNOWN_COMPOUND_MANAGER_PREFIXES:tuple[str,...]=tuple(\nsorted(\n{\n'国海富兰克林','光大保德信','交银施罗德','国泰海通','国泰君安','中信建投','中信保诚',\n\
+          '申万宏源','申万菱信','东方财富','兴证全球','华泰柏瑞','华泰保兴','华泰紫金','光大阳光',\n'国联民生','工银瑞信','农银汇理','民生加银','创金合信','浙商汇金','方正富邦','汇丰晋信',\n\
+          '国寿安保','国投瑞银','东证融汇','红土创新','国新国证','华润元大',\n'东方红','汇添富','易方达','海富通','国联安','富安达',\n'招银','信银','兴银','南银','杭银','宁银','苏银','徽银','青银','渝银',\n\
+          '中银','工银','建信','农银','交银','华夏','博时','嘉实','富国','南方','广发',\n'招商','鹏华','银华','天弘','大成','诺安','华安','长信','海通','国泰','中信',\n\
           '华泰','光大','平安','中金','财通','中泰','国信','国金','国元','国联','国海',\n'东方','兴业','兴证','兴全','浙商','长江','方正','东兴','东吴','德邦','长城',\n\
           '中粮','外贸','五矿','宝盈','安信','宏利','华宝','华商','华富','新华','摩根',\n'泰信','天治','鑫元','中加',\n},\nkey=lambda x:(-len(x),x),\n)\n\
           )\n def decompose_institution_name(raw_text:str)->dict[str,str]:\n  s=ZERO_WIDTH_RE.sub('',unicodedata.normalize('NFKC',raw_text\
           \ or'')).casefold().strip()\n  s=DECORATIVE_SYMBOL_RE.sub('',s)\n  s=DASH_CONNECTOR_RE.sub('',s)\n  s=re.sub(r'\\\
-          s+','',s)\n  if not s:return{'stem':'','license':'','compact':'','genealogy':''}\n  if s in INSTITUTION_GENEALOGY_ALIASES:\n\
-          \   h,i,_=INSTITUTION_GENEALOGY_ALIASES[s]\n   return{'stem':h,'license':i,'compact':s,'genealogy':s}\n  c=re.sub(r'[（(](?:上海|北京|深圳|广东|浙江|江苏|香港|中国)[)）]','',s)\n\
-          \  c=re.sub(r'(?:集团股份有限公司|股份有限公司|有限责任公司|有限公司|集团|公司)$','',c)\n  f:tuple[tuple[str,str],...]=(\n('证券资产管理','资管'),\n\
-          ('证券资管','资管'),\n('保险资产管理','资管'),\n('保险资管','资管'),\n('资产管理','资管'),\n('资管','资管'),\n('基金管理','基金'),\n('基金','基金'),\n('银行理财','理财'),\n\
-          ('理财','理财'),\n('国际信托','信托'),\n('信托','信托'),\n('财产保险','保险'),\n('人寿保险','保险'),\n('养老保险','保险'),\n('产险','保险'),\n('寿险','保险'),\n\
-          ('保险','保险'),\n('期货','期货'),\n('货币经纪','货币'),\n('财务','财务'),\n('证券','证券'),\n('银行','银行'),\n)\n  b=''\n  a=c\n  for e,g\
-          \ in f:\n   if c.endswith(e)and len(c)>len(e):\n    b=g\n    a=c[:-len(e)]\n    break\n  for d in('中国','上海','北京','深圳','广东','浙江','西藏'):\n\
-          \   if a.startswith(d)and len(a)-len(d)>=2:\n    a=a[len(d):]\n    break\n  if a=='国际金融'and(s.startswith('中国国际金融')or\
-          \ b==''):\n   a='中金'\n   b=b or'证券'\n  elif a=='浦东发展'and b=='银行':a='浦发'\n  elif a=='对外经济贸易'and b=='信托':a='外贸'\n\
-          \  return{'stem':a,'license':b,'compact':s,'genealogy':''}\n def merge_inquiry_results(*groups)->dict[str,dict]:\n\
-          \  e:dict[str,dict]={}\n  f:dict[str,int]={}\n  for o in groups:\n   for a in o or():\n    if not isinstance(a,dict)or\
-          \ a.get(K111):continue\n    b=str(a.get(K2)or'').strip()\n    if not b:continue\n    g=str(a.get(K34,1)).strip()\n\
-          \    c=int(g)if g.isdecimal()and len(g)<=19 else 0\n    if c>2**63-1:c=0\n    if c<f.get(b,0):continue\n    d=dict(a,inquiry_id=b,version=c\
-          \ or 1)\n    if c==f.get(b):\n     h=e[b]\n     d={**h,**{k:v for k,v in d.items()if v is not None and v!=''}}\n\
-          \     i=h[K4]if isinstance(h.get(K4),dict)else{}\n     j=a[K4]if isinstance(a.get(K4),dict)else{}\n     if i or\
-          \ j:\n      n=dict(i)\n      for l in i.keys()|j.keys():\n       m=j.get(l,a.get(l))\n       if m is not None and\
-          \ m!='':n[l]=m\n      d[K4]=n\n    e[b]=d\n    f[b]=c\n  return e\n def inquiry_turn_status(item:dict,result:dict,mid:str)->bool|None:\n\
-          \  if result.get(K64)==['DUPLICATE_IGNORED']:return False\n  b=item.get(K2)\n  c=str(item.get(K17)or'')\n  if mid\
-          \ and mid in(c,str(item.get(K35)or'')):return True\n  for g in('changes','amendment_results'):\n   for a in result.get(g)or():\n\
-          \    if not isinstance(a,dict)or str(a.get(K49)or'').upper()in('ACK','NOOP'):continue\n    if b in(a.get(K2),a.get(K83)):return\
-          \ True\n  d=result.get(K64)or[]\n  if d and set(d)<={'CHAT','ACK','IGNORE','DUPLICATE_IGNORED','NOOP','OTHER'}:return\
+          s+','',s)\n  if not s:return{'stem':'','license':'','compact':'','genealogy':'','branch':'','branch_core':''}\n\
+          \  if s in INSTITUTION_GENEALOGY_ALIASES:\n   m,n,_=INSTITUTION_GENEALOGY_ALIASES[s]\n   return{'stem':m,'license':n,'compact':s,'genealogy':s,'branch':'','branch_core':''}\n\
+          \  c=re.sub(r'[（(](?:上海|北京|深圳|广东|浙江|江苏|香港|中国)[)）]','',s)\n  c=re.sub(r'(?:集团股份有限公司|股份有限公司|有限责任公司|有限公司|集团|公司)$','',c)\n\
+          \  i:tuple[tuple[str,str],...]=(\n('证券资产管理','资管'),\n('证券资管','资管'),\n('保险资产管理','资管'),\n('保险资管','资管'),\n('资产管理','资管'),\n\
+          ('资管','资管'),\n('基金管理','基金'),\n('基金','基金'),\n('银行理财','理财'),\n('理财','理财'),\n('国际信托','信托'),\n('信托','信托'),\n('财产保险','保险'),\n\
+          ('人寿保险','保险'),\n('养老保险','保险'),\n('产险','保险'),\n('寿险','保险'),\n('保险','保险'),\n('期货','期货'),\n('货币经纪','货币'),\n('财务','财务'),\n\
+          ('证券','证券'),\n('银行','银行'),\n)\n  b=''\n  a=c\n  j=''\n  k=''\n  for g,l in i:\n   if c.endswith(g)and len(c)>len(g):\n\
+          \    b=l\n    a=c[:-len(g)]\n    break\n  if not b:\n   h=re.match(\nr'^(.+?(?:国际信托|证券资产管理|证券资管|资产管理|基金管理|银行|证券|保险|财险|产险|寿险|人寿|期货|信托))'\n\
+          r'(?:集团股份有限公司|股份有限公司|有限责任公司|有限公司)?'\nr'([\\u4e00-\\u9fff]{2,24})$',\nc,\n)\n   if h:\n    o,d=h.group(1),h.group(2)\n\
+          \    if(\nnot re.match(\nr'^(?:理财|基金|资管|资产|债券|永续|二级|可转|公司债|企业债|金融债|中期票据|短期融资|同业存单|信托计划|集合|单一|定向|专项)',\nd,\n)\nand\
+          \ not re.search(\nr'(?:股份|有限|责任|公司|集团|控股|投资|理财|基金|资管|资产管理|债券|债|计划|产品)$',\nd,\n)\n):\n     e=decompose_institution_name(o)\n\
+          \     if e['stem']and e['license']:\n      p=re.sub(\nr'(?:证券营业部|票据营业部|资金营运中心|营业部|分理处|储蓄所|专营机构|分行|支行|分部|自治区|壮族|回族|维吾尔|省|市)',\n\
+          '',\nd,\n).strip()or d\n      return{\n'stem':e['stem'],\n'license':e['license'],\n'compact':s,\n'genealogy':'',\n\
+          'branch':d,\n'branch_core':p,\n}\n  for f in('中国','上海','北京','深圳','广东','浙江','西藏'):\n   if a.startswith(f)and len(a)-len(f)>=2:\n\
+          \    a=a[len(f):]\n    break\n  if a=='国际金融'and(s.startswith('中国国际金融')or b==''):\n   a='中金'\n   b=b or'证券'\n  elif\
+          \ a=='浦东发展'and b=='银行':a='浦发'\n  elif a=='对外经济贸易'and b=='信托':a='外贸'\n  return{'stem':a,'license':b,'compact':s,'genealogy':'','branch':j,'branch_core':k}\n\
+          \ def merge_inquiry_results(*groups)->dict[str,dict]:\n  e:dict[str,dict]={}\n  f:dict[str,int]={}\n  for o in groups:\n\
+          \   for a in o or():\n    if not isinstance(a,dict)or a.get(K111):continue\n    b=str(a.get(K2)or'').strip()\n \
+          \   if not b:continue\n    g=str(a.get(K34,1)).strip()\n    c=int(g)if g.isdecimal()and len(g)<=19 else 0\n    if\
+          \ c>2**63-1:c=0\n    if c<f.get(b,0):continue\n    d=dict(a,inquiry_id=b,version=c or 1)\n    if c==f.get(b):\n\
+          \     h=e[b]\n     d={**h,**{k:v for k,v in d.items()if v is not None and v!=''}}\n     i=h[K4]if isinstance(h.get(K4),dict)else{}\n\
+          \     j=a[K4]if isinstance(a.get(K4),dict)else{}\n     if i or j:\n      n=dict(i)\n      for l in i.keys()|j.keys():\n\
+          \       m=j.get(l,a.get(l))\n       if m is not None and m!='':n[l]=m\n      d[K4]=n\n    e[b]=d\n    f[b]=c\n \
+          \ return e\n def inquiry_turn_status(item:dict,result:dict,mid:str)->bool|None:\n  if result.get(K64)==['DUPLICATE_IGNORED']:return\
+          \ False\n  b=item.get(K2)\n  c=str(item.get(K17)or'')\n  if mid and mid in(c,str(item.get(K35)or'')):return True\n\
+          \  for g in('changes','amendment_results'):\n   for a in result.get(g)or():\n    if not isinstance(a,dict)or str(a.get(K49)or'').upper()in('ACK','NOOP'):continue\n\
+          \    if b in(a.get(K2),a.get(K83)):return True\n  d=result.get(K64)or[]\n  if d and set(d)<={'CHAT','ACK','IGNORE','DUPLICATE_IGNORED','NOOP','OTHER'}:return\
           \ False\n  e=result.get(K9)if isinstance(result.get(K9),dict)else{}\n  f=e.get(K39)\n  if b in(e.get(K108)or())or(\n\
           f and f in(b,item.get(K12),item.get(K28))\n):return True\n  return False if c and mid else None\n def _parse_collateral_eligibility(raw_elig:Any)->bool|None:\n\
           \  if isinstance(raw_elig,bool):return raw_elig\n  if raw_elig is None:return None\n  s=str(raw_elig).strip()\n\
@@ -12114,39 +12122,47 @@ workflow:
           '国君期货':('国泰君安','期货',('国泰君安',)),\n'申万':('申万宏源','证券',('申万宏源',)),\n'申万证券':('申万宏源','证券',('申万宏源',)),\n'申银万国':('申万宏源','证券',('申万宏源',)),\n\
           '申银万国证券':('申万宏源','证券',('申万宏源',)),\n'申万资管':('申万宏源','资管',('申万宏源',)),\n'中金':('中金','证券',('中国国际金融','中金公司')),\n'中金公司':('中金','证券',('中国国际金融','中金公司')),\n\
           '建投':('中信建投','证券',('中信建投',)),\n'建投证券':('中信建投','证券',('中信建投',)),\n'中建投':('中信建投','证券',('中信建投',)),\n'东财':('东方财富','证券',('东方财富','西藏东方财富')),\n\
-          '东财证券':('东方财富','证券',('东方财富','西藏东方财富')),\n'兴证':('兴业','证券',('兴业证券',)),\n'工行':('工商','银行',('中国工商银行','工商银行')),\n'农行':('农业','银行',('中国农业银行','农业银行')),\n\
-          '中行':('中国','银行',('中国银行',)),\n'建行':('建设','银行',('中国建设银行','建设银行')),\n'交行':('交通','银行',('交通银行','中国交通银行')),\n'招行':('招商','银行',('招商银行',)),\n\
-          '邮储':('邮政储蓄','银行',('中国邮政储蓄银行','邮储银行')),\n'浦发':('浦发','银行',('上海浦东发展银行','浦发银行')),\n'国开':('国家开发','银行',('国家开发银行','国开行')),\n\
-          '国开行':('国家开发','银行',('国家开发银行','国开行')),\n'口行':('进出口','银行',('中国进出口银行','进出口行')),\n'进出口行':('进出口','银行',('中国进出口银行','进出口行')),\n\
-          '农发':('农业发展','银行',('中国农业发展银行','农发行')),\n'农发行':('农业发展','银行',('中国农业发展银行','农发行')),\n}\n KNOWN_COMPOUND_MANAGER_PREFIXES:tuple[str,...]=tuple(\n\
-          sorted(\n{\n'国海富兰克林','光大保德信','交银施罗德','国泰海通','国泰君安','中信建投','中信保诚',\n'申万宏源','申万菱信','东方财富','兴证全球','华泰柏瑞','华泰保兴','华泰紫金','光大阳光',\n\
-          '国联民生','工银瑞信','农银汇理','民生加银','创金合信','浙商汇金','方正富邦','汇丰晋信',\n'国寿安保','国投瑞银','东证融汇','红土创新','国新国证','华润元大',\n'东方红','汇添富','易方达','海富通','国联安','富安达',\n\
-          '招银','信银','兴银','南银','杭银','宁银','苏银','徽银','青银','渝银',\n'中银','工银','建信','农银','交银','华夏','博时','嘉实','富国','南方','广发',\n'招商','鹏华','银华','天弘','大成','诺安','华安','长信','海通','国泰','中信',\n\
+          '东财证券':('东方财富','证券',('东方财富','西藏东方财富')),\n'兴证':('兴业','证券',('兴业证券',)),\n'工行':('工商','银行',('中国工商银行','工商银行')),\n'工银':('工商','银行',('中国工商银行','工商银行')),\n\
+          '农行':('农业','银行',('中国农业银行','农业银行')),\n'农银':('农业','银行',('中国农业银行','农业银行')),\n'中行':('中国','银行',('中国银行',)),\n'中银':('中国','银行',('中国银行',)),\n\
+          '建行':('建设','银行',('中国建设银行','建设银行')),\n'建银':('建设','银行',('中国建设银行','建设银行')),\n'交行':('交通','银行',('交通银行','中国交通银行')),\n\
+          '交银':('交通','银行',('交通银行','中国交通银行')),\n'招行':('招商','银行',('招商银行',)),\n'邮储':('邮政储蓄','银行',('中国邮政储蓄银行','邮储银行')),\n'浦发':('浦发','银行',('上海浦东发展银行','浦发银行')),\n\
+          '国开':('国家开发','银行',('国家开发银行','国开行')),\n'国开行':('国家开发','银行',('国家开发银行','国开行')),\n'口行':('进出口','银行',('中国进出口银行','进出口行')),\n\
+          '进出口行':('进出口','银行',('中国进出口银行','进出口行')),\n'农发':('农业发展','银行',('中国农业发展银行','农发行')),\n'农发行':('农业发展','银行',('中国农业发展银行','农发行')),\n\
+          }\n KNOWN_COMPOUND_MANAGER_PREFIXES:tuple[str,...]=tuple(\nsorted(\n{\n'国海富兰克林','光大保德信','交银施罗德','国泰海通','国泰君安','中信建投','中信保诚',\n\
+          '申万宏源','申万菱信','东方财富','兴证全球','华泰柏瑞','华泰保兴','华泰紫金','光大阳光',\n'国联民生','工银瑞信','农银汇理','民生加银','创金合信','浙商汇金','方正富邦','汇丰晋信',\n\
+          '国寿安保','国投瑞银','东证融汇','红土创新','国新国证','华润元大',\n'东方红','汇添富','易方达','海富通','国联安','富安达',\n'招银','信银','兴银','南银','杭银','宁银','苏银','徽银','青银','渝银',\n\
+          '中银','工银','建信','农银','交银','华夏','博时','嘉实','富国','南方','广发',\n'招商','鹏华','银华','天弘','大成','诺安','华安','长信','海通','国泰','中信',\n\
           '华泰','光大','平安','中金','财通','中泰','国信','国金','国元','国联','国海',\n'东方','兴业','兴证','兴全','浙商','长江','方正','东兴','东吴','德邦','长城',\n\
           '中粮','外贸','五矿','宝盈','安信','宏利','华宝','华商','华富','新华','摩根',\n'泰信','天治','鑫元','中加',\n},\nkey=lambda x:(-len(x),x),\n)\n\
           )\n def decompose_institution_name(raw_text:str)->dict[str,str]:\n  s=ZERO_WIDTH_RE.sub('',unicodedata.normalize('NFKC',raw_text\
           \ or'')).casefold().strip()\n  s=DECORATIVE_SYMBOL_RE.sub('',s)\n  s=DASH_CONNECTOR_RE.sub('',s)\n  s=re.sub(r'\\\
-          s+','',s)\n  if not s:return{'stem':'','license':'','compact':'','genealogy':''}\n  if s in INSTITUTION_GENEALOGY_ALIASES:\n\
-          \   h,i,_=INSTITUTION_GENEALOGY_ALIASES[s]\n   return{'stem':h,'license':i,'compact':s,'genealogy':s}\n  c=re.sub(r'[（(](?:上海|北京|深圳|广东|浙江|江苏|香港|中国)[)）]','',s)\n\
-          \  c=re.sub(r'(?:集团股份有限公司|股份有限公司|有限责任公司|有限公司|集团|公司)$','',c)\n  f:tuple[tuple[str,str],...]=(\n('证券资产管理','资管'),\n\
-          ('证券资管','资管'),\n('保险资产管理','资管'),\n('保险资管','资管'),\n('资产管理','资管'),\n('资管','资管'),\n('基金管理','基金'),\n('基金','基金'),\n('银行理财','理财'),\n\
-          ('理财','理财'),\n('国际信托','信托'),\n('信托','信托'),\n('财产保险','保险'),\n('人寿保险','保险'),\n('养老保险','保险'),\n('产险','保险'),\n('寿险','保险'),\n\
-          ('保险','保险'),\n('期货','期货'),\n('货币经纪','货币'),\n('财务','财务'),\n('证券','证券'),\n('银行','银行'),\n)\n  b=''\n  a=c\n  for e,g\
-          \ in f:\n   if c.endswith(e)and len(c)>len(e):\n    b=g\n    a=c[:-len(e)]\n    break\n  for d in('中国','上海','北京','深圳','广东','浙江','西藏'):\n\
-          \   if a.startswith(d)and len(a)-len(d)>=2:\n    a=a[len(d):]\n    break\n  if a=='国际金融'and(s.startswith('中国国际金融')or\
-          \ b==''):\n   a='中金'\n   b=b or'证券'\n  elif a=='浦东发展'and b=='银行':a='浦发'\n  elif a=='对外经济贸易'and b=='信托':a='外贸'\n\
-          \  return{'stem':a,'license':b,'compact':s,'genealogy':''}\n def merge_inquiry_results(*groups)->dict[str,dict]:\n\
-          \  e:dict[str,dict]={}\n  f:dict[str,int]={}\n  for o in groups:\n   for a in o or():\n    if not isinstance(a,dict)or\
-          \ a.get(K111):continue\n    b=str(a.get(K2)or'').strip()\n    if not b:continue\n    g=str(a.get(K34,1)).strip()\n\
-          \    c=int(g)if g.isdecimal()and len(g)<=19 else 0\n    if c>2**63-1:c=0\n    if c<f.get(b,0):continue\n    d=dict(a,inquiry_id=b,version=c\
-          \ or 1)\n    if c==f.get(b):\n     h=e[b]\n     d={**h,**{k:v for k,v in d.items()if v is not None and v!=''}}\n\
-          \     i=h[K4]if isinstance(h.get(K4),dict)else{}\n     j=a[K4]if isinstance(a.get(K4),dict)else{}\n     if i or\
-          \ j:\n      n=dict(i)\n      for l in i.keys()|j.keys():\n       m=j.get(l,a.get(l))\n       if m is not None and\
-          \ m!='':n[l]=m\n      d[K4]=n\n    e[b]=d\n    f[b]=c\n  return e\n def inquiry_turn_status(item:dict,result:dict,mid:str)->bool|None:\n\
-          \  if result.get(K63)==['DUPLICATE_IGNORED']:return False\n  b=item.get(K2)\n  c=str(item.get(K20)or'')\n  if mid\
-          \ and mid in(c,str(item.get(K35)or'')):return True\n  for g in('changes','amendment_results'):\n   for a in result.get(g)or():\n\
-          \    if not isinstance(a,dict)or str(a.get(K32)or'').upper()in('ACK','NOOP'):continue\n    if b in(a.get(K2),a.get(K49)):return\
-          \ True\n  d=result.get(K63)or[]\n  if d and set(d)<={'CHAT','ACK','IGNORE','DUPLICATE_IGNORED','NOOP','OTHER'}:return\
+          s+','',s)\n  if not s:return{'stem':'','license':'','compact':'','genealogy':'','branch':'','branch_core':''}\n\
+          \  if s in INSTITUTION_GENEALOGY_ALIASES:\n   m,n,_=INSTITUTION_GENEALOGY_ALIASES[s]\n   return{'stem':m,'license':n,'compact':s,'genealogy':s,'branch':'','branch_core':''}\n\
+          \  c=re.sub(r'[（(](?:上海|北京|深圳|广东|浙江|江苏|香港|中国)[)）]','',s)\n  c=re.sub(r'(?:集团股份有限公司|股份有限公司|有限责任公司|有限公司|集团|公司)$','',c)\n\
+          \  i:tuple[tuple[str,str],...]=(\n('证券资产管理','资管'),\n('证券资管','资管'),\n('保险资产管理','资管'),\n('保险资管','资管'),\n('资产管理','资管'),\n\
+          ('资管','资管'),\n('基金管理','基金'),\n('基金','基金'),\n('银行理财','理财'),\n('理财','理财'),\n('国际信托','信托'),\n('信托','信托'),\n('财产保险','保险'),\n\
+          ('人寿保险','保险'),\n('养老保险','保险'),\n('产险','保险'),\n('寿险','保险'),\n('保险','保险'),\n('期货','期货'),\n('货币经纪','货币'),\n('财务','财务'),\n\
+          ('证券','证券'),\n('银行','银行'),\n)\n  b=''\n  a=c\n  j=''\n  k=''\n  for g,l in i:\n   if c.endswith(g)and len(c)>len(g):\n\
+          \    b=l\n    a=c[:-len(g)]\n    break\n  if not b:\n   h=re.match(\nr'^(.+?(?:国际信托|证券资产管理|证券资管|资产管理|基金管理|银行|证券|保险|财险|产险|寿险|人寿|期货|信托))'\n\
+          r'(?:集团股份有限公司|股份有限公司|有限责任公司|有限公司)?'\nr'([\\u4e00-\\u9fff]{2,24})$',\nc,\n)\n   if h:\n    o,d=h.group(1),h.group(2)\n\
+          \    if(\nnot re.match(\nr'^(?:理财|基金|资管|资产|债券|永续|二级|可转|公司债|企业债|金融债|中期票据|短期融资|同业存单|信托计划|集合|单一|定向|专项)',\nd,\n)\nand\
+          \ not re.search(\nr'(?:股份|有限|责任|公司|集团|控股|投资|理财|基金|资管|资产管理|债券|债|计划|产品)$',\nd,\n)\n):\n     e=decompose_institution_name(o)\n\
+          \     if e['stem']and e['license']:\n      p=re.sub(\nr'(?:证券营业部|票据营业部|资金营运中心|营业部|分理处|储蓄所|专营机构|分行|支行|分部|自治区|壮族|回族|维吾尔|省|市)',\n\
+          '',\nd,\n).strip()or d\n      return{\n'stem':e['stem'],\n'license':e['license'],\n'compact':s,\n'genealogy':'',\n\
+          'branch':d,\n'branch_core':p,\n}\n  for f in('中国','上海','北京','深圳','广东','浙江','西藏'):\n   if a.startswith(f)and len(a)-len(f)>=2:\n\
+          \    a=a[len(f):]\n    break\n  if a=='国际金融'and(s.startswith('中国国际金融')or b==''):\n   a='中金'\n   b=b or'证券'\n  elif\
+          \ a=='浦东发展'and b=='银行':a='浦发'\n  elif a=='对外经济贸易'and b=='信托':a='外贸'\n  return{'stem':a,'license':b,'compact':s,'genealogy':'','branch':j,'branch_core':k}\n\
+          \ def merge_inquiry_results(*groups)->dict[str,dict]:\n  e:dict[str,dict]={}\n  f:dict[str,int]={}\n  for o in groups:\n\
+          \   for a in o or():\n    if not isinstance(a,dict)or a.get(K111):continue\n    b=str(a.get(K2)or'').strip()\n \
+          \   if not b:continue\n    g=str(a.get(K34,1)).strip()\n    c=int(g)if g.isdecimal()and len(g)<=19 else 0\n    if\
+          \ c>2**63-1:c=0\n    if c<f.get(b,0):continue\n    d=dict(a,inquiry_id=b,version=c or 1)\n    if c==f.get(b):\n\
+          \     h=e[b]\n     d={**h,**{k:v for k,v in d.items()if v is not None and v!=''}}\n     i=h[K4]if isinstance(h.get(K4),dict)else{}\n\
+          \     j=a[K4]if isinstance(a.get(K4),dict)else{}\n     if i or j:\n      n=dict(i)\n      for l in i.keys()|j.keys():\n\
+          \       m=j.get(l,a.get(l))\n       if m is not None and m!='':n[l]=m\n      d[K4]=n\n    e[b]=d\n    f[b]=c\n \
+          \ return e\n def inquiry_turn_status(item:dict,result:dict,mid:str)->bool|None:\n  if result.get(K63)==['DUPLICATE_IGNORED']:return\
+          \ False\n  b=item.get(K2)\n  c=str(item.get(K20)or'')\n  if mid and mid in(c,str(item.get(K35)or'')):return True\n\
+          \  for g in('changes','amendment_results'):\n   for a in result.get(g)or():\n    if not isinstance(a,dict)or str(a.get(K32)or'').upper()in('ACK','NOOP'):continue\n\
+          \    if b in(a.get(K2),a.get(K49)):return True\n  d=result.get(K63)or[]\n  if d and set(d)<={'CHAT','ACK','IGNORE','DUPLICATE_IGNORED','NOOP','OTHER'}:return\
           \ False\n  e=result.get(K8)if isinstance(result.get(K8),dict)else{}\n  f=e.get(K41)\n  if b in(e.get(K109)or())or(\n\
           f and f in(b,item.get(K12),item.get(K28))\n):return True\n  return False if c and mid else None\n def _parse_collateral_eligibility(raw_elig:Any)->bool|None:\n\
           \  if isinstance(raw_elig,bool):return raw_elig\n  if raw_elig is None:return None\n  s=str(raw_elig).strip()\n\
