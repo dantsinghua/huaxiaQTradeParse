@@ -232,7 +232,13 @@ class _Navigation(HTMLParser):
             attrs.update(tag=tag, text="")
             self.groups[-1].append(attrs)
             self.caption = attrs
-        elif key in ("batch-workspace", "batch-pending"):
+        elif key in (
+            "batch-list-view",
+            "create-batch-modal",
+            "batch-detail-view",
+            "batch-workspace",
+            "batch-pending",
+        ):
             self.panels[key] = attrs
             if key == "batch-pending":
                 attrs.update(tag=tag, text="")
@@ -507,13 +513,18 @@ class BatchApiTest(unittest.TestCase):
         )
         self.assertTrue(all(c["tag"] == "button" and c["role"] == "tab" for c in tabs))
         self.assertEqual([c["aria-selected"] for c in tabs], ["true", "false", "false"])
-        self.assertEqual(
-            [c["aria-controls"] for c in tabs],
-            ["batch-workspace", "batch-pending", "batch-pending"],
-        )
-        self.assertNotIn("hidden", page.panels["batch-workspace"])
-        self.assertIn("hidden", page.panels["batch-pending"])
-        self.assertEqual(page.panels["batch-pending"]["text"], "待完善")
+        self.assertTrue(all(c.get("aria-controls") != "batch-pending" for c in tabs))
+        self.assertNotIn("batch-pending", page.panels)
+        self.assertIn("batch-list-view", page.panels)
+        self.assertNotIn("hidden", page.panels["batch-list-view"])
+        self.assertIn("create-batch-modal", page.panels)
+        self.assertIn("batch-detail-view", page.panels)
+        for part in (
+            'id="open-create-modal"',
+            'id="batch-task-table"',
+            'id="batch-task-tbody"',
+        ):
+            self.assertIn(part, batch, part)
 
     def template(self, mode):
         return self.request(API + "template.xlsx?mode=" + mode, binary=True)

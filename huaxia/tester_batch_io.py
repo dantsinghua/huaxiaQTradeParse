@@ -20,8 +20,9 @@ from huaxia.money_fields import MONEY_AMOUNTS, MONEY_DOMAIN, MONEY_HEADERS, MONE
 from huaxia.tester_xls import is_percent_format
 from huaxia.terminal_messages import (
     DEAL_CHANGE_HEADERS, DEAL_CHANGE_SHEET, DEAL_RECEIPT_HEADERS, DEAL_RECEIPT_SHEET,
-    TERMINAL_HEADERS, TERMINAL_KEYS, direction_for_role, is_terminal_header, legacy_playback_messages, order_terminal_items,
-    attach_previous_private_messages, order_plain_five_items, playback_message,
+    TERMINAL_HEADERS, TERMINAL_KEYS, direction_for_role, is_terminal_header, legacy_playback_messages,
+    order_terminal_items, attach_previous_private_messages, order_plain_five_items, parse_terminal_header,
+    playback_message,
 )
 from scripts.export_excel_results import Workbook
 from scripts.spot_eval.bank_review import FEEDBACK_COLUMN, FEEDBACK_SHEET
@@ -62,6 +63,10 @@ _PKG = 'http://schemas.openxmlformats.org/package/2006/relationships'
 _XLSX = 'application/vnd.openxmlformats-officedocument.spreadsheetml'
 _SIZE_ERROR = 'Excel 内容过大，请拆分后再导入'
 _UNSAFE = '工作簿含宏或外部链接，请移除后再导入'
+
+FUZZY_DOMAIN = 'es_fuzzy'
+FUZZY_RAW_HEADERS = ('输入文本',)
+FUZZY_GOLD_HEADERS = ('输入文本', '匹配结果')
 
 
 class _Invalid(ValueError):
@@ -115,10 +120,76 @@ def _terminal_hints():
     </dataValidations>"""
 
 
+def fuzzy_template_bytes(mode: str = 'raw') -> bytes:
+    if mode not in ('raw', 'gold'):
+        raise ValueError('请选择原始或带标注模板')
+    sheet_name = '模糊匹配跑批'
+    headers = FUZZY_RAW_HEADERS if mode == 'raw' else FUZZY_GOLD_HEADERS
+    widths = (68,) if mode == 'raw' else (58, 48)
+    cells = ''.join(
+        f'<c r="{chr(65 + i)}1" s="1" t="inlineStr"><is><t>{header}</t></is></c>'
+        for i, header in enumerate(headers)
+    )
+    columns = ''.join(
+        f'<col min="{i}" max="{i}" width="{width}" customWidth="1" style="1"/>'
+        for i, width in enumerate(widths, 1)
+    )
+    content = BytesIO()
+    with ZipFile(content, 'w', compression=ZIP_DEFLATED) as archive:
+        archive.writestr(
+            '[Content_Types].xml',
+            f'''<Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types">
+            <Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/>
+            <Default Extension="xml" ContentType="application/xml"/>
+            <Override PartName="/xl/workbook.xml" ContentType="{_XLSX}.sheet.main+xml"/>
+            <Override PartName="/xl/worksheets/sheet1.xml" ContentType="{_XLSX}.worksheet+xml"/>
+            <Override PartName="/xl/styles.xml" ContentType="{_XLSX}.styles+xml"/>
+            </Types>''',
+        )
+        archive.writestr(
+            '_rels/.rels',
+            f'''<Relationships xmlns="{_PKG}">
+            <Relationship Id="rId1" Type="{_DOC}/officeDocument" Target="xl/workbook.xml"/>
+            </Relationships>''',
+        )
+        archive.writestr(
+            'xl/workbook.xml',
+            f'''<workbook xmlns="{_MAIN}" xmlns:r="{_DOC}">
+            <sheets><sheet name="{sheet_name}" sheetId="1" r:id="rId1"/></sheets></workbook>''',
+        )
+        archive.writestr(
+            'xl/_rels/workbook.xml.rels',
+            f'''<Relationships xmlns="{_PKG}">
+            <Relationship Id="rId1" Type="{_DOC}/worksheet" Target="worksheets/sheet1.xml"/>
+            <Relationship Id="rId2" Type="{_DOC}/styles" Target="styles.xml"/>
+            </Relationships>''',
+        )
+        archive.writestr(
+            'xl/styles.xml',
+            f'''<styleSheet xmlns="{_MAIN}">
+            <fonts count="1"><font><sz val="11"/><name val="Calibri"/></font></fonts>
+            <fills count="2"><fill><patternFill patternType="none"/></fill><fill><patternFill patternType="gray125"/></fill></fills>
+            <borders count="1"><border/></borders>
+            <cellStyleXfs count="1"><xf numFmtId="0" fontId="0" fillId="0" borderId="0"/></cellStyleXfs>
+            <cellXfs count="2"><xf numFmtId="0" fontId="0" fillId="0" borderId="0" xfId="0"/>
+            <xf numFmtId="49" fontId="0" fillId="0" borderId="0" xfId="0" applyNumberFormat="1"/></cellXfs>
+            <cellStyles count="1"><cellStyle name="Normal" xfId="0" builtinId="0"/></cellStyles></styleSheet>''',
+        )
+        archive.writestr(
+            'xl/worksheets/sheet1.xml',
+            f'''<worksheet xmlns="{_MAIN}">
+            <sheetViews><sheetView workbookViewId="0"><pane ySplit="1" topLeftCell="A2" state="frozen"/></sheetView></sheetViews>
+            <cols>{columns}</cols><sheetData><row r="1">{cells}</row></sheetData></worksheet>''',
+        )
+    return content.getvalue()
+
+
 def template_bytes(mode: str, *, domain: str = 'spot_bond', layout: str = 'legacy',
                    legacy_time_header: str = '消息时间') -> bytes:
     if mode not in ('raw', 'gold'):
         raise ValueError('请选择原始或带标注模板')
+    if domain == FUZZY_DOMAIN:
+        return fuzzy_template_bytes(mode)
     if domain == MONEY_DOMAIN:
         sheet_name, headers = '资金跑批', MONEY_HEADERS
         widths = (14, 14, 10, 26, 58, 13, 14, 14, 12, 14, 14, 14, 14, 14, 14, 24, 24, 16, 26, 21, 24, 16, 15)
@@ -818,17 +889,20 @@ def _money_parties(fields, context, tab, row, *, trader='', identity_profile=Non
 
 
 def _terminal_columns(values, mode, tab, row, *, money):
-    """前八列是唯一的消息输入。仅按明示的标准标注列评分，忽略导出中的解析结果。"""
+    """前 meta_width 列是唯一的消息输入。仅按明示的标准标注列评分，忽略导出中的解析结果。"""
+    parsed = parse_terminal_header(values)
+    if parsed is None:
+        raise _location(tab, row, '八列表头或列次序错误')
+    columns, meta_width = parsed
     names = tuple(v.strip() for v in values)
     labels, keys = (MONEY_HEADERS, MONEY_KEYS) if money else (BATCH_FIELDS, BATCH_KEYS)
     labels = labels[len(MESSAGE_KEYS):]
     is_output = '解析状态' in names and '核对状态' not in names
-    gold = not is_output and names[8:8 + len(labels)] == tuple(labels)
+    gold = not is_output and names[meta_width:meta_width + len(labels)] == tuple(labels)
     if mode == 'gold' and not gold:
         raise _location(tab, row, '八列后请使用本业务的带标注模板')
-    columns = dict(zip(TERMINAL_KEYS, range(8)))
     if gold and mode != 'raw':
-        columns.update({k: i for i, k in enumerate(keys[len(MESSAGE_KEYS):], 8)})
+        columns.update({k: i for i, k in enumerate(keys[len(MESSAGE_KEYS):], meta_width)})
         if '行方标注复核' in names:
             columns['reason'] = names.index('行方标注复核')
         if not money:
@@ -842,10 +916,10 @@ def _terminal_columns(values, mode, tab, row, *, money):
 
 def _terminal_item(fields, title, tab, row, value, use_1904):
     for key, label in (('our', '姓名'), ('peer', '对方姓名或昵称'), ('text', '消息内容'), ('time', '消息时间')):
-        if not fields[key].strip():
+        if not fields.get(key, '').strip():
             raise _location(tab, row, label + '不能为空')
     try:
-        direction = direction_for_role(fields['message_role'])
+        direction = direction_for_role(fields.get('message_role', ''))
     except ValueError as exc:
         raise _location(tab, row, str(exc)) from None
     if isinstance(value, str) and not re.search(r'\d[ T]\d{1,2}:\d{2}', value):
@@ -853,7 +927,10 @@ def _terminal_item(fields, title, tab, row, value, use_1904):
     stamp = _timestamp(value, use_1904, tab, row)
     if 'T' not in stamp:
         raise _location(tab, row, '八列消息时间必须同时包含日期和时分')
-    item = {key: fields[key].strip() for key in TERMINAL_KEYS}
+    item = {key: fields.get(key, '').strip() for key in TERMINAL_KEYS}
+    item['our_org'] = fields.get('our_org', '').strip()
+    if item['our_org']:
+        item['our_institution'] = item['our_org']
     sender, receiver = item['our'], item['peer']
     if direction == 'received':
         sender, receiver = receiver, sender
@@ -969,8 +1046,9 @@ def _read(filename, raw, mode, trader, *, money=False, identity_profile=None, te
                         detail[key] = _price_or_quantity(cells[col])
             has_detail = any(value.strip() for value in detail.values())
             if terminal:
-                if any(fields[k].strip() for k in TERMINAL_KEYS):
-                    current = _terminal_item(fields, title, tab, row, cells[6] if len(cells) > 6 else None, use_1904)
+                if any(fields.get(k, '').strip() for k in (*TERMINAL_KEYS, 'our_org')):
+                    time_col = columns['time']
+                    current = _terminal_item(fields, title, tab, row, cells[time_col] if time_col < len(cells) else None, use_1904)
                     if 'bank_feedback' in detail:
                         # 整条消息没有标注时仍需计入行方分母，不能为此伪造业务档位。
                         current['bank_input'] = True
@@ -1176,9 +1254,125 @@ def terminal_workbook_messages(filename: str, raw: bytes, *, domain='spot_bond',
     return None if result is None else [playback_message(item) for item in result[1]]
 
 
+def _read_fuzzy(filename: str, raw: bytes, mode: str) -> tuple[str, list[dict]]:
+    items: list[dict] = []
+    resolved_mode = mode
+    count = 0
+    chars = 0
+    for tab, (title, rows, _use_1904, _comments) in enumerate(_sheets(filename, raw)):
+        header_parsed = False
+        gold_col: int | None = None
+        for row_no, cells in rows:
+            if len(cells) > MAX_COLS:
+                raise _location(tab, row_no, 'Excel 数据列不能超过 128 列')
+            values = [_text(cell) for cell in cells]
+            row_chars = sum(map(len, values))
+            if row_chars > _MAX_RECORD_TEXT_CHARS:
+                raise _Invalid('RECORD_TEXT_TOO_LARGE')
+            chars += row_chars
+            if chars > _MAX_CHARS:
+                raise _Invalid(_SIZE_ERROR)
+            if not any(v.strip() for v in values):
+                continue
+            if not header_parsed:
+                headers = [v.strip().lstrip('\ufeff').strip() for v in values]
+                while headers and not headers[-1]:
+                    headers.pop()
+                if not headers or headers[0] != '输入文本':
+                    raise _location(tab, row_no, '表头不符合模糊匹配跑批模板，请使用「输入文本」或「输入文本、匹配结果」模板')
+                if len(headers) == 1:
+                    sheet_mode = 'raw'
+                    gold_col = None
+                elif len(headers) >= 2 and headers[1] in ('匹配结果', '标注结果'):
+                    if len(headers) == 2 or (len(headers) == 4 and tuple(headers[2:]) == ('是否一致', '匹配结果')):
+                        sheet_mode = 'gold'
+                        gold_col = 1
+                    else:
+                        raise _location(tab, row_no, '表头不符合模糊匹配跑批模板，请使用「输入文本」或「输入文本、匹配结果」模板')
+                else:
+                    raise _location(tab, row_no, '表头不符合模糊匹配跑批模板，请使用「输入文本」或「输入文本、匹配结果」模板')
+                if resolved_mode not in ('auto', sheet_mode):
+                    raise _location(tab, row_no, '表头与导入模式不符，请检查工作簿')
+                resolved_mode = sheet_mode
+                header_parsed = True
+                continue
+            count += 1
+            if count > MAX_ROWS:
+                raise _location(tab, row_no, 'Excel 非空数据行不能超过 50000 行')
+            text_val = values[0] if values else ''
+            if not text_val.strip():
+                raise _location(tab, row_no, '输入文本不能为空')
+            gold_val = (values[gold_col] if gold_col is not None and gold_col < len(values) else '').strip()
+            n = len(items) + 1
+            items.append({
+                'mid': f'm{n}',
+                'session': f'm{n}',
+                'seq': n,
+                'row': row_no,
+                'tab': tab,
+                'sheet': title,
+                'text': text_val,
+                'gold_text': gold_val,
+                'sender': '',
+                'receiver': '',
+                'time': '',
+                'gold': [{'gold_text': gold_val}] if resolved_mode == 'gold' else [],
+            })
+    if not items:
+        raise _Invalid('工作簿中没有有效语料')
+    return resolved_mode, items
+
+
+def import_fuzzy_workbook(filename: str, raw: bytes, mode: str = 'auto') -> tuple[str, list[dict]]:
+    """导入模糊匹配跑批工作簿（支持 .xlsx 与 .xls），继承全部结构与安全上限。"""
+    if mode not in ('auto', 'raw', 'gold'):
+        raise ValueError('导入模式无效')
+    if not raw:
+        raise ValueError('上传文件为空')
+    if len(raw) > MAX_BYTES:
+        raise ValueError('Excel 文件不能超过 16 MiB')
+    try:
+        return _read_fuzzy(filename, raw, mode)
+    except _Invalid:
+        raise
+    except (
+        ET.ParseError,
+        BadZipFile,
+        ZlibError,
+        ArithmeticError,
+        LookupError,
+        OSError,
+        EOFError,
+        ValueError,
+        RuntimeError,
+    ):
+        raise ValueError('Excel 文件已损坏或格式不受支持，请检查后重新上传') from None
+
+
+def associate_fuzzy(items: list[dict], labels: list[dict]) -> tuple[dict, list[dict]]:
+    """按标准化输入文本出现顺序一对一关联原始语料与标注语料。"""
+    def _norm_text(item: dict) -> str:
+        return str(item.get('text') or '').replace('\r\n', '\n').replace('\r', '\n').strip()
+
+    remaining: dict[str, deque[str]] = defaultdict(deque)
+    for item in items:
+        remaining[_norm_text(item)].append(item['mid'])
+    links: dict[str, dict] = {}
+    unmatched: list[dict] = []
+    for label in labels:
+        matches = remaining.get(_norm_text(label))
+        if matches:
+            links[matches.popleft()] = label
+        else:
+            unmatched.append(label)
+    return links, unmatched
+
+
 def import_workbook(filename: str, raw: bytes, mode: str = 'auto', trader: str = '', *,
                     domain: str = 'spot_bond', identity_profile=None) -> tuple[str, list[dict]]:
     """整份验证完成后才返回消息，拒绝部分成功及在错误里泄露单元格内容。"""
+    if domain == FUZZY_DOMAIN:
+        return import_fuzzy_workbook(filename, raw, mode=mode)
     if domain not in ('spot_bond', MONEY_DOMAIN):
         raise ValueError('跑批类型无效')
     if mode not in ('auto', 'raw', 'gold'):

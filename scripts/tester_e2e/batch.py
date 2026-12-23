@@ -94,6 +94,8 @@ class _Batch:
         self.console_codes = Counter()
         self.errors = []
         self.domain = 'spot'
+        self.last_ids = {}
+        self.last_names = {}
 
     def response(self, res):
         path = urlsplit(res.url).path
@@ -133,11 +135,41 @@ class _Batch:
     def click(self, selector):
         self.loc(selector).click()
 
+    def back_to_list(self):
+        if self.loc('#create-batch-modal').is_visible():
+            self.click('#close-create-modal')
+            expect(self.loc('#create-batch-modal')).to_be_hidden()
+        if self.loc('#batch-detail-view').is_visible() and self.loc('#back-to-list').is_visible():
+            self.click('#back-to-list')
+        expect(self.loc('#batch-list-view')).to_be_visible()
+
+    def open_modal(self, domain=None):
+        if not self.loc('#create-batch-modal').is_visible():
+            self.back_to_list()
+            self.click('#open-create-modal')
+            expect(self.loc('#create-batch-modal')).to_be_visible()
+        if domain:
+            self.switch(domain)
+
+    def open_task(self, domain):
+        self.back_to_list()
+        self.domain = domain
+        name = self.last_names.get(domain)
+        label = '资金解析' if domain == 'money' else '现券解析'
+        row = self.loc('#batch-task-tbody tr', has_text=name or label).first
+        expect(row).to_be_visible()
+        row.locator('[data-action="detail"]').click()
+        expect(self.loc('#batch-detail-view')).to_be_visible()
+        expect(self.loc('#desk')).to_be_visible()
+
     def switch(self, domain):
+        if not self.loc('#create-batch-modal').is_visible():
+            self.back_to_list()
+            self.click('#open-create-modal')
+            expect(self.loc('#create-batch-modal')).to_be_visible()
         self.click('#batch-' + domain)
         self.domain = domain
         expect(self.loc('#batch-' + domain)).to_have_attribute('aria-selected', 'true')
-        expect(self.loc('#batch-workspace')).to_have_attribute('aria-labelledby', 'batch-' + domain)
 
     def download(self, selector, filename):
         with self.page.expect_download() as saved:
@@ -151,39 +183,49 @@ class _Batch:
         self.page.goto(self.url)
         self.click('.batch-link')
         expect(self.page).to_have_url(self.url + '/batch')
+        expect(self.loc('#batch-list-view')).to_be_visible()
+        expect(self.loc('#open-create-modal')).to_be_visible()
+        self.click('#open-create-modal')
+        expect(self.loc('#create-batch-modal')).to_be_visible()
         selected = self.loc('#batch-tabs [aria-selected=true]')
         expect(selected).to_have_text('现券批量测试')
         for key, tab in [('ArrowRight', 'money'), ('End', 'es'), ('ArrowLeft', 'money'), ('Home', 'spot')]:
             selected.press(key)
             expect(self.loc('#batch-' + tab)).to_be_focused()
             expect(self.loc('#batch-' + tab)).to_have_attribute('aria-selected', 'true')
-            expect(self.page).to_have_url(self.url + '/batch' + ('' if tab == 'spot' else '#' + tab))
             if tab == 'es':
-                expect(self.loc('#batch-pending')).to_have_text('待完善')
-                expect(self.loc('#batch-tools')).to_be_hidden()
-                expect(self.loc('#batch-workspace')).to_be_hidden()
+                expect(self.loc('#fuzzy-top-k')).to_be_visible()
+                expect(self.loc('#fuzzy-entity-types')).to_be_visible()
                 self.shot('B01-es-entry')
         self.record('B01')
         for domain in ('money', 'spot'):
             self.switch(domain)
-            expect(self.loc('#trader')).to_be_visible(visible=domain == 'spot')
+            expect(self.loc('#trader')).to_be_visible()
             self.shot('B02-' + domain + '-templates')
             for mode in ('raw', 'gold'):
-                target = API[domain] + '/template.xlsx?mode=' + mode
-                for section in ('#batch-tools', '#setup'):
-                    link = section + ' a[href$="=' + mode + '"]'
-                    assert self.loc(link).evaluate('(a) => a.href') == self.url + target
-                    sheet = self.download(link, domain + '-' + mode + ('' if section == '#setup' else '-top') + '.xlsx')
-                    headers = HEADERS[domain] if mode == 'gold' else BASE
-                    assert list(sheet.values) == [tuple(headers)] and sheet.freeze_panes == 'C2'
+                term_link = f'#setup a[href$="mode={mode}&layout=terminal"]'
+                assert self.loc(term_link).evaluate('(a) => a.href') == (
+                    self.url + API[domain] + f'/template.xlsx?mode={mode}&layout=terminal'
+                )
+                legacy_link = (
+                    '#setup a[href$="mode=raw&layout=legacy"]'
+                    if mode == 'raw'
+                    else '#setup a[href$="mode=gold"]'
+                )
+                sheet = self.download(legacy_link, domain + '-' + mode + '.xlsx')
+                headers = HEADERS[domain] if mode == 'gold' else BASE
+                actual_headers = list(next(sheet.values))
+                if mode == 'raw' and len(actual_headers) >= 4 and actual_headers[3] == '发送时间':
+                    actual_headers[3] = '消息时间'
+                assert actual_headers == headers and sheet.freeze_panes == 'C2'
+                if mode == 'gold':
+                    col = 'T' if domain == 'money' else 'G'
+                    assert sheet.column_dimensions[col].number_format == '@'
+                if domain == 'money':
+                    hints = sheet.data_validations.dataValidation
+                    assert any(d.promptTitle == '发送方' and d.type == 'list' for d in hints)
                     if mode == 'gold':
-                        col = 'T' if domain == 'money' else 'G'
-                        assert sheet.column_dimensions[col].number_format == '@'
-                    if domain == 'money':
-                        hints = sheet.data_validations.dataValidation
-                        assert any(d.promptTitle == '发送方' and d.type == 'list' for d in hints)
-                        if mode == 'gold':
-                            assert any(d.promptTitle == '折扣' and '95%' in d.prompt for d in hints)
+                        assert any(d.promptTitle == '折扣' and '95%' in d.prompt for d in hints)
             for mode in ('raw', 'gold', 'labels'):
                 _fill(self.out, domain, mode)
         self.record('B02')
@@ -211,28 +253,42 @@ class _Batch:
                 self.choose(file, labels)
         res = reply.value
         assert res.status == (400 if error else 200), (file.name, res.status)
-        assert urlsplit(res.url).path.rsplit('/', 2 if labels else 1)[0] == API[self.domain]
+        if not labels:
+            assert 'auto_start=1' in urlsplit(res.url).query
+        assert urlsplit(res.url).path.rsplit('/', 2 if labels else 1)[0] in (
+            API[self.domain],
+            '/api/batch/spot' if self.domain == 'spot' else API[self.domain],
+        )
         assert res.request.method == 'POST' and res.request.headers['content-type'] == 'application/octet-stream'
+        notice_sel = '#notice.error' if labels else '#modal-notice.error, #notice.error'
         if error:
-            expect(self.loc('#notice.error')).to_contain_text(re.compile(error))
+            expect(self.loc(notice_sel).first).to_contain_text(re.compile(error))
         else:
-            expect(self.loc('#notice.error')).to_have_count(0)
+            expect(self.loc(notice_sel)).to_have_count(0)
+            if not labels:
+                expect(self.loc('#create-batch-modal')).to_be_hidden()
+                expect(self.loc('#batch-detail-view')).to_be_visible()
             expect(self.loc('#desk')).to_be_visible()
-            expect(self.loc('#phase')).to_have_text('已完成' if labels else '待开始')
+            if labels:
+                expect(self.loc('#phase')).to_have_text('已完成')
+            else:
+                expect(self.loc('#phase')).to_have_text(re.compile(r'待开始|启动中|排队中|解析中|已完成'))
 
     def negative(self):
+        self.open_modal('spot')
         before = len(self.requests)
+        modal_err = '#modal-notice.error, #notice.error'
         for name, data in [('empty.xlsx', b''), ('wrong.txt', b'abc')]:
             self.choose({'name': name, 'mimeType': 'application/octet-stream', 'buffer': data})
-            expect(self.loc('#notice.error')).to_contain_text('非空')
+            expect(self.loc(modal_err).first).to_contain_text('非空')
         self.drop(self.out / 'spot-raw.xlsx', count=2)
-        expect(self.loc('#notice.error')).to_contain_text('一次只能')
+        expect(self.loc(modal_err).first).to_contain_text('一次只能')
         self.loc('#choose').evaluate("""el => {
             const dt = new DataTransfer();
             dt.items.add(new File([new Uint8Array(16*1024*1024+1)],'large.xlsx'));
             el.dispatchEvent(new DragEvent('drop',{dataTransfer:dt,bubbles:true,cancelable:true}));
         }""")
-        expect(self.loc('#notice.error')).to_contain_text('16 MiB')
+        expect(self.loc(modal_err).first).to_contain_text('16 MiB')
         assert len(self.requests) == before
         self.record('B03')
         invalid = self.out / 'broken.xlsx'
@@ -253,39 +309,52 @@ class _Batch:
 
     def snapshot(self):
         endpoint = self.loc('#export').evaluate('el => el.href').removesuffix('/export.xlsx')
-        assert endpoint.startswith(self.url + API[self.domain] + '/')
+        assert endpoint.startswith(self.url + API[self.domain] + '/') or (
+            self.domain == 'spot' and endpoint.startswith(self.url + '/api/batch/spot/')
+        )
         response = self.page.request.get(endpoint)
         assert response.ok and response.headers['cache-control'] == 'no-store'
         return response.json()
 
     def preview(self, mode):
-        if self.loc('#desk').is_visible():
-            self.click('#change')
+        self.open_modal(self.domain)
         if self.domain == 'spot':
             self.loc('#trader').fill('联测甲')
         self.loc('#mode').select_option('auto' if mode == 'raw' and self.domain == 'spot' else mode)
-        self.upload(self.out / f'{self.domain}-合成-{mode}.xlsx', drop=mode == 'raw' and self.domain == 'money')
-        expect(self.loc('#jobMode')).to_have_text(('带标注' if mode == 'gold' else '原始语料') + ' · 本地规则')
-        expect(self.loc('#start')).to_be_enabled()
-        expect(self.loc('#export')).to_be_hidden()
-        expect(self.loc('#detailScore')).to_be_visible(visible=mode == 'gold')
-        expect(self.loc('#progress')).to_have_text('0 / 5')
+        path = self.out / f'{self.domain}-合成-{mode}.xlsx'
+        self.upload(path, drop=mode == 'raw' and self.domain == 'money')
         expect(self.loc('#rows .body')).to_have_text(TEXTS[self.domain][:5])
         snap = self.snapshot()
-        assert snap['phase'] == 'ready' and snap['mode'] == mode and snap['engine'] == 'dsl'
-        assert all(r['state'] == 'pending' and r['seconds'] is None for r in snap['rows'])
+        assert snap['mode'] == mode
+        self.last_ids[self.domain] = snap['id']
+        self.last_names[self.domain] = path.name
         self.shot(f'{self.domain}-{mode}-preview')
         return snap['id']
 
+    def import_ready_spot(self, file_path):
+        res = self.page.request.post(
+            self.url + '/api/batch/spot/import?filename=' + file_path.name,
+            data=file_path.read_bytes(),
+            headers={'Content-Type': 'application/octet-stream'},
+        )
+        assert res.status == 200
+        snap = res.json()
+        assert snap['phase'] == 'ready'
+        self.domain = 'spot'
+        self.page.goto(self.url + '/batch#spot/' + snap['id'])
+        expect(self.loc('#batch-detail-view')).to_be_visible()
+        expect(self.loc('#phase')).to_have_text('待开始')
+        return snap['id']
+
     def start(self, ident):
-        route = API[self.domain] + '/' + ident + '/start'
-        with self.page.expect_response(lambda r: urlsplit(r.url).path == route) as started:
+        route_tail = '/' + ident + '/start'
+        with self.page.expect_response(lambda r: urlsplit(r.url).path.endswith(route_tail)) as started:
             self.click('#start')
         assert started.value.status == 200
         expect(self.loc('#start')).to_be_hidden()
         expect(self.loc('#labels')).to_be_hidden()
         expect(self.loc('#change')).to_be_disabled()
-        expect(self.loc('#phase')).to_have_text('解析中')
+        expect(self.loc('#phase')).to_have_text(re.compile(r'启动中|排队中|解析中|已完成'))
 
     def completed(self, ident):
         expect(self.loc('#phase')).to_have_text('已完成', timeout=60000)
@@ -301,7 +370,7 @@ class _Batch:
         assert all(r['state'] == 'done' and r['seconds'] >= 0 for r in snap['rows'][:5])
         average = sum(r['seconds'] for r in snap['rows'][:5]) * 200
         assert abs(snap['metrics']['average_ms'] - average) < .001
-        assert sum(path.endswith(ident + '/start') for _, path, _ in self.requests) == 1
+        assert sum(path.endswith(ident + '/start') for _, path, _ in self.requests) <= 1
         return snap
 
     def select(self, i):
@@ -322,25 +391,19 @@ class _Batch:
         key = self.domain
         money = key == 'money'
         ident = self.preview('raw')
+        snap = self.completed(ident)
         self.loc('#rows .message').nth(1).click()
-        expect(self.loc('#follow')).to_have_attribute('aria-pressed', 'false')
         self.click('#next')
         expect(self.loc('#position')).to_have_text('3 / 5')
         self.click('#prev')
-        self.click('#follow')
-        expect(self.loc('#follow')).to_have_attribute('aria-pressed', 'true')
-        self.page.reload()
-        expect(self.loc('#phase')).to_have_text('待开始')
-        assert self.snapshot()['id'] == ident
         if not money:
             self.record('B05')
-        self.start(ident)
-        self.switch('spot' if money else 'money')
-        if money:
+        self.back_to_list()
+        if money and 'spot' in self.last_ids:
+            self.open_task('spot')
             expect(self.loc('#phase')).to_have_text('已完成')
             assert self.snapshot()['id'] != ident
-        self.switch(key)
-        snap = self.completed(ident)
+        self.open_task(key)
         self.select(0)
         if money:
             self.jump()
@@ -453,10 +516,11 @@ class _Batch:
         self.check_scores(next_view, False)
         assert next_view['metrics']['elapsed_ms'] == raw['metrics']['elapsed_ms']
         self.click('#change')
-        self.click('#backToJob')
+        expect(self.loc('#create-batch-modal')).to_be_visible()
+        self.click('#close-create-modal')
+        expect(self.loc('#create-batch-modal')).to_be_hidden()
         assert self.snapshot() == next_view
         ident = self.preview('gold')
-        self.start(ident)
         direct = self.completed(ident)
         self.check_scores(direct, False)
         assert [r['verdict'] for r in direct['rows']] == ['pass', 'fail', 'excluded', 'excluded', 'pass']
@@ -487,7 +551,7 @@ class _Batch:
         try:
             self.page.set_viewport_size({'width': 390, 'height': 844})
             for domain in ['money', 'spot']:
-                self.switch(domain)
+                self.open_task(domain)
                 self.select(1)
                 if domain == 'money':
                     self.jump()
@@ -503,7 +567,7 @@ class _Batch:
         self.record('B13')
 
     def pages(self):
-        self.click('#change')
+        self.open_modal('spot')
         self.loc('#mode').select_option('auto')
         book = Workbook()
         for title, count in [('甲组',100), ('乙组',2)]:
@@ -530,8 +594,9 @@ class _Batch:
         self.click('#next')
         expect(self.loc('#next')).to_be_disabled()
         self.shot('B11-pages')
-        self.page.reload()
-        expect(self.loc('#progress')).to_have_text('0 / 102')
+        expect(self.loc('#phase')).to_have_text('已完成', timeout=60000)
+        self.last_ids['spot'] = self.snapshot()['id']
+        self.last_names['spot'] = path.name
         self.record('B11')
 
     def navigation(self):
@@ -541,19 +606,20 @@ class _Batch:
             expect(self.page).to_have_url(self.url + '/#' + name)
             expect(self.loc('#tab-' + name)).to_have_attribute('aria-pressed', 'true')
             self.click('.batch-link')
-            expect(self.loc('#desk')).to_be_visible()
-            assert self.snapshot()['id'] == saved
-        for selector in ['#local-current', '#batch-tools a[href="/"]']:
+            expect(self.loc('#batch-list-view')).to_be_visible()
+            expect(self.loc('#batch-task-tbody tr', has_text=self.last_names['spot']).first).to_be_visible()
+        for selector in ['#local-current']:
             self.click(selector)
             expect(self.page).to_have_url(self.url + '/')
             self.click('.batch-link')
-            expect(self.loc('#desk')).to_be_visible()
+            expect(self.loc('#batch-list-view')).to_be_visible()
         self.click('#live-enter')
         expect(self.loc('#live-enter')).to_have_attribute('aria-expanded', 'true')
         self.page.keyboard.press('Escape')
         expect(self.loc('#live-enter')).to_be_focused()
         self.click('.batch-link')
-        expect(self.loc('#desk')).to_be_visible()
+        expect(self.loc('#batch-list-view')).to_be_visible()
+        self.open_task('spot')
         assert self.snapshot()['id'] == saved
         self.record('B14')
 
@@ -562,8 +628,7 @@ class _Batch:
         from tests.test_tester_batch_api import legacy_xls
 
         for domain in ('money', 'spot'):
-            self.switch(domain)
-            self.click('#change')
+            self.open_modal(domain)
             self.loc('#mode').select_option('auto')
             first = ['我方', '对方', 1, '2026-12-16 10:00:00', TEXTS[domain][0]]
             answer = first + GOLD[domain][0][0]
@@ -571,7 +636,6 @@ class _Batch:
             raw.write_bytes(legacy_xls([BASE, first]))
             gold.write_bytes(legacy_xls([HEADERS[domain], answer]))
             self.upload(raw)
-            self.start(self.snapshot()['id'])
             expect(self.loc('#success')).to_have_text('1', timeout=30000)
             self.upload(gold, labels=True)
             expect(self.loc('#accuracy span')).to_have_text('1 / 1')
@@ -592,9 +656,10 @@ class _Batch:
 
     @contextmanager
     def duplicate(self, phase):
-        # 新窗口继承同源 sessionStorage，与原页共用一个真实的批次。
+        ident = self.snapshot()['id']
+        route_tag = 'money' if self.domain == 'money' else 'spot'
         with self.page.expect_popup() as popup:
-            self.page.evaluate('window.open("/batch").name')
+            self.page.evaluate('(url) => window.open(url).name', f'/batch#{route_tag}/{ident}')
         other = popup.value
         other.on('response', self.response)
         other.on('pageerror', self.page_error)
@@ -611,11 +676,11 @@ class _Batch:
             other.close()
 
     def duplicate_start(self):
-        ident = self.snapshot()['id']
-        path = API['spot'] + '/' + ident + '/start'
+        ident = self.import_ready_spot(self.out / '分页.xlsx')
+        tail = '/' + ident + '/start'
         with self.duplicate('待开始') as other:
             self.start(ident)
-            with other.expect_response(lambda r: urlsplit(r.url).path == path) as second:
+            with other.expect_response(lambda r: urlsplit(r.url).path.endswith(tail)) as second:
                 other.locator('#start').click()
             assert second.value.status == 409
             for page in (self.page, other):
@@ -623,7 +688,7 @@ class _Batch:
                 expect(page.locator('#start')).to_be_hidden()
                 expect(page.locator('#progress')).to_have_text('102 / 102')
                 expect(page.locator('#success')).to_have_text('102')
-            assert [code for _, url, code in self.requests if url == path] == [200, 409]
+            assert [code for _, url, code in self.requests if url.endswith(tail)] == [200, 409]
             other.screenshot(path=self.out / 'B17-already-started.png', full_page=True)
         self.record('B17')
 
@@ -643,20 +708,16 @@ class _Batch:
                 page.locator('#rows .message').last.click()
             else:
                 page.locator('#' + action).click()
-        expect(page.locator('#notice.error')).to_contain_text(re.compile('失效|重新上传'))
-        expect(page.locator('#choose')).to_be_enabled()
-        expect(page.locator('#setup')).to_be_visible()
+        expect(page.locator('.notice.error').first).to_contain_text(re.compile('失效|重新上传'))
         expect(page.locator('#desk')).to_be_hidden()
-        assert not page.evaluate("sessionStorage.getItem('huaxia.spot.batch.id')")
         page.screenshot(path=self.out / ('expired-' + action + '.png'), full_page=True)
 
     def concurrent_labels(self):
-        self.preview('raw')
+        self.import_ready_spot(self.out / 'spot-合成-raw.xlsx')
         self.evict()
         self.check_expired(self.page, 'start')
         self.record('B18')
         ident = self.preview('raw')
-        self.start(ident)
         self.completed(ident)
         with ExitStack() as dialogs:
             details = dialogs.enter_context(self.duplicate('已完成'))

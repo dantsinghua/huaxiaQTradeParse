@@ -30,10 +30,15 @@ from huaxia.es_sync_fuzzy import (
     PURE_TENOR_TOKEN_RE,
     ZERO_WIDTH_RE,
     _compatible_entity_tokens,
+    _contract_org_prefixes,
+    _extract_distinctive_cjk_runs,
     _extract_non_unit_brand_cjk,
+    _is_boilerplate_for_entity_type,
+    _length_diff_closeness,
     align_span_to_field,
     apply_contextual_nlp_disambiguation,
     decompose_institution_name,
+    expand_institution_query_text,
     extract_financial_features,
     is_generic_boilerplate_span,
 )
@@ -614,7 +619,15 @@ def _type_filter(entity_type):
 def _exact_query(text, entity_type, kinds, size):
     should = []
     nfkc = unicodedata.normalize('NFKC', text)
-    name_variants = list(dict.fromkeys([text, nfkc]))
+    raw_variants = [text, nfkc]
+    if entity_type == 'institution':
+        exp_t = expand_institution_query_text(text)
+        if exp_t and exp_t != text:
+            raw_variants.append(exp_t)
+            exp_nodash = DASH_CONNECTOR_RE.sub('', re.sub(r'\s+', '', exp_t))
+            if exp_nodash:
+                raw_variants.append(exp_nodash)
+    name_variants = list(dict.fromkeys(v for v in raw_variants if v))
     if 'name' in kinds:
         for nv in name_variants:
             should.append({'term': {'name.keyword': nv}})
@@ -681,7 +694,16 @@ def _ocr_wildcards(text):
 
 
 def _fuzzy_query(text, entity_type, kinds, size):
-    if text.strip() in GENERIC_STOP_SPANS or normalize_entity_name(text) in GENERIC_STOP_SPANS or is_generic_boilerplate_span(text):
+    is_inst_expanded = False
+    exp_text = ''
+    if entity_type == 'institution':
+        exp_text = expand_institution_query_text(text)
+        is_inst_expanded = bool(exp_text and normalize_entity_name(exp_text) != normalize_entity_name(text))
+    if not is_inst_expanded and (
+        text.strip() in GENERIC_STOP_SPANS
+        or normalize_entity_name(text) in GENERIC_STOP_SPANS
+        or _is_boilerplate_for_entity_type(text, entity_type)
+    ):
         return None
     fields = []
     should = []
@@ -704,6 +726,13 @@ def _fuzzy_query(text, entity_type, kinds, size):
             patterns.append(p)
 
     if entity_type == 'institution':
+        if is_inst_expanded:
+            exp_comp = re.sub(r'\s+', '', exp_text)
+            exp_nodash = DASH_CONNECTOR_RE.sub('', exp_comp)
+            for ep_cand in dict.fromkeys([exp_comp, exp_nodash]):
+                if 2 <= len(ep_cand) <= 48:
+                    _add_pat(_wildcard_literal(ep_cand) + '*')
+                    _add_pat('*' + _wildcard_literal(ep_cand) + '*')
         g_key = no_dash.casefold()
         if g_key in INSTITUTION_GENEALOGY_ALIASES:
             _, _, es_prefs = INSTITUTION_GENEALOGY_ALIASES[g_key]
@@ -711,14 +740,26 @@ def _fuzzy_query(text, entity_type, kinds, size):
                 _add_pat(_wildcard_literal(ep) + '*')
                 _add_pat('*' + _wildcard_literal(ep) + '*')
         else:
-            qi = decompose_institution_name(text)
+            qi = decompose_institution_name(exp_text or text)
             if qi['stem'] and len(qi['stem']) >= 2:
                 st_lit = _wildcard_literal(qi['stem'])
-                if qi['license'] == '资管':
+                if qi.get('branch_core'):
+                    br_lit = _wildcard_literal(qi['branch_core'])
+                    _add_pat(f'*{st_lit}*{br_lit}*')
+                elif qi['license'] == '资管':
                     _add_pat(f'*{st_lit}*资管*')
                     _add_pat(f'*{st_lit}*资产管理*')
                 elif qi['license']:
                     _add_pat(f'*{st_lit}*{_wildcard_literal(qi["license"])}*')
+
+    q_contracted = _contract_org_prefixes(no_dash)
+    if q_contracted and q_contracted != no_dash and len(q_contracted) >= 4:
+        c_runs = _extract_distinctive_cjk_runs(q_contracted)
+        c_head2 = _wildcard_literal(q_contracted[:2])
+        for cr in c_runs[-2:]:
+            if cr != q_contracted[:2]:
+                _add_pat(f'{c_head2}*{_wildcard_literal(cr)}*')
+        _add_pat(_wildcard_literal(q_contracted) + '*')
 
     cn_small = {
         1: '一', 2: '二', 3: '三', 4: '四', 5: '五', 6: '六', 7: '七', 8: '八', 9: '九', 10: '十',
@@ -950,7 +991,7 @@ def _align(span, label, kind, entity_type):
             return None
         if left == right:
             return 1.0
-        return round(len(left) / len(right), 6)
+        return round(_length_diff_closeness(len(left), len(right)), 6)
     return align_span_to_field(span, label, kind, entity_type)
 
 
@@ -1084,7 +1125,7 @@ def _collapse(found, requested):
                             suppressed = True
                             break
                         if cov['score'] >= 0.92 or (
-                            cov['entity_type'] in ('plan', 'product', 'bond')
+                            cov['entity_type'] in ('institution', 'plan', 'product', 'bond')
                             and item['entity_type'] == 'institution'
                             and cov['score'] >= 0.80
                         ):
@@ -1092,5 +1133,13 @@ def _collapse(found, requested):
                             break
         if not suppressed:
             cleaned.append(item)
-    cleaned.sort(key=lambda row: (row['start'], order[row['entity_type']], row['entity_id']))
+    cleaned.sort(
+        key=lambda row: (
+            row['start'],
+            -(row['end'] - row['start']),
+            -row['score'],
+            order[row['entity_type']],
+            row['entity_id'],
+        )
+    )
     return cleaned

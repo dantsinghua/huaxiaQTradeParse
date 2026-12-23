@@ -5771,7 +5771,7 @@ class SessionEngineHub:
                 del self._sessions[key]
 
     def new_replay_engine(self):
-        if not self.tester_sandbox:
+        if not self.tester_sandbox and public_routes_only():
             raise RuntimeError('PRIVATE_TESTER_REQUIRED')
         # 每批持有独立会话和状态。共享只读实体服务、当前工作流与本方身份，不建业务库、后台线程或下游。
         return SessionEngineHub(
@@ -8501,11 +8501,29 @@ def make_receiver_handler(hub: SessionEngineHub, api_token: str | None = None, *
                           live: LiveChannel | None = None, tester_private: bool = False):
     preset_catalog = build_preset_catalog()
     preset_map = build_presets()
-    if tester_private and isinstance(hub, SessionEngineHub):
-        hub.test_replays = ReplayRegistry(hub, hub.new_replay_engine)
 
     def public_only():
         return not tester_private and public_routes_only()
+
+    def _replay_ready() -> bool:
+        if tester_private:
+            return bool(getattr(hub, 'require_tester_dify', False))
+        if public_only():
+            return False
+        lock = getattr(hub, '_config_lock', None)
+        if lock is not None:
+            with lock:
+                clients = getattr(hub, '_dify_clients', None) or {}
+                return bool(getattr(hub, 'llm_enabled', False)) and bool(
+                    clients.get('spot_bond') or clients.get('money_market')
+                )
+        clients = getattr(hub, '_dify_clients', None) or {}
+        return bool(getattr(hub, 'llm_enabled', False)) and bool(
+            clients.get('spot_bond') or clients.get('money_market')
+        )
+
+    if (tester_private or not public_only()) and callable(getattr(type(hub), 'new_replay_engine', None)):
+        hub.test_replays = ReplayRegistry(hub, hub.new_replay_engine)
 
     class Handler(http.server.BaseHTTPRequestHandler):
         server_version = 'HuaxiaMsgReceiver/2.0'
@@ -8901,10 +8919,10 @@ def make_receiver_handler(hub: SessionEngineHub, api_token: str | None = None, *
             if path == '/v1/router/config':
                 return self._send_json(200, hub.router_config_snapshot())
             if path == '/v1/workflows/config':
-                headers = {'X-Huaxia-Tester-Replay': '1'} if tester_private and getattr(hub, 'require_tester_dify', False) else None
+                headers = {'X-Huaxia-Tester-Replay': '1'} if _replay_ready() else None
                 return self._send_json(200, hub.workflows_config_snapshot(), headers)
             if path in ('/v1/identity/config', '/v1/config/own-identity'):
-                headers = {'X-Huaxia-Tester-Replay': '1'} if tester_private and getattr(hub, 'require_tester_dify', False) else None
+                headers = {'X-Huaxia-Tester-Replay': '1'} if _replay_ready() else None
                 return self._send_json(200, hub.own_identity_snapshot(), headers)
             if path == '/v1/entities/es-status':
                 try:
@@ -9281,6 +9299,14 @@ def make_receiver_handler(hub: SessionEngineHub, api_token: str | None = None, *
             if not authed:
                 return self._send_json(401, {'error': 'UNAUTHORIZED'})
 
+            if not public_only() and path == '/v1/tester/replay' and getattr(hub, 'test_replays', None):
+                if not self._check_auth():
+                    return self._send_json(401, {'error': 'UNAUTHORIZED'})
+                body = self._read_json()
+                if body is not None:
+                    return self._send_json(*hub.test_replays.handle(body))
+                return
+
             if path == '/v1/mq/drain' or (path.startswith('/v1/mq/messages/') and path.endswith('/retry')):
                 raw_mq_opt = self._read_raw_body(allow_empty=True)
                 if raw_mq_opt is None:
@@ -9452,11 +9478,11 @@ def make_receiver_handler(hub: SessionEngineHub, api_token: str | None = None, *
                     return self._send_json(200, {'updated': True, 'endpoints': urls})
                 if path == '/v1/workflows/config':
                     snap = hub.update_workflows_config(body)
-                    headers = {'X-Huaxia-Tester-Replay': '1'} if tester_private and getattr(hub, 'require_tester_dify', False) else None
+                    headers = {'X-Huaxia-Tester-Replay': '1'} if _replay_ready() else None
                     return self._send_json(200, {'updated': True, **snap}, headers)
                 if path in ('/v1/identity/config', '/v1/config/own-identity'):
                     snap = hub.update_own_identity(body)
-                    headers = {'X-Huaxia-Tester-Replay': '1'} if tester_private and getattr(hub, 'require_tester_dify', False) else None
+                    headers = {'X-Huaxia-Tester-Replay': '1'} if _replay_ready() else None
                     return self._send_json(200, {'updated': True, **snap}, headers)
                 if path == '/v1/workflows/probe':
                     probe_res = hub.probe_workflow(body)

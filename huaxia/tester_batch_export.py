@@ -9,7 +9,7 @@ from io import BytesIO
 from zipfile import ZIP_DEFLATED, ZipFile
 
 from huaxia.money_fields import MONEY_DOMAIN, MONEY_HEADERS, MONEY_LABELS, MONEY_RATES
-from huaxia.tester_batch_io import template_bytes
+from huaxia.tester_batch_io import FUZZY_DOMAIN, template_bytes
 from huaxia.terminal_messages import (
     DEAL_CHANGE_HEADERS, DEAL_CHANGE_SHEET, DEAL_RECEIPT_FIELDS, DEAL_RECEIPT_HEADERS, DEAL_RECEIPT_SHEET,
     SPOT_DEAL_FIELDS, TERMINAL_HEADERS, TERMINAL_KEYS,
@@ -202,9 +202,112 @@ def _write_deal_sheet(book, writer, sheet_id, headers, widths, rows):
         write(f'</sheetData><autoFilter ref="A1:{colname(len(headers))}{number}"/></worksheet>')
 
 
-def export_batch(job, *, sink=None):
+def export_fuzzy_batch(job, *, sink=None, export_mode=None):
+    """导出模糊匹配跑批结果（原始 2 列或准确率 4 列）。全部文本经 inlineStr 写入，严禁公式或超链接。"""
+    eff_mode = export_mode or getattr(job, 'mode', 'raw')
+    if eff_mode not in ('raw', 'gold'):
+        raise ValueError('导出格式仅支持 raw 或 gold')
+    is_gold = eff_mode == 'gold'
+    sheet_name = '模糊匹配准确率' if is_gold else '模糊匹配结果'
+    headers = ['输入文本', '标注结果', '是否一致', '匹配结果'] if is_gold else ['输入文本', '匹配结果']
+    widths = (52, 42, 16, 60) if is_gold else (58, 64)
+    writer = Workbook(sheet_name)
+    styles = writer._styles()
+    out_sink = sink if sink is not None else BytesIO()
+    pkg_rel = 'http://schemas.openxmlformats.org/package/2006/relationships'
+    xlsx_ct = 'application/vnd.openxmlformats-officedocument.spreadsheetml'
+    with ZipFile(out_sink, 'w', compression=ZIP_DEFLATED) as book:
+        book.writestr(
+            '[Content_Types].xml',
+            f'<Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types">'
+            '<Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/>'
+            '<Default Extension="xml" ContentType="application/xml"/>'
+            f'<Override PartName="/xl/workbook.xml" ContentType="{xlsx_ct}.sheet.main+xml"/>'
+            f'<Override PartName="/xl/worksheets/sheet1.xml" ContentType="{xlsx_ct}.worksheet+xml"/>'
+            f'<Override PartName="/xl/styles.xml" ContentType="{xlsx_ct}.styles+xml"/>'
+            '</Types>',
+        )
+        book.writestr(
+            '_rels/.rels',
+            f'<Relationships xmlns="{pkg_rel}">'
+            f'<Relationship Id="rId1" Type="{_REL}/officeDocument" Target="xl/workbook.xml"/>'
+            '</Relationships>',
+        )
+        book.writestr(
+            'xl/workbook.xml',
+            f'<workbook xmlns="{NS}" xmlns:r="{_REL}">'
+            f'<sheets><sheet name="{sheet_name}" sheetId="1" r:id="rId1"/></sheets></workbook>',
+        )
+        book.writestr(
+            'xl/_rels/workbook.xml.rels',
+            f'<Relationships xmlns="{pkg_rel}">'
+            f'<Relationship Id="rId1" Type="{_REL}/worksheet" Target="worksheets/sheet1.xml"/>'
+            f'<Relationship Id="rId2" Type="{_REL}/styles" Target="styles.xml"/>'
+            '</Relationships>',
+        )
+        book.writestr('xl/styles.xml', styles)
+        with book.open('xl/worksheets/sheet1.xml', 'w') as sheet:
+            def output(text):
+                sheet.write(text.encode('utf-8'))
+
+            output(
+                f'<worksheet xmlns="{NS}"><sheetViews><sheetView workbookViewId="0">'
+                '<pane ySplit="1" topLeftCell="A2" state="frozen"/>'
+                '</sheetView></sheetViews><cols>'
+            )
+            for col_idx, width in enumerate(widths, 1):
+                output(f'<col min="{col_idx}" max="{col_idx}" width="{width}" customWidth="1"/>')
+            output('</cols><sheetData><row r="1" ht="34" customHeight="1">')
+            for col_idx, header in enumerate(headers, 1):
+                output(writer._cell(f'{colname(col_idx)}1', _safe_excel_cell(str(header)), 4))
+            output('</row>')
+            r = 2
+            for index, (_key, row) in enumerate(_ordered_rows(job)):
+                state = row.get('state')
+                if not is_gold and state == 'missing':
+                    continue
+                text_val = '' if row.get('text') is None else str(row.get('text'))
+                matched_val = '' if row.get('matched_text') is None else str(row.get('matched_text'))
+                base_style = 5 + index % 2
+                if is_gold:
+                    gold_val = '' if row.get('gold_text') is None else str(row.get('gold_text'))
+                    verdict = row.get('verdict')
+                    if verdict == 'pass':
+                        status_text, status_style = '一致', 15
+                    elif verdict == 'unlabeled':
+                        status_text, status_style = '未标注', base_style
+                    elif state == 'missing':
+                        status_text, status_style = '未解析', base_style
+                    else:
+                        status_text, status_style = '不一致', 17
+                    cells = [
+                        (text_val, base_style),
+                        (gold_val, base_style),
+                        (status_text, status_style),
+                        (matched_val, base_style),
+                    ]
+                else:
+                    cells = [
+                        (text_val, base_style),
+                        (matched_val, base_style),
+                    ]
+                height = min(405, max(28, 21 * (1 + text_val.count('\n') + len(text_val) // 40) + 12))
+                output(f'<row r="{r}" ht="{height}" customHeight="1">')
+                for col_idx, (val, style) in enumerate(cells, 1):
+                    output(writer._cell(f'{colname(col_idx)}{r}', _safe_excel_cell(str(val)), style))
+                output('</row>')
+                r += 1
+            output('</sheetData></worksheet>')
+    return None if sink is not None else out_sink.getvalue()
+
+
+def export_batch(job, *, sink=None, export_mode=None):
     """保留明细次序、重复次数和两侧未匹配行。按原始消息合并收发双方等元数据；传入 `sink` 时流式写入文件并返回 None。"""
-    gold = job.mode == 'gold'
+    if getattr(job, 'domain', '') == FUZZY_DOMAIN:
+        return export_fuzzy_batch(job, sink=sink, export_mode=export_mode)
+    if export_mode is not None and export_mode not in ('raw', 'gold'):
+        raise ValueError('导出格式仅支持 raw 或 gold')
+    gold = (export_mode or job.mode) == 'gold'
     domain = getattr(job, 'domain', 'spot_bond')
     money = domain == MONEY_DOMAIN
     headers = list(MONEY_HEADERS if money else BATCH_FIELDS)
@@ -331,6 +434,8 @@ def export_batch(job, *, sink=None):
             merges = []
             r = 2
             for index, (key, row) in enumerate(_ordered_rows(job)):
+                if not gold and row.get('state') == 'missing':
+                    continue
                 records = job.details.get(key) or [{}]
                 if key in inputs:
                     src = inputs[key]

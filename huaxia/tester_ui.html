@@ -2661,6 +2661,7 @@
     <!-- 右侧：分词高亮、四类自动识别明细（类别 + 命中字段 + 全称/简称/代码）与主数据观测 -->
     <section class="inspector-column">
       <div class="inspector-scroll">
+        <!-- es-cards:start -->
         <!-- C1. 分词定位高亮预览（精简无重复卡片） -->
         <div class="inspector-card glass-panel">
           <div class="card-header">
@@ -2730,6 +2731,7 @@
             </table>
           </div>
         </div>
+        <!-- es-cards:end -->
       </div>
     </section>
   </main>
@@ -5533,31 +5535,6 @@
       };
     }
 
-    async function copyPreJson(preId, btnId, root = document) {
-      const pre = root.getElementById(preId);
-      const btn = root.getElementById(btnId);
-      if (btn.disabled) return;
-      btn.disabled = true;
-      const old = btn.textContent;
-      try {
-        await navigator.clipboard.writeText(pre.textContent || '');
-        btn.textContent = '已复制 ✓';
-      } catch (_) {
-        const selection = window.getSelection();
-        if (selection && pre.getClientRects().length) {
-          const range = document.createRange();
-          range.selectNodeContents(pre);
-          selection.removeAllRanges();
-          selection.addRange(range);
-          btn.textContent = '请按 Ctrl+C 复制';
-        } else {
-          btn.textContent = '剪贴板不可用';
-        }
-      } finally {
-        setTimeout(() => { btn.textContent = old; btn.disabled = false; }, 1300);
-      }
-    }
-
     /* ==================== 弹窗与批量逐条导入 / Dify工作流配置 ==================== */
     function openImportModal() {
       if (isBusy || currentDomain === 'es_fuzzy' || pendingGuard()) return;
@@ -6082,7 +6059,6 @@
       '国泰海通、海通证券、国泰证券、国君；中信-福临广盈7、福临7、广盈-7、福临广盈7',
       '汇盈2号借7天1.5亿发海岳信托锦程8号，押券1105001、1680102.IB、24首旅MTN011B',
     ];
-    const ES_TYPE_NAMES_CN = { institution: '机构', bond: '债券', plan: '资管计划', product: '产品' };
     let esSelectedTypes = []; // 空数组代表全部自动识别 (institution, bond, plan, product)
     let esActiveQuery = null;
     let esRequestedQuery = null;
@@ -6315,33 +6291,6 @@
       switchEsBottomTab('catalog');
     }
 
-    function renderEsCatalogPreviewTable(etype, root = document, catalog = esStatusCache) {
-      root.getElementById('es-preview-type-lbl').textContent = ES_TYPE_NAMES_CN[etype] || etype;
-      const rows = (catalog && catalog.previews && catalog.previews[etype]) || [];
-      const tbody = root.getElementById('es-catalog-preview-tbody');
-      if (!rows.length) {
-        tbody.innerHTML = `<tr><td colspan="5" style="text-align:center;color:var(--text-muted);padding:16px;">当前类别暂无已同步数据</td></tr>`;
-        return;
-      }
-      tbody.innerHTML = rows.map(r => `
-        <tr>
-          <td><span class="ent-badge ${escapeHtml(r.entity_type)}">${escapeHtml(r.entity_type_label)}</span></td>
-          <td>${escapeHtml(r.full_name)}</td>
-          <td>${r.short_name ? escapeHtml(r.short_name) : '<span style="color:var(--text-muted);">(简称留空)</span>'}</td>
-          <td class="mono" style="color:#6EE7B7;">${escapeHtml(r.code)}</td>
-          <td class="mono" style="font-size:11px;color:var(--text-secondary);">${escapeHtml(r.sync_date || '')} · ${escapeHtml(r.source_file || '')}</td>
-        </tr>
-      `).join('');
-    }
-
-    function switchEsBottomTab(tab, root = document) {
-      if (root === document) esBottomTab = tab;
-      root.getElementById('es-tab-json').classList.toggle('active', tab === 'json');
-      root.getElementById('es-tab-catalog').classList.toggle('active', tab === 'catalog');
-      root.getElementById('es-raw-json').style.display = tab === 'json' ? 'block' : 'none';
-      root.getElementById('es-catalog-preview-wrap').style.display = tab === 'catalog' ? 'block' : 'none';
-    }
-
     function toggleEsTypeFilter(etype) {
       if (etype === 'ALL') {
         esSelectedTypes = [];
@@ -6520,6 +6469,61 @@
       }
     }
 
+    /* turn-view:fuzzy:start */
+    async function copyPreJson(preId, btnId, root = document) {
+      const pre = root.getElementById(preId);
+      const btn = root.getElementById(btnId);
+      if (btn.disabled) return;
+      btn.disabled = true;
+      const old = btn.textContent;
+      try {
+        await navigator.clipboard.writeText(pre.textContent || '');
+        btn.textContent = '已复制 ✓';
+      } catch (_) {
+        const selection = window.getSelection();
+        if (selection && pre.getClientRects().length) {
+          const range = document.createRange();
+          range.selectNodeContents(pre);
+          selection.removeAllRanges();
+          selection.addRange(range);
+          btn.textContent = '请按 Ctrl+C 复制';
+        } else {
+          btn.textContent = '剪贴板不可用';
+        }
+      } finally {
+        setTimeout(() => { btn.textContent = old; btn.disabled = false; }, 1300);
+      }
+    }
+
+    const ES_TYPE_NAMES_CN = { institution: '机构', bond: '债券', plan: '资管计划', product: '产品' };
+
+    function renderEsCatalogPreviewTable(etype, root = document, catalog = (typeof esStatusCache !== 'undefined' ? esStatusCache : null)) {
+      root.getElementById('es-preview-type-lbl').textContent = ES_TYPE_NAMES_CN[etype] || etype;
+      const rows = (catalog && catalog.previews && catalog.previews[etype]) || [];
+      const tbody = root.getElementById('es-catalog-preview-tbody');
+      if (!rows.length) {
+        tbody.innerHTML = `<tr><td colspan="5" style="text-align:center;color:var(--text-muted);padding:16px;">当前类别暂无已同步数据</td></tr>`;
+        return;
+      }
+      tbody.innerHTML = rows.map(r => `
+        <tr>
+          <td><span class="ent-badge ${escapeHtml(r.entity_type)}">${escapeHtml(r.entity_type_label)}</span></td>
+          <td>${escapeHtml(r.full_name)}</td>
+          <td>${r.short_name ? escapeHtml(r.short_name) : '<span style="color:var(--text-muted);">(简称留空)</span>'}</td>
+          <td class="mono" style="color:#6EE7B7;">${escapeHtml(r.code)}</td>
+          <td class="mono" style="font-size:11px;color:var(--text-secondary);">${escapeHtml(r.sync_date || '')} · ${escapeHtml(r.source_file || '')}</td>
+        </tr>
+      `).join('');
+    }
+
+    function switchEsBottomTab(tab, root = document) {
+      if (root === document && typeof esBottomTab !== 'undefined') esBottomTab = tab;
+      root.getElementById('es-tab-json').classList.toggle('active', tab === 'json');
+      root.getElementById('es-tab-catalog').classList.toggle('active', tab === 'catalog');
+      root.getElementById('es-raw-json').style.display = tab === 'json' ? 'block' : 'none';
+      root.getElementById('es-catalog-preview-wrap').style.display = tab === 'catalog' ? 'block' : 'none';
+    }
+
     function buildHighlightedQueryHtml(text, matches) {
       if (!matches || !matches.length) return escapeHtml(text);
       // 选取高分非重叠区间用于原文荧光染色（同位置多类型命中合并进 tooltip）
@@ -6584,10 +6588,11 @@
       }
 
       root.getElementById('es-raw-json').innerHTML = syntaxHighlight(data);
-      if (root !== document || esBottomTab !== 'json') {
+      if (root !== document || typeof esBottomTab === 'undefined' || esBottomTab !== 'json') {
         switchEsBottomTab('json', root);
       }
     }
+    /* turn-view:fuzzy:end */
 
     // 初始化启动（从 /api/health 应用 default_domain 后自动恢复当前会话历史记录）
     async function bootstrapApp() {

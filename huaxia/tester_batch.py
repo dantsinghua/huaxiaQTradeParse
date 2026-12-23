@@ -5,6 +5,7 @@ from __future__ import annotations
 import hashlib
 import http.client
 import inspect
+import itertools
 import json
 import logging
 import os
@@ -12,6 +13,8 @@ import re
 import secrets
 import threading
 import time
+import unicodedata
+import urllib.error
 import zlib
 from bisect import bisect_left, insort
 from collections import Counter, OrderedDict, deque
@@ -27,8 +30,16 @@ from huaxia.context_client import (
 )
 from huaxia.context_engine import validate_deal_condition_rule
 from huaxia.conversation_storage import money_turn_input, money_write_day, rejected_reference
-from huaxia.es_sync_fuzzy import EsFuzzyService, business_es_override, discover_sync_txt_files, validate_es_sync_dir
-from huaxia.fuzzy_errors import fuzzy_error_response
+from huaxia.es_sync_fuzzy import (
+    ENABLED_ENTITY_TYPES,
+    ENTITY_TYPE_LABELS,
+    EsFuzzyService,
+    business_es_override,
+    discover_sync_txt_files,
+    normalize_requested_types,
+    validate_es_sync_dir,
+)
+from huaxia.fuzzy_errors import MatchInputError, fuzzy_error_response
 from huaxia.identity import build_identity_profile_from_env
 from huaxia.money_fields import MONEY_DOMAIN, MONEY_LABELS, money_detail
 from huaxia.money_scoring import money_compare
@@ -40,7 +51,15 @@ from huaxia.repo_parser.targets import reconcile_money_target
 from huaxia.spot_reference import add_reference_risk, prepare_reference
 from huaxia.workflow_candidates import workflow_candidates
 from huaxia.terminal_messages import SPOT_DEAL_FIELDS, legacy_playback_message, playback_message
-from huaxia.tester_batch_io import HEADERS, KEYS, associate, import_workbook
+from huaxia.tester_batch_io import (
+    FUZZY_DOMAIN,
+    HEADERS,
+    KEYS,
+    associate,
+    associate_fuzzy,
+    import_fuzzy_workbook,
+    import_workbook,
+)
 from huaxia.tester_replay import WORKFLOW_RESULT_ERRORS, workflow_error_id
 from scripts.spot_eval.bank_review import adjudicate, is_bank_feedback
 from scripts.spot_eval.fields import filled, message, quote_parts
@@ -117,6 +136,136 @@ _SAFE_DIFY_CODES = frozenset({
     'timeout',
 })
 _BATCH_ROW_FILTERS = frozenset({'all', 'failed', 'passed', 'pending', 'skipped'})
+TASK_TYPE_LABELS = {
+    'spot_bond': '现券解析',
+    'money_market': '资金解析',
+    FUZZY_DOMAIN: '模糊匹配',
+}
+_ACTIVE_PHASES = ('starting', 'queued', 'running', 'degraded_running')
+_TERMINAL_PHASES = ('completed', 'failed', 'stopped')
+_JOB_SEQ = itertools.count(1)
+_FUZZY_EMPTY_GOLD = frozenset({'', '无', '无匹配', '未匹配', 'none', 'null', '-'})
+
+
+def _now_beijing_str() -> str:
+    return datetime.now(timezone(timedelta(hours=8))).strftime('%Y-%m-%d %H:%M:%S')
+
+
+def validate_fuzzy_options(top_k=5, entity_types=None) -> tuple[int, list[str]]:
+    if isinstance(top_k, bool):
+        raise BatchError(400, '结果集数量须在 1 到 10 之间。')
+    if isinstance(top_k, int):
+        k = top_k
+    elif isinstance(top_k, str):
+        raw_k = top_k.strip()
+        if not re.fullmatch(r'[+-]?\d+', raw_k):
+            raise BatchError(400, '结果集数量须在 1 到 10 之间。')
+        k = int(raw_k)
+    else:
+        raise BatchError(400, '结果集数量须在 1 到 10 之间。')
+    if not 1 <= k <= 10:
+        raise BatchError(400, '结果集数量须在 1 到 10 之间。')
+
+    if entity_types is None or entity_types == '':
+        types_out = list(ENABLED_ENTITY_TYPES)
+    elif isinstance(entity_types, str):
+        raw_str = entity_types.strip()
+        if not raw_str:
+            types_out = list(ENABLED_ENTITY_TYPES)
+        else:
+            parts = [p.strip() for p in re.split(r'[,，]', raw_str) if p.strip()]
+            if not parts:
+                raise BatchError(400, '匹配的实体类型无效，仅支持机构、债券、资管计划、产品。')
+            try:
+                types_out = normalize_requested_types(parts)
+            except (MatchInputError, ValueError):
+                raise BatchError(400, '匹配的实体类型无效，仅支持机构、债券、资管计划、产品。') from None
+    elif isinstance(entity_types, (list, tuple)):
+        if len(entity_types) == 0:
+            types_out = list(ENABLED_ENTITY_TYPES)
+        else:
+            parts = []
+            has_non_empty_raw = False
+            for elem in entity_types:
+                if not isinstance(elem, str):
+                    raise BatchError(400, '匹配的实体类型无效，仅支持机构、债券、资管计划、产品。')
+                if elem.strip():
+                    has_non_empty_raw = True
+                for piece in re.split(r'[,，]', elem):
+                    piece = piece.strip()
+                    if piece:
+                        parts.append(piece)
+            if not parts:
+                if has_non_empty_raw:
+                    raise BatchError(400, '匹配的实体类型无效，仅支持机构、债券、资管计划、产品。')
+                types_out = list(ENABLED_ENTITY_TYPES)
+            else:
+                try:
+                    types_out = normalize_requested_types(parts)
+                except (MatchInputError, ValueError):
+                    raise BatchError(400, '匹配的实体类型无效，仅支持机构、债券、资管计划、产品。') from None
+    else:
+        raise BatchError(400, '匹配的实体类型无效，仅支持机构、债券、资管计划、产品。')
+    return k, types_out
+
+
+def format_fuzzy_matches(matches: list[dict]) -> str:
+    parts: list[str] = []
+    for m in matches or ():
+        if not isinstance(m, dict):
+            continue
+        text = str(
+            m.get('full_name')
+            or m.get('standard_name')
+            or m.get('short_name')
+            or m.get('matched_value')
+            or m.get('code')
+            or ''
+        ).strip()
+        if text:
+            parts.append(text)
+    return ','.join(parts)
+
+
+def fuzzy_hit_matches_gold(matches: list[dict], gold_text: str) -> bool:
+    def _norm(s) -> str:
+        return unicodedata.normalize('NFKC', str(s or '')).strip().casefold()
+
+    clean_matches = [m for m in (matches or ()) if isinstance(m, dict)]
+    g_norm = _norm(gold_text)
+    if g_norm in _FUZZY_EMPTY_GOLD:
+        return len(clean_matches) == 0
+
+    candidates: set[str] = set()
+    for m in clean_matches:
+        for field in ('full_name', 'standard_name', 'short_name', 'code', 'matched_value', 'primary_key', 'entity_id'):
+            val = _norm(m.get(field))
+            if val:
+                candidates.add(val)
+                if field == 'code' and '.' in val:
+                    bare = val.split('.', 1)[0].strip()
+                    if bare:
+                        candidates.add(bare)
+        for list_field in ('aliases', 'codes'):
+            items = m.get(list_field)
+            if isinstance(items, (list, tuple)):
+                for elem in items:
+                    if isinstance(elem, str):
+                        val = _norm(elem)
+                        if val:
+                            candidates.add(val)
+                            if list_field == 'codes' and '.' in val:
+                                bare = val.split('.', 1)[0].strip()
+                                if bare:
+                                    candidates.add(bare)
+
+    if g_norm in candidates:
+        return True
+    for tok in re.split(r'[,，;；|]+', str(gold_text or '')):
+        t_norm = _norm(tok)
+        if t_norm and t_norm in candidates:
+            return True
+    return False
 
 
 def _redact_secrets(text):
@@ -182,7 +331,12 @@ def _classify_batch_exception(exc):
 
     diag_tag = ''
     if http_status:
-        diag_tag = f'（HTTP {http_status}{(" " + dify_code) if dify_code else ""}）'
+        code_hint = {
+            'workflow_not_published': '，Dify 工作流尚未发布',
+            'workflow_not_found': '，Dify 工作流未初始化或不存在',
+            'payload_too_large': '，输入超出工作流字段长度上限',
+        }.get(dify_code, '')
+        diag_tag = f'（HTTP {http_status}{(" " + dify_code) if dify_code else ""}{code_hint}）'
     elif category == 'money_deal_proof_invalid':
         diag_tag = '（MONEY_DEAL_PROOF_INVALID，成交回执不完整或与本轮账本不一致）'
     elif isinstance(exc, DifyRunError):
@@ -465,16 +619,31 @@ class WorkflowParser:
         workflow_rows = result.get('business_rows') if isinstance(result.get('business_rows'), list) else None
         builder.fuzzy_service = None if workflow_rows is not None else self.fuzzy_service
         records = _project(builder, payload, result, after)
-        if workflow_rows == []:
+        analysis = result.get('message_analysis') or {}
+        has_readonly_receipts = bool(
+            result.get('message_intents') != ['DUPLICATE_IGNORED']
+            and (any(isinstance(rc, dict) and rc.get('counts_as_deal') is False
+                     for rc in analysis.get('receipt_confirmations') or ())
+                 or any(isinstance(rv, dict) and rv.get('status') == 'confirmed'
+                        for rv in analysis.get('deal_revisions') or ()))
+        )
+        if workflow_rows == [] and not has_readonly_receipts:
             records = []
             self.last_business_rows = []
         else:
             context = projection_context(payload, result, after, inquiry_ids(result, after, sid))
-            self.last_business_rows = business_rows({'records': records, **context})
+            if workflow_rows == [] and not context.get('receipt_confirmations'):
+                records = []
+                self.last_business_rows = []
+            else:
+                self.last_business_rows = business_rows({'records': records, **context})
+                if workflow_rows == [] and has_readonly_receipts:
+                    records = list(self.last_business_rows)
         self.last_used_llm = ev.get('used_llm') if 'used_llm' in ev else workflow_used_model(result, ev)
         self.last_workflow_id = str(ev.get('workflow_id') or '')
         with self._state_lock:
-            history.append(payload)
+            hist_entry = {k: v for k, v in payload.items() if k not in ('identity_profile', 'preceding_private_messages')}
+            history.append(hist_entry)
             self.sessions[sid] = after, history, builder
         return records, ev.get('workflow_run_id', '')
 
@@ -520,6 +689,8 @@ def _project(builder, payload, result, after):
         builder.quote_rows.clear()
         builder.inquiry_rows.clear()
         builder.deal_rows.clear()
+        if hasattr(builder, 'receipt_rows'):
+            builder.receipt_rows.clear()
         builder.coverage_rows.clear()
         builder.legacy_rows.clear()
 
@@ -577,6 +748,188 @@ class _LocalDslClient:
             return result, {}
         result, _ = self.executor.execute_spot_bond(payload, state, history)
         return result, {}
+
+
+class _FallbackEsFuzzyService(EsFuzzyService):
+    """降级纯规则跑批主数据检索器：优先走测试接收器实时 ES，网关异常时无缝回退本地只读主数据。"""
+
+    def __init__(self, gateway=None, local_service=None):
+        super().__init__(use_env_credentials=False, preserve_existing=True)
+        self.gateway = gateway
+        self._local_service = local_service
+        self._local_loaded = local_service is not None
+        self._cache = OrderedDict()
+        self._cache_lock = threading.Lock()
+        self._gateway_dead = False
+
+    def _get_local_service(self):
+        if not self._local_loaded:
+            with self._cache_lock:
+                if not self._local_loaded:
+                    self._local_service = money_local_fuzzy_service() or local_fuzzy_service()
+                    self._local_loaded = True
+        return self._local_service
+
+    def fuzzy_match_cached(self, payload, *, respect_circuit_breaker=True):
+        return self.fuzzy_match(payload)
+
+    def fuzzy_match(self, payload):
+        if not isinstance(payload, dict):
+            return {'matches': []}
+        text = str(payload.get('text') or '')
+        types_key = tuple(sorted(payload.get('entity_types') or ()))
+        size = payload.get('size', 10)
+        key = (text, types_key, size)
+        with self._cache_lock:
+            if key in self._cache:
+                self._cache.move_to_end(key)
+                return deepcopy(self._cache[key])
+        if self.gateway is not None and not self._gateway_dead:
+            try:
+                status, res = self.gateway.call('POST', '/v1/entities/fuzzy-match', {**payload, 'business_lookup': True})
+                if status == 200 and isinstance(res, dict) and isinstance(res.get('matches'), list):
+                    with self._cache_lock:
+                        self._cache[key] = deepcopy(res)
+                        self._cache.move_to_end(key)
+                        if len(self._cache) > 2048:
+                            self._cache.popitem(last=False)
+                    return res
+            except Exception:
+                self._gateway_dead = True
+        local_svc = self._get_local_service()
+        if local_svc is not None:
+            try:
+                res = local_svc.fuzzy_match_cached(payload, respect_circuit_breaker=False)
+                if isinstance(res, dict) and isinstance(res.get('matches'), list):
+                    with self._cache_lock:
+                        self._cache[key] = deepcopy(res)
+                        self._cache.move_to_end(key)
+                        if len(self._cache) > 2048:
+                            self._cache.popitem(last=False)
+                    return res
+            except Exception:
+                pass
+        return {'matches': []}
+
+
+class LocalPureRuleBatchParser:
+    """Dify 不通或执行失败时的本地纯规则回放解析器（llm_enabled=False，零大模型依赖）。
+
+    内部使用隔离的 SessionEngineHub(engine_mode='dsl', llm_enabled=False, replay_mode=True)
+    执行本地编译的纯规则工作流，产出与正式回放同构的完整 turn / ui_view / records，
+    不写库、不发 Kafka MQ、不推下游。
+    """
+
+    def __init__(
+        self,
+        domain: str,
+        *,
+        identity_profile=None,
+        deal_condition_rule: str = '',
+        gateway=None,
+        fuzzy_service=None,
+        started_day: str = '',
+    ):
+        from huaxia.msg_receiver_service import SessionEngineHub
+
+        self.domain = domain
+        self.started_day = started_day or datetime.now(timezone(timedelta(hours=8))).date().isoformat()
+        self.deal_condition_rule = str(deal_condition_rule or '').strip()
+        self.local = threading.local()
+        self._warmup_lock = threading.Lock()
+        self._session_locks: dict[str, threading.Lock] = {}
+        self._warmed_sessions: set[str] = set()
+        self._owns_es = False
+
+        if isinstance(fuzzy_service, EsFuzzyService) and not isinstance(fuzzy_service, _MoneyLookup):
+            es_svc = fuzzy_service
+        else:
+            eff_gw = gateway if gateway is not None else getattr(fuzzy_service, 'gateway', None)
+            es_svc = _FallbackEsFuzzyService(gateway=eff_gw)
+            self._owns_es = True
+        self.fuzzy_service = es_svc
+        self.hub = SessionEngineHub(
+            engine_mode='dsl',
+            llm_enabled=False,
+            es_service=es_svc,
+            start_background_workers=False,
+            tester_sandbox=True,
+            replay_mode=True,
+        )
+        if identity_profile:
+            prof = dict(deepcopy(identity_profile))
+            prof['persist_env'] = False
+            self.hub.update_own_identity(prof)
+        if domain == MONEY_DOMAIN and self.deal_condition_rule:
+            self.hub.deal_condition_rule = self.deal_condition_rule
+
+    @property
+    def turn(self):
+        return getattr(self.local, 'turn', None)
+
+    @property
+    def last_used_llm(self):
+        return False
+
+    @property
+    def last_workflow_id(self):
+        return 'local-pure-rules'
+
+    def build_payload(self, job_id: str, item: dict) -> dict:
+        key = item['mid']
+        sess_key = item['session']
+        if item.get('terminal'):
+            msg = playback_message(item)
+            msg['message_id'] = job_id + '-' + key
+        else:
+            msg = legacy_playback_message(item, self.started_day)
+            msg.update(session_id=sess_key, message_id=job_id + '-' + key)
+        if self.domain == 'spot_bond' and item.get('preceding_private_messages'):
+            msg['preceding_private_messages'] = item['preceding_private_messages']
+        if self.domain == MONEY_DOMAIN:
+            if 'reply_mid' in item:
+                msg['reply_to_message_id'] = job_id + '-' + item['reply_mid']
+                if 'reply_slot' in item:
+                    msg['target_ordinal'] = item['reply_slot']
+            if self.deal_condition_rule:
+                msg['deal_condition_rule'] = self.deal_condition_rule
+        return msg
+
+    def warmup_session(self, session_id: str, prior_payloads: list[dict]) -> None:
+        with self._warmup_lock:
+            if session_id in self._warmed_sessions:
+                return
+            sess_lock = self._session_locks.setdefault(session_id, threading.Lock())
+        with sess_lock:
+            with self._warmup_lock:
+                if session_id in self._warmed_sessions:
+                    return
+                self._warmed_sessions.add(session_id)
+            for payload in prior_payloads:
+                self.hub.parse_message(dict(payload, domain=self.domain))
+
+    def __call__(self, payload: dict):
+        self.local.turn = None
+        turn = self.hub.parse_message(dict(payload, domain=self.domain))
+        turn['degraded_to_rules'] = True
+        turn['used_llm'] = False
+        turn['workflow_id'] = 'local-pure-rules'
+        turn['workflow_run_id'] = ''
+        turn['execution_engine'] = 'dsl-local-fallback'
+        records = _workflow_records(turn)
+        self.local.turn = turn
+        return records, ''
+
+    def close(self) -> None:
+        try:
+            self.hub.close()
+        except Exception:
+            pass
+        if self._owns_es and callable(getattr(self.fuzzy_service, 'close', None)):
+            try:
+                self.fuzzy_service.close()
+            except Exception:
+                pass
 
 
 def _batch_mode(domain='spot_bond'):
@@ -847,7 +1200,8 @@ class MoneyWorkflowParser:
                 self.price_memory[key] = memory_copy
                 self.session_days.setdefault(sid, set()).add(day)
                 _, cur_hist = self.sessions.get(key, ({}, deque(maxlen=16)))
-                cur_hist.append(msg)
+                hist_entry = {k: v for k, v in msg.items() if k not in ('identity_profile', 'preceding_private_messages')}
+                cur_hist.append(hist_entry)
                 self.sessions[key] = result['state'], cur_hist
         return rows, ev.get('workflow_run_id', '')
 
@@ -930,12 +1284,16 @@ def _standalone_timeout(domain):
 
 
 def _probe_gateway_replay(gateway) -> bool:
-    """私有测试后端若尚未同步 supports_replay（例如切换引擎或初次请求），先轻探一次 GET /v1/identity/config。"""
+    """测试后端若尚未同步 supports_replay（例如切换引擎或初次请求），先轻探一次 GET /v1/identity/config。"""
     if gateway is None:
         return False
     if getattr(gateway, 'supports_replay', False) is True:
         return True
-    if getattr(gateway, 'private_test_backend', False) is True and callable(getattr(gateway, 'call', None)):
+    can_probe = callable(getattr(gateway, 'call', None)) and (
+        getattr(gateway, 'private_test_backend', False) is True
+        or isinstance(getattr(gateway, 'base_url', None), str)
+    )
+    if can_probe:
         try:
             call_fn = gateway.call
             if 'timeout' in inspect.signature(call_fn).parameters:
@@ -1005,11 +1363,129 @@ def _configured_standalone_fuzzy_service(domain):
     return svc, False
 
 
+_FUZZY_GATEWAY_ERROR_REASONS = {
+    'ES_TIMEOUT': 'ES 匹配超时',
+    'ES_QUERY_FAILED': 'ES 接口报错',
+    'ES_UNAVAILABLE': 'ES 不可用',
+    'ES_BUSY': 'ES 繁忙',
+    'RECEIVER_TIMEOUT': '接收端转发超时',
+    'RECEIVER_UNAVAILABLE': '接收端连接失败',
+    'RECEIVER_INVALID_RESPONSE': '接收端响应异常',
+    'RECEIVER_ERROR': '接收端返回错误',
+    'FUZZY_INTERNAL_ERROR': '匹配程序异常',
+    'MASTER_REFRESH_TIMEOUT': '主数据刷新超时',
+    'MASTER_REFRESH_FAILED': '主数据刷新失败',
+}
+
+
+def _safe_fuzzy_error_message(status, result) -> str:
+    data = result if isinstance(result, dict) else {}
+    reason = _FUZZY_GATEWAY_ERROR_REASONS.get(data.get('error')) if isinstance(data.get('error'), str) else None
+    if not reason:
+        reason = '匹配输入有误' if status == 422 else '模糊匹配服务不可用'
+    rid = data.get('request_id')
+    if isinstance(rid, str) and re.fullmatch(r'[A-Za-z0-9._:-]{1,128}', rid):
+        reason += ' · 请求编号 ' + rid
+    return reason
+
+
+class GatewayFuzzyBatchParser:
+    """经测试台网关调用 /v1/entities/fuzzy-match 的模糊匹配跑批执行器。"""
+
+    def __init__(self, gateway, *, top_k=5, entity_types=None):
+        self.gateway = gateway
+        self.top_k, self.entity_types = validate_fuzzy_options(top_k, entity_types)
+
+    def close(self):
+        return None
+
+    def __call__(self, text: str) -> dict:
+        payload = {
+            'text': str(text or ''),
+            'size': self.top_k,
+            'entity_types': list(self.entity_types),
+        }
+        try:
+            status, result = self.gateway.call('POST', '/v1/entities/fuzzy-match', payload)
+        except Exception as exc:
+            status, result = fuzzy_error_response(exc, gateway=True)
+        if status == 200 and isinstance(result, dict) and isinstance(result.get('matches'), list):
+            matches = list(result['matches'])[:self.top_k]
+            out = dict(result)
+            out['matches'] = matches
+            out['match_count'] = len(matches)
+            return out
+        raise RuntimeError(_safe_fuzzy_error_message(status, result))
+
+
+class LocalFuzzyBatchParser:
+    """直接调用本地/独立 EsFuzzyService 的模糊匹配跑批执行器。"""
+
+    def __init__(self, fuzzy_service, *, top_k=5, entity_types=None, owns_service=False):
+        self.fuzzy_service = fuzzy_service
+        self.top_k, self.entity_types = validate_fuzzy_options(top_k, entity_types)
+        self._owns_service = bool(owns_service)
+        self._owns_fuzzy_service = bool(owns_service)
+
+    def close(self):
+        if self._owns_service and callable(getattr(self.fuzzy_service, 'close', None)):
+            try:
+                self.fuzzy_service.close()
+            except Exception:
+                pass
+
+    def __call__(self, text: str) -> dict:
+        if self.fuzzy_service is None:
+            raise RuntimeError('模糊匹配服务不可用')
+        payload = {
+            'text': str(text or ''),
+            'size': self.top_k,
+            'entity_types': list(self.entity_types),
+        }
+        try:
+            result = self.fuzzy_service.fuzzy_match_cached(payload, respect_circuit_breaker=True)
+        except Exception as exc:
+            status, err_body = fuzzy_error_response(exc)
+            raise RuntimeError(_safe_fuzzy_error_message(status, err_body)) from None
+        if not isinstance(result, dict) or not isinstance(result.get('matches'), list):
+            raise RuntimeError('模糊匹配服务返回异常')
+        matches = list(result['matches'])[:self.top_k]
+        out = dict(result)
+        out['matches'] = matches
+        out['match_count'] = len(matches)
+        return out
+
+
+def configured_fuzzy_parser(*, tester_gateway=None, top_k=5, entity_types=None):
+    k, types = validate_fuzzy_options(top_k, entity_types)
+    if tester_gateway is not None:
+        return GatewayFuzzyBatchParser(tester_gateway, top_k=k, entity_types=types)
+    svc, owns = _configured_standalone_fuzzy_service('spot_bond')
+    if svc is None or getattr(svc, 'business_disabled', False):
+        if owns and svc is not None and callable(getattr(svc, 'close', None)):
+            try:
+                svc.close()
+            except Exception:
+                pass
+        svc = money_local_fuzzy_service()
+        owns = False
+    if svc is None:
+        raise BatchError(503, '当前没有可用的模糊匹配主数据服务，请先检查 ES 或主数据配置。')
+    return LocalFuzzyBatchParser(svc, top_k=k, entity_types=types, owns_service=owns)
+
+
 def configured_parser(*, tester_gateway=None, domain='spot_bond'):
     """部署在私有测试端时始终走与模拟及联网相同的接收器。独立开发工具兼容显式 HTTP 客户端。"""
     # 新版接收器会在读取测试配置时声明共享回放能力。旧版带独立地址的工具仅兼容旧表。
     if _probe_gateway_replay(tester_gateway):
         return ReceiverReplayParser(tester_gateway, domain)
+    if getattr(tester_gateway, 'private_test_backend', False) is True and domain in (MONEY_DOMAIN, 'spot_bond'):
+        url_key = 'MSG_TESTER_MONEY_BATCH_DIFY_URL' if domain == MONEY_DOMAIN else 'MSG_TESTER_BATCH_DIFY_URL'
+        if not os.environ.get(url_key, '').strip():
+            raise BatchError(
+                503,
+                '测试接收器内部通道（18185）未就绪或尚未配置已发布的 Dify 工作流，请检查 18181/18185 服务状态与工作流配置。',
+            )
     if domain == MONEY_DOMAIN:
         mode = _batch_mode(domain)
         if mode != 'dify':
@@ -1197,8 +1673,8 @@ def _review_spot(row, item, label, records, totals):
                   bank_failed=int(decision['status'] == 'failed'), bank_technical_failures=int(failed))
 
 
-def _row(item, key, state='pending'):
-    return {
+def _row(item, key, state='pending', *, domain='spot_bond'):
+    row = {
         **{k: item[k] for k in ('sender', 'seq', 'time', 'text', 'sheet', 'row')},
         'receiver': item.get('receiver', ''),
         **{k: item[k] for k in (
@@ -1208,12 +1684,18 @@ def _row(item, key, state='pending'):
         **({k: item.get(k, '') for k in (
             'terminal', 'our', 'peer', 'peer_type', 'peer_remark', 'peer_org', 'message_role', 'session', 'direction',
         )} if item.get('terminal') else {}),
+        **({'our_org': item['our_org']} if item.get('terminal') and item.get('our_org') else {}),
         'key': key,
         'state': state,
         'verdict': 'unparsed' if state == 'missing' else '',
         'error': '',
         'seconds': None,
     }
+    if domain == FUZZY_DOMAIN or 'gold_text' in item:
+        row['gold_text'] = str(item.get('gold_text') or '')
+        row['matched_text'] = ''
+        row['match_count'] = 0
+    return row
 
 
 class BatchJob:
@@ -1230,12 +1712,41 @@ class BatchJob:
         trader='',
         identity_profile=None,
         deal_condition_rule=None,
+        filename: str = '',
+        fuzzy_top_k: int = 5,
+        fuzzy_entity_types=None,
+        allow_dify_fallback: bool = False,
     ):
+        if domain == FUZZY_DOMAIN:
+            fuzzy_top_k, fuzzy_entity_types = validate_fuzzy_options(fuzzy_top_k, fuzzy_entity_types)
+        else:
+            fuzzy_top_k = 5
+            fuzzy_entity_types = list(ENABLED_ENTITY_TYPES)
         self.id = secrets.token_hex(16)
         self.phase, self.mode, self.error = 'ready', mode, ''
         self.domain = domain
+        self.filename = str(filename or '').strip()
+        self.fuzzy_top_k = fuzzy_top_k
+        self.fuzzy_entity_types = list(fuzzy_entity_types)
+        self.allow_dify_fallback = bool(allow_dify_fallback)
+        self.degraded = False
+        self.degraded_reason = ''
+        self.degraded_at = ''
+        self._fallback_lock = threading.Lock()
+        self._fallback_parser = None
+        self.created_seq = next(_JOB_SEQ)
+        self.created_at = _now_beijing_str()
+        self.started_at = ''
+        self.finished_at = ''
+        self._run_started_mono = None
+        self._abort_event = threading.Event()
+        self._stop_requested = False
+        self.initial_mode = mode
+        self.initial_items = deepcopy(items)
         self.trader = str(trader or '').strip()
-        if identity_profile is not None:
+        if domain == FUZZY_DOMAIN:
+            self.identity_profile = None
+        elif identity_profile is not None:
             self.identity_profile = deepcopy(identity_profile)
         elif any(k.startswith('OWN_') and str(v).strip() for k, v in os.environ.items()):
             self.identity_profile = build_identity_profile_from_env(os.environ, production_default_masks=True)
@@ -1246,7 +1757,7 @@ class BatchJob:
         ) if domain == MONEY_DOMAIN else ''
         self.fields = money_detail if domain == MONEY_DOMAIN else _fields
         self.local_dsl = False
-        self.engine = 'dify'
+        self.engine = 'es_fuzzy' if domain == FUZZY_DOMAIN else 'dify'
         self.workflow_id = ''
         if halt_session_on_error is None:
             env_halt = os.environ.get('BATCH_HALT_SESSION_ON_ERROR', '').strip().lower()
@@ -1254,7 +1765,7 @@ class BatchJob:
         else:
             self.halt_session_on_error = bool(halt_session_on_error)
         self.items = items
-        self.rows = {item['mid']: _row(item, item['mid']) for item in items}
+        self.rows = {item['mid']: _row(item, item['mid'], domain=self.domain) for item in items}
         self.details = {}
         self.turn_snapshots = OrderedDict()
         self.turn_evidence = {}
@@ -1301,9 +1812,21 @@ class BatchJob:
             return money_compare(gold, records)
         return _compare(item, gold, records, self.fuzzy_service, allow_local_parts=not self.receiver_replay)
 
-    def _metrics(self):
+    def _fuzzy_options_dict(self):
+        return {
+            'top_k': self.fuzzy_top_k,
+            'entity_types': list(self.fuzzy_entity_types),
+            'entity_type_labels': [ENTITY_TYPE_LABELS[t] for t in self.fuzzy_entity_types],
+        }
+
+    def _metrics(self, *, live_elapsed: bool = False):
         n = self.finished + self.failed
         m = self.totals
+        elapsed_val = (
+            max(self.elapsed, time.monotonic() - self._run_started_mono)
+            if live_elapsed and self.phase in ('running', 'degraded_running') and self._run_started_mono is not None
+            else self.elapsed
+        )
         return {
             'total': len(self.items),
             'sessions': self.session_count,
@@ -1311,7 +1834,7 @@ class BatchJob:
             'failed': self.failed,
             'skipped': self.skipped,
             'execution_failures': self.failed - self.skipped,
-            'elapsed_ms': round(self.elapsed * 1000, 3),
+            'elapsed_ms': round(elapsed_val * 1000, 3),
             'average_ms': round(1000 * self.duration / (n - self.skipped), 3) if n > self.skipped else None,
             'accuracy': m['passed'] / m['graded'] if m['graded'] else None,
             'message_accuracy': m['passed_messages'] / m['graded_messages'] if m['graded_messages'] else None,
@@ -1377,6 +1900,17 @@ class BatchJob:
                 page_size_val = page_size
         with self.lock:
             self.last_access = time.monotonic()
+            common_meta = {
+                'filename': self.filename,
+                'created_at': self.created_at,
+                'started_at': self.started_at,
+                'finished_at': self.finished_at,
+                'degraded': self.degraded,
+                'degraded_reason': self.degraded_reason,
+                **({'degraded_at': self.degraded_at} if self.degraded_at else {}),
+                **({'domain': self.domain} if self.domain in (MONEY_DOMAIN, FUZZY_DOMAIN) else {}),
+                **({'fuzzy_options': self._fuzzy_options_dict()} if self.domain == FUZZY_DOMAIN else {}),
+            }
             if paginated:
                 filtered = [row for row in self.rows.values() if self._row_matches_filter(row, filter_norm)]
                 total_filtered = len(filtered)
@@ -1387,7 +1921,7 @@ class BatchJob:
                     'id': self.id,
                     'phase': self.phase,
                     'mode': self.mode,
-                    **({'domain': self.domain} if self.domain == MONEY_DOMAIN else {}),
+                    **common_meta,
                     'engine': self.engine,
                     **({'workflow_id': self.workflow_id} if self.workflow_id else {}),
                     'version': self.version,
@@ -1416,7 +1950,7 @@ class BatchJob:
                 'id': self.id,
                 'phase': self.phase,
                 'mode': self.mode,
-                **({'domain': self.domain} if self.domain == MONEY_DOMAIN else {}),
+                **common_meta,
                 'engine': self.engine,
                 **({'workflow_id': self.workflow_id} if self.workflow_id else {}),
                 'version': self.version,
@@ -1425,6 +1959,112 @@ class BatchJob:
                 'metrics': self._metrics(),
                 'error': self.error,
             }
+
+    def list_summary(self) -> dict:
+        with self.lock:
+            summary = {
+                'id': self.id,
+                'domain': self.domain,
+                'task_type_label': TASK_TYPE_LABELS.get(self.domain, self.domain),
+                'filename': self.filename,
+                'mode': self.mode,
+                'phase': self.phase,
+                'degraded': self.degraded,
+                'degraded_reason': self.degraded_reason,
+                **({'degraded_at': self.degraded_at} if self.degraded_at else {}),
+                'created_at': self.created_at,
+                'started_at': self.started_at,
+                'finished_at': self.finished_at,
+                'created_seq': self.created_seq,
+                'version': self.version,
+                'error': self.error,
+                'metrics': self._metrics(live_elapsed=True),
+            }
+            if self.domain == FUZZY_DOMAIN:
+                summary['fuzzy_options'] = self._fuzzy_options_dict()
+            return summary
+
+    def stop(self) -> dict:
+        with self.lock:
+            self.last_access = time.monotonic()
+            if self.phase in _TERMINAL_PHASES:
+                return self.snapshot()
+            if self.phase == 'ready':
+                self.phase = 'stopped'
+                self.finished_at = _now_beijing_str()
+                self.error = '任务已手动停止。'
+                self._stop_requested = True
+                self._abort_event.set()
+                self.finished_event.set()
+                self._update(None)
+                return self.snapshot()
+            self._stop_requested = True
+            self._abort_event.set()
+            self._update(None)
+            return self.snapshot()
+
+    def reset_for_rerun(self):
+        with self.lock:
+            if self.phase in _ACTIVE_PHASES:
+                raise BatchError(409, '任务正在执行中，请先停止后再重新执行。')
+            self.mode = self.initial_mode
+            self.items = deepcopy(self.initial_items)
+            self.rows = {item['mid']: _row(item, item['mid'], domain=self.domain) for item in self.items}
+            self.details = {}
+            if self.domain == MONEY_DOMAIN and self.mode == 'gold':
+                for item in self.items:
+                    pending = _plain(item['gold'], missing=True, fields=self.fields)
+                    for detail in pending:
+                        detail['status'] = 'pending'
+                    self.details[item['mid']] = pending
+            self.results = {}
+            self.business = {}
+            self.run_ids = {}
+            self.workflow_ids = {}
+            self.used_llm = {}
+            self.turn_snapshots = OrderedDict()
+            self.turn_evidence = {}
+            self._turn_snapshots_bytes = 0
+            self.deal_revisions = {}
+            self.receipt_confirmations = {}
+            self._money_detail_index = {}
+            self.session_count = len({item['session'] for item in self.items})
+            self.totals = Counter(matched=len(self.items) if self.mode == 'gold' else 0)
+            self.finished = 0
+            self.failed = 0
+            self.skipped = 0
+            self.duration = 0.0
+            self.elapsed = 0.0
+            self._run_started_mono = None
+            self.error = ''
+            self.started_at = ''
+            self.finished_at = ''
+            self.workflow_id = ''
+            self.degraded = False
+            self.degraded_reason = ''
+            self.degraded_at = ''
+            self._fallback_parser = None
+            self.local_dsl = False
+            self.engine = 'es_fuzzy' if self.domain == FUZZY_DOMAIN else 'dify'
+            self._stop_requested = False
+            self._abort_event = threading.Event()
+            self.finished_event = threading.Event()
+            self.phase = 'ready'
+            self.version += 1
+            self.reset_version = self.version
+            self.log.clear()
+            self.last_access = time.monotonic()
+
+    def mark_start_failed(self, exc):
+        with self.lock:
+            now_str = _now_beijing_str()
+            self.phase = 'failed'
+            self.error = str(exc)
+            self.started_at = self.started_at or now_str
+            self.finished_at = now_str
+            self.last_access = time.monotonic()
+            self.finished_event.set()
+            self._update(None)
 
     def export_snapshot(self):
         """在短临界区内构造不可变导出快照，使 XLSX 压缩完全无锁进行。"""
@@ -1470,13 +2110,36 @@ class BatchJob:
                 'error': self.rows[key]['error'],
             }
         if data:
-            result['turn'] = json.loads(zlib.decompress(data))
-            if self.domain == MONEY_DOMAIN:
-                result['inquiry_history'] = self._money_history(result['turn'])
+            if self.domain == FUZZY_DOMAIN:
+                result['es_result'] = json.loads(zlib.decompress(data))
+            else:
+                result['turn'] = json.loads(zlib.decompress(data))
+                if self.domain == MONEY_DOMAIN:
+                    result['inquiry_history'] = self._money_history(result['turn'])
         elif evidence is not None:
             result['turn_evicted'] = True
             result['turn_evidence'] = evidence
         return result, version
+
+    def _store_fuzzy_snapshot(self, key, es_result, packed):
+        self.turn_evidence[key] = {
+            'domain': FUZZY_DOMAIN,
+            'match_count': len(es_result.get('matches') or []),
+            'top_k': self.fuzzy_top_k,
+            'entity_types': list(self.fuzzy_entity_types),
+        }
+        old = self.turn_snapshots.pop(key, None)
+        if old is not None:
+            old_size = len(old) if isinstance(old, (bytes, bytearray, memoryview)) else len(str(old).encode('utf-8'))
+            self._turn_snapshots_bytes = max(0, self._turn_snapshots_bytes - old_size)
+        size = len(packed) if isinstance(packed, (bytes, bytearray, memoryview)) else len(str(packed).encode('utf-8'))
+        if size <= self._turn_snapshots_max_bytes:
+            while self.turn_snapshots and self._turn_snapshots_bytes + size > self._turn_snapshots_max_bytes:
+                _, evicted = self.turn_snapshots.popitem(last=False)
+                ev_size = len(evicted) if isinstance(evicted, (bytes, bytearray, memoryview)) else len(str(evicted).encode('utf-8'))
+                self._turn_snapshots_bytes = max(0, self._turn_snapshots_bytes - ev_size)
+            self.turn_snapshots[key] = packed
+            self._turn_snapshots_bytes += size
 
     def _store_turn(self, key, turn, packed):
         """在提交这一轮的锁内登记明细引用，并按总字节预算淘汰最旧快照，防止超大跑批 OOM。"""
@@ -1602,38 +2265,273 @@ class BatchJob:
             parser = factory()
         except Exception:
             with self.lock:
-                self.phase = 'ready'
+                if self._stop_requested:
+                    self.phase = 'stopped'
+                    self.finished_at = _now_beijing_str()
+                    self.error = '任务已手动停止。'
+                    self.finished_event.set()
+                    self._update(None)
+                else:
+                    self.phase = 'ready'
             raise
         # 若并发执行信号量有空位则立即置为 running，否则先置为 queued，避免排队批次阻塞 BatchService.load。
         acquired_now = serial.acquire(blocking=False)
+        aborted_before_start = False
+        snap = None
         with self.lock:
-            self.receiver_replay = isinstance(parser, ReceiverReplayParser)
-            if self.receiver_replay:
-                self.halt_session_on_error = True
-            self.fuzzy_service = getattr(parser, 'fuzzy_service', None)
-            self.local_dsl = isinstance(getattr(parser, 'client', None), _LocalDslClient)
-            self.engine = 'dsl' if self.local_dsl else 'dify'
-            self.workflow_id = str(getattr(parser, 'workflow_id', '') or '')
-            self.phase = 'running' if acquired_now else 'queued'
-            self.last_access = time.monotonic()
-            self._update(None)
-            try:
-                threading.Thread(
-                    target=self._run,
-                    args=(parser, serial, acquired_now),
-                    name=self.domain + '-batch',
-                    daemon=True,
-                ).start()
-            except Exception:
-                self.phase = 'ready'
+            if self._stop_requested:
+                self.phase = 'stopped'
+                self.finished_at = _now_beijing_str()
+                self.error = '任务已手动停止。'
+                self.last_access = time.monotonic()
+                self.finished_event.set()
                 self._update(None)
                 if acquired_now:
                     serial.release()
-                raise
-            return self.snapshot()
+                aborted_before_start = True
+                snap = self.snapshot()
+            else:
+                self.receiver_replay = isinstance(parser, ReceiverReplayParser)
+                if self.receiver_replay:
+                    self.halt_session_on_error = True
+                self.fuzzy_service = getattr(parser, 'fuzzy_service', None)
+                self.local_dsl = isinstance(getattr(parser, 'client', None), _LocalDslClient)
+                self.engine = 'es_fuzzy' if self.domain == FUZZY_DOMAIN else ('dsl' if self.local_dsl else 'dify')
+                self.workflow_id = str(getattr(parser, 'workflow_id', '') or '')
+                self.phase = 'running' if acquired_now else 'queued'
+                self.last_access = time.monotonic()
+                self._update(None)
+                try:
+                    threading.Thread(
+                        target=self._run,
+                        args=(parser, serial, acquired_now),
+                        name=self.domain + '-batch',
+                        daemon=True,
+                    ).start()
+                except Exception:
+                    self.phase = 'ready'
+                    self._update(None)
+                    if acquired_now:
+                        serial.release()
+                    raise
+                return self.snapshot()
+        if aborted_before_start:
+            if callable(getattr(parser, 'close', None)):
+                try:
+                    parser.close()
+                except Exception:
+                    pass
+            return snap
+
+    def _run_one_fuzzy_item(self, parser, ordinal, item, start_t):
+        if self._stop_requested or self._abort_event.is_set():
+            return
+        key = item['mid']
+        with self.lock:
+            if self._stop_requested or self._abort_event.is_set():
+                return
+            self.rows[key]['state'] = 'running'
+            self._update(key)
+        then = time.monotonic()
+        error = ''
+        matches: list[dict] = []
+        es_result = None
+        try:
+            raw_res = parser(item['text'])
+            if isinstance(raw_res, dict):
+                raw_matches = raw_res.get('matches')
+                if raw_matches is None:
+                    raw_matches = []
+                if not isinstance(raw_matches, list):
+                    raise ValueError('模糊匹配返回格式无效')
+                matches = list(raw_matches)[:self.fuzzy_top_k]
+                es_result = dict(raw_res)
+                es_result['matches'] = matches
+                es_result['match_count'] = len(matches)
+            elif isinstance(raw_res, list):
+                matches = list(raw_res)[:self.fuzzy_top_k]
+                es_result = {'text': item['text'], 'matches': matches, 'match_count': len(matches)}
+            else:
+                raise ValueError('模糊匹配返回格式无效')
+        except Exception as exc:  # noqa: BLE001
+            logging.getLogger(__name__).warning(
+                '[BATCH] id=%s domain=%s row=%d fuzzy_exception=%s',
+                self.id[:12], self.domain, ordinal, type(exc).__name__,
+            )
+            if isinstance(exc, (RuntimeError, BatchError)) and str(exc).strip():
+                if isinstance(parser, (GatewayFuzzyBatchParser, LocalFuzzyBatchParser)) or isinstance(exc, BatchError):
+                    error = str(exc).strip()
+                else:
+                    error = '模糊匹配执行失败'
+            else:
+                status, err_body = fuzzy_error_response(exc)
+                error = _safe_fuzzy_error_message(status, err_body) if err_body.get('error') in _FUZZY_GATEWAY_ERROR_REASONS else '模糊匹配执行失败'
+            matches = []
+            es_result = None
+        seconds = time.monotonic() - then
+        matched_text = format_fuzzy_matches(matches)
+        match_count = len(matches)
+        gold_text = str(item.get('gold_text') or '')
+        local_totals = Counter()
+        row_patch = {
+            'state': 'failed' if error else 'done',
+            'seconds': seconds,
+            'error': error,
+            'matched_text': matched_text,
+            'match_count': match_count,
+        }
+        if self.mode == 'gold':
+            passed = (not error) and fuzzy_hit_matches_gold(matches, gold_text)
+            verdict = 'pass' if passed else 'fail'
+            row_patch['verdict'] = verdict
+            local_totals.update(
+                graded=1,
+                passed=int(passed),
+                failed_details=int(not passed),
+                graded_messages=1,
+                passed_messages=int(passed),
+            )
+            detail_status = 'passed' if passed else 'failed'
+        else:
+            detail_status = 'raw'
+        details = [{
+            'status': detail_status,
+            'gold_text': gold_text,
+            'matched_text': matched_text,
+            'match_count': match_count,
+            'matches': matches,
+        }]
+        packed = None
+        if es_result is not None:
+            packed = zlib.compress(json.dumps(es_result, ensure_ascii=False, separators=(',', ':')).encode('utf-8'), 1)
+        with self.lock:
+            row = self.rows[key]
+            self.results[key] = matches
+            self.details[key] = details
+            if packed is not None:
+                self._store_fuzzy_snapshot(key, es_result, packed)
+            row.update(row_patch)
+            self.failed += int(bool(error))
+            self.finished += int(not error)
+            self.duration += seconds
+            self.elapsed = time.monotonic() - start_t
+            self.totals.update(local_totals)
+            self._update(key)
+
+    def _run_fuzzy_items(self, parser, start):
+        max_workers = max(1, min(8, int(os.environ.get('BATCH_MAX_WORKERS') or 4)))
+        parallel_safe = (
+            isinstance(parser, (GatewayFuzzyBatchParser, LocalFuzzyBatchParser))
+            and len(self.items) > 1
+            and max_workers > 1
+        )
+        if parallel_safe:
+            with ThreadPoolExecutor(
+                max_workers=min(max_workers, len(self.items)),
+                thread_name_prefix='es_fuzzy-item',
+            ) as pool:
+                futures = [
+                    pool.submit(self._run_one_fuzzy_item, parser, ordinal, item, start)
+                    for ordinal, item in enumerate(self.items, 1)
+                ]
+                try:
+                    for fut in futures:
+                        fut.result()
+                except BaseException:
+                    self._abort_event.set()
+                    raise
+        else:
+            for ordinal, item in enumerate(self.items, 1):
+                if self._stop_requested or self._abort_event.is_set():
+                    break
+                self._run_one_fuzzy_item(parser, ordinal, item, start)
+
+    def _is_dify_parser(self, parser) -> bool:
+        if isinstance(parser, ReceiverReplayParser):
+            return True
+        if isinstance(parser, (WorkflowParser, MoneyWorkflowParser)):
+            client = getattr(parser, 'client', None)
+            if isinstance(client, _LocalDslClient):
+                return False
+            if isinstance(DifyContextClient, type) and isinstance(client, DifyContextClient):
+                return True
+            if getattr(parser, '_owns_client', False):
+                return True
+        return False
+
+    def _classify_dify_fallback_error(self, exc, parser) -> tuple[bool, str]:
+        """判断异常是否属于 Dify 不通/执行失败（应降级本地纯规则），而非跑批自身代码/数据库错误。"""
+        if not self.allow_dify_fallback or self.domain == FUZZY_DOMAIN or not self._is_dify_parser(parser):
+            return False, ''
+        if isinstance(exc, MessageIdConflictError):
+            return False, ''
+        if isinstance(exc, DifyRunError):
+            code_l = str(exc).strip().lower()
+            if code_l in ('workflow_blocked', 'message_id_required'):
+                return False, ''
+            _, _, _, _, diag_tag = _classify_batch_exception(exc)
+            return True, f'Dify 工作流执行异常{diag_tag}'
+        if isinstance(exc, (TimeoutError, ConnectionError, http.client.HTTPException, urllib.error.URLError, OSError)):
+            _, _, _, _, diag_tag = _classify_batch_exception(exc)
+            return True, f'Dify 服务连接或响应异常{diag_tag}'
+        if isinstance(exc, ValueError) and str(exc) in _BATCH_VALUE_CODES and str(exc) != 'workflow_blocked':
+            _, _, _, _, diag_tag = _classify_batch_exception(exc)
+            return True, f'Dify 工作流输出异常{diag_tag}'
+        if isinstance(exc, BatchError):
+            hint = str(exc)
+            if exc.status in (429, 502, 503, 504) or (exc.status == 409 and '同一源编号' not in hint):
+                return True, hint
+        return False, ''
+
+    def _ensure_fallback_session_warmed(self, fb_parser: LocalPureRuleBatchParser, sess_key: str, before_ordinal: int) -> None:
+        prior_payloads: list[dict] = []
+        for idx, it in enumerate(self.items, 1):
+            if idx >= before_ordinal:
+                break
+            if it['session'] != sess_key:
+                continue
+            with self.lock:
+                state = self.rows[it['mid']]['state']
+            if state == 'done':
+                prior_payloads.append(fb_parser.build_payload(self.id, it))
+        fb_parser.warmup_session(sess_key, prior_payloads)
+
+    def _activate_fallback_parser(
+        self,
+        primary_parser,
+        reason: str,
+        *,
+        session_id: str | None = None,
+        before_ordinal: int = 0,
+    ) -> LocalPureRuleBatchParser:
+        with self._fallback_lock:
+            fb = self._fallback_parser
+            if fb is None:
+                fb = LocalPureRuleBatchParser(
+                    self.domain,
+                    identity_profile=self.identity_profile,
+                    deal_condition_rule=self.deal_condition_rule,
+                    gateway=getattr(primary_parser, 'gateway', None),
+                    fuzzy_service=getattr(primary_parser, 'fuzzy_service', None),
+                    started_day=getattr(self, 'started_day', ''),
+                )
+                self._fallback_parser = fb
+                with self.lock:
+                    self.degraded = True
+                    self.degraded_reason = str(reason or 'Dify 执行异常，已切换本地纯规则降级执行')
+                    self.degraded_at = _now_beijing_str()
+                    self.local_dsl = True
+                    self.engine = 'dsl_fallback'
+                    self.workflow_id = 'local-pure-rules'
+                    if self.phase == 'running':
+                        self.phase = 'degraded_running'
+                    self._update(None)
+        if session_id:
+            self._ensure_fallback_session_warmed(fb, session_id, before_ordinal)
+        return fb
 
     def _run_one_item(self, parser, ordinal, item, start_t, abort_event, fatal_holder, broken_sessions):
-        if abort_event.is_set():
+        if abort_event.is_set() or self._stop_requested:
             return
         key = item['mid']
         sess_key = item['session']
@@ -1675,6 +2573,8 @@ class BatchJob:
                 self._update(key)
             return
         with self.lock:
+            if abort_event.is_set() or self._stop_requested:
+                return
             self.rows[key]['state'] = 'running'
             self._update(key)
         # 原文与标注分开构造，解析器只能接触白名单中的对话元数据。
@@ -1685,7 +2585,7 @@ class BatchJob:
                 msg.update(message(
                     msg['message_id'], self.id + '-' + sess_key, item['sender'], item['our'], item['peer'],
                     item['direction'], item['time'], item['text'], item['seq'],
-                    peer_type=item['peer_type'], peer_org=item['peer_org'],
+                    org=item.get('our_org') or '', peer_type=item.get('peer_type', ''), peer_org=item.get('peer_org', ''),
                 ))
         elif self.receiver_replay:
             msg = legacy_playback_message(item, self.started_day)
@@ -1714,44 +2614,96 @@ class BatchJob:
         error = ''
         fatal = None
         rejected_workflow = ''
-        try:
-            if isinstance(parser, WorkflowParser) and item.get('prior_ticket'):
-                records, rid = parser(msg, prior_ticket=item['prior_ticket'])
-            else:
-                records, rid = parser(msg)
-        except BatchError as exc:
-            if self.domain != MONEY_DOMAIN and not self.receiver_replay:
-                with self.lock:
-                    if fatal_holder[0] is None:
-                        fatal_holder[0] = exc
-                abort_event.set()
-                return
-            # 资金跑批结算已发起消息的耗时和缺失标注，之后终止整个批次。
-            fatal, error = exc, str(exc)
-            rejected_workflow = workflow_error_id(getattr(exc, 'workflow_id', ''))
-            records, rid = [], workflow_error_id(getattr(exc, 'run_id', ''))
-        except (OSError, http.client.HTTPException, DifyRunError, ValueError, KeyError, TypeError) as exc:
-            rejected_workflow = workflow_error_id(getattr(exc, 'workflow_id', ''))
-            http_status, dify_code, run_id, category, diag_tag = _classify_batch_exception(exc)
-            logging.getLogger(__name__).warning(
-                '[BATCH] id=%s domain=%s row=%d run_id=%s exception=%s http_status=%s dify_code=%s category=%s ms=%.1f',
-                self.id[:12], self.domain, ordinal, run_id, type(exc).__name__,
-                http_status or '-', dify_code or '-', category, (time.monotonic() - then) * 1000)
-            is_blocked = category == 'workflow_blocked'
-            if is_blocked:
-                error = f'本条触发安全拦截{diag_tag}，同会话后续消息继续执行。'
-            else:
-                error = (
-                    f'本条解析失败{diag_tag}，同会话后续消息将跳过。'
-                    if self.halt_session_on_error
-                    else f'本条解析失败{diag_tag}，后续消息沿用上一条成功状态。'
+        used_fallback = False
+        fb_turn = None
+        fb_active = self._fallback_parser
+        if fb_active is not None:
+            try:
+                self._ensure_fallback_session_warmed(fb_active, sess_key, ordinal)
+                fb_msg = fb_active.build_payload(self.id, item)
+                records, rid = fb_active(fb_msg)
+                used_fallback = True
+                fb_turn = fb_active.turn
+            except Exception as fb_exc:  # noqa: BLE001 - 本地纯规则程序/代码/数据库异常须终止并置为已出错
+                logging.getLogger(__name__).error(
+                    '[BATCH-FALLBACK] id=%s domain=%s row=%d local_rule_program_error=%s',
+                    self.id[:12], self.domain, ordinal, type(fb_exc).__name__,
                 )
-            records, rid = [], ('' if run_id == '-' else run_id)
-            if not is_blocked:
-                broken_sessions.add(sess_key)
-            if is_dify_quota_exhausted(exc):
-                error = _QUOTA_NOTICE
-                fatal = BatchError(429, error)
+                error = '本地纯规则降级执行发生程序异常，批次已终止。'
+                fatal = fb_exc
+                records, rid = [], ''
+        else:
+            try:
+                if isinstance(parser, WorkflowParser) and item.get('prior_ticket'):
+                    records, rid = parser(msg, prior_ticket=item['prior_ticket'])
+                else:
+                    records, rid = parser(msg)
+            except Exception as exc:  # noqa: BLE001
+                is_dify_err, fb_reason = self._classify_dify_fallback_error(exc, parser)
+                if is_dify_err:
+                    logging.getLogger(__name__).warning(
+                        '[BATCH-FALLBACK] id=%s domain=%s row=%d dify_error=%s (%s) -> switching to local pure rules',
+                        self.id[:12], self.domain, ordinal, type(exc).__name__, fb_reason,
+                    )
+                    try:
+                        fb = self._activate_fallback_parser(
+                            parser, fb_reason, session_id=sess_key, before_ordinal=ordinal,
+                        )
+                        fb_msg = fb.build_payload(self.id, item)
+                        records, rid = fb(fb_msg)
+                        used_fallback = True
+                        fb_turn = fb.turn
+                    except Exception as fb_exc:  # noqa: BLE001 - 降级初始化或纯规则程序出错必须置为已出错
+                        logging.getLogger(__name__).error(
+                            '[BATCH-FALLBACK] id=%s domain=%s row=%d fallback_program_error=%s',
+                            self.id[:12], self.domain, ordinal, type(fb_exc).__name__,
+                        )
+                        error = '本地纯规则降级执行发生程序异常，批次已终止。'
+                        fatal = fb_exc
+                        records, rid = [], ''
+                elif isinstance(exc, BatchError):
+                    if self.domain != MONEY_DOMAIN and not self.receiver_replay:
+                        with self.lock:
+                            if fatal_holder[0] is None:
+                                fatal_holder[0] = exc
+                        abort_event.set()
+                        return
+                    # 资金跑批结算已发起消息的耗时和缺失标注，之后终止整个批次。
+                    fatal, error = exc, str(exc)
+                    rejected_workflow = workflow_error_id(getattr(exc, 'workflow_id', ''))
+                    records, rid = [], workflow_error_id(getattr(exc, 'run_id', ''))
+                elif isinstance(exc, (OSError, http.client.HTTPException, DifyRunError, ValueError, KeyError, TypeError)):
+                    rejected_workflow = workflow_error_id(getattr(exc, 'workflow_id', ''))
+                    http_status, dify_code, run_id, category, diag_tag = _classify_batch_exception(exc)
+                    logging.getLogger(__name__).warning(
+                        '[BATCH] id=%s domain=%s row=%d run_id=%s exception=%s http_status=%s dify_code=%s category=%s ms=%.1f',
+                        self.id[:12], self.domain, ordinal, run_id, type(exc).__name__,
+                        http_status or '-', dify_code or '-', category, (time.monotonic() - then) * 1000)
+                    is_blocked = category == 'workflow_blocked'
+                    if is_blocked:
+                        error = f'本条触发安全拦截{diag_tag}，同会话后续消息继续执行。'
+                    else:
+                        error = (
+                            f'本条解析失败{diag_tag}，同会话后续消息将跳过。'
+                            if self.halt_session_on_error
+                            else f'本条解析失败{diag_tag}，后续消息沿用上一条成功状态。'
+                        )
+                    records, rid = [], ('' if run_id == '-' else run_id)
+                    if not is_blocked:
+                        broken_sessions.add(sess_key)
+                    if is_dify_quota_exhausted(exc):
+                        error = _QUOTA_NOTICE
+                        fatal = BatchError(429, error)
+                else:
+                    # 未预料的程序/代码/数据库异常（如 RuntimeError / sqlite3.Error / AttributeError）
+                    # 立即标记批次程序出错并终止，避免误判为已完成。
+                    logging.getLogger(__name__).error(
+                        '[BATCH] id=%s domain=%s row=%d fatal_program_error=%s',
+                        self.id[:12], self.domain, ordinal, type(exc).__name__,
+                    )
+                    error = '跑批任务发生程序异常，批次已终止。'
+                    fatal = exc
+                    records, rid = [], ''
         if fatal is not None:
             # 先通知其他会话停止取新消息，再做失败行的评分和展示。已在途的消息照常结算。
             with self.lock:
@@ -1771,18 +2723,27 @@ class BatchJob:
             details = _plain(records, fields=self.fields)
             if not error:
                 error = '本条核对评分异常，已保留实测解析记录。'
-        used_llm = getattr(parser, 'last_used_llm', None)
-        wf_id = str(getattr(parser, 'last_workflow_id', '') or '')
-        biz_rows = getattr(parser, 'last_business_rows', None) if self.domain == 'spot_bond' else None
-        actual_biz = (records if self.receiver_replay else (biz_rows if biz_rows is not None else business_rows({'records': records}))) if self.domain == 'spot_bond' else None
+        if used_fallback:
+            used_llm = False
+            wf_id = 'local-pure-rules'
+            turn_obj = fb_turn
+            actual_biz = records if self.domain == 'spot_bond' else None
+        else:
+            used_llm = getattr(parser, 'last_used_llm', None)
+            wf_id = str(getattr(parser, 'last_workflow_id', '') or '')
+            turn_obj = parser.turn if self.receiver_replay else None
+            biz_rows = getattr(parser, 'last_business_rows', None) if self.domain == 'spot_bond' else None
+            actual_biz = (records if self.receiver_replay else (biz_rows if biz_rows is not None else business_rows({'records': records}))) if self.domain == 'spot_bond' else None
         # 只在详情请求时展开该轮，不把整个批次的业务快照加入每次轮询。
         packed = None
-        if self.receiver_replay and parser.turn is not None:
-            packed = zlib.compress(json.dumps(parser.turn, ensure_ascii=False, separators=(',', ':')).encode(), 1)
-        match_unavail = bool(getattr(self.fuzzy_service, 'unavailable', False))
+        if turn_obj is not None:
+            packed = zlib.compress(json.dumps(turn_obj, ensure_ascii=False, separators=(',', ':')).encode(), 1)
+        match_unavail = bool(getattr(self.fuzzy_service, 'unavailable', False)) if not used_fallback else False
         match_warn = getattr(self.fuzzy_service, 'match_warning', '') if match_unavail else ''
         # 评分与行方复核在锁外执行，避免大消息评分阻塞其他并发会话与状态轮询
         row_patch: dict = {'state': 'failed' if error else 'done', 'seconds': seconds, 'error': error}
+        if used_fallback:
+            row_patch['degraded'] = True
         local_totals = Counter()
         if self.mode == 'gold':
             try:
@@ -1796,12 +2757,12 @@ class BatchJob:
         with self.lock:
             row = self.rows[key]
             self.results[key], self.run_ids[key], self.details[key] = records, rid, details
-            if packed:
-                self._store_turn(key, parser.turn, packed)
+            if packed and turn_obj is not None:
+                self._store_turn(key, turn_obj, packed)
             if used_llm is not None:
                 self.used_llm[key] = bool(used_llm)
                 row['used_llm'] = bool(used_llm)
-            if (rid and wf_id) or rejected_workflow:
+            if (rid and wf_id) or rejected_workflow or (used_fallback and wf_id):
                 self.workflow_ids[key] = wf_id or rejected_workflow
             if wf_id and not self.workflow_id:
                 self.workflow_id = wf_id
@@ -1822,97 +2783,156 @@ class BatchJob:
         sess_key = session_entries[0][1]['session'] if session_entries else ''
         try:
             for ordinal, item in session_entries:
-                if abort_event.is_set():
+                if abort_event.is_set() or self._stop_requested:
                     return
                 self._run_one_item(parser, ordinal, item, start_t, abort_event, fatal_holder, broken_sessions)
         finally:
             if sess_key and hasattr(parser, 'release_session'):
                 parser.release_session(self.id + '-' + sess_key)
 
+    def _finish_stopped_locked(self, start):
+        if start is not None:
+            self.elapsed = time.monotonic() - start
+        self.phase = 'stopped'
+        self.finished_at = _now_beijing_str()
+        self.error = '任务已手动停止，已完成的结果仍可查看。'
+        self.last_access = time.monotonic()
+        for key, row in self.rows.items():
+            if row['state'] == 'running':
+                row['state'] = 'pending'
+                self._update(key)
+        self._update(None)
+
     def _run(self, parser, serial, already_acquired=False):
         held = bool(already_acquired)
+        start = None
         try:
-            if not held:
-                serial.acquire()
-                held = True
+            while not held:
+                if self._stop_requested or self._abort_event.is_set():
+                    break
+                try:
+                    if serial.acquire(timeout=0.05):
+                        held = True
+                except TypeError:
+                    serial.acquire()
+                    held = True
+            if self._stop_requested:
+                with self.lock:
+                    self._finish_stopped_locked(start)
+                return
+            start = time.monotonic()
             with self.lock:
+                if self._stop_requested:
+                    self._finish_stopped_locked(start)
+                    return
+                self.started_at = _now_beijing_str()
+                self._run_started_mono = start
                 if self.phase != 'running':
                     self.phase = 'running'
                     self._update(None)
                 self.last_access = time.monotonic()
-            start = time.monotonic()
             self.started_day = datetime.now(timezone(timedelta(hours=8))).date().isoformat()
-            if self.receiver_replay:
-                parser.begin(self.items)
-            # 仅在使用真实 Dify HTTP 客户端且存在多个独立会话时启用跨会话并发；单会话或测试桩严格按原表顺序串行。
-            session_groups: OrderedDict[str, list[tuple[int, dict]]] = OrderedDict()
-            for ordinal, item in enumerate(self.items, 1):
-                session_groups.setdefault(item['session'], []).append((ordinal, item))
-            abort_event = threading.Event()
+            abort_event = self._abort_event
             fatal_holder: list[Exception | None] = [None]
-            max_workers = max(1, min(8, int(os.environ.get('BATCH_MAX_WORKERS') or 4)))
-            raw_client = getattr(parser, 'client', None)
-            is_real_dify = (
-                isinstance(DifyContextClient, type)
-                and isinstance(raw_client, DifyContextClient)
-                and not hasattr(raw_client, 'assert_called')
-            )
-            # 八列和无批注五列均已按全局时间排序，不能按会话整段抢先发起。
-            chronological = bool(self.items and (self.items[0].get('terminal') or self.items[0].get('plain_five')))
-            parallel_safe = (not chronological and len(session_groups) > 1 and max_workers > 1
-                             and (self.receiver_replay or
-                                  (isinstance(parser, (WorkflowParser, MoneyWorkflowParser)) and is_real_dify)))
-            if parallel_safe:
-                with ThreadPoolExecutor(max_workers=min(max_workers, len(session_groups)), thread_name_prefix=f'{self.domain}-sess') as pool:
-                    futures = [
-                        pool.submit(self._run_session_items, parser, entries, start, abort_event, fatal_holder)
-                        for entries in session_groups.values()
-                    ]
-                    try:
-                        for fut in futures:
-                            fut.result()
-                    except BaseException:
-                        abort_event.set()
-                        raise
+            if self.domain == FUZZY_DOMAIN:
+                self._run_fuzzy_items(parser, start)
             else:
-                broken_sessions: set[str] = set()
-                seen_sessions: set[str] = set()
-                try:
-                    for ordinal, item in enumerate(self.items, 1):
-                        if abort_event.is_set():
-                            break
-                        seen_sessions.add(item['session'])
-                        self._run_one_item(parser, ordinal, item, start, abort_event, fatal_holder, broken_sessions)
-                finally:
-                    if hasattr(parser, 'release_session'):
-                        for sk in seen_sessions:
-                            parser.release_session(self.id + '-' + sk)
-            if fatal_holder[0] is not None:
+                if self.receiver_replay:
+                    try:
+                        parser.begin(self.items)
+                    except Exception as begin_exc:  # noqa: BLE001
+                        is_dify_err, fb_reason = self._classify_dify_fallback_error(begin_exc, parser)
+                        if not is_dify_err:
+                            raise
+                        logging.getLogger(__name__).warning(
+                            '[BATCH-FALLBACK] id=%s domain=%s begin failed (%s) -> switching to local pure rules',
+                            self.id[:12], self.domain, fb_reason,
+                        )
+                        self._activate_fallback_parser(parser, fb_reason)
+                # 仅在使用真实 Dify HTTP 客户端且存在多个独立会话时启用跨会话并发；单会话或测试桩严格按原表顺序串行。
+                session_groups: OrderedDict[str, list[tuple[int, dict]]] = OrderedDict()
+                for ordinal, item in enumerate(self.items, 1):
+                    session_groups.setdefault(item['session'], []).append((ordinal, item))
+                max_workers = max(1, min(8, int(os.environ.get('BATCH_MAX_WORKERS') or 2)))
+                raw_client = getattr(parser, 'client', None)
+                is_real_dify = (
+                    isinstance(DifyContextClient, type)
+                    and isinstance(raw_client, DifyContextClient)
+                    and not hasattr(raw_client, 'assert_called')
+                )
+                # 八列和无批注五列均已按全局时间排序，不能按会话整段抢先发起。
+                chronological = bool(self.items and (self.items[0].get('terminal') or self.items[0].get('plain_five')))
+                parallel_safe = (not chronological and len(session_groups) > 1 and max_workers > 1
+                                 and (self.receiver_replay or
+                                      (isinstance(parser, (WorkflowParser, MoneyWorkflowParser)) and is_real_dify)))
+                if parallel_safe:
+                    with ThreadPoolExecutor(max_workers=min(max_workers, len(session_groups)), thread_name_prefix=f'{self.domain}-sess') as pool:
+                        futures = [
+                            pool.submit(self._run_session_items, parser, entries, start, abort_event, fatal_holder)
+                            for entries in session_groups.values()
+                        ]
+                        try:
+                            for fut in futures:
+                                fut.result()
+                        except BaseException:
+                            abort_event.set()
+                            raise
+                else:
+                    broken_sessions: set[str] = set()
+                    seen_sessions: set[str] = set()
+                    try:
+                        for ordinal, item in enumerate(self.items, 1):
+                            if abort_event.is_set() or self._stop_requested:
+                                break
+                            seen_sessions.add(item['session'])
+                            self._run_one_item(parser, ordinal, item, start, abort_event, fatal_holder, broken_sessions)
+                    finally:
+                        if hasattr(parser, 'release_session'):
+                            for sk in seen_sessions:
+                                parser.release_session(self.id + '-' + sk)
+            if fatal_holder[0] is not None and not self._stop_requested:
                 raise fatal_holder[0]
             with self.lock:
-                self.phase = 'completed'
-                self.last_access = time.monotonic()
-                self._update(None)
+                if self._stop_requested:
+                    self._finish_stopped_locked(start)
+                else:
+                    self.elapsed = time.monotonic() - start
+                    self.phase = 'completed'
+                    self.finished_at = _now_beijing_str()
+                    self.last_access = time.monotonic()
+                    self._update(None)
         except Exception as exc:  # noqa: BLE001 - 后台线程必须收口到终态，避免返回带语料的内部错误。
             logging.getLogger(__name__).error(
                 '[BATCH] id=%s domain=%s completed=%d failed=%d exception=%s',
                 self.id[:12], self.domain, self.finished, self.failed, type(exc).__name__)
             with self.lock:
-                self.phase = 'failed'
-                self.last_access = time.monotonic()
-                self.error = str(exc) if isinstance(exc, BatchError) else '批次执行中断，已完成的结果可以继续查看。'
-                for key, row in self.rows.items():
-                    if row['state'] == 'running':
-                        row.update(state='failed', error=self.error)
-                        self.failed += 1
-                        self._update(key)
-                self._update(None)
+                if self._stop_requested:
+                    self._finish_stopped_locked(start)
+                else:
+                    if start is not None:
+                        self.elapsed = time.monotonic() - start
+                    self.phase = 'failed'
+                    self.finished_at = _now_beijing_str()
+                    self.last_access = time.monotonic()
+                    self.error = str(exc) if isinstance(exc, BatchError) else '跑批任务发生程序异常，已完成的结果可以继续查看。'
+                    for key, row in self.rows.items():
+                        if row['state'] == 'running':
+                            row.update(state='failed', error=self.error)
+                            self.failed += 1
+                            self._update(key)
+                    self._update(None)
         finally:
             if self.receiver_replay:
                 parser.close()
             elif callable(getattr(parser, 'close', None)):
                 try:
                     parser.close()
+                except Exception:
+                    pass
+            fb_to_close = self._fallback_parser
+            if fb_to_close is not None:
+                try:
+                    fb_to_close.close()
                 except Exception:
                     pass
             if getattr(parser, '_owns_fuzzy_service', False):
@@ -1933,53 +2953,111 @@ class BatchJob:
             results_snap = {k: self.results[k] for k in self.results}
             business_snap = {k: self.business[k] for k in self.business}
         # 关联与评分全部在锁外完成，避免大表补标阻塞状态轮询与其他请求
-        bank = self.domain == 'spot_bond' and any(_bank_label(label) for label in labels)
-        terminal = bool(items_snap and items_snap[0].get('terminal'))
-        if any(bool(label.get('terminal')) != terminal for label in labels):
-            raise BatchError(400, '原始消息和补充标注必须使用同一版本的输入列。')
-        partial = set() if terminal or self.domain == MONEY_DOMAIN or bank else None
-        links, missing = associate(items_snap, labels, partial_repeats=partial)
-        if bank:
-            _check_bank_links(items_snap, links, partial)
-        rows, details = {}, {}
-        totals = Counter(matched=len(links), unparsed=len(missing), unlabeled=len(items_snap) - len(links))
+        if self.domain == FUZZY_DOMAIN:
+            links, missing = associate_fuzzy(items_snap, labels)
+            rows, details = {}, {}
+            totals = Counter(matched=len(links), unparsed=len(missing), unlabeled=len(items_snap) - len(links))
+            for item in items_snap:
+                key = item['mid']
+                if key in links:
+                    label = links[key]
+                    gold_text = str(label.get('gold_text') or '')
+                    matches = results_snap.get(key, [])
+                    row = dict(rows_snap[key])
+                    row['gold_text'] = gold_text
+                    passed = (not row.get('error')) and fuzzy_hit_matches_gold(matches, gold_text)
+                    row['verdict'] = 'pass' if passed else 'fail'
+                    rows[key] = row
+                    details[key] = [{
+                        'status': 'passed' if passed else 'failed',
+                        'gold_text': gold_text,
+                        'matched_text': row.get('matched_text', ''),
+                        'match_count': row.get('match_count', len(matches)),
+                        'matches': matches,
+                    }]
+                    totals.update(
+                        graded=1,
+                        passed=int(passed),
+                        failed_details=int(not passed),
+                        graded_messages=1,
+                        passed_messages=int(passed),
+                    )
+            for item in items_snap:
+                key = item['mid']
+                if key not in links:
+                    matches = results_snap.get(key, [])
+                    row = dict(rows_snap[key])
+                    row['gold_text'] = ''
+                    row['verdict'] = 'unlabeled'
+                    rows[key] = row
+                    details[key] = [{
+                        'status': 'raw',
+                        'gold_text': '',
+                        'matched_text': row.get('matched_text', ''),
+                        'match_count': row.get('match_count', len(matches)),
+                        'matches': matches,
+                    }]
+            for i, label in enumerate(missing):
+                key = f'u{i + 1}'
+                row = _row(label, key, 'missing', domain=FUZZY_DOMAIN)
+                gold_text = str(label.get('gold_text') or '')
+                row['gold_text'] = gold_text
+                rows[key] = row
+                details[key] = [{
+                    'status': 'unparsed',
+                    'gold_text': gold_text,
+                    'matched_text': '',
+                    'match_count': 0,
+                    'matches': [],
+                }]
+        else:
+            bank = self.domain == 'spot_bond' and any(_bank_label(label) for label in labels)
+            terminal = bool(items_snap and items_snap[0].get('terminal'))
+            if any(bool(label.get('terminal')) != terminal for label in labels):
+                raise BatchError(400, '原始消息和补充标注必须使用同一版本的输入列。')
+            partial = set() if terminal or self.domain == MONEY_DOMAIN or bank else None
+            links, missing = associate(items_snap, labels, partial_repeats=partial)
+            if bank:
+                _check_bank_links(items_snap, links, partial)
+            rows, details = {}, {}
+            totals = Counter(matched=len(links), unparsed=len(missing), unlabeled=len(items_snap) - len(links))
 
-        def clean_row(key):
-            return {k: v for k, v in rows_snap[key].items() if k not in ('label_warning', 'bank_input', 'bank_review')}
+            def clean_row(key):
+                return {k: v for k, v in rows_snap[key].items() if k not in ('label_warning', 'bank_input', 'bank_review')}
 
-        for item in items_snap:
-            key = item['mid']
-            if key in links:
-                rows[key] = clean_row(key)
-                if partial and key in partial:
-                    rows[key]['label_warning'] = '同文重复且仅部分标注，按出现顺序关联，请核对'
-                details[key] = self._grade(item, links[key]['gold'], results_snap[key])
-                _mark(rows[key], details[key], totals)
-                if self.domain == 'spot_bond':
-                    actual = business_snap[key] if business_snap.get(key) is not None else business_rows({'records': results_snap[key]})
-                    _review_spot(rows[key], item, links[key], actual, totals)
-        for item in items_snap:
-            key = item['mid']
-            if key not in links:
-                rows[key] = dict(clean_row(key), verdict='unlabeled')
-                details[key] = _plain(results_snap[key], fields=self.fields)
-                if self.domain == 'spot_bond':
-                    _count_original(totals, [], results_snap[key], failed=bool(rows[key].get('error')))
-        if terminal:
-            # 是否已对照不影响业务顺序。仅标注中存在的消息始终追加在原消息之后。
-            rows = {item['mid']: rows[item['mid']] for item in items_snap}
-        for i, item in enumerate(missing):
-            key = f'u{i + 1}'
-            rows[key] = _row(item, key, 'missing')
-            details[key] = _plain(item['gold'], missing=True, fields=self.fields)
-            if self.domain == 'spot_bond' and _bank_label(item):
-                totals['bank_unparsed'] += 1
-                rows[key]['bank_input'] = bool(item.get('bank_input'))
-                rows[key]['bank_review'] = {
-                    'status': 'unparsed', 'category': '未关联', 'bad': [], 'recovered': False,
-                    'observed_bad': [], 'replay': '未关联',
-                    'basis': '没有找到对应的原始消息，单列为未解析，不计入行方分母',
-                }
+            for item in items_snap:
+                key = item['mid']
+                if key in links:
+                    rows[key] = clean_row(key)
+                    if partial and key in partial:
+                        rows[key]['label_warning'] = '同文重复且仅部分标注，按出现顺序关联，请核对'
+                    details[key] = self._grade(item, links[key]['gold'], results_snap[key])
+                    _mark(rows[key], details[key], totals)
+                    if self.domain == 'spot_bond':
+                        actual = business_snap[key] if business_snap.get(key) is not None else business_rows({'records': results_snap[key]})
+                        _review_spot(rows[key], item, links[key], actual, totals)
+            for item in items_snap:
+                key = item['mid']
+                if key not in links:
+                    rows[key] = dict(clean_row(key), verdict='unlabeled')
+                    details[key] = _plain(results_snap[key], fields=self.fields)
+                    if self.domain == 'spot_bond':
+                        _count_original(totals, [], results_snap[key], failed=bool(rows[key].get('error')))
+            if terminal:
+                # 是否已对照不影响业务顺序。仅标注中存在的消息始终追加在原消息之后。
+                rows = {item['mid']: rows[item['mid']] for item in items_snap}
+            for i, item in enumerate(missing):
+                key = f'u{i + 1}'
+                rows[key] = _row(item, key, 'missing', domain=self.domain)
+                details[key] = _plain(item['gold'], missing=True, fields=self.fields)
+                if self.domain == 'spot_bond' and _bank_label(item):
+                    totals['bank_unparsed'] += 1
+                    rows[key]['bank_input'] = bool(item.get('bank_input'))
+                    rows[key]['bank_review'] = {
+                        'status': 'unparsed', 'category': '未关联', 'bad': [], 'recovered': False,
+                        'observed_bad': [], 'replay': '未关联',
+                        'basis': '没有找到对应的原始消息，单列为未解析，不计入行方分母',
+                    }
         budget = self._row_budget
         if budget is not None:
             with budget.lock:
@@ -2052,7 +3130,7 @@ class BatchRowBudget:
             len(job.rows)
             for svc in self._services
             for job in svc.jobs.values()
-            if job is exclude_job or job.phase not in ('completed', 'failed', 'ready')
+            if job is exclude_job or job.phase not in (*_TERMINAL_PHASES, 'ready')
         )
 
     def evict_expired_locked(self, *, exclude_job: BatchJob | None = None) -> None:
@@ -2061,14 +3139,14 @@ class BatchRowBudget:
             expired = [
                 k for k, j in svc.jobs.items()
                 if j is not exclude_job
-                and j.phase in ('completed', 'failed', 'ready')
+                and j.phase in (*_TERMINAL_PHASES, 'ready')
                 and (now - j.last_access) > svc.idle_ttl_seconds
             ]
             for k in expired:
                 svc.jobs.pop(k, None)
 
     def _pick_evictable_locked(self, *, exclude_job: BatchJob | None = None):
-        for phases in (('completed', 'failed'), ('ready',)):
+        for phases in (_TERMINAL_PHASES, ('ready',)):
             best = None
             best_access = None
             for svc in self._services:
@@ -2082,6 +3160,17 @@ class BatchRowBudget:
             if best is not None:
                 return best
         return None
+
+    def list_tasks(self) -> list[dict]:
+        with self.lock:
+            self.evict_expired_locked()
+            tasks = [
+                job.list_summary()
+                for svc in self._services
+                for job in svc.jobs.values()
+            ]
+        tasks.sort(key=lambda item: item.get('created_seq', 0), reverse=True)
+        return tasks
 
     def ensure_capacity_locked(self, incoming_rows: int, *, exclude_job: BatchJob | None = None) -> None:
         self.evict_expired_locked(exclude_job=exclude_job)
@@ -2107,7 +3196,7 @@ class BatchService:
     def __init__(
         self,
         parser_factory=None,
-        limit=8,
+        limit=32,
         *,
         domain='spot_bond',
         max_concurrent=None,
@@ -2115,10 +3204,18 @@ class BatchService:
         row_budget: BatchRowBudget | None = None,
         max_total_rows: int | None = None,
         replay_gateway=None,
+        allow_dify_fallback: bool = True,
     ):
         self.domain = domain
         self.replay_gateway = replay_gateway
-        self.factory = parser_factory or (lambda: configured_parser(domain=domain))
+        self.allow_dify_fallback = bool(allow_dify_fallback)
+        self._has_custom_factory = parser_factory is not None
+        if parser_factory is not None:
+            self.factory = parser_factory
+        elif domain == FUZZY_DOMAIN:
+            self.factory = lambda: configured_fuzzy_parser(tester_gateway=self.replay_gateway)
+        else:
+            self.factory = lambda: configured_parser(domain=domain)
         self.limit = limit
         self.halt_session_on_error = halt_session_on_error
         self.jobs = OrderedDict()
@@ -2147,7 +3244,7 @@ class BatchService:
                 f'单批消息行数（{incoming_rows}）超过系统允许的总行数上限（{self._row_budget.max_total_rows}），请拆分后再导入。',
             )
         self._row_budget.evict_expired_locked()
-        active_slots = sum(1 for j in self.jobs.values() if j.phase not in ('completed', 'failed', 'ready'))
+        active_slots = sum(1 for j in self.jobs.values() if j.phase not in (*_TERMINAL_PHASES, 'ready'))
         if active_slots >= self.limit:
             raise BatchError(409, '现有测试批次都在执行，请稍后再试。')
         if self._row_budget.pinned_rows_locked() + incoming_rows > self._row_budget.max_total_rows:
@@ -2156,8 +3253,8 @@ class BatchService:
                 f'当前运行中或排队批次已占用过多行数，暂无法容纳新增 {incoming_rows} 行（总上限 {self._row_budget.max_total_rows} 行），请等待现有批次完成后再试。',
             )
         while len(self.jobs) >= self.limit:
-            # 优先淘汰本域已完成/已失败/未开始批次，仅当所有槽位均在真实运行或排队时才报 409。
-            key = next((k for k, prior in self.jobs.items() if prior.phase in ('completed', 'failed')), None)
+            # 优先淘汰本域已完成/已失败/已停止/未开始批次，仅当所有槽位均在真实运行或排队时才报 409。
+            key = next((k for k, prior in self.jobs.items() if prior.phase in _TERMINAL_PHASES), None)
             if key is None:
                 key = next((k for k, prior in self.jobs.items() if prior.phase == 'ready'), None)
             if key is None:
@@ -2167,7 +3264,26 @@ class BatchService:
         if len(self.jobs) >= self.limit:
             raise BatchError(409, '现有测试批次都在执行，请稍后再试。')
 
-    def load(self, filename, data, mode='auto', trader='', *, identity_profile=None, deal_condition_rule=None):
+    def load(
+        self,
+        filename,
+        data,
+        mode='auto',
+        trader='',
+        *,
+        identity_profile=None,
+        deal_condition_rule=None,
+        top_k=5,
+        entity_types=None,
+    ):
+        if self.domain == FUZZY_DOMAIN:
+            k, types = validate_fuzzy_options(top_k, entity_types)
+            return self.register(
+                *import_fuzzy_workbook(filename, data, mode=mode),
+                filename=filename,
+                fuzzy_top_k=k,
+                fuzzy_entity_types=types,
+            )
         return self.register(
             *import_workbook(
                 filename, data, mode=mode, trader=trader, domain=self.domain, identity_profile=identity_profile,
@@ -2175,9 +3291,21 @@ class BatchService:
             trader=trader,
             identity_profile=identity_profile,
             deal_condition_rule=deal_condition_rule,
+            filename=filename,
         )
 
-    def register(self, mode, items, *, trader='', identity_profile=None, deal_condition_rule=None):
+    def register(
+        self,
+        mode,
+        items,
+        *,
+        trader='',
+        identity_profile=None,
+        deal_condition_rule=None,
+        filename='',
+        fuzzy_top_k=5,
+        fuzzy_entity_types=None,
+    ):
         job = BatchJob(
             mode,
             items,
@@ -2186,6 +3314,10 @@ class BatchService:
             trader=trader,
             identity_profile=identity_profile,
             deal_condition_rule=deal_condition_rule,
+            filename=filename,
+            fuzzy_top_k=fuzzy_top_k,
+            fuzzy_entity_types=fuzzy_entity_types,
+            allow_dify_fallback=self.allow_dify_fallback,
         )
         job._row_budget = self._row_budget
         with self.lock:
@@ -2205,9 +3337,54 @@ class BatchService:
                 job._row_budget = self._row_budget
             return job
 
+    def _fuzzy_factory_for_job(self, job):
+        if not self._has_custom_factory:
+            return lambda: configured_fuzzy_parser(
+                tester_gateway=self.replay_gateway,
+                top_k=job.fuzzy_top_k,
+                entity_types=job.fuzzy_entity_types,
+            )
+        factory = self.factory
+        try:
+            params = inspect.signature(factory).parameters
+            has_var_kw = any(p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values())
+            kwargs = {}
+            if has_var_kw or 'top_k' in params:
+                kwargs['top_k'] = job.fuzzy_top_k
+            if has_var_kw or 'entity_types' in params:
+                kwargs['entity_types'] = list(job.fuzzy_entity_types)
+            if kwargs:
+                return lambda: factory(**kwargs)
+        except (TypeError, ValueError):
+            pass
+        return factory
+
     def start(self, ident):
         job = self.get(ident)
+        if self.domain == FUZZY_DOMAIN:
+            return job.start(self._fuzzy_factory_for_job(job), self.serial)
         gateway = self.replay_gateway
-        if gateway is not None and (job.items[0].get('terminal') or _probe_gateway_replay(gateway)):
+        standalone_url_key = 'MSG_TESTER_MONEY_BATCH_DIFY_URL' if self.domain == MONEY_DOMAIN else 'MSG_TESTER_BATCH_DIFY_URL'
+        has_standalone_dify = bool(os.environ.get(standalone_url_key, '').strip())
+        if gateway is not None and (
+            job.items[0].get('terminal')
+            or _probe_gateway_replay(gateway)
+            or (self.allow_dify_fallback and not has_standalone_dify)
+        ):
             return job.start(lambda: ReceiverReplayParser(gateway, self.domain), self.serial)
         return job.start(self.factory, self.serial)
+
+    def stop(self, ident):
+        job = self.get(ident)
+        return job.stop()
+
+    def rerun(self, ident, *, capture_start_error=True):
+        job = self.get(ident)
+        job.reset_for_rerun()
+        try:
+            return self.start(ident)
+        except BatchError as exc:
+            if capture_start_error and exc.status != 409:
+                job.mark_start_failed(exc)
+                return job.snapshot()
+            raise

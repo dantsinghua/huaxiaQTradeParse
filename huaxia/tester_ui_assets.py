@@ -19,8 +19,13 @@ def render_batch_page(batch_html: bytes, tester_html: bytes) -> bytes:
         raise ValueError('跑批页缺少共享视图插槽')
     styles = _fragment(tester_html, b'<style>', b'</style>').replace(b':root {', b':host {', 1)
     cards = _fragment(tester_html, b'<!-- turn-cards:start -->', b'<!-- turn-cards:end -->')
+    es_cards = (
+        b'<div id="es-inspector-group" class="domain-inspector-group" style="display:none;flex-direction:column;gap:14px;">'
+        + _fragment(tester_html, b'<!-- es-cards:start -->', b'<!-- es-cards:end -->')
+        + b'</div>'
+    )
     code = b'\n'.join(
         _fragment(tester_html, b'/* turn-view:' + name + b':start */', b'/* turn-view:' + name + b':end */')
-        for name in (b'format', b'business', b'turn', b'inquiry', b'entities')
+        for name in (b'format', b'business', b'turn', b'inquiry', b'entities', b'fuzzy')
     )
-    return batch_html.replace(template, b'<style>' + styles + b'</style>' + cards).replace(functions, code)
+    return batch_html.replace(template, b'<style>' + styles + b'</style>' + cards + es_cards).replace(functions, code)
