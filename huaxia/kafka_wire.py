@@ -934,7 +934,10 @@ class PureKafkaProducer(_KafkaCluster):
                 if attempt == 3 or isinstance(exc, (TimeoutError, _ProduceOutcomeUnknown)):
                     raise
                 time.sleep(0.2)
-                routes = self._routes_for_topic(topic)
+                try:
+                    routes = self._routes_for_topic(topic)
+                except (TimeoutError, OSError) as route_exc:
+                    raise _ProduceNotSent(f'KAFKA_PRODUCE_NOT_SENT:{type(route_exc).__name__}') from route_exc
                 continue
             try:
                 (t_cnt,) = struct.unpack_from('>i', resp, 0)
@@ -966,7 +969,10 @@ class PureKafkaProducer(_KafkaCluster):
                     self._topic_routes.pop(topic, None)
                 if attempt < 3:
                     time.sleep(0.2)
-                    routes = self._routes_for_topic(topic)
+                    try:
+                        routes = self._routes_for_topic(topic)
+                    except (TimeoutError, OSError) as route_exc:
+                        raise _ProduceNotSent(f'KAFKA_PRODUCE_NOT_SENT:{type(route_exc).__name__}') from route_exc
                     continue
             raise KafkaWireError(f'KAFKA_PRODUCE_ERROR:code={err_code},topic={topic},ver={p_ver}')
         raise KafkaWireError(f'KAFKA_PRODUCE_EXHAUSTED:{topic}')

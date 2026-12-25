@@ -285,7 +285,8 @@ class Batch4ReceiverAndWebTests(unittest.TestCase):
 
         custom_dsl = self.tmp_path / 'custom-spot.yaml'
         custom_dsl.write_bytes((ROOT / 'dify/huaxia-spot-bond-context.yml').read_bytes())
-        code_ok2, resp_ok2, _ = self._http_json(
+        # P0-B3: 默认生产白名单不包含临时目录 /tmp，必须通过 DIFY_ALLOWED_DSL_DIRS 显式授权后才允许切换
+        code_denied, resp_denied, _ = self._http_json(
             self.rec_url,
             'POST',
             '/v1/workflows/config',
@@ -294,14 +295,39 @@ class Batch4ReceiverAndWebTests(unittest.TestCase):
                 'workflows': {'spot_bond': {'dsl_path': str(custom_dsl)}},
             },
         )
-        self.assertEqual(code_ok2, 200)
-        self.assertEqual(resp_ok2['workflows']['spot_bond']['dsl']['dsl_name'], 'custom-spot.yaml')
+        self.assertEqual(code_denied, 422)
+        self.assertIn('DIFY_DSL_PATH_FORBIDDEN', resp_denied.get('error', ''))
 
-        # 验证 get_or_compile_dsl_executor 按 (domain, resolved, mtime_ns, size) 命中缓存，无需重复 read_bytes
-        self.assertGreater(len(_DSL_STAT_CACHE), 0)
-        with patch.object(Path, 'read_bytes', side_effect=AssertionError('should hit stat cache without reading 2MB file')):
-            cached_exec = get_or_compile_dsl_executor(custom_dsl, domain='spot_bond')
-            self.assertEqual(cached_exec.dsl_name, 'custom-spot.yaml')
+        with patch.dict(os.environ, {'DIFY_ALLOWED_DSL_DIRS': str(self.tmp_path)}):
+            code_ok2, resp_ok2, _ = self._http_json(
+                self.rec_url,
+                'POST',
+                '/v1/workflows/config',
+                {
+                    'persist_env': False,
+                    'workflows': {'spot_bond': {'dsl_path': str(custom_dsl)}},
+                },
+            )
+            self.assertEqual(code_ok2, 200)
+            self.assertEqual(resp_ok2['workflows']['spot_bond']['dsl']['dsl_name'], 'custom-spot.yaml')
+
+            # 验证 get_or_compile_dsl_executor 按 (domain, resolved, mtime_ns, size) 命中缓存，无需重复 read_bytes
+            self.assertGreater(len(_DSL_STAT_CACHE), 0)
+            with patch.object(Path, 'read_bytes', side_effect=AssertionError('should hit stat cache without reading 2MB file')):
+                cached_exec = get_or_compile_dsl_executor(custom_dsl, domain='spot_bond')
+                self.assertEqual(cached_exec.dsl_name, 'custom-spot.yaml')
+
+        # 恢复仓库内白名单 DSL 路径，确保后续步骤校验不受临时目录退出白名单影响
+        code_restore, _, _ = self._http_json(
+            self.rec_url,
+            'POST',
+            '/v1/workflows/config',
+            {
+                'persist_env': False,
+                'workflows': {'spot_bond': {'dsl_path': 'dify/huaxia-spot-bond-context.yml'}},
+            },
+        )
+        self.assertEqual(code_restore, 200)
 
         # 2) 拦截敏感目录、相对路径 .. 越界、控制字符、非 .yml/.yaml 后缀、以及非 Dify Workflow YAML（严禁送入 exec）
         non_dify_yml = self.tmp_path / 'evil_non_dsl.yml'
@@ -597,7 +623,7 @@ class Batch4ReceiverAndWebTests(unittest.TestCase):
 
         dsl_file = self.tmp_path / 'console_reexported.yml'
         dsl_file.write_text(reexported_yaml, encoding='utf-8')
-        executor = DifyDslNodeExecutor(dsl_file, domain='spot_bond')
+        executor = DifyDslNodeExecutor(dsl_file, domain='spot_bond', allow_temp_dir=True)
         tp_out = executor._call_node('textprompt')
         self.assertEqual(tp_out, {'security_blocked': 'no', 'note': 'hello world'})
         out, tag = executor.execute_spot_bond({'message_id': 'reexp-1', 'conversation_id': 'c1', 'raw_text': 'hi'}, None, [])
@@ -787,7 +813,9 @@ class Batch4ReceiverAndWebTests(unittest.TestCase):
         with patch.object(self.hub, 'parse_batch', side_effect=RuntimeError('TRANSIENT_DIFY_DOWN')):
             c_fail, r_fail, _ = self._http_json(self.rec_url, 'POST', '/v1/qidian/batches', retry_payload)
             self.assertEqual(c_fail, 500)
-            self.assertIn('TRANSIENT_DIFY_DOWN', r_fail.get('error', ''))
+            # P1-B8: 500 错误对外脱敏返回通用错误码，禁止泄漏内部异常栈或详情
+            self.assertEqual(r_fail.get('error'), 'INTERNAL_ERROR')
+            self.assertNotIn('TRANSIENT_DIFY_DOWN', json.dumps(r_fail, ensure_ascii=False))
 
         # 确认失败批次未污染完成缓存，也无残留 inflight
         self.assertNotIn(('seat-b4', retry_batch_id), self.hub._qidian_batches)

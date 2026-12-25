@@ -518,6 +518,8 @@ def _take_quote(message, before, target):
     terms = quote.get('fields') or {}
     subj = _target_dir_subject(raw, message, before)
     explicit = engine._direction_from_source(message, subj)
+    if terms.get('funding_direction') is None and not am_reference(message)[0]:
+        return None
     if explicit and explicit != terms.get('funding_direction'):
         return _held(message, before, 'REFERENCE_TARGET_CONFLICT')
     accounts = {}

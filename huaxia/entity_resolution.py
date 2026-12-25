@@ -574,7 +574,11 @@ def classify_message_entities(message, snapshot, _prepared=None):
                 continue
             if end < len(raw) and raw[end - 1].isascii() and raw[end - 1].isalnum() and raw[end].isascii() and raw[end].isalnum():
                 continue
-            suffix = re.match('(?:第)?[0-9零〇一二两三四五六七八九十百千万]+(?:年|期|号)?|[A-Za-z](?:类|份额)', raw[end:])
+            suffix = re.match(
+                r'(?:(?:第)?(?!(?:\d+(?:\.\d+)?|[零〇一二两三四五六七八九十百千]+)\s*(?:万|亿|元|块|bp|%))(?:[0-9]+|[零〇一二两三四五六七八九十百千万]+)(?:年|期|号)(?!\s*(?:万|亿|元|块|bp|%))|[A-Za-z](?:类|份额))',
+                raw[end:],
+                re.I,
+            )
             if suffix:
                 end += suffix.end()
             spans.append((start, end, {}))

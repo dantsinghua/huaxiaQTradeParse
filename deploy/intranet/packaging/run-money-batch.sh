@@ -3,7 +3,7 @@
 # 说明：优先使用同目录或相邻离线包内置的 CPython 3.12（开启 -I -S -B 完全隔离宿主机环境），无需目标机预装 Python 或第三方包。
 set -eu
 
-BASE=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
+BASE=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd -P)
 cd "$BASE"
 
 PKG_BASENAME=$(basename -- "$BASE")

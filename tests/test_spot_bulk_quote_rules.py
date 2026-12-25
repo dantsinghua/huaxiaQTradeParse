@@ -318,8 +318,8 @@ class BulkQuoteRulesTest(unittest.TestCase):
 
     def test_note_and_clearing_options_remain_local_to_one_bond(self):
         out = self._parse_rounds(
-            '2.6Y 102911101.IB 29云北MTN011 2.31(* OCO) 750 / 2.28 930\n'
-            '2.7Y 102911102.IB 29云北MTN012 2.41 600 / 2.35(* +0 +1) 860'
+            '2.6Y 102911101.IB 25云北MTN011 2.31(* OCO) 750 / 2.28 930\n'
+            '2.7Y 102911102.IB 25云北MTN012 2.41 600 / 2.35(* +0 +1) 860'
         )
         first, second = (q['fields'] for q in out.result['quote_results'])
         self.assertEqual((first['oco_flag'], second['oco_flag']), ('1', '0'))
@@ -379,9 +379,9 @@ class BulkQuoteRulesTest(unittest.TestCase):
 
     def test_mixed_length_offer_rows_and_time_stamped_update(self):
         rows, tail = parse_market_quotes(
-            'ofr\n29云北MTN001 700 2.21%\n'
-            '1.6Y 102910102.IB 29云北MTN002 2.4/ofr* --/3000* AA/-- 中债估值:2.2 10:11:12 2.18 ofr 3k\n'
-            '29云北MTN003 800 2.17%'
+            'ofr\n25云北MTN001 700 2.21%\n'
+            '1.6Y 102910102.IB 25云北MTN002 2.4/ofr* --/3000* AA/-- 中债估值:2.2 10:11:12 2.18 ofr 3k\n'
+            '25云北MTN003 800 2.17%'
         )
         self.assertFalse(tail)
         self.assertEqual([(q['quote_side'], q['bid_yield_pct'], q['ofr_yield_pct'],
@@ -390,8 +390,8 @@ class BulkQuoteRulesTest(unittest.TestCase):
 
     def test_trailing_update_on_bilateral_quote_keeps_the_other_side(self):
         rows, _ = parse_market_quotes(
-            '2.6Y 102911101.IB 29云北MTN011 2.4/2.3 800/900 中债估值:2.2 11:12:13 2.27ofr\n'
-            '2.7Y 102911102.IB 29云北MTN012 --/-- --/-- 中债估值:2.28'
+            '2.6Y 102911101.IB 25云北MTN011 2.4/2.3 800/900 中债估值:2.2 11:12:13 2.27ofr\n'
+            '2.7Y 102911102.IB 25云北MTN012 --/-- --/-- 中债估值:2.28'
         )
         self.assertEqual(len(rows), 1)
         self.assertEqual((rows[0]['bid_yield_pct'], rows[0]['ofr_yield_pct'],
@@ -400,9 +400,9 @@ class BulkQuoteRulesTest(unittest.TestCase):
 
     def test_one_sided_trailing_amount_and_maturity_prefix(self):
         rows, _ = parse_market_quotes(
-            '2.6Y 102911101.IB 29云北MTN011 --/2.3* 800*+900*\n'
-            '2.7Y 102911102.IB 29云北MTN012 2.4/2.2 400/--\n'
-            '2.9Y 102911103.IB 29云北MTN013 到期2.27% ofr 4k'
+            '2.6Y 102911101.IB 25云北MTN011 --/2.3* 800*+900*\n'
+            '2.7Y 102911102.IB 25云北MTN012 2.4/2.2 400/--\n'
+            '2.9Y 102911103.IB 25云北MTN013 到期2.27% ofr 4k'
         )
         self.assertEqual(len(rows), 3)
         self.assertEqual(rows[0]['ofr_volume_parts_wan'], [800, 900])
@@ -413,21 +413,21 @@ class BulkQuoteRulesTest(unittest.TestCase):
 
     def test_offer_amount_less_than_100_after_the_yield(self):
         rows, _ = parse_market_quotes(
-            'Ofr 2.5Y 102911101.IB 29云北MTN011 2.4* 票面3.0% 33\n'
-            'Ofr 1.2Y 102911102.IB 29云北MTN012 2.3* 票面2.9% 67'
+            'Ofr 2.5Y 102911101.IB 25云北MTN011 2.4* 票面3.0% 33\n'
+            'Ofr 1.2Y 102911102.IB 25云北MTN012 2.3* 票面2.9% 67'
         )
         self.assertEqual([(q['ofr_yield_pct'], q['ofr_volume_wan']) for q in rows],
                          [(2.4, 33), (2.3, 67)])
 
     def test_bargain_flag_in_one_annotation_stays_on_its_side(self):
-        flags = extract_bilateral_side_flags('2.6Y 102911101.IB 29云北MTN011 2.31(* OCO) 750 / 2.28 930')
+        flags = extract_bilateral_side_flags('2.6Y 102911101.IB 25云北MTN011 2.31(* OCO) 750 / 2.28 930')
         self.assertEqual((flags['bid_bargain_flag'], flags['ofr_bargain_flag']), ('1', '0'))
 
     def test_missing_bid_slot_in_tab_separated_table_preserves_column_order(self):
         rows, _ = parse_market_quotes(
             '代码\t简称\t评级\t估值\tBid\tOfr\t量\n'
-            '102911101.IB\t29云北MTN011\tAAA\t2.50\t\t2.40\t700\n'
-            '102911102.IB\t29云北MTN012\tAAA\t2.51\t2.60\t\t550'
+            '102911101.IB\t25云北MTN011\tAAA\t2.50\t\t2.40\t700\n'
+            '102911102.IB\t25云北MTN012\tAAA\t2.51\t2.60\t\t550'
         )
         self.assertEqual([(q['bid_yield_pct'], q['ofr_yield_pct']) for q in rows],
                          [(None, 2.4), (2.6, None)])
@@ -438,7 +438,7 @@ class BulkQuoteRulesTest(unittest.TestCase):
         msg = {
             'message_id': 'tabular-currency', 'conversation_id': 'bulk-isolation',
             'sender_id': 'test', 'message_direction': 'received', 'our_direction': 'bid',
-            'raw_text': '代码 简称 估值 bid ofr 量\n102911101.IB 29云北MTN011 2.4 2.5 99.3元 750',
+            'raw_text': '代码 简称 估值 bid ofr 量\n102911101.IB 25云北MTN011 2.4 2.5 99.3元 750',
         }
         out = driver.parse(msg, {})
         builder = SpotBusinessSheetBuilder()

@@ -142,18 +142,50 @@ def ws_read_frame(
 
 class _WsClientSubscriber:
     def __init__(self, *, domain_filter: str = '', session_filter: str = '', topic_filter: str = '') -> None:
-        self.domain_filter = domain_filter
-        self.session_filter = session_filter
-        self.topic_filter = topic_filter
+        self._filters: tuple[str, str, str] = (domain_filter, session_filter, topic_filter)
         self.out_queue: queue.Queue[dict[str, Any] | None] = queue.Queue(maxsize=1024)
         self.closed = False
 
+    @property
+    def domain_filter(self) -> str:
+        return self._filters[0]
+
+    @domain_filter.setter
+    def domain_filter(self, value: str) -> None:
+        _, s, t = self._filters
+        self._filters = (value, s, t)
+
+    @property
+    def session_filter(self) -> str:
+        return self._filters[1]
+
+    @session_filter.setter
+    def session_filter(self, value: str) -> None:
+        d, _, t = self._filters
+        self._filters = (d, value, t)
+
+    @property
+    def topic_filter(self) -> str:
+        return self._filters[2]
+
+    @topic_filter.setter
+    def topic_filter(self, value: str) -> None:
+        d, s, _ = self._filters
+        self._filters = (d, s, value)
+
+    def set_filters(self, domain_filter: str, session_filter: str, topic_filter: str) -> tuple[str, str, str]:
+        """以不可变三元组原子替换过滤条件，避免并发广播读到撕裂状态。"""
+        triple = (domain_filter, session_filter, topic_filter)
+        self._filters = triple
+        return triple
+
     def matches(self, ev: dict[str, Any]) -> bool:
-        if self.domain_filter and ev.get('domain') != self.domain_filter:
+        domain_f, session_f, topic_f = self._filters
+        if domain_f and ev.get('domain') != domain_f:
             return False
-        if self.session_filter and ev.get('session_id') != self.session_filter:
+        if session_f and ev.get('session_id') != session_f:
             return False
-        if self.topic_filter and ev.get('topic') != self.topic_filter:
+        if topic_f and ev.get('topic') != topic_f:
             return False
         return True
 
@@ -166,7 +198,7 @@ class _WsClientSubscriber:
             try:
                 self.out_queue.get_nowait()
                 self.out_queue.put_nowait(msg)
-            except queue.Empty:
+            except (queue.Empty, queue.Full):
                 pass
 
 
@@ -459,7 +491,10 @@ class MqWebSocketStreamHub:
 
         ws_msg = {'type': 'mq_event', 'ordered_by': 'sendTime_asc', 'event': ev_with_seq}
         for sub in subs:
-            sub.push(ws_msg)
+            try:
+                sub.push(ws_msg)
+            except Exception:  # noqa: BLE001 - 单订阅者异常不得中断其余订阅者广播
+                self.logger.warning('[KAFKA-WS] failed to push event to subscriber', exc_info=True)
 
     def snapshot_events(
         self,
@@ -575,13 +610,15 @@ class MqWebSocketStreamHub:
                         if isinstance(cmd, dict):
                             act = cmd.get('action')
                             if act == 'subscribe':
-                                sub.domain_filter = str(cmd.get('domain') or '').strip()
-                                sub.session_filter = str(cmd.get('session_id') or '').strip()
-                                sub.topic_filter = str(cmd.get('topic') or '').strip()
+                                new_dom, new_sid, new_top = sub.set_filters(
+                                    str(cmd.get('domain') or '').strip(),
+                                    str(cmd.get('session_id') or '').strip(),
+                                    str(cmd.get('topic') or '').strip(),
+                                )
                                 snap = self.snapshot_events(
-                                    domain=sub.domain_filter,
-                                    session_id=sub.session_filter,
-                                    topic=sub.topic_filter,
+                                    domain=new_dom,
+                                    session_id=new_sid,
+                                    topic=new_top,
                                     limit=cmd.get('limit', 300),
                                 )
                                 sub.push({

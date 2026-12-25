@@ -39,6 +39,8 @@ ASSETS = (
     'huaxia/tester_batch_ui.html',
     'dify/huaxia-spot-bond-context.yml',
     'dify/huaxia-context.yml',
+    'deploy/dify/bank_model.json',
+    'scripts/rebind_dify_model.py',
     'datasets/ocr/ocr_synonyms.json',
     'deploy/intranet/runtime/entity_index.json',
     'deploy/intranet/runtime/schema.unified.mysql.sql',
@@ -46,6 +48,10 @@ ASSETS = (
     'schemas/contract.json',
     'schemas/context-contract.json',
     'schemas/quote-conditions.json',
+)
+BANK_WORKFLOW_ASSETS = (
+    ('examples/dify/compact-bank/huaxia-spot-bond-context.yml', 'dify/compact-bank/huaxia-spot-bond-context.yml'),
+    ('examples/dify/compact-bank/huaxia-context.yml', 'dify/compact-bank/huaxia-context.yml'),
 )
 
 
@@ -169,6 +175,8 @@ def install_services(root: Path) -> None:
             write_text_file(root / rel, '')
         else:
             copy_file(ROOT / rel, root / rel, executable=False)
+    for src_rel, dst_rel in BANK_WORKFLOW_ASSETS:
+        copy_file(ROOT / src_rel, root / dst_rel, executable=False)
     (root / 'datasets/es_sync_samples').mkdir(parents=True, exist_ok=True)
     for sample in sorted((ROOT / 'datasets/es_sync_samples').glob('hx_yingmi_*')):
         if sample.is_file() and sample.suffix in ('.txt', '.ok'):
@@ -262,6 +270,8 @@ def check_layout(root: Path) -> None:
             raise ValueError('CHECK_FOR_LOCAL_CONFIGURATION ' + str(rel))
     if len(list((root / 'dify').glob('*.yml'))) != 2:
         raise ValueError('WORKFLOW_COUNT')
+    if len(list((root / 'dify/compact-bank').glob('*.yml'))) != 2:
+        raise ValueError('BANK_WORKFLOW_COUNT')
 
 
 def portable_member(info: tarfile.TarInfo) -> tarfile.TarInfo:
@@ -313,6 +323,7 @@ def build(
             'components': ['msg_receiver:18181', 'msg_tester_web:18182', 'dify-dsl'],
             'dependencies': locked,
             'workflows': {p.name: sha256_file(p) for p in (root / 'dify').glob('*.yml')},
+            'bank_workflows': {p.name: sha256_file(p) for p in sorted((root / 'dify/compact-bank').glob('*.yml'))},
         }
         if native:
             version['native'] = native

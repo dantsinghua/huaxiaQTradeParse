@@ -5,7 +5,7 @@
 ## 首次部署
 
 1. 核对外部 .sha256，将归档解压在服务账号可读的位置，进入 Huaxia-Receiver-Linux-x86_64 目录执行以下命令。保留本目录层级。
-2. 把 dify/huaxia-context.yml 导入已有 Dify，核对文本和视觉节点使用行内可用模型及对应提供方，发布工作流，记录已发布应用名称和该应用的 API Key。随包 DSL 默认应用名称为「华夏资金上下文识别」，模型别名为 Qwen3.8-27B。行内重命名应用后，环境配置应同步。工作流按应用 Key 路由。
+2. 优先把 `dify/compact-bank/huaxia-context.yml`（现券对应 `dify/compact-bank/huaxia-spot-bond-context.yml`）直接导入行内 Dify 1.18 并发布。该行内发布版已按 `deploy/dify/bank_model.json` 预绑定模型名/供应商、`enable_thinking=false` 及原生 `structured_output` 校验与一次纠正链路，**无需在 Dify 界面手工下拉切换模型**（避免手切清空结构化输出模板）。若后续模型名变更，请先使用 `scripts/rebind_dify_model.py --config deploy/dify/bank_model.json` 一键重绑定再导入。记录已发布应用名称与该应用的 API Key 并同步至环境配置；工作流按应用 Key 路由。
 3. 使用运维保管的真实值填入 receiver.env 或由服务管理器注入同名环境变量。进程环境优先。配置文件每行 KEY=value，支持成对引号，值内的反斜线和美元符按字面保留。
 4. 在指定业务库中显式执行一次 init-schema，或由 DBA 在同一指定库依次运行 runtime/schema.mysql.sql 和 runtime/schema.extra.mysql.sql。建表账号需 CREATE 和外键 REFERENCES 权限；日常账号需业务表的 SELECT、INSERT、UPDATE 权限，以及可见的表元数据。服务启动只检查表结构。SQL 保留已有数据。
 5. 启动接收端，检查接收心跳、解析、投递三个阶段。

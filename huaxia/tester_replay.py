@@ -8,8 +8,10 @@ import logging
 import os
 import re
 import secrets
+import sqlite3
 import threading
 import time
+import urllib.error
 
 from huaxia.context_client import (
     DIFY_MAX_ATTEMPTS, DIFY_MODEL_OUTPUT_RETRIES, DIFY_QUOTA_EXHAUSTED, DifyRunError, _redact_secrets,
@@ -25,6 +27,15 @@ WORKFLOW_RESULT_ERRORS = frozenset({
     'DIFY_BUSINESS_ROWS_REQUIRED', 'DIFY_BLOCKED_RESULT_INVALID',
     'MONEY_WORKFLOW_ROWS_INVALID', 'MONEY_ROW_LINKS_MISMATCH', 'MONEY_WORKFLOW_ROWS_BLOCKED',
     'MONEY_DEAL_PROOF_INVALID',
+})
+
+_SAFE_REPLAY_DIFY_CODES = frozenset({
+    'unauthorized', 'invalid_api_key', 'access_denied', 'forbidden',
+    'not_found', 'workflow_not_found', 'workflow_not_published', 'app_unavailable',
+    'too_many_requests', 'rate_limit_exceeded', 'quota_exceeded', 'provider_quota_exceeded',
+    'invalid_param', 'payload_too_large', 'not_workflow_app', 'internal_server_error',
+    'dify_circuit_open', 'dify_circuit_half_open_busy', 'non_json_error',
+    'structured_output_invalid',
 })
 
 
@@ -236,10 +247,52 @@ class ReplayRegistry:
             return 200, {'turn': turn}
         except ReplayChanged as exc:
             return 409, {'error': 'REPLAY_WORKFLOW_CHANGED', 'run_id': exc.run_id, 'workflow_id': exc.workflow_id}
-        except (DifyRunError, http.client.HTTPException, ConnectionError, TimeoutError, ValueError, OSError, RuntimeError, KeyError, TypeError, AttributeError) as exc:
+        except (KeyError, TypeError, AttributeError, ZeroDivisionError, sqlite3.Error) as exc:
             run_id = workflow_error_id(getattr(exc, 'run_id', None))
             workflow_id = workflow_error_id(getattr(exc, 'workflow_id', None))
-            logging.getLogger(__name__).warning('Replay failed type=%s run=%s', type(exc).__name__, run_id)
+            safe_detail = _redact_secrets(str(exc))[:160]
+            logging.getLogger(__name__).error(
+                'Replay internal error domain=%s mid=%s type=%s run=%s wf=%s detail=%s',
+                scope.domain, key[1], type(exc).__name__, run_id or '-', workflow_id or '-', safe_detail,
+                exc_info=True,
+            )
+            return 500, {'error': 'REPLAY_INTERNAL_ERROR', 'run_id': run_id, 'workflow_id': workflow_id}
+        except (DifyRunError, http.client.HTTPException, urllib.error.URLError, ConnectionError, TimeoutError, ValueError, OSError, RuntimeError) as exc:
+            run_id = workflow_error_id(getattr(exc, 'run_id', None))
+            workflow_id = workflow_error_id(getattr(exc, 'workflow_id', None))
+            raw_status = getattr(exc, 'http_status', None)
+            if raw_status is None:
+                raw_status = getattr(exc, 'code', None)
+            http_status = (
+                raw_status
+                if isinstance(raw_status, int) and not isinstance(raw_status, bool) and 400 <= raw_status <= 599
+                else None
+            )
+            raw_code = str(getattr(exc, 'dify_code', '') or '').strip().lower()
+            if not raw_code and isinstance(exc, DifyRunError) and str(exc).strip().lower() in _SAFE_REPLAY_DIFY_CODES:
+                raw_code = str(exc).strip().lower()
+            safe_dify_code = raw_code if raw_code in _SAFE_REPLAY_DIFY_CODES else ''
+            exc_status = str(getattr(exc, 'status', '') or '').strip()
+            safe_detail = _redact_secrets(str(exc))[:160]
+            log = logging.getLogger(__name__)
+            # 非白名单的普通 RuntimeError（非 DifyRunError 且无白名单工作流/HTTP/额度错误特征）归类为内部程序错误
+            if (type(exc) is RuntimeError
+                    and str(exc) not in WORKFLOW_RESULT_ERRORS
+                    and str(exc) != 'TESTER_DIFY_REQUIRED'
+                    and not is_dify_quota_exhausted(exc)
+                    and http_status is None
+                    and not safe_dify_code):
+                log.error(
+                    'Replay internal error domain=%s mid=%s type=%s run=%s wf=%s detail=%s',
+                    scope.domain, key[1], type(exc).__name__, run_id or '-', workflow_id or '-', safe_detail,
+                    exc_info=True,
+                )
+                return 500, {'error': 'REPLAY_INTERNAL_ERROR', 'run_id': run_id, 'workflow_id': workflow_id}
+            log.warning(
+                'Replay failed domain=%s mid=%s type=%s http_status=%s dify_code=%s status=%s run=%s wf=%s detail=%s',
+                scope.domain, key[1], type(exc).__name__, http_status or '-', safe_dify_code or '-',
+                exc_status or '-', run_id or '-', workflow_id or '-', safe_detail,
+            )
             if is_dify_quota_exhausted(exc):
                 return 429, {'error': DIFY_QUOTA_EXHAUSTED, 'run_id': run_id, 'workflow_id': workflow_id}
             failure = {'error': 'REPLAY_FAILED', 'run_id': run_id, 'workflow_id': workflow_id}
@@ -248,7 +301,21 @@ class ReplayRegistry:
                 field = getattr(exc, 'output_field', '')
                 if field in ('result_json', 'state_json'):
                     failure['output_field'] = field
+            if http_status is not None:
+                failure['http_status'] = http_status
+            if safe_dify_code:
+                failure['dify_code'] = safe_dify_code
             return 502, failure
+        except Exception as exc:  # noqa: BLE001 - 非白名单内部异常统一返回 500 REPLAY_INTERNAL_ERROR
+            run_id = workflow_error_id(getattr(exc, 'run_id', None))
+            workflow_id = workflow_error_id(getattr(exc, 'workflow_id', None))
+            safe_detail = _redact_secrets(str(exc))[:160]
+            logging.getLogger(__name__).error(
+                'Replay internal error domain=%s mid=%s type=%s run=%s wf=%s detail=%s',
+                scope.domain, key[1], type(exc).__name__, run_id or '-', workflow_id or '-', safe_detail,
+                exc_info=True,
+            )
+            return 500, {'error': 'REPLAY_INTERNAL_ERROR', 'run_id': run_id, 'workflow_id': workflow_id}
         finally:
             try:
                 if data.get('last_message') is True:

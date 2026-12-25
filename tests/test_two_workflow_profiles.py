@@ -1,30 +1,31 @@
-"""逐节点核对两组 Dify 1.18 发布配置。"""
+"""逐节点核对本地 shim 与行内发布版两套 Dify 1.18 配置。"""
+import json
 from pathlib import Path
 
 import pytest
 import yaml
 
-from scripts.build_shim_workflows import build, FILES, MODEL
+from scripts.build_shim_workflows import FILES, MODEL, bank_model_config, build
 
 
 @pytest.mark.parametrize('domain', ['spot', 'money'])
 def test_profiles_have_identical_routing_and_validation(domain):
-    template = yaml.load((Path('dify') / FILES[domain]).read_bytes(),
-                         Loader=getattr(yaml, 'CSafeLoader', yaml.SafeLoader))
-    names = {n['data']['model']['name'] for n in template['workflow']['graph']['nodes']
-             if n['data']['type'] == 'llm'}
+    cfg = bank_model_config()
     bank = build(domain, profile='bank')['workflow']['graph']
     shim = build(domain, profile='shim')['workflow']['graph']
-    assert MODEL not in names
     keys = set()
     for n in bank['nodes']:
         node = n['data']
         if node['type'] == 'llm':
-            assert node['model']['name'] in names
+            is_ocr = n['id'] == 'ocr'
+            assert node['model']['name'] == cfg['vision_model' if is_ocr else 'model']
+            assert node['model']['provider'] == cfg['vision_provider' if is_ocr else 'provider']
             node['model']['name'] = MODEL
+            node['model']['provider'] = 'langgenius/openai_api_compatible/openai_api_compatible'
         elif node['type'] == 'code':
             keys.add(n['id'])
     assert any(k.endswith('check') for k in keys)
+    # 除模型绑定外（提示词、结构化输出模板、思考参数、校验与纠正链路）两套配置完全一致
     assert bank == shim
 
 

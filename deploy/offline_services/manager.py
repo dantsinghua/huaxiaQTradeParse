@@ -33,6 +33,20 @@ SERVICES = ('receiver', 'web')
 SCRIPTS = {'receiver': 'msg_receiver_service.py', 'web': 'msg_tester_web.py'}
 PREFIX = {'receiver': 'msg_receiver', 'web': 'msg_tester_web'}
 PORT_KEYS = {'receiver': 'MSG_RECEIVER_PORT', 'web': 'MSG_TESTER_PORT'}
+SIGNATURE_SPECS = {
+    'receiver': (
+        b'MsgReceiverHTTPServer',
+        b'class MsgReceiverHTTPServer',
+        ('huaxia/msg_receiver/http_server.py',),
+        ('huaxia/msg_receiver/runtime.py',),
+    ),
+    'web': (
+        b'TesterWebHTTPServer',
+        b'class TesterWebHTTPServer',
+        ('huaxia/msg_tester_web/http_server.py', 'huaxia/msg_tester_web/server.py'),
+        ('huaxia/msg_tester_web/runtime.py', 'huaxia/msg_tester_web/cli.py'),
+    ),
+}
 DEFAULT = {'receiver': 18181, 'web': 18182}
 LINK_PORT = 'MSG_TESTER_INTERNAL_PORT'
 LINK_KEY = 'MSG_TESTER_INTERNAL_KEY'
@@ -483,6 +497,30 @@ def parents():
     return family
 
 
+def verify_service_signature(name, root, entry):
+    """薄门面 + 子包双验真：入口文件名与目标服务符号须匹配，且类定义与端口配置键须存在于入口或对应子包中。"""
+    if name not in SIGNATURE_SPECS or not entry.is_file():
+        return False
+    if entry.name != SCRIPTS[name] or entry.parent.name != 'huaxia':
+        return False
+    symbol, class_def, class_subpaths, port_subpaths = SIGNATURE_SPECS[name]
+    port_key = PORT_KEYS[name].encode()
+    src = entry.read_bytes()
+    if symbol not in src:
+        return False
+
+    def _has_marker(marker, subpaths):
+        if marker in src:
+            return True
+        for rel in subpaths:
+            candidate = root / rel
+            if candidate.is_file() and marker in candidate.read_bytes():
+                return True
+        return False
+
+    return _has_marker(class_def, class_subpaths) and _has_marker(port_key, port_subpaths)
+
+
 def identify(name, pid):
     """只接受本用户的 Python 主程序。忽略参数中提到文件名的其他进程。"""
     proc = PROC / str(pid)
@@ -513,9 +551,7 @@ def identify(name, pid):
     root = entry.parent.parent
     if not (root / (PREFIX[name] + '.env.example')).is_file() or not (root / 'huaxia/__init__.py').is_file():
         return None
-    src = entry.read_bytes()
-    expected_class = b'class MsgReceiverHTTPServer' if name == 'receiver' else b'class TesterWebHTTPServer'
-    if expected_class not in src or PORT_KEYS[name].encode() not in src:
+    if not verify_service_signature(name, root, entry):
         return None
     return Process(pid, int(fields[19]), root)
 

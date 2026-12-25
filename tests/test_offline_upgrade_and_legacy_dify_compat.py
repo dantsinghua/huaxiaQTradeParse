@@ -203,7 +203,7 @@ class OfflineUpgradeAndLegacyDifyCompatTests(unittest.TestCase):
                 ):
                     p = td / Path(member).name
                     p.write_bytes(zf.read(member))
-                    executors[dom] = get_or_compile_dsl_executor(p, domain=dom)
+                    executors[dom] = get_or_compile_dsl_executor(p, domain=dom, allow_temp_dir=True)
 
         spot_srv = _LegacyR2DifyServer('spot_bond', executors['spot_bond'])
         money_srv = _LegacyR2DifyServer('money_market', executors['money_market'])

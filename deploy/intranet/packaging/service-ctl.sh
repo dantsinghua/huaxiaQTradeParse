@@ -5,7 +5,7 @@
 #       优雅启停、状态巡检、模块化日志查看，以及可选的用户级 crontab / systemd --user 自愈注册。
 set -eu
 
-BASE=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
+BASE=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd -P)
 cd "$BASE"
 
 RUN_DIR=${HUAXIA_RUN_DIR:-"$BASE/run"}

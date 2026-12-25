@@ -581,13 +581,19 @@ def compact_sandbox_field_keys(source: str) -> str:
             self.key(node.slice)
             self.generic_visit(node)
 
+        def visit_Dict(self, node):
+            for k in node.keys:
+                if k is not None:
+                    self.key(k)
+            self.generic_visit(node)
+
         def visit_Call(self, node):
             if isinstance(node.func,ast.Attribute) and node.func.attr in ('get','setdefault','pop') and node.args:
                 self.key(node.args[0])
             self.generic_visit(node)
 
     Fields().visit(tree)
-    keys = sorted((s for s,hits in locations.items() if len(hits)>=8),
+    keys = sorted((s for s,hits in locations.items() if len(hits)>=6 and (len(s)-2)*len(hits) > len(s)+10),
                   key=lambda s: -(len(s)-2)*len(locations[s]))
     if not keys:
         return source
@@ -749,6 +755,10 @@ def prune_unused_top_level(code: str, roots: tuple[str, ...]) -> str:
                 for arg in sub.args:
                     if isinstance(arg, ast.Constant) and isinstance(arg.value, str) and arg.value.isidentifier():
                         refs.add(arg.value)
+            elif isinstance(sub, (ast.Tuple, ast.List, ast.Set)):
+                for elt in sub.elts:
+                    if isinstance(elt, ast.Constant) and isinstance(elt.value, str) and elt.value.isidentifier():
+                        refs.add(elt.value)
         return refs
 
     def _is_huaxia_import(n) -> bool:
@@ -770,12 +780,69 @@ def prune_unused_top_level(code: str, roots: tuple[str, ...]) -> str:
             chunk += '\n'
         return chunk
 
-    # 展开包含宿主 huaxia 导入回退的 if/else：剔除宿主分支，保留沙箱分支参与正常可达性裁剪
+    def _is_import_fallback_handler(handler: ast.ExceptHandler) -> bool:
+        t = handler.type
+        if t is None:
+            return True
+        if isinstance(t, ast.Name):
+            return t.id in ('ImportError', 'ModuleNotFoundError', 'Exception')
+        if isinstance(t, ast.Tuple):
+            return any(
+                isinstance(e, ast.Name) and e.id in ('ImportError', 'ModuleNotFoundError', 'Exception')
+                for e in t.elts
+            )
+        return False
+
+    def _is_trivial_stmt(st: ast.stmt) -> bool:
+        return isinstance(st, ast.Pass) or (
+            isinstance(st, ast.Expr) and isinstance(st.value, ast.Constant) and isinstance(st.value.value, str)
+        )
+
+    # 展开包含宿主 huaxia 导入回退的 if/else 与 try/except：剔除宿主分支，保留沙箱兜底分支参与可达性裁剪
     entries: list[tuple[ast.stmt, str]] = []
     for stmt in body:
         if _is_huaxia_import(stmt):
             continue
         if isinstance(stmt, ast.Try) and _has_huaxia_import([stmt]):
+            if _has_huaxia_import(stmt.body):
+                fallback_handlers = [
+                    h for h in stmt.handlers
+                    if _is_import_fallback_handler(h) and not _has_huaxia_import(h.body)
+                ]
+                if fallback_handlers:
+                    for sub_st in fallback_handlers[0].body:
+                        if not _is_trivial_stmt(sub_st):
+                            entries.append((sub_st, _stmt_chunk(sub_st, dedent=True)))
+                    if stmt.finalbody and not _has_huaxia_import(stmt.finalbody):
+                        for sub_st in stmt.finalbody:
+                            if not _is_trivial_stmt(sub_st):
+                                entries.append((sub_st, _stmt_chunk(sub_st, dedent=True)))
+                    continue
+                # 没有不含 huaxia 导入的 ImportError 兜底：若存在会被静默吞掉的非导入逻辑则显式报错
+                has_non_import_body = any(not _is_huaxia_import(s) and not _is_trivial_stmt(s) for s in stmt.body)
+                has_non_huaxia_extra = (
+                    any(not _is_huaxia_import(s) and not _is_trivial_stmt(s) for h in stmt.handlers for s in h.body)
+                    or any(not _is_huaxia_import(s) and not _is_trivial_stmt(s) for s in stmt.orelse)
+                    or any(not _is_huaxia_import(s) and not _is_trivial_stmt(s) for s in stmt.finalbody)
+                )
+                if has_non_import_body or has_non_huaxia_extra:
+                    raise RuntimeError(
+                        f'prune_unused_top_level: top-level try with huaxia import at line {stmt.lineno} '
+                        'has non-import definitions without a sandbox-safe ImportError fallback'
+                    )
+                continue
+            # huaxia 导入不在 try 主体中（位于 except/orelse 宿主回退分支）：保留沙箱安全的 try/orelse/finally 主体
+            for sub_st in stmt.body:
+                if not _is_trivial_stmt(sub_st):
+                    entries.append((sub_st, _stmt_chunk(sub_st, dedent=True)))
+            if stmt.orelse and not _has_huaxia_import(stmt.orelse):
+                for sub_st in stmt.orelse:
+                    if not _is_trivial_stmt(sub_st):
+                        entries.append((sub_st, _stmt_chunk(sub_st, dedent=True)))
+            if stmt.finalbody and not _has_huaxia_import(stmt.finalbody):
+                for sub_st in stmt.finalbody:
+                    if not _is_trivial_stmt(sub_st):
+                        entries.append((sub_st, _stmt_chunk(sub_st, dedent=True)))
             continue
         if isinstance(stmt, ast.If) and _has_huaxia_import([stmt]):
             body_has = _has_huaxia_import(stmt.body)
@@ -1425,7 +1492,7 @@ def main():
     target.write_text(header + yaml.safe_dump(dsl, allow_unicode=True, sort_keys=False, width=120), encoding='utf-8')
     (ROOT/'schemas/model-output.schema.json').write_text(json.dumps(model_schema, ensure_ascii=False, indent=2), encoding='utf-8')
     manifest = {path.relative_to(ROOT).as_posix(): hashlib.sha256(path.read_bytes()).hexdigest() for path in [target, ROOT/'schemas/contract.json', ROOT/'schemas/model-output.schema.json', ROOT/'prompts/extract.txt', ROOT/'huaxia/identity.py', ROOT/'huaxia/guard.py', ROOT/'huaxia/pipeline.py', ROOT/'huaxia/collateral_rules.py', ROOT/'huaxia/repo_rules.py',ROOT/'huaxia/entity_resolution.py',ROOT/'huaxia/source_evidence.py']}
-    for rel in ('huaxia/prompt_injection.py', 'huaxia/amount_expression.py', 'scripts/build_workflow.py'):
+    for rel in ('huaxia/prompt_injection.py', 'huaxia/amount_expression.py', 'huaxia/ocr_normalize.py', 'scripts/build_workflow.py'):
         manifest[rel] = hashlib.sha256((ROOT / rel).read_bytes()).hexdigest()
     (ROOT/'dify/manifest.json').write_text(json.dumps(manifest, ensure_ascii=False, indent=2), encoding='utf-8')
     print(json.dumps({'dsl': str(target), 'sha256': manifest[target.relative_to(ROOT).as_posix()]}, ensure_ascii=False))

@@ -41,7 +41,7 @@ def _ticket(amount=3000, cash='净价101.32', name='25河松03', code='281234.SH
 @pytest.mark.parametrize('name', [
     '22WYZ优', 'GC东沐K3', '蓝海13A1', 'G3夏林2B', '23浦南江北PPN02B',
     '25YX03B1', '23紫川水利ABN002优', '26向北桥MTN005(科创)',
-    '岚山17A2', '22WX优先', '24长川ABN003次', '27天泉01A1',
+    '岚山17A2', '22WX优先', '24长川ABN003次', '24天泉01A1',
 ])
 def test_whole_name_in_quote_utterance_ticket_and_model_evidence(name):
     quotes, _ = parse_market_quotes(f'OFR {name} 2.165 3000')

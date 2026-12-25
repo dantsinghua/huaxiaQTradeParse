@@ -47,7 +47,7 @@ def _validate(value, rule):
                 prop_rule = props[key]
                 prop_expected = prop_rule['type']
                 prop_types = prop_expected if isinstance(prop_expected, list) else [prop_expected]
-                if item is None and key not in required and 'null' not in prop_types and key in _OPTIONAL_NULLABLE_KEYS:
+                if item is None and key not in required and key in _OPTIONAL_NULLABLE_KEYS:
                     value.pop(key)
                     continue
                 _validate(item, prop_rule)
@@ -63,9 +63,10 @@ def _strip_reasoning(text):
     s = text.lstrip()
     while s:
         low = s.lower()
-        if low.startswith('<think>'):
-            close = low.find('</think>', 7)
-            if close < 0:
+        if low.startswith('<think') and (len(low) == 6 or low[6] in ('>', ' ', '\t', '\n', '\r')):
+            open_end = s.find('>')
+            close = low.find('</think>', open_end + 1 if open_end >= 0 else 6)
+            if open_end < 0 or close < 0:
                 raise ValueError('INVALID_JSON')
             s = s[close + 8:].lstrip()
             continue
@@ -114,6 +115,11 @@ def _one_document(text):
             if not text.startswith(fence, index):
                 raise ValueError('INVALID_JSON')
             index += len(fence)
+        else:
+            # 容错模型偶发在合法裸 JSON 末尾残余的 1~2 个单反引号（如 ...}]}`），避免无谓 retry。
+            rem = text[index:].strip()
+            if rem and len(rem) <= 2 and set(rem) == {chr(96)}:
+                index = end
         key = json.dumps(doc, sort_keys=True, ensure_ascii=False, allow_nan=False)
         if signature is None:
             first, signature = doc, key

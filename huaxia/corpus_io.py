@@ -161,7 +161,7 @@ def rows_to_batch_messages(raw_rows: list[list[str]], *, domain='spot_bond', ide
             continue
         if is_terminal_header(row):
             from huaxia.tester_batch_io import terminal_text_messages
-            return terminal_text_messages(raw_rows[idx+1:])
+            return terminal_text_messages(raw_rows[idx + 1:], header=row)
         if is_legacy_batch_header(row):
             return legacy_text_messages(raw_rows[idx:], domain=domain, identity_profile=identity_profile)
         trimmed_row = list(row)

@@ -692,6 +692,18 @@ class MqQueuePublisher:
                     continue
             elif self.db_store is not None and hasattr(self.db_store, 'save_mq_outbox_record'):
                 self.db_store.save_mq_outbox_record(rec)
+            elif self.db_store is None:
+                # P1-B9: 无 DB 模式下同样在 _lock 内原子校验并写入 pending + claim_token 占位，杜绝并发 transport 双发
+                with self._lock:
+                    ex_mem = self._by_id.get(mq_id)
+                    if ex_mem is not None:
+                        ex_copy = copy.deepcopy(ex_mem)
+                    else:
+                        self._by_id[mq_id] = copy.deepcopy(rec)
+                        ex_copy = None
+                if ex_copy is not None:
+                    records.append(self._handle_existing_on_enqueue(mq_id, ex_copy, has_active_transport))
+                    continue
 
             # 2. 落库成功后再执行网络投递（Kafka / 自定义 Transport），并回写最终投递状态
             if has_active_transport:
@@ -833,9 +845,17 @@ class MqQueuePublisher:
 
     def _begin_kafka_write(self, rec: dict[str, Any], claim_token: str | None) -> bool:
         """领取不等于发送。只有进入写入窗口后才禁止过期接管。"""
-        if self.kafka_producer is None:
-            return True
         mid = rec['mq_message_id']
+        if self.kafka_producer is None:
+            if callable(self.transport) and self.db_store is None:
+                with self._lock:
+                    existing = self._by_id.get(mid)
+                    if not claim_token or (existing is not None and existing.get('claim_token') != claim_token):
+                        return False
+                    if int(rec.get('lease_until_ms') or 0) <= _epoch_ms_now():
+                        return False
+                    self._by_id[mid] = {**rec, 'status': 'sending', 'claim_token': claim_token}
+            return True
         if self.db_store is not None:
             marker = getattr(self.db_store, 'mark_kafka_write_started', None)
             # 未提供行租约接口的旧存储继续采用其自身的投递协议。

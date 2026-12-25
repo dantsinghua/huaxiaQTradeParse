@@ -197,11 +197,41 @@
     #batch-task-table th.col-file,
     #batch-task-table td.col-file {
       text-align: left;
-      max-width: 280px;
-      min-width: 160px;
+      max-width: 310px;
+      min-width: 190px;
       overflow: hidden;
       text-overflow: ellipsis;
       white-space: nowrap;
+    }
+    #batch-task-table td.col-file {
+      white-space: normal;
+      line-height: 1.45;
+    }
+    #batch-task-table .file-name-main {
+      overflow: hidden;
+      text-overflow: ellipsis;
+      white-space: nowrap;
+      font-weight: 500;
+      color: var(--ink);
+    }
+    #batch-task-table .file-submeta {
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      gap: 5px;
+      margin-top: 4px;
+      font-size: 11px;
+      color: var(--muted);
+    }
+    #batch-task-table .file-submeta .tag {
+      font-size: 10.5px;
+      line-height: 1.4;
+      padding: 0 6px;
+    }
+    #batch-task-table .file-gold-stat {
+      color: #cbd5e1;
+      font-family: var(--mono);
+      font-size: 11px;
     }
     #batch-task-table tbody tr { transition: background-color .14s; }
     #batch-task-table tbody tr:hover { background: rgba(59,130,246,.08); }
@@ -499,6 +529,7 @@
     .tag.warn.live { color: var(--amber); border-color: #fbbf2466; background: #f59e0b24; }
     .tag.row-warning { max-width: 100%; white-space: normal; overflow-wrap: anywhere; }
     .tag.bad { color: var(--rose); border-color: #f43f5e55; background: #f43f5e19; }
+    .tag.diff { color: #fde68a; border-color: #fbbf2455; background: #f59e0b1f; }
     .tag.live::before { content: ""; width: 6px; height: 6px; border-radius: 50%; background: currentColor; margin-right: 6px; box-shadow: 0 0 8px #22d3ee77; }
     .tag.warn.live::before { box-shadow: 0 0 8px #fbbf2488; }
     .metrics { display: flex; padding: 12px 18px; gap: clamp(10px,2vw,28px); align-items: center; }
@@ -566,9 +597,10 @@
     #details { padding: 16px 18px; overflow-wrap: anywhere; }
     .origin { border-left: 3px solid #60a5fa99; padding: 12px 14px; border-radius: 0 10px 10px 0; background: #1e31524d; }
     .original { white-space: pre-wrap; margin-top: 7px; line-height: 1.75; }
-    .detail-top { margin: 18px 0 10px; }
-    .detail-top span { color: var(--muted); font-size: 12px; }
-    .record { border-radius: 12px; border: 1px solid var(--line); margin-bottom: 13px; overflow: hidden; background: #0c1526; }
+    .detail-top,.turn-top { margin: 18px 0 10px; }
+    .detail-top span,.turn-top span { color: var(--muted); font-size: 12px; }
+    .detail-title-group { display: inline-flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+    .record,.money-compare-card { border-radius: 12px; border: 1px solid var(--line); margin-bottom: 13px; overflow: hidden; background: #0c1526; }
     .record-head { padding: 10px 13px; background: #1d2a44a6; }
     .record-head .number { font: 13px var(--mono); color: var(--blue); }
     .facts { display: grid; grid-template-columns: repeat(auto-fit,minmax(min(145px,100%),1fr)); margin: 0; gap: 1px; background: var(--line); }
@@ -578,14 +610,45 @@
     .fuzzy-gold-card { margin-top: 14px; }
     .fuzzy-gold-card .facts { grid-template-columns: repeat(2,minmax(0,1fr)); }
     .fuzzy-gold-card .facts .gold-status-cell { grid-column: 1 / -1; display: flex; align-items: center; gap: 10px; }
-    #details .record table { width: 100%; table-layout: fixed; border-collapse: collapse; font-size: 13px; }
-    #details .record th,#details .record td { border-bottom: 1px solid var(--line); vertical-align: top; text-align: left; padding: 8px 12px; white-space: pre-wrap; }
-    #details .record th { width: 25%; color: var(--muted); font-weight: 500; }
-    #details .record thead th:not(:first-child) { width: 37.5%; color: var(--violet); }
-    #details .record thead th:last-child { color: var(--cyan); }
-    #details .record td + td { border-left: 1px solid var(--line); }
-    #details .record tr.diff { background: #e11d481f; }
-    #details .record tr.diff th,#details .record tr.diff td { color: #fecdd3; }
+    #details .record table,#details .money-compare-card table { width: 100%; table-layout: fixed; border-collapse: collapse; font-size: 13px; }
+    #details .record th,#details .record td,
+    #details .money-compare-card th,#details .money-compare-card td { border-bottom: 1px solid var(--line); vertical-align: top; text-align: left; padding: 8px 11px; white-space: pre-wrap; overflow-wrap: anywhere; }
+    #details .compare-table thead th { background: rgba(23,36,61,.78); font-size: 12px; font-weight: 600; white-space: nowrap; }
+    #details .compare-table thead th:nth-child(1),
+    #details .compare-table tbody th { width: 20%; color: var(--muted); font-weight: 500; }
+    #details .compare-table thead th:nth-child(2) { width: 32%; color: var(--violet); }
+    #details .compare-table thead th:nth-child(3) { width: 32%; color: var(--cyan); }
+    #details .compare-table thead th:nth-child(4) { width: 16%; color: var(--ink); text-align: center; }
+    #details .fuzzy-compare-table thead th:nth-child(1) { width: 25%; color: var(--muted); }
+    #details .fuzzy-compare-table thead th:nth-child(2) { width: 24%; color: var(--violet); }
+    #details .fuzzy-compare-table thead th:nth-child(3) { width: 37%; color: var(--cyan); }
+    #details .fuzzy-compare-table thead th:nth-child(4) { width: 14%; color: var(--ink); text-align: center; }
+    #details .compare-table td + td,
+    #details .compare-table thead th + th { border-left: 1px solid var(--line); }
+    #details .compare-table td.verdict-col { text-align: center; vertical-align: middle; white-space: nowrap; }
+    #details .compare-table tr.diff,
+    #details .compare-table tr.money-diff,
+    #details .compare-table tr.fuzzy-diff { background: #e11d481f; }
+    #details .compare-table tr.diff th,#details .compare-table tr.diff td,
+    #details .compare-table tr.money-diff th,#details .compare-table tr.money-diff td,
+    #details .compare-table tr.fuzzy-diff td { color: #fecdd3; }
+    .money-wide-caption { font-size: 12px; color: var(--muted); margin: 14px 0 8px; display: flex; align-items: center; justify-content: space-between; gap: 8px; }
+    .money-compare-more { margin: 0 auto 14px; display: flex; }
+    .raw-compare-hint {
+      margin-top: 12px;
+      padding: 10px 14px;
+      border-radius: 10px;
+      border: 1px solid rgba(96,165,250,.32);
+      background: rgba(30,58,138,.18);
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 12px;
+      font-size: 12.5px;
+      color: var(--text);
+      line-height: 1.6;
+    }
+    .raw-compare-hint .btn { flex-shrink: 0; padding: 6px 11px; font-size: 12px; }
     .used { color: var(--cyan); display: block; margin-top: 4px; font-size: 12px; }
     .note { font-size: 13px; padding: 9px 13px; color: var(--muted); white-space: pre-wrap; }
     .note.reason { color: var(--amber); background: #f59e0b0d; }
@@ -1213,8 +1276,31 @@
       tr.dataset.taskId = task.id;
       tr.dataset.domain = normalizeDomain(task.domain);
       const fname = task.filename || '-';
-      const fileCell = makeEl('td', 'col-file', fname);
+      const fileCell = document.createElement('td');
+      fileCell.className = 'col-file';
       fileCell.title = fname;
+      fileCell.append(makeEl('div', 'file-name-main', fname));
+      if (task.phase !== 'uploading' && task.mode) {
+        const sub = makeEl('div', 'file-submeta');
+        if (task.mode === 'gold') {
+          sub.append(makeEl('span', 'tag good', '带标注'));
+          const m = task.metrics || {};
+          const isFuzzyTask = normalizeDomain(task.domain) === 'es_fuzzy';
+          const gradedCnt = isFuzzyTask ? (m.graded ?? m.graded_messages ?? 0) : (m.graded_messages ?? m.graded ?? 0);
+          const passedCnt = isFuzzyTask ? (m.passed ?? m.passed_messages ?? 0) : (m.passed_messages ?? m.passed ?? 0);
+          const rateVal = isFuzzyTask ? (m.accuracy ?? m.message_accuracy) : (m.message_accuracy ?? m.accuracy);
+          if (gradedCnt > 0) {
+            const failedCnt = Math.max(0, gradedCnt - passedCnt);
+            const rateStr = rateVal == null ? '' : ' · 准确率 ' + (rateVal * 100).toFixed(1) + '%';
+            sub.append(makeEl('span', 'file-gold-stat', `一致 ${passedCnt} · 不一致 ${failedCnt}${rateStr}`));
+          } else {
+            sub.append(makeEl('span', 'file-gold-stat', '待核对'));
+          }
+        } else {
+          sub.append(makeEl('span', 'tag', '原始语料 · 无预期对比列'));
+        }
+        fileCell.append(sub);
+      }
       const typeLabel = task.task_type_label || task.domain_label || domainMeta(task.domain).taskTypeLabel;
       const startTime = task.started_at || task.created_at || '-';
       const endTime = task.finished_at || '-';
@@ -1225,7 +1311,10 @@
       else if (task.phase === 'failed' && task.error) statusTag.title = task.error;
       if (task.degraded && task.phase !== 'degraded_running') {
         const badgeWrap = makeEl('div', 'status-badges');
-        const degTag = makeEl('span', 'tag warn', '降级纯规则');
+        const degLabel = task.partial_degraded && Number(task.degraded_rows || 0) > 0
+          ? `部分降级(${Number(task.degraded_rows)}条)`
+          : '降级纯规则';
+        const degTag = makeEl('span', 'tag warn', degLabel);
         degTag.title = task.degraded_reason || 'Dify 执行异常，已切换本地纯规则（无大模型）完成跑批';
         badgeWrap.append(statusTag, degTag);
         statusCell.append(badgeWrap);
@@ -1680,7 +1769,7 @@
         closeCreateModal();
         openTaskDetailFromSnapshot(domain, data, file.name);
       } else if (!$('batch-list-view').hidden) {
-        loadTaskList(true);
+        fetchTaskList({ silent: true });
       }
     } catch (err) {
       uploadingTasks = uploadingTasks.filter(t => t.id !== tempId);
@@ -2157,7 +2246,7 @@
       $('row-search').placeholder = '检索姓名、机构、时间或消息内容';
       $('messageScoreLabel').textContent = '消息准确率';
       $('matchedFilter').hidden = false;
-      $('passFilter').hidden = true;
+      $('passFilter').hidden = false;
     }
     const pageSize = 100;
     const rows = new Map();
@@ -2168,7 +2257,7 @@
     const bankVerdicts = {passed:['行方计正确','good'], failed:['行方计错','bad'], unparsed:['行方未关联','warn']};
     const detailStates = {
       passed:verdicts.pass, failed:verdicts.fail, excluded:['复核排除','warn'], empty:['无核验字段',''],
-      extra:['多出实测','warn'], raw:['实测',''], unparsed:verdicts.unparsed
+      extra:['多出实测','warn'], raw:['实测',''], unparsed:verdicts.unparsed, pending:['待核对','']
     };
     const fields = money ? window.TesterMoney.fields : ['意图','证券代码','证券简称','本方方向','本方价格','本方数量','市场bid','市场bid量','市场ofr','市场ofr量','成交价','清算日期','对手方'];
     let task = null, filter = 'all', following = true, current = null, pollRetryCount = 0;
@@ -2176,8 +2265,11 @@
     let pendingFocusKey = null, currentFilename = '';
     const rowIndex = {
       terminal: false, search: '',
+      baseDateMs: null,
       order: new Map(),
+      sourceOrder: new Map(),
       timeMs: new Map(),
+      timeOnlyKeys: new Set(),
       missing: new Map(),
       allKeys: [],
       matched: new Set(),
@@ -2197,6 +2289,7 @@
       allKeysDirty: false,
     };
     let busy = false, checking = null, timer = 0, detailId = 0, detailRequest;
+    let panelToken = 0, actionController = null;
     let deferredPoll = null, deferredDetails = false;
 
     let active = false, pollId = 0, pollRequest;
@@ -2316,7 +2409,14 @@
         const topK = task.fuzzy_options?.top_k ?? task.top_k ?? task.config?.top_k ?? task.options?.top_k ?? m.top_k ?? 5;
         $('jobMode').textContent = (gold ? '带标注' : '原始语料') + ' · 结果集 Top ' + topK + ' · ' + fuzzyTypeLabels(task).join(' / ');
       } else if (task.degraded) {
-        $('jobMode').textContent = (gold ? '带标注' : '原始语料') + ' · 本地纯规则降级（无大模型）' +
+        const degRows = Number(task.degraded_rows || 0);
+        const partialFallback = typeof task.partial_degraded === 'boolean'
+          ? task.partial_degraded
+          : (task.engine !== 'dsl_fallback' && degRows > 0 && done > degRows);
+        const engineDesc = partialFallback
+          ? `Dify 工作流（${degRows}/${done} 条纯规则降级）`
+          : '本地纯规则降级（无大模型）';
+        $('jobMode').textContent = (gold ? '带标注' : '原始语料') + ' · ' + engineDesc +
           (m.sessions != null ? ' · ' + m.sessions + ' 个会话' : '');
       } else {
         $('jobMode').textContent = (gold ? '带标注' : '原始语料') + ' · Dify 工作流' +
@@ -2329,12 +2429,20 @@
       const degNotice = $('degradedNotice');
       if (task.degraded) {
         const reason = task.degraded_reason || 'Dify 工作流不可用或执行异常';
+        const degRows = Number(task.degraded_rows || 0);
+        const degSessions = Number(task.degraded_sessions || 0);
+        const partialFallback = typeof task.partial_degraded === 'boolean'
+          ? task.partial_degraded
+          : (task.engine !== 'dsl_fallback' && degRows > 0 && done > degRows);
         degBadge.hidden = phase === 'degraded_running';
+        degBadge.textContent = partialFallback ? `部分降级(${degRows}条)` : '降级纯规则';
         degBadge.title = reason;
         degNotice.hidden = false;
         degNotice.textContent = phase === 'degraded_running'
-          ? `⚠️ 检测到 Dify 执行异常（${reason}），已自动切换为「降级跑批」：使用本地纯规则引擎（不依赖大模型）继续解析并产出结果。`
-          : `⚠️ 本批执行中遇到 Dify 异常（${reason}），已自动切换本地纯规则引擎（不依赖大模型）跑批；实测与标注对比不一致仅计入准确率，不计为任务出错。`;
+          ? `⚠️ 检测到 Dify 执行异常（${reason}），已自动切换为「降级跑批」：异常会话使用本地纯规则引擎（不依赖大模型）继续解析并产出结果，其他会话将在冷却后自动恢复调用 Dify。`
+          : (partialFallback
+            ? `⚠️ 本批执行中遇到 Dify 异常（${reason}），仅异常会话（${degRows}/${done} 条${degSessions ? ' · ' + degSessions + ' 个会话' : ''}）切换本地纯规则降级，其余消息仍正常由 Dify 工作流解析；实测与标注对比不一致仅计入准确率，不计为任务出错。`
+            : `⚠️ 本批执行中遇到 Dify 异常（${reason}），已自动切换本地纯规则引擎（不依赖大模型）跑批；实测与标注对比不一致仅计入准确率，不计为任务出错。`);
       } else {
         degBadge.hidden = true;
         degNotice.hidden = true;
@@ -2353,7 +2461,6 @@
       $('bankFilter').hidden = $('remainingFilter').hidden = !bank;
       if (!bank && ['bank','remaining'].includes(filter)) filter = 'all';
       if (fuzzy && filter === 'matched') filter = 'all';
-      if (!fuzzy && filter === 'pass') filter = 'all';
       if (gold) {
         if (fuzzy) {
           const fRate = m.accuracy ?? m.message_accuracy;
@@ -2408,11 +2515,32 @@
     function group(row) {
       return ['unlabeled','unparsed'].includes(row.verdict) ? row.verdict : 'matched';
     }
-    function parseRowTimeMs(raw) {
+    function extractDateBaseMs(raw) {
+      if (raw == null) return null;
+      const text = String(raw).trim();
+      if (!text) return null;
+      const full = /^(\d{4})[-/.](\d{1,2})[-/.](\d{1,2})(?:[T\s]|$)/.exec(text);
+      if (!full) return null;
+      return Date.UTC(Number(full[1]), Number(full[2]) - 1, Number(full[3])) - 8 * 60 * 60000;
+    }
+    function isTimeOnlyValue(raw) {
+      if (raw == null) return false;
+      const text = String(raw).trim();
+      return /^(\d{1,2}):(\d{2})(?::(\d{2})(?:\.(\d+))?)?(?:([+-]\d{2}):?(\d{2})|(Z))?$/.test(text);
+    }
+    function computeBatchBaseDateMs(rowList) {
+      let best = null;
+      for (const r of rowList) {
+        const base = extractDateBaseMs(r?.time);
+        if (base != null && (best === null || base < best)) best = base;
+      }
+      return best;
+    }
+    function parseRowTimeMs(raw, baseDateMs = rowIndex.baseDateMs) {
       if (raw == null) return Infinity;
       const text = String(raw).trim();
       if (!text) return Infinity;
-      const full = /^(\d{4})[-/](\d{1,2})[-/](\d{1,2})(?:[T\s]+(\d{1,2}):(\d{2})(?::(\d{2})(?:\.(\d+))?)?(?:([+-]\d{2}):?(\d{2})|(Z))?)?$/.exec(text);
+      const full = /^(\d{4})[-/.](\d{1,2})[-/.](\d{1,2})(?:[T\s]+(\d{1,2}):(\d{2})(?::(\d{2})(?:\.(\d+))?)?(?:([+-]\d{2}):?(\d{2})|(Z))?)?$/.exec(text);
       if (full) {
         const y = Number(full[1]), mo = Number(full[2]) - 1, d = Number(full[3]);
         const h = Number(full[4] || 0), mi = Number(full[5] || 0), s = Number(full[6] || 0);
@@ -2425,11 +2553,18 @@
         }
         return Date.UTC(y, mo, d, h, mi, s, ms) - offsetMin * 60000;
       }
-      const timeOnly = /^(\d{1,2}):(\d{2})(?::(\d{2})(?:\.(\d+))?)?(?:[+-]\d{2}:?\d{2}|Z)?$/.exec(text);
+      const timeOnly = /^(\d{1,2}):(\d{2})(?::(\d{2})(?:\.(\d+))?)?(?:([+-]\d{2}):?(\d{2})|(Z))?$/.exec(text);
       if (timeOnly) {
         const h = Number(timeOnly[1]), mi = Number(timeOnly[2]), s = Number(timeOnly[3] || 0);
         const ms = timeOnly[4] ? Number(timeOnly[4].slice(0, 3).padEnd(3, '0')) : 0;
-        return (((h * 60) + mi) * 60 + s) * 1000 + ms;
+        let offsetMin = 8 * 60;
+        if (timeOnly[7]) offsetMin = 0;
+        else if (timeOnly[5]) {
+          const sign = timeOnly[5][0] === '-' ? -1 : 1;
+          offsetMin = sign * (Number(timeOnly[5].slice(1)) * 60 + Number(timeOnly[6] || 0));
+        }
+        const todMs = (((h * 60) + mi) * 60 + s) * 1000 + ms + (8 * 60 - offsetMin) * 60000;
+        return Number.isFinite(baseDateMs) ? baseDateMs + todMs : todMs;
       }
       const parsed = Date.parse(text);
       return Number.isFinite(parsed) ? parsed : Infinity;
@@ -2440,11 +2575,17 @@
       if (ma !== mb) return ma - mb;
       const ta = rowIndex.timeMs.get(a) ?? Infinity, tb = rowIndex.timeMs.get(b) ?? Infinity;
       if (ta !== tb) return ta - tb;
+      const sa = rowIndex.sourceOrder.get(a) ?? rowIndex.order.get(a);
+      const sb = rowIndex.sourceOrder.get(b) ?? rowIndex.order.get(b);
+      if (sa !== sb) return sa - sb;
       return rowIndex.order.get(a) - rowIndex.order.get(b);
     }
     function resetRowIndex() {
+      rowIndex.baseDateMs = null;
       rowIndex.order.clear();
+      rowIndex.sourceOrder.clear();
       rowIndex.timeMs.clear();
+      rowIndex.timeOnlyKeys.clear();
       rowIndex.missing.clear();
       rowIndex.allKeys = [];
       rowIndex.matched.clear();
@@ -2484,8 +2625,12 @@
         rowIndex.allKeys.push(k);
         added = true;
       }
-      const nextTime = task?.domain === 'es_fuzzy' ? Infinity : parseRowTimeMs(row.time);
+      const nextTime = task?.domain === 'es_fuzzy' ? Infinity : parseRowTimeMs(row.time, rowIndex.baseDateMs);
       const nextMissing = row.state === 'missing' ? 1 : 0;
+      const hasSourceOrder = typeof row.source_order === 'number' && Number.isFinite(row.source_order);
+      if (hasSourceOrder) rowIndex.sourceOrder.set(k, row.source_order);
+      else rowIndex.sourceOrder.delete(k);
+      syncSet(rowIndex.timeOnlyKeys, k, task?.domain !== 'es_fuzzy' && isTimeOnlyValue(row.time));
       const sortChanged = added || rowIndex.timeMs.get(k) !== nextTime || rowIndex.missing.get(k) !== nextMissing;
       rowIndex.timeMs.set(k, nextTime);
       rowIndex.missing.set(k, nextMissing);
@@ -2528,13 +2673,33 @@
       let keysDirty = false;
       const incremental = Boolean(data && !data.reset && Array.isArray(data.rows) && rowIndex.initialized);
       if (incremental) {
+        if (task?.domain !== 'es_fuzzy') {
+          let nextBase = rowIndex.baseDateMs;
+          for (const row of data.rows) {
+            const b = extractDateBaseMs(row?.time);
+            if (b != null && (nextBase === null || b < nextBase)) nextBase = b;
+          }
+          if (nextBase !== rowIndex.baseDateMs) {
+            rowIndex.baseDateMs = nextBase;
+            for (const tk of rowIndex.timeOnlyKeys) {
+              const r = rows.get(tk);
+              if (r) {
+                rowIndex.timeMs.set(tk, parseRowTimeMs(r.time, rowIndex.baseDateMs));
+                rowIndex.allKeysDirty = true;
+                keysDirty = true;
+              }
+            }
+          }
+        }
         // 增量快照只更新本次变化的键，避免每次轮询全量重扫 rows。
         for (const row of data.rows) {
           if (indexSingleRow(row)) keysDirty = true;
         }
       } else if (data || !rowIndex.initialized) {
         resetRowIndex();
-        for (const row of rows.values()) indexSingleRow(row);
+        const snapshotRows = Array.from(rows.values());
+        if (task?.domain !== 'es_fuzzy') rowIndex.baseDateMs = computeBatchBaseDateMs(snapshotRows);
+        for (const row of snapshotRows) indexSingleRow(row);
         rowIndex.initialized = true;
         keysDirty = true;
       }
@@ -2561,7 +2726,7 @@
         if (rowIndex.search) {
           keys = keys.filter(key => {
             const r = rows.get(key);
-            return [r.sender,r.receiver,r.peer_remark,r.peer_org,r.time,r.text,r.gold_text,r.expected_text,r.expected,r.matched_text,r.actual_text].some(
+            return [r.sender,r.receiver,r.our_org,r.peer_remark,r.peer_org,r.time,r.text,r.gold_text,r.expected_text,r.expected,r.matched_text,r.actual_text].some(
               text => text != null && String(text).toLowerCase().includes(rowIndex.search));
           });
         }
@@ -2740,10 +2905,37 @@
     function isReference(detail) {
       return !hasFields(detail.actual) && hasFields(detail.used);
     }
-    function compareTable({gold, actual, used, bad}, reference) {
-      const table = node('table');
+    const moneyRateFields = new Set(['我方报价', '对方报价', '成交价格', '折扣']);
+    function formatCompareVal(field, value) {
+      if (!present(value)) return '—';
+      let text = String(value).trim();
+      if (money && field === '意图') text = text.replace(/回购市场报价|市场行情/g, '行情');
+      if (money && moneyRateFields.has(field) && /^[+-]?(?:\d+(?:\.\d*)?|\.\d+)$/.test(text)) return text + '%';
+      return text;
+    }
+    function fieldVerdictTuple(detail, field, different, reference = false) {
+      if (different) return verdicts.fail;
+      if (detail.status === 'pending') return ['待核对', ''];
+      if (detail.status === 'empty') return ['不计分', ''];
+      if (detail.status === 'excluded') return present(detail.gold?.[field]) ? ['不计分', 'warn'] : ['未标注', ''];
+      if (detail.status === 'unparsed') return present(detail.gold?.[field]) ? verdicts.unparsed : ['未标注', ''];
+      if (detail.status === 'extra' || !present(detail.gold?.[field])) return ['未标注', ''];
+      if (field === '意图') {
+        const expectedVal = formatCompareVal(field, detail.gold?.[field]);
+        const rawActual = reference ? detail.used?.[field] : detail.actual?.[field];
+        if (!present(rawActual)) return ['不一致(不计分)', 'diff'];
+        const actualVal = formatCompareVal(field, rawActual);
+        return expectedVal === actualVal ? ['一致', ''] : ['不一致(不计分)', 'diff'];
+      }
+      return verdicts.pass;
+    }
+    function compareTable(detail, reference) {
+      const {gold = {}, actual = {}, used = {}, bad = []} = detail;
+      const table = node('table', 'compare-table');
       const head = table.createTHead().insertRow();
-      for (const label of ['字段','行方标注',reference ? '核对参考' : '实测结果']) head.append(node('th','',label));
+      for (const label of ['对比项', '行方标注（预期）', reference ? '核对参考' : '实测结果', '是否一致']) {
+        head.append(node('th', '', label));
+      }
       const body = table.createTBody();
       for (const field of fields) {
         const different = bad.includes(field) || (['证券代码','证券简称'].includes(field) && bad.includes('证券代码或简称'));
@@ -2754,9 +2946,69 @@
         if (!reference && Object.hasOwn(used,field) && valueOf(used[field]) !== valueOf(actual[field])) {
           result.append(node('span','used','核对取值 ' + valueOf(used[field])));
         }
-        row.append(node('th','',field), node('td','',valueOf(gold[field])), result);
+        const verdictCell = node('td', 'verdict-col');
+        verdictCell.append(tag(fieldVerdictTuple(detail, field, different, reference)));
+        row.append(node('th','',field), node('td','',valueOf(gold[field])), result, verdictCell);
       }
       return body.rows.length ? table : node('p','note','暂无业务字段');
+    }
+    function moneyCompareCard(detail, index, noFields) {
+      const {gold = {}, actual = {}, used = {}, bad = []} = detail;
+      const card = node('section', 'money-compare-card');
+      const header = node('div', 'between record-head');
+      const reference = isReference(detail);
+      header.append(
+        node('h3', '', '第 ' + (index + 1) + ' 档'),
+        tag(noFields ? detailStates.empty : (detailStates[detail.status] || ['待核对', '']))
+      );
+      card.append(header);
+      if (reference) card.append(node('p', 'note reason', '此档仅供核对，整句解析未产生这一档实测。'));
+      if (bad.length) card.append(node('p', 'note bad', '差异字段　' + bad.join('、')));
+      const table = node('table', 'compare-table money-compare-table');
+      const head = table.createTHead().insertRow();
+      for (const label of ['对比项', '标注预期', reference ? '核对参考' : '实测结果', '是否一致']) {
+        head.append(node('th', '', label));
+      }
+      const body = table.createTBody();
+      for (const field of fields) {
+        const different = bad.includes(field) || (['债券代码', '债券简称'].includes(field) && bad.includes('债券代码或简称'));
+        if (!different && ![gold, actual, used].some(obj => present(obj[field]))) continue;
+        const row = body.insertRow();
+        if (different) row.className = 'money-diff';
+        const shownActual = formatCompareVal(field, reference ? used[field] : actual[field]);
+        const result = node('td', '', shownActual);
+        if (!reference && Object.hasOwn(used, field) && formatCompareVal(field, used[field]) !== shownActual) {
+          result.append(node('span', 'used', '核对取值 ' + formatCompareVal(field, used[field])));
+        }
+        const verdictCell = node('td', 'verdict-col');
+        verdictCell.append(tag(fieldVerdictTuple(detail, field, different, reference)));
+        row.append(node('th', '', field), node('td', '', formatCompareVal(field, gold[field])), result, verdictCell);
+      }
+      card.append(body.rows.length ? table : node('p', 'note', '暂无可对比业务字段'));
+      if (detail.source) card.append(node('p', 'note', '核对来源　' + detail.source));
+      if (detail.reason) card.append(node('p', 'note reason', '复核原因　' + detail.reason));
+      return card;
+    }
+    function renderMoneyCompareCards(container, details, noFields) {
+      const list = node('div', 'money-compare-list');
+      container.append(list);
+      let offset = 0;
+      const more = node('button', 'btn money-compare-more');
+      more.type = 'button';
+      function appendCards() {
+        more.remove();
+        const end = Math.min(details.length, offset + 20);
+        while (offset < end) {
+          list.append(moneyCompareCard(details[offset], offset, noFields));
+          offset++;
+        }
+        if (offset < details.length) {
+          more.textContent = '继续查看对比卡（剩余 ' + (details.length - offset) + ' 档）';
+          list.append(more);
+        }
+      }
+      more.onclick = appendCards;
+      appendCards();
     }
     function actualGrid(actual) {
       const grid = node('dl','facts');
@@ -2772,7 +3024,7 @@
       const card = node('section','record');
       const header = node('div','between record-head');
       const reference = isReference(detail);
-      header.append(node('h3','','第 ' + (index + 1) + ' 档'), tag(noFields ? detailStates.empty : detailStates[detail.status]));
+      header.append(node('h3','','第 ' + (index + 1) + ' 档'), tag(noFields ? detailStates.empty : (detailStates[detail.status] || ['待核对', ''])));
       card.append(header);
       if (reference) card.append(node('p','note reason','此档仅供核对，整句解析未产生这一档实测。'));
       if (detail.bad.length) card.append(node('p','note bad','差异字段　' + detail.bad.join('、')));
@@ -2818,7 +3070,7 @@
         if (row.terminal) panel.append(node('p','note reason','未返回本轮快照，仅能查看已有明细。'));
         return;
       }
-      const heading = node('div','between detail-top');
+      const heading = node('div','between turn-top');
       heading.append(node('h3','','本轮解析'), node('span','','询价单显示本轮后的会话状态'));
       const host = node('section','turn-inspector');
       host.dataset.key = row.key;
@@ -2835,21 +3087,34 @@
         const card = node('section', 'record fuzzy-gold-card');
         const head = node('div', 'between record-head');
         const verdictTuple = row.verdict ? (verdicts[row.verdict] || [row.verdict, '']) : ['待核对', ''];
-        head.append(node('h3', '', '标注核对'), tag(verdictTuple));
+        head.append(node('h3', '', '标注与实测对比'), tag(verdictTuple));
         card.append(head);
-        const facts = node('dl', 'facts');
-        const goldCell = node('div');
-        goldCell.append(node('dt', '', '标注结果'), node('dd', '', valueOf(fuzzyGoldText(row, result))));
-        const actualCell = node('div');
-        actualCell.append(node('dt', '', '匹配结果（逗号分隔）'), node('dd', '', valueOf(fuzzyMatchedText(row, result))));
-        const statusCell = node('div', 'gold-status-cell');
-        statusCell.append(node('dt', '', '是否一致'), tag(verdictTuple));
-        facts.append(goldCell, actualCell, statusCell);
-        card.append(facts);
+        const table = node('table', 'compare-table fuzzy-compare-table');
+        const theadRow = table.createTHead().insertRow();
+        for (const label of ['输入文本', '标注结果（预期）', '实测匹配结果', '是否一致']) {
+          theadRow.append(node('th', '', label));
+        }
+        const tbody = table.createTBody();
+        const tr = tbody.insertRow();
+        if (row.verdict === 'fail') tr.className = 'fuzzy-diff';
+        const verdictTd = node('td', 'verdict-col');
+        verdictTd.append(tag(verdictTuple));
+        tr.append(
+          node('td', '', valueOf(row.text)),
+          node('td', '', valueOf(fuzzyGoldText(row, result))),
+          node('td', '', valueOf(fuzzyMatchedText(row, result))),
+          verdictTd
+        );
+        card.append(table);
+        card.append(node('p', 'note', '判定规则：Top N 候选实体中任一条的标准全称、简称、编码或命中原词与标注结果一致即判定为「一致」。'));
         if (present(result?.reason || row.reason)) {
           card.append(node('p', 'note reason', '核对说明　' + (result?.reason || row.reason)));
         }
         panel.append(card);
+      } else {
+        const hintBar = node('div', 'raw-compare-hint');
+        hintBar.append(node('span', '', '当前任务导入的是单列「原始语料」（仅含输入文本），未包含第 2 列预期标注，因此暂无对比项与「是否一致」判定。如需核对准确率，请在「+新增跑批任务 → 模糊匹配跑批」使用 2 列带标注模板（输入文本、匹配结果）重新导入。'));
+        panel.append(hintBar);
       }
       const esResult = result?.es_result || row.es_result;
       if (row.state === 'done' && esResult) {
@@ -2884,8 +3149,10 @@
       origin.append(info);
       if (row.terminal) {
         const people = node('div','row meta participants');
-        for (const [label, value] of [['本方',row.our],['对方',row.peer],['对方用户类型',row.peer_type],
-                                      ['备注名',row.peer_remark],['对方机构',row.peer_org]]) {
+        const partyCols = [['本方',row.our]];
+        if (present(row.our_org)) partyCols.push(['本方机构',row.our_org]);
+        partyCols.push(['对方',row.peer],['对方用户类型',row.peer_type],['备注名',row.peer_remark],['对方机构',row.peer_org]);
+        for (const [label, value] of partyCols) {
           people.append(node('span','',label + ' ' + valueOf(value)));
         }
         people.append(node('span','number','会话内第 ' + valueOf(row.seq) + ' 轮'));
@@ -2894,78 +3161,113 @@
       origin.append(node('p','original',row.text), rowStatus(row));
       panel.append(origin);
       if (error || row.error) panel.append(node('p','notice error',row.error || error));
-      if (result) showTurn(panel, row, result);
-      if (row.bank_review) {
-        const review = row.bank_review;
-        panel.append(node('p', review.status === 'failed' ? 'note bad' : 'note',
-                          '行方原判　' + review.category + '。' + review.basis));
-        if (review.observed_bad.length) {
-          panel.append(node('p','note reason','复跑差异　' + review.observed_bad.join('、')));
+
+      function appendRawHint() {
+        const hintBar = node('div', 'raw-compare-hint');
+        hintBar.append(node('span', '', '当前任务按「原始语料」导入（仅含消息列，无预期标注列），因此暂无预期对比项与「是否一致」列。可点击「导入标注核对」补充带标注表格，或下载「带标注模板」填写后重跑。'));
+        const labelBtn = node('button', 'btn', '导入标注核对');
+        labelBtn.type = 'button';
+        labelBtn.disabled = task.phase !== 'completed' || busy || checking !== null;
+        labelBtn.onclick = () => $('labelFile').click();
+        hintBar.append(labelBtn);
+        panel.append(hintBar);
+      }
+
+      function appendCompareSection() {
+        if (row.bank_review) {
+          const review = row.bank_review;
+          panel.append(node('p', review.status === 'failed' ? 'note bad' : 'note',
+                            '行方原判　' + review.category + '。' + review.basis));
+          if (review.observed_bad.length) {
+            panel.append(node('p','note reason','复跑差异　' + review.observed_bad.join('、')));
+          }
         }
-      }
-      const title = node('div','between detail-top');
-      title.append(node('h3','',task.mode === 'gold' ? '标注与实测' : '解析明细'));
-      panel.append(title);
-      const noFields = result && row.verdict === 'excluded' &&
-        details.every(detail => !fields.some(f => !(money && f === '意图') && present(detail.gold[f]))
-                                && !present(detail.reason) && !present(detail.bank_feedback));
-      if (noFields) {
-        panel.append(node('p','note',row.bank_review ? '逐档无核验字段，行方按消息单独核对' : '已关联 · 不计分 · 无核验字段'));
-        details = details.filter(detail => hasFields(detail.actual) || (money && present(detail.gold['意图'])));
-      }
-      if (!details.length) {
-        const hint = {
-          pending: '等待开始解析',
-          running: '正在解析这条消息…',
-          failed: '本条解析失败',
-          skipped_after_error: '前序消息解析失败，同会话后续消息已跳过',
-          missing: '未找到对应的原始消息',
-        };
-        const stopped = (task.phase === 'failed' || task.phase === 'stopped') && ['pending','running'].includes(row.state);
-        const turn = result?.turn;
-        const view = turn?.ui_view;
-        const hasOutput = turn?.business_rows?.length || view?.deal_list?.length || view?.deal_info ||
-          view?.batch_quotes?.length || view?.money_rows?.length || view?.repo_deals?.length || view?.money_collaterals?.length;
-        const empty = hasOutput ? '没有额外的核对明细' : '本条消息未产生业务明细';
-        panel.append(node('p','empty',stopped ? '批次已停止，本条未完成' : hint[row.state] || empty));
-        return;
-      }
-      const references = details.filter(isReference).length;
-      const actuals = details.filter(detail => hasFields(detail.actual)).length;
-      title.append(node('span','','实测 ' + actuals + ' 档' + (references ? ' · 核对参考 ' + references + ' 档' : '')));
-      if (money) {
-        const resultNode = node('section');
-        panel.append(resultNode);
-        // 消息级警告已在原文处显示，只去掉明细中相同的风险项，保留其他风险和实测原值。
-        if (present(row.warning)) {
-          details = details.map(detail => {
-            const risk = detail.actual?._risk;
-            if (!risk) return detail;
-            const remaining = risk.split(' / ').filter(item => item !== row.warning &&
-              !row.warning.startsWith(item + '，')).join(' / ');
-            return {...detail, actual:{...detail.actual, _risk:remaining}};
-          });
+        const title = node('div','between detail-top');
+        const titleLeft = node('div', 'detail-title-group');
+        titleLeft.append(node('h3','',task.mode === 'gold' ? '标注与实测对比' : '解析明细'));
+        if (task.mode === 'gold' && row.verdict && verdicts[row.verdict]) {
+          titleLeft.append(tag(verdicts[row.verdict]));
         }
-        window.TesterMoney.render(resultNode,details,{message:row,compare:task.mode==='gold'});
-        return;
-      }
-      let offset = 0;
-      const more = node('button','btn more');
-      more.type = 'button';
-      function appendDetails() {
-        more.remove();
-        const end = Math.min(details.length,offset + 20);
-        while (offset < end) {
-          panel.append(record(details[offset],offset,noFields));
-          offset++;
+        title.append(titleLeft);
+        panel.append(title);
+        let scopedDetails = details;
+        const noFields = result && row.verdict === 'excluded' &&
+          scopedDetails.every(detail => !fields.some(f => !(money && f === '意图') && present(detail.gold[f]))
+                                  && !present(detail.reason) && !present(detail.bank_feedback));
+        if (noFields) {
+          panel.append(node('p','note',row.bank_review ? '逐档无核验字段，行方按消息单独核对' : '已关联 · 不计分 · 无核验字段'));
+          scopedDetails = scopedDetails.filter(detail => hasFields(detail.actual) || (money && present(detail.gold['意图'])));
         }
-        if (offset < details.length) {
-          more.textContent = '继续查看（剩余 ' + (details.length - offset) + ' 档）';
-          panel.append(more);
+        if (!scopedDetails.length) {
+          const hint = {
+            pending: '等待开始解析',
+            running: '正在解析这条消息…',
+            failed: '本条解析失败',
+            skipped_after_error: '前序消息解析失败，同会话后续消息已跳过',
+            missing: '未找到对应的原始消息',
+          };
+          const stopped = (task.phase === 'failed' || task.phase === 'stopped') && ['pending','running'].includes(row.state);
+          const turn = result?.turn;
+          const view = turn?.ui_view;
+          const hasOutput = turn?.business_rows?.length || view?.deal_list?.length || view?.deal_info ||
+            view?.batch_quotes?.length || view?.money_rows?.length || view?.repo_deals?.length || view?.money_collaterals?.length;
+          const empty = hasOutput ? '没有额外的核对明细' : '本条消息未产生业务明细';
+          panel.append(node('p','empty',stopped ? '批次已停止，本条未完成' : hint[row.state] || empty));
+          return;
         }
+        const references = scopedDetails.filter(isReference).length;
+        const actuals = scopedDetails.filter(detail => hasFields(detail.actual)).length;
+        title.append(node('span','','实测 ' + actuals + ' 档' + (references ? ' · 核对参考 ' + references + ' 档' : '')));
+        if (money) {
+          // 消息级警告已在原文处显示，只去掉明细中相同的风险项，保留其他风险和实测原值。
+          if (present(row.warning)) {
+            scopedDetails = scopedDetails.map(detail => {
+              const risk = detail.actual?._risk;
+              if (!risk) return detail;
+              const remaining = risk.split(' / ').filter(item => item !== row.warning &&
+                !row.warning.startsWith(item + '，')).join(' / ');
+              return {...detail, actual:{...detail.actual, _risk:remaining}};
+            });
+          }
+          if (task.mode === 'gold') {
+            renderMoneyCompareCards(panel, scopedDetails, noFields);
+            panel.append(node('div', 'money-wide-caption', '全字段横表对照（23 列，可点击下方「量价 / 成交 / 押券」定位）'));
+          }
+          const resultNode = node('section');
+          panel.append(resultNode);
+          window.TesterMoney.render(resultNode, scopedDetails, {message:row, compare:task.mode === 'gold'});
+          return;
+        }
+        const listHost = node('div', 'spot-compare-list');
+        panel.append(listHost);
+        let offset = 0;
+        const more = node('button','btn more');
+        more.type = 'button';
+        function appendDetails() {
+          more.remove();
+          const end = Math.min(scopedDetails.length, offset + 20);
+          while (offset < end) {
+            listHost.append(record(scopedDetails[offset], offset, noFields));
+            offset++;
+          }
+          if (offset < scopedDetails.length) {
+            more.textContent = '继续查看（剩余 ' + (scopedDetails.length - offset) + ' 档）';
+            listHost.append(more);
+          }
+        }
+        more.onclick = appendDetails;
+        appendDetails();
       }
-      more.onclick = appendDetails;
-      appendDetails();
+
+      if (task.mode === 'gold') {
+        // 带标注模式优先首屏直出「标注与实测对比」与「是否一致」列，再在下方展示完整本轮解析卡片。
+        appendCompareSection();
+        if (result) showTurn(panel, row, result);
+      } else {
+        appendRawHint();
+        if (result) showTurn(panel, row, result);
+        appendCompareSection();
+      }
     }
     async function showDetails() {
       deferredDetails = !active;
@@ -3223,6 +3525,10 @@
         const trader = doc('trader').value.trim();
         if (!fuzzy && trader) query.set('trader',trader);
       }
+      const token = panelToken;
+      actionController?.abort();
+      const controller = new AbortController();
+      actionController = controller;
       busy = true;
       controls();
       notice({
@@ -3233,8 +3539,8 @@
         rerun:'正在重新执行当前批次…',
       }[action] || '正在提交操作…');
       try {
-        const snapshot = await request(path + (file ? '?' + query : ''),options);
-        if (!creating && action !== 'rerun' && task?.id !== id) return;
+        const snapshot = await request(path + (file ? '?' + query : ''),options,controller);
+        if (token !== panelToken || (!creating && task?.id !== id)) return;
         if (!creating && action !== 'rerun' && (snapshot.id !== id || snapshot.version < task.version)) {
           return recheck(id,'任务编号或版本已变化。');
         }
@@ -3247,25 +3553,33 @@
         }
         if (isActivePhase(task.phase)) schedule(task.id);
       } catch (err) {
+        if (token !== panelToken || (!creating && task?.id !== id)) return;
         // 已受理但回执丢失、其他页已启动、批次被淘汰时都只读原任务，绝不重发。
         if (!creating && (!err.status || [404,408,409,410].includes(err.status) || err.status >= 500)) {
           recheck(id,err.message);
         } else notice(err.message,true);
       } finally {
-        busy = false;
-        controls();
+        if (actionController === controller) actionController = null;
+        if (token === panelToken) {
+          busy = false;
+          controls();
+        }
       }
     }
     async function triggerExport(event, query = '', nameSuffix = '') {
       event.preventDefault();
       if (busy || checking || task?.phase !== 'completed') return;
       const id = task.id;
+      const token = panelToken;
+      actionController?.abort();
+      const controller = new AbortController();
+      actionController = controller;
       busy = true;
       controls();
       notice('正在下载结果…');
       try {
-        const {file,batchVersion} = await request(pathFor(id) + '/export.xlsx' + query,{download:true});
-        if (task?.id !== id) return;
+        const {file,batchVersion} = await request(pathFor(id) + '/export.xlsx' + query,{download:true},controller);
+        if (token !== panelToken || task?.id !== id) return;
         const link = node('a');
         link.href = URL.createObjectURL(file);
         link.download = domainMeta(normalized).prefix + '-batch-' + id.slice(0,8) + nameSuffix + '.xlsx';
@@ -3274,11 +3588,15 @@
         notice();
         if (batchVersion > task.version) recheck(id);
       } catch (err) {
+        if (token !== panelToken || task?.id !== id) return;
         if ([404,409,410].includes(err.status)) recheck(id,err.message);
         else notice(err.message + ' 请重新下载。',true);
       } finally {
-        busy = false;
-        controls();
+        if (actionController === controller) actionController = null;
+        if (token === panelToken) {
+          busy = false;
+          controls();
+        }
       }
     }
     $('export').onclick = event => triggerExport(event, '', '');
@@ -3295,6 +3613,10 @@
     };
 
     function resetForNewTask(filename = '') {
+      ++panelToken;
+      actionController?.abort();
+      actionController = null;
+      busy = false;
       clearTimeout(timer);
       ++pollId;
       pollRequest?.abort();
@@ -3367,6 +3689,10 @@
     function leave() {
       if (!active) return;
       active = false;
+      ++panelToken;
+      actionController?.abort();
+      actionController = null;
+      busy = false;
       listTop = $('rows').scrollTop;
       detailTop = $('details').scrollTop;
       clearTimeout(timer);

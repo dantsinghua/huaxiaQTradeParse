@@ -1046,11 +1046,15 @@ class BatchApiTest(unittest.TestCase):
         )
         self.assertEqual(
             [r["key"] for r in after["rows"]],
-            [first["rows"][i]["key"] for i in (2, 4, 0, 1, 3)],
+            [first["rows"][i]["key"] for i in range(5)],
         )
         self.assertEqual(
             [self.details(after, i)[0]["actual"]["本方价格"] for i in range(5)],
-            [103, 105, 101, 102, 104],
+            [101, 102, 103, 104, 105],
+        )
+        self.assertEqual(
+            [r["verdict"] for r in after["rows"]],
+            ["unlabeled", "unlabeled", "pass", "unlabeled", "pass"],
         )
         delta = self.request(self.path(after) + "?since=" + str(first["version"]))
         self.assertEqual(delta, after)

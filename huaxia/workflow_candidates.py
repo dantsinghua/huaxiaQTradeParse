@@ -212,6 +212,12 @@ def _is_strong_bond_token(word: str) -> bool:
     return bool(_STRONG_BOND_TOKEN_RE.fullmatch(s))
 
 
+_FUND_DEBT_STRATEGY_SUFFIX_RE = re.compile(
+    r'(?:中短债|短债|纯债|定开债|债基|信用债基|利率债基)(?:[A-Za-z](?:类|份额)?)?$'
+)
+_SEND_TO_LEAD_VERB_RE = re.compile(r'^(?:发给|发到|给|发(?!展|改|行))')
+
+
 def _is_bond_short_name(word: str) -> bool:
     s = str(word or '').strip()
     if not s or len(s) < 3 or len(s) > 40:
@@ -221,8 +227,11 @@ def _is_bond_short_name(word: str) -> bool:
     if _BOND_CODE_TOKEN_RE.fullmatch(s):
         return False
     has_bond_prefix = bool(re.match(r'^(?:[A-Z]{0,2}\d{2}|(?:PR|GN|GC|DR|ST))', s, re.I))
-    if not has_bond_prefix and ('的' in s or re.match(r'^(?:发给|发到|发|给)', s)):
-        return False
+    if not has_bond_prefix:
+        if '的' in s or _SEND_TO_LEAD_VERB_RE.match(s):
+            return False
+        if _FUND_DEBT_STRATEGY_SUFFIX_RE.search(s):
+            return False
     return bool(_BOND_SHORT_NAME_RE.fullmatch(s))
 
 
@@ -563,6 +572,18 @@ def _query_spans(raw, domain, message):
             if _is_strong_bond_token(word) or _is_bond_short_name(word):
                 add('bond', tok.start(), tok.end())
             elif _PRODUCT_SPAN.search(word):
+                if '的' in word:
+                    before_de = word.split('的', 1)[0]
+                    if _ORG_SPAN.search(before_de) and not classify_institution_tier(word, profile):
+                        lead = _SEND_TO_LEAD_VERB_RE.match(before_de)
+                        off = lead.end() if lead else 0
+                        org_text = before_de[off:]
+                        s_start = tok.start() + off
+                        s_end = tok.start() + len(before_de)
+                        external_org = bool(org_text) and not classify_institution_tier(org_text, profile)
+                        if external_org:
+                            add('org', s_start, s_end)
+                            continue
                 # 空格、Tab 不能切断相邻外部机构与无品牌产品名的归属。
                 if (own_side and not _explicit_external_account(word, profile)
                         and (not external_org or classify_institution_tier(word, profile))):
@@ -571,7 +592,7 @@ def _query_spans(raw, domain, message):
                 if '的' in word:
                     before_de = word.split('的', 1)[0]
                     if _ORG_SPAN.search(before_de):
-                        lead = re.match(r'^(?:发给|发到|发|给)', before_de)
+                        lead = _SEND_TO_LEAD_VERB_RE.match(before_de)
                         off = lead.end() if lead else 0
                         org_text = before_de[off:]
                         s_start = tok.start() + off

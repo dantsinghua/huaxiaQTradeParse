@@ -49,9 +49,14 @@ def cg_no_numeric_volume_change(message):
     return bool(CG_VOLUME_CHANGE.search(raw)) and not CG_NUMERIC.search(raw)
 
 
-CG_CONDITIONAL = _cg_re.compile(r'如果|要是|假如|若|倘若|前提|的话')
+_CG_COND_TAIL = (
+    r'(?<![这那])只要(?!\s*\d+(?:\.\d+)?\s*(?:kw|k|w|e|亿元?|万元?)(?:\s|$|[。！!~～]))|'
+    r'万一|除非|一旦|等.{0,12}(?:确认|同意|批准|通过|审批|回话|通知)|(?:没|未|不)(?:通过|批准|同意)'
+)
+CG_CONDITIONAL = _cg_re.compile(r'如果|要是|假如|假设|如若|若|倘若|前提|的话|' + _CG_COND_TAIL)
 CG_CONDITION = _cg_re.compile(
-    r'如果|假如|假设|假定|要是|一旦|若|倘若|前提|除非|暂缓|待定|禁止|考虑|打算|搁置|再(?:看|说|议|想)|'
+    r'如果|假如|假设|假定|如若|要是|一旦|若|倘若|前提|除非|的话|暂缓|待定|禁止|考虑|打算|搁置|再(?:看|说|议|想)|'
+    + _CG_COND_TAIL + r'|'
     r'(?:尚?未|还?没(?:有)?|待)(?:决定|确定|确认|定下|执行)|(?<!行)不(?:行|合适|妥|执行|同意|允许)|'
     r'(?:^|[，,；;。\n])\s*(?:暂时|先|暂)?(?:不要|别动|不动|不改)\s*(?=[，,；;。\n]|$)')
 CG_INSTRUCTION_QUESTION = _cg_re.compile(
@@ -186,7 +191,7 @@ def cg_target_selector(text):
 def cg_nonassertive_instruction(raw):
     """否定、询问和假设不能触发撤销、改量、改价、改期限、清算或押券。"""
     text = raw or ''
-    if CG_CONDITIONAL.search(text) and _cg_re.search(r'成交|done|敲定|发前台', text, _cg_re.I):
+    if (CG_CONDITIONAL.search(text) or CG_CONDITION.search(text)) and _cg_re.search(r'成交|done|敲定|发前台', text, _cg_re.I):
         return True
     if not CG_ANY_INSTRUCTION.search(text):
         return False
@@ -499,7 +504,10 @@ CG_ACK = _cg_re.compile(
 CG_DECORATION_ONLY = _cg_re.compile(r'(?:' + CG_DECOR + r')*')
 CG_DEAL_INTENT = _cg_re.compile(
     r'(?:我|那|就|那就|ok|好)?(?:还)?(?:点|点吧|点了|点你|要|要了|要吧|我要|拿|拿了|我拿|收|收了|给你|给你吧|给你了|给我|给我吧|出给你|tkn|taken|gvn|given|done|成交|成交吧|成交了|走|走吧)(?:吗|不)?', _cg_re.I)
-CG_DEAL_NEGATION = _cg_re.compile(r'不|别|没法|拿不了|不行|算了|\bref\b|撤|[?？]|吗|是否|如果|假如|要是|若是?', _cg_re.I)
+CG_DEAL_NEGATION = _cg_re.compile(
+    r'不|别|没法|拿不了|不行|算了|\bref\b|撤|[?？]|吗|是否|如果|假如|假设|如若|要是|若是?|倘若|前提|的话|' + _CG_COND_TAIL,
+    _cg_re.I,
+)
 CG_NUMERIC_TOKEN = _cg_re.compile(r'[0-9０-９]+(?:\.[0-9]+)?\s*(?:%|bp|BP|kw|KW|[eEwWkK]|亿|万)?')
 
 

@@ -501,7 +501,7 @@ class MoneyBatchAcceptance(unittest.TestCase):
             _label(('我方', 9, None, msg[3]), 我方报量=3200),
         ]))
         self.assertTrue(updated['reset'])
-        self.assertEqual([r['verdict'] for r in updated['rows']], ['pass', 'fail', 'unlabeled', 'unparsed'])
+        self.assertEqual([r['verdict'] for r in updated['rows']], ['unlabeled', 'pass', 'fail', 'unparsed'])
         m = updated['metrics']
         self.assertEqual((m['total'], m['matched'], m['unlabeled'], m['unparsed']), (3, 2, 1, 1))
         self.assertEqual((m['graded'], m['accuracy'], m['message_accuracy']), (2, .5, .5))
@@ -635,7 +635,8 @@ class MoneyBatchAcceptance(unittest.TestCase):
         done = self.await_finished(running)
         self.assertEqual(done['phase'], 'completed')
         self.assertTrue(done['degraded'])
-        self.assertEqual(done['engine'], 'dsl_fallback')
+        self.assertTrue(done['partial_degraded'])
+        self.assertEqual(done['engine'], 'dify')
         self.assertEqual([r['state'] for r in done['rows']], ['done', 'done', 'done'])
         self.assertEqual(calls, [('step-1', None, 0, False), ('step-2', 'step-1', 1, False)])
         self.assertAlmostEqual(done['metrics']['average_ms'],

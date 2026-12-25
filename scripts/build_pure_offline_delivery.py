@@ -109,13 +109,16 @@ def trace_ast_closure(entry_files: list[Path]) -> tuple[list[str], list[str]]:
                     if len(rel_parts) > node.level:
                         base_parts = rel_parts[: -node.level]
                         if node.module:
-                            mods = ['.'.join([*base_parts, node.module])]
+                            rel_mod = '.'.join([*base_parts, node.module])
+                            mods = [rel_mod]
+                            if base_parts and base_parts[0] in ('huaxia', 'scripts'):
+                                mods.extend(f'{rel_mod}.{a.name}' for a in node.names if a.name != '*')
                         else:
-                            mods = ['.'.join([*base_parts, a.name]) for a in node.names]
+                            mods = ['.'.join([*base_parts, a.name]) for a in node.names if a.name != '*']
                 elif node.module:
                     mods = [node.module]
-                    if node.module in ('huaxia', 'scripts'):
-                        mods.extend(f'{node.module}.{a.name}' for a in node.names)
+                    if node.module.split('.', 1)[0] in ('huaxia', 'scripts'):
+                        mods.extend(f'{node.module}.{a.name}' for a in node.names if a.name != '*')
             for m in mods:
                 top = m.split('.')[0]
                 if top == 'huaxia':
@@ -135,7 +138,7 @@ def trace_ast_closure(entry_files: list[Path]) -> tuple[list[str], list[str]]:
                     script_files.add('scripts/__init__.py')
                     parts = m.split('.')
                     if len(parts) > 1:
-                        for depth in range(2, len(parts)):
+                        for depth in range(2, len(parts) + 1):
                             init = ROOT.joinpath(*parts[:depth], '__init__.py')
                             if init.is_file():
                                 script_files.add(init.relative_to(ROOT).as_posix())
@@ -382,11 +385,17 @@ def _make_short_wrappers(target_dir: Path, with_logs: bool = True) -> None:
     for act in ('start', 'stop', 'restart', 'status'):
         write_text_file(
             target_dir / f'{act}.sh',
-            f'#!/bin/sh\nset -eu\nexec "$(dirname -- "$0")/service-ctl.sh" {act} "$@"\n',
+            '#!/bin/sh\nset -eu\nBASE=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd -P)\n'
+            f'exec "$BASE/service-ctl.sh" {act} "$@"\n',
             executable=True,
         )
     if with_logs:
-        write_text_file(target_dir / 'logs.sh', '#!/bin/sh\nset -eu\nexec "$(dirname -- "$0")/service-ctl.sh" logs "$@"\n', executable=True)
+        write_text_file(
+            target_dir / 'logs.sh',
+            '#!/bin/sh\nset -eu\nBASE=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd -P)\n'
+            'exec "$BASE/service-ctl.sh" logs "$@"\n',
+            executable=True,
+        )
 
 
 def build_module_01_backend(bundle_root: Path, portable_py: Path) -> dict:
@@ -458,7 +467,7 @@ def build_module_01_backend(bundle_root: Path, portable_py: Path) -> dict:
     service_ctl = """#!/bin/sh
 # 100% pure-offline zero-dependency backend launcher (built-in python3.12 -I -S -B, isolated from host site-packages)
 set -eu
-BASE=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
+BASE=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd -P)
 cd "$BASE"
 
 PKG_BASENAME=$(basename -- "$BASE")
@@ -694,7 +703,7 @@ def build_module_02_tester_web(bundle_root: Path, portable_py: Path) -> dict:
         """#!/bin/sh
 # Pure-offline separated static frontend server (zero Python BFF state; frontend/ talks directly to msg_receiver /v1/*)
 set -eu
-BASE=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
+BASE=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd -P)
 if [ -x "$BASE/python/bin/python3.12" ]; then
     export LD_LIBRARY_PATH="$BASE/python/lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
     PY_BIN="$BASE/python/bin/python3.12"
@@ -719,7 +728,7 @@ exec "$PY_BIN" -I -S -B -m http.server "$PORT" --bind "$HOST" --directory "$BASE
     service_ctl = """#!/bin/sh
 # 100% pure-offline zero-dependency testing platform launcher (built-in python3.12 -I -S -B, zero external CDN)
 set -eu
-BASE=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
+BASE=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd -P)
 cd "$BASE"
 
 PKG_BASENAME=$(basename -- "$BASE")
@@ -978,8 +987,8 @@ cp -n spot-bond.env.example spot-bond.env
 # 编辑填写 spot-bond.env 中的 DIFY_SPOT_BOND_BASE_URL 与 DIFY_SPOT_BOND_API_KEY 后执行：
 ./run-spot-bond-batch.sh --mode dify --workers 10 --output-dir ./spot-dify-results
 
-# 方式 B：完全断网无 Dify 服务时，本地直接编译执行 Dify 1.18 节点自检
-./run-spot-bond-batch.sh --mode local --workers 8 --output-dir ./spot-local-results
+# 方式 B：显式调用独立现券解析引擎跑批（注意：--mode dify 为真实工作流跑批默认模式，已禁止离线 DSL 降级）
+./run-spot-bond-batch.sh --mode bond_parser --workers 8 --output-dir ./spot-parser-results
 ```
 
 ## 3. 随包交付的真实 Dify + `Qwen3.8-27B` 跑批统计结论（全英文文件名）
@@ -1070,8 +1079,8 @@ cp -n money-batch.env.example money-batch.env
 # 编辑填写 money-batch.env 中的 DIFY_MONEY_BASE_URL 与 DIFY_MONEY_API_KEY 后执行：
 ./run-money-batch.sh --mode dify --workers 6 --output-dir ./money-dify-results
 
-# 方式 B：完全断网无 Dify 服务时，本地直接编译执行 Dify 1.18 节点自检
-./run-money-batch.sh --mode local --workers 6 --output-dir ./money-local-results
+# 方式 B：显式调用独立资金解析引擎跑批（注意：--mode dify 为真实工作流跑批默认模式，已禁止离线 DSL 降级）
+./run-money-batch.sh --mode repo_parser --workers 6 --output-dir ./money-parser-results
 ```
 
 ## 3. 随包交付的真实 Dify + `Qwen3.8-27B` 跑批统计结论（全英文文件名）
@@ -1111,6 +1120,14 @@ def build_module_05_dify_dsl(bundle_root: Path) -> Path:
     mod_dir.mkdir(parents=True, exist_ok=True)
     for name in ('huaxia-spot-bond-context.yml', 'huaxia-context.yml', 'huaxia-single-message.yml'):
         copy_file(ROOT / 'dify' / name, mod_dir / name)
+    for bank_name in ('huaxia-spot-bond-context.yml', 'huaxia-context.yml'):
+        bank_src = ROOT / 'examples/dify/compact-bank' / bank_name
+        if bank_src.is_file():
+            copy_file(bank_src, mod_dir / 'compact-bank' / bank_name)
+    if (ROOT / 'deploy/dify/bank_model.json').is_file():
+        copy_file(ROOT / 'deploy/dify/bank_model.json', mod_dir / 'bank_model.json')
+    if (ROOT / 'scripts/rebind_dify_model.py').is_file():
+        copy_file(ROOT / 'scripts/rebind_dify_model.py', mod_dir / 'rebind_dify_model.py')
     for ex_name in ('huaxia-spot-bond-context-dify-1.18.yml', 'huaxia-context-dify-1.18.yml'):
         src = ROOT / 'examples/dify' / ex_name
         if src.is_file():
@@ -1122,15 +1139,20 @@ def build_module_05_dify_dsl(bundle_root: Path) -> Path:
 
     readme = """# 华夏理财｜现券与资金 Dify 1.18 工作流 DSL 离线导入与发布说明
 
-1. **现券多券上下文识别工作流**：`huaxia-spot-bond-context.yml`（`version: 0.7.0`，`dependencies: []`，Dify 1.18 检查清单 0 告警，已内置 `2行权 2000 12.23+0` / `12.23+1` 整数行权收益率与当年/次年交割日期换算）
-   - 在行内 Dify 1.18 控制台点击「导入 DSL 文件」，上传 `huaxia-spot-bond-context.yml`；
-   - 打开画布中的 LLM / Vision 节点选择行内已配置的模型（如 `Qwen3.8-27B` / OpenAI-API-Compatible 模型），点击右上角**发布**；
-   - 获取应用 API 地址（含 `/v1`）与 API Key（`app-...`），填入 `msg_receiver.env` 或 `spot-bond.env` 的 `DIFY_SPOT_BOND_BASE_URL` / `DIFY_SPOT_BOND_API_KEY`。
+## 推荐：行内 Dify 1.18 直接导入 `compact-bank/` 版本（免手切模型）
 
-2. **资金多轮回购与验券上下文识别工作流**：`huaxia-context.yml`（`version: 0.7.0`，`dependencies: []`，Dify 1.18 检查清单 0 告警）
-   - 在行内 Dify 1.18 控制台导入 `huaxia-context.yml`，选择行内模型并点击**发布**；
-   - 获取应用 API 地址与 API Key，填入 `msg_receiver.env` 或 `money-batch.env` 的 `DIFY_MONEY_BASE_URL` / `DIFY_MONEY_API_KEY`。
+- `compact-bank/huaxia-spot-bond-context.yml`（现券多券上下文识别，行内发布版）
+- `compact-bank/huaxia-context.yml`（资金多轮回购与验券上下文识别，行内发布版）
+- 已按 `bank_model.json` 预绑定行内模型名/供应商、`enable_thinking=false`、8192 上下文输出上限及原生 `structured_output` 校验与一次自动纠正链路；**在行内 Dify 1.18 控制台「导入 DSL 文件」后无需手工下拉切换模型，直接点击右上角「发布」即可**，避免手工改模型清空结构化输出模板。
+- 若后续行内模型名或供应商发生变更，严禁在 Dify 界面逐节点手切，请使用随附工具一键重绑定后再导入：
+  ```sh
+  python3 rebind_dify_model.py --in compact-bank/huaxia-spot-bond-context.yml --out huaxia-spot-bond-context.rebound.yml --config bank_model.json --disable-thinking
+  ```
 
+## 标准源图与无模型沙箱版
+
+1. **现券标准源图**：`huaxia-spot-bond-context.yml`（`version: 0.7.0`，`dependencies: []`，Dify 1.18 检查清单 0 告警，已内置 `2行权 2000 12.23+0` / `12.23+1` 整数行权收益率与当年/次年交割日期换算）。获取应用 API 地址（含 `/v1`）与 API Key（`app-...`）后，填入 `msg_receiver.env` 或 `spot-bond.env` 的 `DIFY_SPOT_BOND_BASE_URL` / `DIFY_SPOT_BOND_API_KEY`。
+2. **资金标准源图**：`huaxia-context.yml`（`version: 0.7.0`，`dependencies: []`，Dify 1.18 检查清单 0 告警）。发布后将应用 API 地址与 API Key 填入 `msg_receiver.env` 或 `money-batch.env` 的 `DIFY_MONEY_BASE_URL` / `DIFY_MONEY_API_KEY`。
 3. **无模型沙箱联调版**：`sandbox-no-llm/` 目录下的 YAML 可在尚未接入大模型的纯 Dify 沙箱环境一键导入验证确定性链路。
 """
     write_text_file(mod_dir / 'README-dify-1.18-workflow-import.md', readme)
@@ -1158,7 +1180,7 @@ TOP_MANUAL_CONTENT = """# 华夏理财｜现券与资金语料智能解析系统
 | **`02-msg-tester-web-platform/`** | `huaxia-msg-tester-web-offline-linux-x86_64.tar.gz`<br>`huaxia-msg-tester-web-pure-stdlib-cross-platform.zip` | `华夏理财\\|语料解析测试验证` 可视化验证平台（默认端口 `18182`）：集成【现券语料解析】【资金语料解析】【ES 模糊匹配测试】三大页签、独立联网测试与测试工作流热配置 |
 | **`03-spot-bond-batch-suite-and-report/`** | `huaxia-spot-bond-batch-suite-offline-linux-x86_64.tar.gz`<br>`spot-bond-evaluation-results/` | 现券 1,138 条主集 + 20 组多报价单券回复专项集跑批套件，及真实 Dify + `Qwen3.8-27B` 统计结论（`spot_bond_real_dify_evaluation_report.pdf` + 9 工作表 Excel） |
 | **`04-money-market-batch-suite-and-report/`** | `huaxia-money-market-batch-suite-offline-linux-x86_64.tar.gz`<br>`money-market-evaluation-results/` | 资金 27 组多轮回购（222 轮）+ 14 组验券对券（18 轮）跑批套件，及真实 Dify + `Qwen3.8-27B` 统计结论（`money_market_real_dify_evaluation_report.pdf` + 5 工作表 Excel） |
-| **`05-dify-1.18-workflows/`** | `huaxia-spot-bond-context.yml`<br>`huaxia-context.yml`<br>`huaxia-single-message.yml`<br>`sandbox-no-llm/` | 适配 Dify 1.18 (`version: 0.7.0`, `dependencies: []`) 的现券与资金正式工作流 YAML（导入默认 0 检查清单报错）及无模型沙箱版 |
+| **`05-dify-1.18-workflows/`** | `compact-bank/*.yml`（行内免手切推荐）<br>`bank_model.json` / `rebind_dify_model.py`<br>`huaxia-spot-bond-context.yml`<br>`huaxia-context.yml`<br>`sandbox-no-llm/` | 行内 Dify 1.18 (`version: 0.7.0`, `dependencies: []`) 预绑模型正式发布版 `compact-bank/`、模型重绑工具、标准源图及无模型沙箱版 |
 | **`SHA256SUMS`** | 全包文件 SHA-256 校验清单 | 内网传输落地后执行 `sha256sum -c SHA256SUMS` 校验完整性 |
 
 ### 1.2 核心增强特性说明
@@ -1185,10 +1207,10 @@ TOP_MANUAL_CONTENT = """# 华夏理财｜现券与资金语料智能解析系统
 
 ## 第二章 Dify 1.18 工作流离线导入、发布与灵活切换
 
-1. **导入 YAML DSL（0 检查清单报错）**：登录行内 Dify 1.18 控制台 ->「工作室 -> 导入 DSL 文件」：
-   - 现券多券上下文识别：上传 `05-dify-1.18-workflows/huaxia-spot-bond-context.yml`；
-   - 资金多轮上下文识别：上传 `05-dify-1.18-workflows/huaxia-context.yml`。
-2. **选择行内推理模型并发布**：打开画布 LLM / Vision 节点选择行内已配置的模型（如 `Qwen3.8-27B`），点击右上角 **「发布」**，在「访问 API」获取 `/v1` 地址与 `app-xxxx` 密钥。
+1. **优先导入行内发布版 `compact-bank/`（免手切模型，0 检查清单报错）**：登录行内 Dify 1.18 控制台 ->「工作室 -> 导入 DSL 文件」：
+   - 现券多券上下文识别：上传 `05-dify-1.18-workflows/compact-bank/huaxia-spot-bond-context.yml`；
+   - 资金多轮上下文识别：上传 `05-dify-1.18-workflows/compact-bank/huaxia-context.yml`。
+2. **直接发布（无需在画布手工改模型）**：`compact-bank/` 已按 `05-dify-1.18-workflows/bank_model.json` 预绑行内模型、关闭思考模式并内置结构化输出校验与一次纠正；导入后直接点击右上角 **「发布」**，在「访问 API」获取 `/v1` 地址与 `app-xxxx` 密钥。若后续行内模型名变更，先运行 `python3 05-dify-1.18-workflows/rebind_dify_model.py --in ... --out ... --config 05-dify-1.18-workflows/bank_model.json --disable-thinking` 再导入。
 3. **灵活配置**：可通过各模块 `.env` 文件、命令行参数或测试平台右上角「⚙️ 工作流配置」弹窗零停机热切换现券与资金工作流。
 
 ---
@@ -1251,8 +1273,8 @@ sha256sum -c SHA256SUMS
 cp -n spot-bond.env.example spot-bond.env
 # 填写 DIFY_SPOT_BOND_BASE_URL 与 DIFY_SPOT_BOND_API_KEY
 ./run-spot-bond-batch.sh --mode dify --workers 10 --output-dir ./spot-dify-results
-# 或纯离线节点编译模式：
-./run-spot-bond-batch.sh --mode local --workers 8 --output-dir ./spot-local-results
+# 或显式调用独立现券解析引擎模式：
+./run-spot-bond-batch.sh --mode bond_parser --workers 8 --output-dir ./spot-parser-results
 ```
 输出目录自动产出全英文命名结果：`spot_bond_message_results.xlsx`、`spot_bond_validation_cases_annotated.xlsx`、`summary.json`、`runs.jsonl`。同级 `spot-bond-evaluation-results/` 已随包附带真实 Dify 实测 PDF 报告 `spot_bond_real_dify_evaluation_report.pdf`。
 
@@ -1267,8 +1289,8 @@ sha256sum -c SHA256SUMS
 cp -n money-batch.env.example money-batch.env
 # 填写 DIFY_MONEY_BASE_URL 与 DIFY_MONEY_API_KEY
 ./run-money-batch.sh --mode dify --workers 6 --output-dir ./money-dify-results
-# 或纯离线节点编译模式：
-./run-money-batch.sh --mode local --workers 6 --output-dir ./money-local-results
+# 或显式调用独立资金解析引擎模式：
+./run-money-batch.sh --mode repo_parser --workers 6 --output-dir ./money-parser-results
 ```
 输出目录自动产出全英文命名结果：`money_market_message_results.xlsx`、`summary.json`、`runs.jsonl`。同级 `money-market-evaluation-results/` 已随包附带真实 Dify 实测 PDF 报告 `money_market_real_dify_evaluation_report.pdf`。
 """

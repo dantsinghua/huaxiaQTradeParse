@@ -103,7 +103,7 @@ def _assemble_code(*paths: Path, tail: str, prune_roots: tuple[str, ...] = (), l
     # 提示词节点也会内联状态和回执处理。所有节点在最终行号上缩名并校验字节码。
     compiled_src = inject_sandbox_marker(compiled_src)
     compiled_src = shorten_sandbox_locals(compiled_src)
-    if len(compiled_src.encode('utf-8')) > 500_000:
+    if len(compiled_src.encode('utf-8')) > 120_000:
         compiled_src = compact_sandbox_field_keys(compiled_src)
     # 编译期静态语法与 Python 3.8 兼容 + 符号表全量自检，确保内嵌 Dify Python3 节点零未解析符号
     ast.parse(compiled_src, feature_version=(3, 8))
@@ -184,14 +184,30 @@ def verify_spot_context_sandbox(document: dict) -> None:
         _verify_sandbox_bundle(data['code'], calls.get(ident, []), label='spot-' + n['id'], expect_called=expect.get(n['id'], ()))
 
 
+def _spot_pkg_paths(pkg_rel: str, modules: tuple[str, ...]) -> tuple[Path, ...]:
+    return tuple(ROOT / pkg_rel / name for name in modules)
+
+
+def _spot_split_packages() -> tuple[tuple[str, tuple[str, ...]], ...]:
+    from huaxia.spot_parser import INLINE_MODULES as PARSER_MODS
+    from huaxia.spot_context import INLINE_MODULES as CONTEXT_MODS
+    from huaxia.spot_workflow import INLINE_MODULES as WORKFLOW_MODS
+    return (
+        ('huaxia/spot_parser', tuple(PARSER_MODS)),
+        ('huaxia/spot_context', tuple(CONTEXT_MODS)),
+        ('huaxia/spot_workflow', tuple(WORKFLOW_MODS)),
+    )
+
+
 def build_015() -> dict:
     security_path = ROOT / 'huaxia/prompt_injection.py'
     brokers_path = ROOT / 'huaxia/money_brokers.py'
     identity_path = ROOT / 'huaxia/identity.py'
-    parser_path = ROOT / 'huaxia/spot_bond_parser.py'
+    (parser_rel, parser_mods), (context_rel, context_mods), (workflow_rel, workflow_mods) = _spot_split_packages()
+    parser_paths = _spot_pkg_paths(parser_rel, parser_mods)
     extractors_path = ROOT / 'huaxia/bond_parser/extractors.py'
-    context_path = ROOT / 'huaxia/spot_bond_context.py'
-    adapter_path = ROOT / 'huaxia/spot_bond_workflow.py'
+    context_paths = _spot_pkg_paths(context_rel, context_mods)
+    adapter_paths = _spot_pkg_paths(workflow_rel, workflow_mods)
     bond_identity_path = ROOT / 'huaxia/bond_identity.py'
     reference_path = ROOT / 'huaxia/spot_reference.py'
     view_path = ROOT / 'huaxia/bond_parser/business_view.py'
@@ -201,13 +217,13 @@ def build_015() -> dict:
         security_path,
         brokers_path,
         identity_path,
-        parser_path,
+        *parser_paths,
         extractors_path,
-        context_path,
+        *context_paths,
         bond_identity_path,
         reference_path,
         view_path,
-        adapter_path,
+        *adapter_paths,
     )
     dynamic_roots = _dynamic_spot_engine_roots(*engine_bundle_paths)
     shared_engine_roots = (
@@ -256,13 +272,13 @@ def build_015() -> dict:
         brokers_path,
         identity_path,
         ocr_norm_path,
-        parser_path,
+        *parser_paths,
         extractors_path,
-        context_path,
+        *context_paths,
         bond_identity_path,
         reference_path,
         view_path,
-        adapter_path,
+        *adapter_paths,
         tail=(
             'def main(message_json, state_json, history_json="[]", ocr_output="", security_base_state_json=""):\n'
             '    return prepare_spot_prompt(message_json, state_json, history_json, ocr_output, security_base_state_json)'
@@ -300,9 +316,9 @@ def build_015() -> dict:
             'intent': {'type': 'string', 'enum': contract['intents']},
             'target_inquiry_id': {'type': ['string', 'null']},
             'target_quote_id': {'type': ['string', 'null']},
-            'attribution_level': {'type': 'string', 'enum': contract['attribution_levels']},
+            'attribution_level': {'type': ['string', 'null'], 'enum': [*contract['attribution_levels'], None]},
             'fields': {
-                'type': 'object',
+                'type': ['object', 'null'],
                 'properties': {
                     'bond_code': {'type': ['string', 'null']},
                     'market': {'type': ['string', 'null']},
@@ -349,7 +365,7 @@ def build_015() -> dict:
         'type': 'object',
         'properties': {
             'events': {'type': 'array', 'items': event_schema},
-            'entity_type_hints': {'type': 'array', 'items': hint_schema},
+            'entity_type_hints': {'type': ['array', 'null'], 'items': hint_schema},
         },
         'required': ['events'],
         'additionalProperties': False,
@@ -912,9 +928,18 @@ def main() -> None:
         encoding='utf-8',
     )
 
+    # 先同步生成本地 shim 与行内发布版，再统一写入 manifest 以追踪 compact-bank/compact-shim 与相关工具。
+    from scripts.build_shim_workflows import write_release
+    release_paths = write_release(('spot',))
+
     tracked = [
         dsl_015_path,
         dsl_118_path,
+        *release_paths,
+        ROOT / 'deploy/dify/bank_model.json',
+        ROOT / 'huaxia/model_json_check.py',
+        ROOT / 'scripts/build_shim_workflows.py',
+        ROOT / 'scripts/compact_dify_graph.py',
         ROOT / 'huaxia/amount_expression.py',
         ROOT / 'huaxia/repo_rules.py',
         ROOT / 'scripts/build_spot_bond_workflow.py',
@@ -937,6 +962,9 @@ def main() -> None:
         ROOT / 'prompts/spot-bond-context.txt',
         ROOT / 'schemas/spot-bond-contract.json',
     ]
+    for pkg_rel, mods in _spot_split_packages():
+        tracked.append(ROOT / pkg_rel / '__init__.py')
+        tracked.extend(_spot_pkg_paths(pkg_rel, mods))
     # 清单键一律用 POSIX 路径：Windows 上生成、Linux/WSL 上校验时路径分隔符必须一致
     manifest = {p.relative_to(ROOT).as_posix(): hashlib.sha256(p.read_bytes()).hexdigest() for p in tracked}
     manifest_path = ROOT / 'dify/spot-bond-context-manifest.json'
@@ -952,6 +980,7 @@ def main() -> None:
             ensure_ascii=False,
         )
     )
+    print(json.dumps({'release': [t.relative_to(ROOT).as_posix() for t in release_paths]}, ensure_ascii=False))
 
 
 if __name__ == '__main__':

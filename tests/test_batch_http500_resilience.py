@@ -6,7 +6,7 @@
 2. WorkflowParser / MoneyWorkflowParser 会话历史剥离 identity_profile 与 preceding_private_messages；
 3. Dify 1.18 HTTP 500 确定性错误分类（workflow_not_published / workflow_not_found / payload_too_large）、
    零重试（1 attempt）、不触发熔断器（closed / consecutive_failures == 0）及 F14 静态提示零敏感回显；
-4. ReplayRegistry.handle (18185) 隔离 KeyError / TypeError / AttributeError 返回 502 REPLAY_FAILED 并释放 users；
+4. ReplayRegistry.handle (18185) 隔离 KeyError / TypeError / AttributeError 返回 500 REPLAY_INTERNAL_ERROR 并释放 users；
 5. configured_parser 私有 18185 fail-closed 提示与 deploy.offline_services.manager.check_dify /parameters 未发布拦截；
 6. 未设置 BATCH_MAX_WORKERS 环境变量时默认并发 worker 数 == 2。
 """
@@ -465,7 +465,7 @@ class DifyHttp500DeterministicErrorTests(unittest.TestCase):
 
 
 class ReplayRegistryExceptionIsolationTests(unittest.TestCase):
-    """4. ReplayRegistry.handle (18185) 异常隔离：KeyError / TypeError / AttributeError -> 502 + users 归零。"""
+    """4. ReplayRegistry.handle (18185) 异常隔离：KeyError / TypeError / AttributeError -> 500 REPLAY_INTERNAL_ERROR + users 归零。"""
 
     def test_replay_registry_isolates_engine_exceptions_and_releases_users(self):
         exc_queue = [
@@ -512,8 +512,8 @@ class ReplayRegistryExceptionIsolationTests(unittest.TestCase):
                     'handle': handle,
                     'message': {'session_id': 's-18185', 'message_id': f'mid-{idx}', 'raw_text': 'hi'},
                 })
-                self.assertEqual(code, 502)
-                self.assertEqual(body.get('error'), 'REPLAY_FAILED')
+                self.assertEqual(code, 500)
+                self.assertEqual(body.get('error'), 'REPLAY_INTERNAL_ERROR')
                 self.assertNotIn(secret_marker, json.dumps(body, ensure_ascii=False))
                 self.assertEqual(registry.scopes[handle].users, 0)
 

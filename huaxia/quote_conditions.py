@@ -14,28 +14,55 @@ if 'extract_identity_profile' not in globals():
     )
 
 QC_NUM = r'(?:\d{1,3}(?:,\d{3})+|\d+)(?:\.\d+)?'
-QC_AMOUNT = QC_NUM + r'\s*(?:kw|k|w|e|亿元|万元|亿|万|元)?'
-QC_AMOUNT_TIGHT = QC_NUM + r'(?:\s*(?:kw|k|w|e|亿元|万元|亿|万|元))?'
+QC_AMOUNT = QC_NUM + r'\s*(?:kw|k|w|e|千万元?|百万元?|个亿|亿元|万元|亿|万|元)?'
+QC_AMOUNT_TIGHT = QC_NUM + r'(?:\s*(?:kw|k|w|e|千万元?|百万元?|个亿|亿元|万元|亿|万|元))?'
 QC_PREFIX = r'(小于等于|大于等于|不高于|不超过|不低于|不少于|低于|小于|高于|大于|超过|至多|至少|<=|>=|≤|≥|<|>)'
-QC_SUFFIX = r'(及以下|及以上|以下|以内|以上|起)'
+QC_SUFFIX = r'(及以下|及以上|以下|以内|以上|起步|起量|起(?!息|算|点|始|止|效))'
 # 可选前缀自带尾随空白，不与下一段空白并列；数字只在数串起点开始匹配。保证长空白、长数字串下为线性时间。
 QC_RULE = re.compile(r'(?:(?:本期|本档|该期|该档)\s*)?(?:(?:单笔(?:金额|量)?|金额|量)\s*)?(?:'+QC_PREFIX+r'\s*(?<![\d,.])('+QC_AMOUNT_TIGHT+r')|(?<![\d,.])('+QC_AMOUNT_TIGHT+r')\s*'+QC_SUFFIX+r')\s*(?:的\s*)?(?:([+＋\-－]|加|减)\s*(?<![\d,.])('+QC_NUM+r')\s*bp|(?:(?:报价|报|利率)\s*)?(?<![\d,.])('+QC_NUM+r')\s*%)', re.I)
 QC_OPERATORS = {'低于':'lt','小于':'lt','<':'lt','不高于':'lte','不超过':'lte','至多':'lte','小于等于':'lte','<=':'lte','≤':'lte','以下':'lte','以内':'lte',
                 '及以上':'gte','及以下':'lte',
-                '高于':'gt','大于':'gt','超过':'gt','>':'gt','不低于':'gte','不少于':'gte','至少':'gte','大于等于':'gte','>=':'gte','≥':'gte','以上':'gte','起':'gte'}
+                '高于':'gt','大于':'gt','超过':'gt','>':'gt','不低于':'gte','不少于':'gte','至少':'gte','大于等于':'gte','>=':'gte','≥':'gte','以上':'gte','起步':'gte','起量':'gte','起':'gte'}
 QC_EXTRA = ('tenor_min','tenor_max','tenor_options','amount_parts_wan','amount_min_wan','amount_max_wan','min_ticket_wan',
+            'max_ticket_exclusive_wan','ticket_condition','ticket_label',
             'quote_party_raw','collateral_types','rating_requirement_raw','issuer_requirements_raw','account_requirements_raw',
             'counterparty_requirements_raw','custody_market','tags','other_requirements_raw')
 
 # 按行读有明确条件的行情。条件只限定该档，不是给对手的可成交数量。
 _QC_PERIOD = re.compile(r'隔夜|O/N|(?<![a-z])ON(?![a-z])|[1-9]\d{0,2}\s*(?:个月|天|日|月|D|M)', re.I)
-_QC_SIZE = QC_NUM + r'\s*(?:kw|k|w|e|亿元|万元|亿|万|元)'
+_QC_SIZE = QC_NUM + r'\s*(?:kw|k|w|e|千万元?|百万元?|个亿|亿元|万元|亿|万|元)'
+_QC_UNITLESS_SIZE = r'(?:\d{1,3}(?:,\d{3})+|[5-9]\d|[1-9]\d{2,})'
 _QC_LIMIT = re.compile(
     r'(?:(单笔(?:金额|量)?|起量|起点|起订量|最低)\s*[:：]?\s*)?'
-    r'(?:' + QC_PREFIX + r'\s*)?(' + _QC_SIZE + r')\s*' + QC_SUFFIX + r'?', re.I)
+    r'(?:' + QC_PREFIX + r'\s*)?(' + _QC_SIZE + r'|' + _QC_UNITLESS_SIZE + r'(?=\s*(?:及以下|及以上|以下|以内|以上|起步|起量|起(?!息|算|点|始|止|效))))'
+    r'\s*' + QC_SUFFIX + r'?', re.I)
+_QC_TICKET_SPAN = re.compile(
+    r'(?:单笔\s*)?(?:起量|起点|最低|至少|最少)\s*[:：]?\s*(?:' + _QC_SIZE + r')'
+    r'|(?:单笔\s*)?(?:' + _QC_SIZE + r')\s*(?:起步|起量|起(?!息|算|点|始|止|效)|以上)'
+    r'|单笔\s*(?:' + _QC_UNITLESS_SIZE + r')\s*(?:起步|起量|起(?!息|算|点|始|止|效)|以上)',
+    re.I,
+)
+
+
+def qc_strip_ticket_limits(text):
+    """剥除单笔起量/最低门槛片段，仅保留其余主体文本供提取总报量。"""
+    conv = globals().get('chinese_amount_view')
+    if conv is None and not (globals().get('_DIFY_SANDBOX') or '__file__' not in globals()):
+        from huaxia.repo_rules import chinese_amount_view as conv
+    src = conv(text) if callable(conv) else str(text or '')
+    return _QC_TICKET_SPAN.sub(' ', src)
 _QC_RATE = re.compile(r'(\d{1,2}(?:\.\d+)?)[%％]?')
 _QC_COLLATERAL = re.compile(r'政策性金融债|金融债|利率债?|信用债?|国债|国开债?|政金债?|同业存单|存单|地方债|城投债?|二级资本债|二永债?|永续债|中票|短融')
 _QC_RATING = re.compile(r'(?<![A-Z])(?:AAA|AA|A)[+＋\-－]?(?![A-Z])', re.I)
+_QC_HEADER_DIR = re.compile(r'^\s*(?:(?:早安|早上好|早早|早)[~～，,！!\s]*)?(?:还)?(出借|借出|融入|融出|正回购|逆回购|出|借)\s*[:：]?\s*$')
+_QC_TIER_TAGS = re.compile(r'宽松|少量|小量|大量|有量|余量')
+
+
+def qc_ticket_condition(value, operator='gte'):
+    """生成标准化的单笔门槛条件对象与展示文案（如 单笔≥5000万 / 单笔≥1亿）。"""
+    unit = f'{value / 10000:g}亿' if value >= 10000 else f'{value:g}万'
+    label = '单笔' + {'gt': '>', 'gte': '≥', 'lt': '<', 'lte': '≤'}[operator] + unit
+    return {'field': 'single_amount_wan', 'operator': operator, 'value': value, 'unit': '万元'}, label
 
 
 def qc_pledge_terms(raw):
@@ -71,15 +98,28 @@ def qc_tier_eligible(fields, amount, raw):
 
 def _qc_tier_line(line):
     """只接受能完整解释的一行。混有询价动作、否定、第二个数值或未知条件时退回原流程。"""
-    periods = list(_QC_PERIOD.finditer(line))
+    conv = globals().get('chinese_amount_view')
+    if conv is None:
+        from huaxia.repo_rules import chinese_amount_view as conv
+    scan = conv(line)
+    periods = list(_QC_PERIOD.finditer(scan))
     if len(periods) != 1:
         return None
-    rest = _QC_PERIOD.sub(' ', line)
-    size = _QC_LIMIT.search(rest)
+    rest = _QC_PERIOD.sub(' ', scan)
     gate = None
-    if size:
+    total_amt = None
+    for size in list(_QC_LIMIT.finditer(rest)):
         label, before, token, after = size.groups()
         if not (label or before or after):
+            if total_amt is not None:
+                return None
+            try:
+                total_amt = qc_wan(token)
+            except ValueError:
+                return None
+            rest = rest[:size.start()] + ' ' * (size.end() - size.start()) + rest[size.end():]
+            continue
+        if gate is not None:
             return None
         if before and after and QC_OPERATORS[before] != QC_OPERATORS[after]:
             return None
@@ -87,35 +127,54 @@ def _qc_tier_line(line):
             gate = (QC_OPERATORS.get(before or after, 'gte'), qc_wan(token))
         except ValueError:
             return None
-        rest = rest[:size.start()] + ' ' + rest[size.end():]
-    dirs = re.findall(r'借出|出借|融入|融出|借|出', rest)
+        rest = rest[:size.start()] + ' ' * (size.end() - size.start()) + rest[size.end():]
+    dirs = re.findall(r'借出|出借|融入|融出|正回购|逆回购|借|出', rest)
     if len(dirs) > 1 and (len(set(dirs)) != 1 or not re.search(r'(?:正常|普通|常规)出', rest)):
         return None
     normal = bool(re.search(r'正常|普通|常规', rest))
+    tags = list(dict.fromkeys(_QC_TIER_TAGS.findall(rest)))
     kinds, grades = qc_pledge_terms(rest)
     if len(grades) > 1 or len(kinds) > 1:
         return None
     if re.search(r'[押压]', rest) and not (kinds or grades):
         return None
     rest = _QC_RATING.sub(' ', _QC_COLLATERAL.sub(' ', rest))
-    rest = re.sub(r'来不来|要不要|正常量?|普通量?|常规量?|借出|出借|融入|融出|借|出|押券|押|压|报价|利率|年化', ' ', rest)
-    rate = _QC_RATE.fullmatch(rest.strip(' \t,，。！!？?~～:：'))
+    rest = re.sub(
+        r'来不来|要不要|正常量?|普通量?|常规量?|早安|早上好|早早|上午好|下午好|早|宽松|少量|小量|大量|有量|余量|支持|'
+        r'借出|出借|融入|融出|正回购|逆回购|还出|还借|借|出|可|押券|押|压|报价|利率|年化',
+        ' ', rest,
+    )
+    rate = _QC_RATE.fullmatch(rest.strip(' \t,，、。！!？?~～:：'))
     if not rate or ('.' not in rate[1] and not rate[0].endswith(('%', '％'))):
         return None
-    return {'kind': 'REPO_QUOTE', 'tenor': periods[0][0], 'rate_pct': float(rate[1]),
-            'funding_direction': ('借' if dirs[0] in ('借', '融入') else '出') if dirs else None,
+    item = {'kind': 'REPO_QUOTE', 'tenor': periods[0][0], 'rate_pct': float(rate[1]),
+            'funding_direction': ('借' if dirs[0] in ('借', '融入', '正回购') else '出') if dirs else None,
             'collateral_types': kinds, 'rating_requirement_raw': grades[0] if grades else None,
             'evidence_text': line, 'pricing_conditions': [], '_gate': gate, '_normal': normal}
+    if total_amt is not None:
+        item['amount_wan'] = total_amt
+    if tags:
+        item['tags'] = tags
+    return item
 
 
 def _qc_tiers(raw, engine):
-    if not re.search(r'[\n;；]', raw) or not re.search(
-            r'单笔|起量|起订|起点|最低|正常|普通|常规|以上|以下|以内|[押压]|AAA?|利率债|信用债|存单|' + QC_PREFIX, raw, re.I):
+    if not re.search(
+            r'单笔|起量|起订|起点|最低|正常|普通|常规|以上|以下|以内|起步|[押压]|AAA?|利率债|信用债|存单|' + QC_PREFIX, raw, re.I):
         return None
-    lines = [x.strip() for x in re.split(r'[\n;；]+', raw) if x.strip()]
+    if re.search(r'[\n;；]', raw):
+        lines = [x.strip() for x in re.split(r'[\n;；]+', raw) if x.strip()]
+    elif re.search(r'[，,]', raw):
+        lines = [x.strip() for x in re.split(r'[，,]+', raw) if x.strip()]
+    else:
+        return None
     if not 2 <= len(lines) <= 40 or any(len(x) > 160 for x in lines):
         return None
-    header = lines.pop(0) if lines[0] in ('出', '借') else None
+    header = None
+    hm = _QC_HEADER_DIR.fullmatch(lines[0])
+    if hm:
+        lines.pop(0)
+        header = '借' if hm[1] in ('借', '融入', '正回购') else '出'
     if len(lines) < 2:
         return None
     items = [_qc_tier_line(line) for line in lines]
@@ -124,12 +183,15 @@ def _qc_tiers(raw, engine):
     directions = {x['funding_direction'] for x in items if x['funding_direction']}
     if header:
         directions.add(header)
-    if len(directions) != 1 or not any(x['_gate'] or x['collateral_types'] or x['rating_requirement_raw'] for x in items):
+    # 方向优先级：有唯一方向时优先识别并保留；同条混写借+出时拒收交按行拆分；
+    # 无方向时允许完整识别量、价、单笔门槛，严格保持 funding_direction=None 不臆造。
+    if len(directions) > 1 or not any(x['_gate'] or x['collateral_types'] or x['rating_requirement_raw'] for x in items):
         return None
-    # 只有同期限、同方向、同押品的唯一大额与正常量两档才能互补。
+    resolved_dir = next(iter(directions)) if len(directions) == 1 else None
+    # 只有同期限、同押品的唯一大额与正常量两档才能互补。
     groups = {}
     for item in items:
-        item['funding_direction'] = next(iter(directions))
+        item['funding_direction'] = resolved_dir
         item['tenor'] = engine['_tenor'](item['tenor'])
         key = item['tenor'], tuple(item['collateral_types']), item['rating_requirement_raw']
         groups.setdefault(key, []).append(item)
@@ -144,20 +206,21 @@ def _qc_tiers(raw, engine):
                 gate = ('lt' if op == 'gte' else 'lte', value)
             if gate:
                 op, value = gate
-                item['ticket_condition'] = {'field': 'single_amount_wan', 'operator': op, 'value': value, 'unit': '万元'}
+                cond, label = qc_ticket_condition(value, op)
+                item['ticket_condition'] = cond
                 if op == 'gte':
                     item['min_ticket_wan'] = value
                 if op == 'lt':
                     item['max_ticket_exclusive_wan'] = value
-                unit = f'{value / 10000:g}亿' if value >= 10000 else f'{value:g}万'
-                item['ticket_label'] = '单笔' + {'gt': '>', 'gte': '≥', 'lt': '<', 'lte': '≤'}[op] + unit
+                item['ticket_label'] = label
     return items
 
 
 def qc_wan(text):
-    m=re.fullmatch(r'('+QC_NUM+r')\s*(kw|k|w|e|亿元|万元|亿|万|元)?',text.strip(),re.I)
+    m=re.fullmatch(r'('+QC_NUM+r')\s*(kw|k|w|e|千万元?|百万元?|个亿|亿元|万元|亿|万|元)?',text.strip(),re.I)
     if not m:raise ValueError('CONDITION_AMOUNT_INVALID')
-    units={'k':'1000','kw':'1000','w':'1','e':'10000','万元':'1','亿元':'10000','万':'1','亿':'10000','元':'.0001'}
+    units={'k':'1000','kw':'1000','千万':'1000','千万元':'1000','百万':'100','百万元':'100',
+           'w':'1','e':'10000','个亿':'10000','万元':'1','亿元':'10000','万':'1','亿':'10000','元':'.0001'}
     raw_num = Decimal(m[1].replace(',',''))
     if m[2]:
         val = raw_num * Decimal(units[m[2].lower()])
@@ -222,6 +285,10 @@ def qc_matches(condition,amount_wan):
 
 def qc_reprice_details(parent,new_rate,message):
     details={k:copy.deepcopy(parent['fields'].get(k)) for k in QC_EXTRA}
+    if details.get('min_ticket_wan') is None and parent.get('min_ticket_wan') is not None:
+        details['min_ticket_wan']=parent['min_ticket_wan']
+    if details.get('min_ticket_wan') is not None and not details.get('ticket_condition'):
+        details['ticket_condition'],details['ticket_label']=qc_ticket_condition(details['min_ticket_wan'],'gte')
     details['additional_conditions']=copy.deepcopy(parent['fields'].get('additional_conditions',{}))
     details['pricing_conditions']=[]
     for old in parent['fields'].get('pricing_conditions',[]):
@@ -342,12 +409,25 @@ def structured_quote_events(message,engine,state=None, *, independent_only=False
     items = tiers or qc_items(raw, subject_for=lambda name: None if asking else _qc_subject(name, profile))
     if items is None:return None
     state=state or {};events=[];parent=None
-    if state.get('inquiries') and len(items)==1:
+    if len(items)==1:
         item=items[0]
-        # A bare tenor/price reply to an active inquiry still belongs to the
-        # existing conversation interpretation, not an invented new broadcast.
+        # A bare tenor/price reply to an active inquiry or an explicit reprice of
+        # the sender's own active same-tenor quote yields to the reducer chain.
         qualifiers=any(item.get(k) for k in QC_EXTRA) or bool(item.get('pricing_conditions'))
-        if item.get('funding_direction') is None and not qualifiers:return None
+        if item.get('funding_direction') is None and not qualifiers:
+            if state.get('inquiries'):
+                return None
+            reprice_fn = engine.get('_explicit_quote_reprice')
+            if (callable(reprice_fn) and reprice_fn(raw) and item.get('tenor')
+                    and any(
+                        q.get('status') not in ('cancelled', 'withdrawn')
+                        and not q.get('superseded_by_quote_id')
+                        and q.get('sender_id') == message.get('sender_id')
+                        and q.get('message_direction') == message.get('message_direction')
+                        and (q.get('fields') or {}).get('tenor') == engine['_tenor'](item['tenor'])
+                        for q in (state.get('quotes') or ())
+                    )):
+                return None
     new_offer_fields=('funding_direction','tenor','tenor_min','tenor_max','tenor_options','amount_wan','amount_parts_wan','amount_min_wan','amount_max_wan','quote_party_raw')
     if len(items)==1 and items[0].get('pricing_conditions') and items[0].get('rate_pct') is None and not any(items[0].get(k) is not None and items[0].get(k)!=[] for k in new_offer_fields):
         last=state.get('seen_message_ids',[])[-1:]
@@ -381,6 +461,11 @@ def structured_quote_events(message,engine,state=None, *, independent_only=False
                     details[k] = item[k]
             if 'ticket_condition' in item:
                 additional['single_amount'] = dict(item['ticket_condition'])
+        elif details.get('min_ticket_wan') is not None:
+            cond, label = qc_ticket_condition(details['min_ticket_wan'], 'gte')
+            details['ticket_condition'] = cond
+            details['ticket_label'] = label
+            additional['single_amount'] = dict(cond)
         details['collateral_types']=list(additional['collateral']['allowed_types'])
         if item.get('_shared_scope'):additional['scope']={'type':'shared_suffix_candidate','status':'unresolved'};additional['unresolved'].append('scope')
         if any(c['basis_status']=='missing' for c in conditions):additional['unresolved'].append('pricing_conditions.base_rate_pct')

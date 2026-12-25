@@ -460,7 +460,7 @@ class _Batch:
             expect(self.loc('.money-table tbody td.diff')).to_have_text(['1.56%', '1.55%'])
         else:
             expect(self.loc('#details tr.diff th')).to_have_text('本方价格')
-            expect(self.loc('#details tr.diff td')).to_have_text(['2.136', '2.135'])
+            expect(self.loc('#details tr.diff td')).to_have_text(['2.136', '2.135', '不一致'])
         self.shot(self.domain + '-' + mode + '-diff')
 
     def check_export(self):

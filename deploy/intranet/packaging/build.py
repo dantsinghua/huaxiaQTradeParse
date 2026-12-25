@@ -181,6 +181,18 @@ def linux(d, prefix, deps, sync_deps=None, manifest_path=None, allow_missing_syn
     if sha(PROJECT / spot_rel) != spot_pinned[spot_rel]:
         raise RuntimeError("SPOT_DSL_BASELINE_MISMATCH")
     copy(PROJECT / spot_rel, d / spot_rel)
+    for bank_src_rel, bank_dst_rel, bank_manifest, err_tag in (
+        ("examples/dify/compact-bank/huaxia-context.yml", "dify/compact-bank/huaxia-context.yml", pinned, "BANK_DSL_BASELINE_MISMATCH"),
+        ("examples/dify/compact-bank/huaxia-spot-bond-context.yml", "dify/compact-bank/huaxia-spot-bond-context.yml", spot_pinned, "BANK_SPOT_DSL_BASELINE_MISMATCH"),
+    ):
+        bank_src = PROJECT / bank_src_rel
+        if bank_src.is_file():
+            if bank_src_rel in bank_manifest and sha(bank_src) != bank_manifest[bank_src_rel]:
+                raise RuntimeError(err_tag)
+            copy(bank_src, d / bank_dst_rel)
+    for tool_rel in ("deploy/dify/bank_model.json", "scripts/rebind_dify_model.py"):
+        if (PROJECT / tool_rel).is_file():
+            copy(PROJECT / tool_rel, d / tool_rel)
     for ex_rel in ("examples/dify/huaxia-context-dify-1.18.yml", "examples/dify/huaxia-spot-bond-context-dify-1.18.yml"):
         if (PROJECT / ex_rel).is_file():
             copy(PROJECT / ex_rel, d / ex_rel)

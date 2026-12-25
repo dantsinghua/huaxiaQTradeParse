@@ -94,6 +94,24 @@ _REQUEST_ID = ContextVar('tester_request_id', default='')
 _LOG = logging.getLogger('huaxia.tester.web')
 
 
+def _resolve_tester_cors_origin(origin_hdr: str | None) -> str | None:
+    """仅当请求 Origin 命中环境变量 MSG_TESTER_CORS_ORIGINS（逗号分隔精确白名单）时回显 Origin。"""
+    origin = (origin_hdr or '').strip()
+    if not origin or any(ch in origin for ch in ('\r', '\n', '\x00')):
+        return None
+    raw_allowed = (os.environ.get('MSG_TESTER_CORS_ORIGINS') or '').strip()
+    if not raw_allowed:
+        return None
+    whitelist = {
+        item.strip().rstrip('/')
+        for item in raw_allowed.split(',')
+        if item.strip() and item.strip() != '*'
+    }
+    if origin.rstrip('/') in whitelist:
+        return origin
+    return None
+
+
 def _operation(path):
     """日志只含路由类别。会话号、文件名、查询参数和用户上传内容不能进入访问日志。"""
     path = path.partition('?')[0]
@@ -579,11 +597,33 @@ def make_tester_handler(
             _LOG.log(level, '[TESTER] request_id=%s method=%s operation=%s status=%s ms=%.1f',
                      _REQUEST_ID.get(), self.command, operation, code, (time.monotonic()-self._started)*1000)
 
+        def _write_cors_headers(self) -> None:
+            allowed = _resolve_tester_cors_origin(self.headers.get('Origin'))
+            if not allowed:
+                return
+            self.send_header('Access-Control-Allow-Origin', allowed)
+            self.send_header('Vary', 'Origin')
+            self.send_header('Access-Control-Allow-Methods', 'GET, POST, OPTIONS')
+            self.send_header(
+                'Access-Control-Allow-Headers',
+                'Content-Type, Authorization, X-API-Key, X-Tester-Live, X-Request-ID',
+            )
+            self.send_header('Access-Control-Expose-Headers', 'X-Batch-Version, X-Request-ID')
+            self.send_header('Access-Control-Max-Age', '600')
+
+        def do_OPTIONS(self):
+            self.send_response(204)
+            self.send_header('Content-Length', '0')
+            self.send_header('X-Request-ID', _REQUEST_ID.get())
+            self._write_cors_headers()
+            self.end_headers()
+
         def _send_bytes(self, code: int, content_type: str, data: bytes, extra_headers: dict | None = None) -> None:
             self.send_response(code)
             self.send_header('Content-Type', content_type)
             self.send_header('Content-Length', str(len(data)))
             self.send_header('X-Request-ID', _REQUEST_ID.get())
+            self._write_cors_headers()
             if content_type.startswith(('text/html', 'application/javascript')) and 'Cache-Control' not in (extra_headers or {}):
                 self.send_header('Cache-Control', 'no-cache')
             if extra_headers:
@@ -868,6 +908,7 @@ def make_tester_handler(
                         self.send_header('Cache-Control', 'no-store')
                         self.send_header('X-Batch-Version', str(version))
                         self.send_header('X-Request-ID', _REQUEST_ID.get())
+                        self._write_cors_headers()
                         # 响应头一旦发出就不能再写 JSON 错误，否则会混入 .xlsx 二进制流。
                         try:
                             self.end_headers()

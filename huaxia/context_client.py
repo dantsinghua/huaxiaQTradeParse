@@ -98,6 +98,26 @@ def _business_error_code(text):
 # A succeeded run whose LLM output was not valid JSON is re-run once (the workflow input is stateless).
 DIFY_MODEL_OUTPUT_RETRIES = max(0, min(3, int(os.environ.get('HUAXIA_DIFY_MODEL_OUTPUT_RETRIES') or 1)))
 _MODEL_OUTPUT_INVALID_CODES = ('JSONDecodeError', 'INVALID_JSON', 'MODEL_EVENT_OBJECT_REQUIRED', 'EVENTS_INVALID')
+_MODEL_SCHEMA_DRIFT_MARKERS = (
+    'structured output validation failed',
+    'json schema validation',
+    'failed to parse structured output',
+)
+
+
+def _slim_identity_profile_for_wire(profile):
+    """仅发送与 DEFAULT_OWN_IDENTITY_PROFILE 不同的字段，工作流内 normalize_identity_profile 无损还原默认列表。"""
+    if not isinstance(profile, dict):
+        return profile
+    from huaxia.identity import DEFAULT_OWN_IDENTITY_PROFILE
+    diff = {}
+    for k, v in profile.items():
+        if k == 'schema_version':
+            continue
+        if k in DEFAULT_OWN_IDENTITY_PROFILE and DEFAULT_OWN_IDENTITY_PROFILE[k] == v:
+            continue
+        diff[k] = v
+    return diff
 
 
 def _model_output_invalid(outputs):
@@ -824,6 +844,12 @@ class DifyContextClient:
                         else:
                             hi = mid - 1
                     msg_for_wire = dict(message, preceding_private_messages=prev_list[-best_keep:] if best_keep else [])
+            if isinstance(msg_for_wire, dict) and isinstance(msg_for_wire.get('identity_profile'), dict):
+                slim_id = _slim_identity_profile_for_wire(msg_for_wire['identity_profile'])
+                if slim_id:
+                    msg_for_wire = dict(msg_for_wire, identity_profile=slim_id)
+                else:
+                    msg_for_wire = {k: v for k, v in msg_for_wire.items() if k != 'identity_profile'}
             # 宿主专用 _repo_mq_ledger 绝不送入 Dify 工作流输入，避免扩大 state_json 与泄露内部账本。
             inputs = {
                 'message_json': pack_workflow_field(msg_for_wire, 'message', limit=900_000),
@@ -847,6 +873,17 @@ class DifyContextClient:
                     if not isinstance(data, dict) or data.get('status') != 'succeeded':
                         failed = data if isinstance(data, dict) else {}
                         reason = failed.get('error') or 'WORKFLOW_NOT_SUCCEEDED'
+                        reason_l = str(reason).lower()
+                        is_schema_drift = any(m in reason_l for m in _MODEL_SCHEMA_DRIFT_MARKERS)
+                        if is_schema_drift and model_retries > 0:
+                            model_retries -= 1
+                            attempts.append({
+                                'attempt': len(attempts) + 1,
+                                'status': 'structured_output_invalid',
+                                'workflow_run_id': body.get('workflow_run_id') or failed.get('id'),
+                                'retried': True,
+                            })
+                            continue
                         is_quota = _quota_refusal(failed.get('code'), reason)
                         error = DifyRunError(
                             DIFY_QUOTA_EXHAUSTED if is_quota else reason,
@@ -856,6 +893,8 @@ class DifyContextClient:
                         error.workflow_id = failed.get('workflow_id')
                         if is_quota:
                             error.dify_code = DIFY_QUOTA_EXHAUSTED
+                        elif is_schema_drift:
+                            error.dify_code = 'structured_output_invalid'
                         elif failed.get('code') == 'rate_limit_exceeded':
                             error.dify_code = 'rate_limit_exceeded'
                         raise error

@@ -776,6 +776,7 @@ def build_bond_business_rows(
             {
                 'intent_category': intent_cls,
                 'quote_id': q.get('quote_id') or '',
+                'book_before_tail': q.get('book_before_tail'),
                 'settlement_raw': qf.get('settlement_raw') or '',
                 'price_form': qf.get('price_form') or q_form,
                 'has_trailing_phrase': has_trailing_phrase,

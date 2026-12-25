@@ -5,6 +5,10 @@ from collections import Counter
 import re
 
 from huaxia.bond_parser.business_view import _extract_price_and_form, format_business_price
+from huaxia.bond_parser.display_projection import (
+    bind_directed_counter_offers,
+    detect_market_update_inquiry_ids,
+)
 from .bank_review import adjudicate
 from .fields import bare, code_market, filled
 from .project import bond_match, equivalent, ordered_bond_pairs, pre_eliminate_unique_bonds, visible_values
@@ -60,25 +64,7 @@ def _display(record):
 
 def bind_counter_offers(message, result, state):
     """同句定向提议只在新行情与已确认目标之间建立展示关联，不修改盘口或询价。"""
-    if message.get('message_direction') != 'received' or result.get('issues') or result.get('deal_results'):
-        return {}
-    analysis = result.get('message_analysis') or {}
-    quotes = {q['quote_id'] for q in result.get('quote_results', []) if q.get('quote_id')}
-    targets = set(analysis.get('target_inquiry_ids') or [])
-    if not quotes or not targets or analysis.get('gate_reasons'):
-        return {}
-    # 排除没有定向提议的纯行情刷新；真实编号关联和本轮改动缺一不可。
-    text = (message.get('raw_text') or '').strip().splitlines()
-    if not text or not re.search('给你|给我', text[-1]) or re.search('不|没|别|若|如果|吗|[?？]', text[-1]):
-        return {}
-    pairs = []
-    for i in state.get('inquiries', []):
-        if i.get('inquiry_id') not in targets or i.get('updated_message_id') != message.get('message_id'):
-            continue
-        links = quotes.intersection(i.get('related_quote_ids') or ())
-        if len(links) == 1:
-            pairs.append((next(iter(links)), i['inquiry_id']))
-    return dict(pairs) if len(pairs) == 1 else {}
+    return bind_directed_counter_offers(message, result, state)
 
 
 def projection_context(message, result, state, ids):
@@ -125,25 +111,14 @@ def projection_context(message, result, state, ids):
     target_ids = set(analysis.get('target_inquiry_ids') or [])
     target_ids.update(d.get('inquiry_id') for d in result.get('deal_results') or [])
     target_ids.update(rc.get('inquiry_id') for rc in receipt_confirmations if rc.get('inquiry_id'))
-    sources = state.get('sources') or {}
-    targets, market_updates = {}, set()
+    targets = {}
     for i in state.get('inquiries', []):
         iid = i.get('inquiry_id')
         if iid not in target_ids or iid not in ids:
             continue
-        f = i['fields']
-        targets[iid] = f
-        # 内部用询价编号承接的单向对手行情仍是行情。不可把推断的我方方向当成本方真实指令。
-        if (message.get('message_direction') == 'received' and analysis.get('primary_intent') == 'COUNTER_QUOTE'
-                and not result.get('issues') and not result.get('quote_results') and not result.get('deal_results')
-                and not i.get('created_by_our') and f.get('counter_market_quote_id')
-                and f.get('counter_yield_pct') is not None and f.get('counter_volume_wan') is not None
-                and not any(filled(f.get(k)) for k in ('yield_pct', 'volume_wan', 'net_price', 'full_price', 'our_account_raw'))
-                and not re.search(r'给你|给我|你|我|成交|done|tkn|gvn|[吗？?]', message.get('raw_text') or '', re.I)
-                and i.get('source_message_ids')
-                and all((sources.get(mid) or {}).get('message_direction') == 'received'
-                        for mid in i['source_message_ids'])):
-            market_updates.add(iid)
+        targets[iid] = i['fields']
+    # 内部用询价编号承接的单向对手行情仍是行情。不可把推断的我方方向当成本方真实指令。
+    market_updates = detect_market_update_inquiry_ids(message, result, state, allowed_ids=set(ids))
     return dict(targets=targets, market_updates=sorted(market_updates), intent_label=analysis.get('primary_intent_cn') or '',
                 reported_deal=analysis.get('reported_deal'), sale_quote_id=analysis.get('sale_quote_id'),
                 pending_account=analysis.get('pending_account'),

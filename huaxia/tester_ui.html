@@ -3577,8 +3577,8 @@
       alert(hint.textContent);
     }
 
-    function pendingGuard() {
-      if (!pendingParse) return false;
+    function pendingGuard(d = currentDomain) {
+      if (!pendingParse || (d && pendingParse.domain && pendingParse.domain !== d)) return false;
       showParseError(new Error('上次消息的结果尚未确认，请先回查结果。'));
       return true;
     }
@@ -3630,8 +3630,11 @@
           rememberParse(null);
           throw new Error('模型额度已耗尽，本条未采用。请在额度恢复后继续。');
         }
-        if (data.status === 'failed' || (first && [400, 401, 403, 404, 409, 422, 429].includes(code))) {
-          if (!processing || !playback.running) rememberParse(null);
+        if (data.status === 'failed'
+            || (code === 404 && data.error === 'PARSE_TASK_NOT_FOUND')
+            || (!first && code === 422)
+            || (first && [400, 401, 403, 404, 409, 422, 429].includes(code))) {
+          if (!processing || !playback.running || data.error !== 'PARSE_FAILED') rememberParse(null);
           throw new Error(stage + '未完成（' + (data.error || code) + '）');
         }
         if (code === 202) {
@@ -3683,6 +3686,7 @@
       if (!readback && loadedSessionKey === key &&
           (!last || sameEpoch(last)) && turn.turn_no === (last?.turn_no ?? 0) + 1 &&
           !sessionTurns.some(item => item.message?.message_id === mid)) {
+        rememberParse(null);
         sessionTurns.push(turn);
         selectedTurnIdx = sessionTurns.length - 1;
         settleLatestTurnBubble(turn, selectedTurnIdx);
@@ -3699,6 +3703,7 @@
         rememberParse(null);
         throw Error('原消息已解析，当前会话历史已变化，已显示最新记录。');
       }
+      rememberParse(null);
       if (index !== selectedTurnIdx) selectTurnInPlace(index);
     }
 
@@ -3825,7 +3830,7 @@
 
     async function playMessagesSequentially(rawMessages, { domain, resetBefore = true, label = '逐条实时演示' } = {}) {
       if (isBusy || playback.running || !rawMessages || !rawMessages.length) return;
-      if (pendingGuard()) return;
+      if (pendingGuard(domain || currentDomain)) return;
       const targetDomain = domain || currentDomain;
       if (!['spot_bond', 'money_market'].includes(targetDomain)) return;
       if (targetDomain !== currentDomain) {

@@ -430,8 +430,12 @@ class ParserMasterRouter:
                 return True, matched_cid, None
 
         # 2. 匹配采集端独立 HMAC 签名（支持 go-cqhttp X-Signature sha1=... 或 X-Huaxia-Signature sha256=...）
+        # P1-B11: 显式声明 claimed 但不在 sec_map 中时不遍历其余密钥，消除侧信道与越权探测
         if sec_map and (sig or (hx_ts and hx_sig)):
-            candidate_cids = [claimed] if (claimed and claimed in sec_map) else list(sec_map.keys())
+            if claimed is not None:
+                candidate_cids = [claimed] if claimed in sec_map else []
+            else:
+                candidate_cids = list(sec_map.keys())
             for cid in candidate_cids:
                 sec = sec_map[cid]
                 if sig and sig.isascii():
@@ -452,8 +456,9 @@ class ParserMasterRouter:
         ):
             return True, claimed, None
 
-        # 4. 匹配全局 go-cqhttp / HMAC POST Secret
-        if global_post_secret and sig and sig.isascii():
+        # 4. 匹配全局 go-cqhttp / HMAC POST Secret（已配置专属凭据的采集端禁止回退全局 POST Secret）
+        dedicated_cids = set(fp_map.values()) | set(sec_map.keys())
+        if global_post_secret and sig and sig.isascii() and not (claimed and claimed in dedicated_cids):
             exp_global = 'sha1=' + hmac.new(global_post_secret.encode('utf-8'), raw_body, hashlib.sha1).hexdigest()
             if hmac.compare_digest(sig, exp_global):
                 return True, claimed, None

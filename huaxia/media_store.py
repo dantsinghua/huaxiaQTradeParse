@@ -195,9 +195,14 @@ class MediaStore:
         self.db_store = db_store
         # 同一附件的上传、校验、清理及台账更新串行，其他附件可并发。
         self._locks = tuple(threading.RLock() for _ in range(64))
+        self._stripe_damage_tokens: tuple[dict[str, list[list[bool]]], ...] = tuple({} for _ in range(64))
+        self._verify_purge_ctx = threading.local()
+
+    def _stripe_index(self, sha: str) -> int:
+        return int(sha[:2], 16) % len(self._locks)
 
     def _file_lock(self, sha: str):
-        return self._locks[int(sha[:2], 16) % len(self._locks)]
+        return self._locks[self._stripe_index(sha)]
 
     @staticmethod
     def _publish(path: Path, data: bytes) -> None:
@@ -287,6 +292,11 @@ class MediaStore:
                     pass
             if publish_meta:
                 self._publish(meta_path, json.dumps(meta, ensure_ascii=False).encode('utf-8'))
+            # 标记在途的损坏清理令牌：新完整副本已落盘，避免 verify() 锁外 purge() 误删刚补传的有效文件。
+            pending_tokens = self._stripe_damage_tokens[self._stripe_index(sha)].get(sha)
+            if pending_tokens:
+                for tok in pending_tokens:
+                    tok[0] = True
         # P0-10: 先释放文件锁再写库，避免与 DB 事务形成 AB-BA 锁顺序反转
         if self.db_store is not None:
             self.db_store.record_file(meta)
@@ -300,18 +310,26 @@ class MediaStore:
         if not file_id or not _SHA_RE.match(str(file_id)):
             return False
         fid = str(file_id)
+        ctx = getattr(self._verify_purge_ctx, 'token', None)
+        damage_token = ctx[1] if (ctx is not None and ctx[0] == fid) else None
         removed = False
+        repaired = False
         path = self._blob_path(fid)
         meta_path = path.with_name(fid + '.json')
         with self._file_lock(fid):
-            for p in (path, meta_path):
-                try:
-                    p.unlink()
-                    removed = True
-                except FileNotFoundError:
-                    pass
-                except OSError:
-                    return False
+            if damage_token is not None and damage_token[0]:
+                repaired = True
+            else:
+                for p in (path, meta_path):
+                    try:
+                        p.unlink()
+                        removed = True
+                    except FileNotFoundError:
+                        pass
+                    except OSError:
+                        return False
+        if repaired or (damage_token is not None and damage_token[0]):
+            return False
         if self.db_store is not None and hasattr(self.db_store, 'delete_file'):
             try:
                 if self.db_store.delete_file(fid):
@@ -339,6 +357,7 @@ class MediaStore:
         path = self._blob_path(raw_fid)
         meta_path = path.with_name(raw_fid + '.json')
         damage_info: tuple[str, dict] | None = None
+        damage_token: list[bool] | None = None
         with self._file_lock(raw_fid):
             if not path.is_file():
                 return {
@@ -407,10 +426,28 @@ class MediaStore:
                     'meta': meta,
                     'bytes': data,
                 }
-            d_reason, d_extra = damage_info
+            damage_token = [False]
+            self._stripe_damage_tokens[self._stripe_index(raw_fid)].setdefault(raw_fid, []).append(damage_token)
+        # P0-10: 在文件锁外调用 purge()，避免持 _file_lock 执行 db_store.delete_file() 触发 AB-BA 死锁
+        d_reason, d_extra = damage_info
+        prev_ctx = getattr(self._verify_purge_ctx, 'token', None)
+        self._verify_purge_ctx.token = (raw_fid, damage_token)
+        try:
             cleared = self.purge(raw_fid)
-            return {'ok': False, 'file_id': raw_fid, 'reason': d_reason,
-                    'corrupted_purged': cleared, 'purge_failed': not cleared, **d_extra}
+        finally:
+            self._verify_purge_ctx.token = prev_ctx
+            with self._file_lock(raw_fid):
+                stripe_tokens = self._stripe_damage_tokens[self._stripe_index(raw_fid)]
+                toks = stripe_tokens.get(raw_fid)
+                if toks is not None:
+                    try:
+                        toks.remove(damage_token)
+                    except ValueError:
+                        pass
+                    if not toks:
+                        stripe_tokens.pop(raw_fid, None)
+        return {'ok': False, 'file_id': raw_fid, 'reason': d_reason,
+                'corrupted_purged': cleared, 'purge_failed': not cleared, **d_extra}
 
     def meta(self, file_id: str | None) -> dict | None:
         if not file_id or not _SHA_RE.match(file_id):

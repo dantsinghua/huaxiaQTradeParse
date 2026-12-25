@@ -105,6 +105,7 @@ def audit(events, backend):
     failed = []
     traced = set()
     expected = {
+        ('ST-23', '/v1/health', 401),
         ('ST-23', '/v1/meta', 401),
         ('ST-30', '/v1/messages', 409),
         ('ST-31', '/v1/messages', 409),

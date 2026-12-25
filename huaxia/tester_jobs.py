@@ -15,6 +15,12 @@ from dataclasses import dataclass, field
 
 from huaxia.context_client import DIFY_QUOTA_EXHAUSTED, DifyRunError, is_dify_quota_exhausted
 from huaxia.parser_router import PARSER_TO_DOMAIN, normalize_parser_target
+from huaxia.tester_replay import WORKFLOW_RESULT_ERRORS
+
+_DIFY_HTTP_ERROR_CODES = frozenset({
+    'WORKFLOW_NOT_PUBLISHED', 'WORKFLOW_NOT_FOUND', 'PAYLOAD_TOO_LARGE',
+    'INVALID_PARAM', 'NOT_WORKFLOW_APP', 'UNAUTHORIZED', 'INVALID_API_KEY', 'FORBIDDEN',
+})
 
 
 class SessionBusy(RuntimeError):
@@ -309,6 +315,22 @@ class TesterJobs:
             if (is_dify_quota_exhausted(exc)
                     and not any(a.get('server_outcome') == 'unknown' for a in getattr(exc, 'attempts', ()))):
                 state, code, error = 'failed', 429, DIFY_QUOTA_EXHAUSTED
+            elif (isinstance(exc, DifyRunError) and getattr(exc, 'status', '') in ('failed', 'stopped', 'circuit_open')
+                    and not any(a.get('server_outcome') == 'unknown' for a in getattr(exc, 'attempts', ()))):
+                err_msg = str(exc).strip()
+                state, code, error = 'failed', 502, (
+                    err_msg if err_msg in WORKFLOW_RESULT_ERRORS
+                    or err_msg in ('DIFY_CIRCUIT_OPEN', 'DIFY_CIRCUIT_HALF_OPEN_BUSY')
+                    else 'DIFY_WORKFLOW_FAILED'
+                )
+            elif isinstance(exc, urllib.error.HTTPError) and (
+                    str(getattr(exc, 'dify_code', '') or '').strip().upper() in _DIFY_HTTP_ERROR_CODES
+                    or (400 <= exc.code < 500 and exc.code not in (408, 429))):
+                dc = str(getattr(exc, 'dify_code', '') or '').strip().upper()
+                state, code, error = 'failed', exc.code, (dc if dc in _DIFY_HTTP_ERROR_CODES else f'DIFY_HTTP_{exc.code}')
+            elif isinstance(exc, RuntimeError) and (
+                    str(exc).strip() == 'TESTER_DIFY_REQUIRED' or str(exc).strip() in WORKFLOW_RESULT_ERRORS):
+                state, code, error = 'failed', 502, str(exc).strip()
             elif (isinstance(exc, (TimeoutError, ConnectionError, http.client.HTTPException, DifyRunError))
                     or (isinstance(exc, urllib.error.HTTPError) and exc.code in (408, 429, 500, 502, 503, 504))
                     or (isinstance(exc, urllib.error.URLError) and not isinstance(exc, urllib.error.HTTPError))):
@@ -322,8 +344,8 @@ class TesterJobs:
                 else:
                     if saved is not None and saved.digest == job.digest:
                         state, code, error, turn = 'succeeded', 200, '', saved.turn
-            self.hub.logger.warning('[TESTER-PARSE] stage=%s status=%s exception=%s',
-                                    job.stage, state, type(exc).__name__)
+            self.hub.logger.warning('[TESTER-PARSE] stage=%s status=%s error=%s exception=%s',
+                                    job.stage, state, error, type(exc).__name__)
             if state != 'succeeded':
                 # 外层会话调度器负责把异常登记在 Future，下面的 finally 通知回查方。
                 raise

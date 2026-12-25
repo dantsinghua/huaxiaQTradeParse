@@ -15,6 +15,37 @@ def check(value, label):
         raise RuntimeError(label)
 
 
+def verify_manager_service_signatures(base_root: Path, manager_module=None) -> None:
+    """校验 receiver/web 源码指纹与 ops/manager.py 的薄门面+子包识别规则保持一致，防止后续拆包破坏启停。"""
+    if manager_module is None:
+        import importlib.util
+
+        mgr_path = Path(__file__).resolve().with_name('manager.py')
+        check(mgr_path.is_file(), 'manager_script_missing')
+        spec = importlib.util.spec_from_file_location('_hx_offline_manager_selftest', mgr_path)
+        check(spec is not None and spec.loader is not None, 'manager_spec_invalid')
+        manager_module = importlib.util.module_from_spec(spec)
+        # Python 3.12+ 搭配 from __future__ import annotations 的 @dataclass 要求模块先注册至 sys.modules
+        sys.modules[spec.name] = manager_module
+        try:
+            spec.loader.exec_module(manager_module)
+        except Exception:
+            sys.modules.pop(spec.name, None)
+            raise
+
+    check((base_root / 'huaxia/__init__.py').is_file(), 'huaxia_pkg_missing')
+    entries = {}
+    for svc in manager_module.SERVICES:
+        entry = base_root / 'huaxia' / manager_module.SCRIPTS[svc]
+        check(entry.is_file(), f'service_entry_missing:{svc}')
+        check((base_root / (manager_module.PREFIX[svc] + '.env.example')).is_file(), f'env_example_missing:{svc}')
+        check(manager_module.verify_service_signature(svc, base_root, entry), f'manager_signature_mismatch:{svc}')
+        entries[svc] = entry
+    # 互验：receiver 规则不得误认 web 入口，web 规则不得误认 receiver 入口
+    check(not manager_module.verify_service_signature('receiver', base_root, entries['web']), 'manager_signature_cross_receiver')
+    check(not manager_module.verify_service_signature('web', base_root, entries['receiver']), 'manager_signature_cross_web')
+
+
 def main():
     # 不继承现场模型、主数据源或真实队列配置。
     os.environ.clear()
@@ -34,6 +65,9 @@ def main():
     finally:
         database.close()
     print('runtime=ok python=' + sys.version.split()[0] + ' sqlite=ok mysql_driver=ok oracle_thin=ok tls=ok')
+
+    verify_manager_service_signatures(BASE)
+    print('manager_signatures=ok services=receiver,web')
 
     from huaxia.corpus_io import read_es_sample_bytes
     from huaxia.es_sync_fuzzy import EsFuzzyService, FILE_KIND_TO_ENTITY_TYPE, parse_es_sync_txt_content

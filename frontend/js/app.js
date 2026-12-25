@@ -2637,9 +2637,13 @@ async function saveConnectionConfig() {
   const button = document.querySelector('#conn-modal .btn-primary-send');
   button.disabled = true;
   try {
-    const { ok, data: health } = await candidate.getHealth();
+    const { ok, status, data: health } = await candidate.getHealth();
     if (!ok || health.status !== 'ok') {
-      msgEl.textContent = health.error === 'NOT_FOUND' ? '该地址仅支持上传，请使用专用测试后端' : '无法连接后端';
+      if (status === 401 || status === 403 || health?.error === 'UNAUTHORIZED') {
+        msgEl.textContent = '❌ 测试接口未授权或不可用，原连接未改变';
+      } else {
+        msgEl.textContent = health.error === 'NOT_FOUND' ? '该地址仅支持上传，请使用专用测试后端' : '无法连接后端';
+      }
       return;
     }
     // 健康检查无需密钥，保存之前还要通过受保护的接口。

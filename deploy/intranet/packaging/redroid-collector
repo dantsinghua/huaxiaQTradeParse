@@ -1,6 +1,6 @@
 #!/bin/sh
 set -eu
-base=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
+base=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd -P)
 cd "$base"
 export LD_LIBRARY_PATH="$base/python/lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
 exec ./python/bin/python3.12 -IB ./redroid_entry.py "$@"

@@ -312,6 +312,24 @@ def _fmt_parts(parts: Any) -> str:
     return str(parts)
 
 
+def _fmt_volume_parts(qf: dict, side: str) -> str:
+    """同价异条件分档（volume_lots[side]）清晰展示每档量与条件，避免与首档 volume_wan 产生加总矛盾。"""
+    lots = (qf.get('volume_lots') or {}).get(side)
+    if isinstance(lots, list) and len(lots) > 1:
+        rendered = []
+        for lot in lots:
+            if not isinstance(lot, dict):
+                continue
+            v = lot.get('volume_wan')
+            vs = str(int(v)) if isinstance(v, float) and v.is_integer() else str(v)
+            conds = [str(c) for c in (lot.get('exercise_flag'), lot.get('price_form')) if c]
+            rendered.append(f"{vs}({','.join(conds)})" if conds else vs)
+        if rendered:
+            return ' / '.join(rendered)
+    parts = qf.get(f'{side}_volume_parts_wan') or []
+    return _fmt_parts(parts) if len(parts) > 1 else ''
+
+
 def _fmt_allocations(allocs: Any) -> str:
     if not allocs:
         return ''
@@ -640,7 +658,15 @@ class SpotBusinessSheetBuilder:
                 rdid = str(rev.get('deal_id') or '')
                 if not rdid:
                     continue
-                d_snap = deals_by_id_st.get(rdid) or {}
+                d_snap = deals_by_id_st.get(rdid) or self._latest_deal_obj.get((skey, rdid))
+                rev_fields = rev.get('fields') if isinstance(rev.get('fields'), dict) else {}
+                eff_fields = dict(d_snap.get('fields') or {}) if isinstance(d_snap, dict) else dict(rev_fields)
+                if d_snap is None and not any(
+                    eff_fields.get(k) not in (None, '')
+                    for k in ('bond_code', 'bond_name', 'volume_wan', 'yield_pct', 'net_price', 'full_price')
+                ):
+                    continue
+                d_snap = d_snap or {}
                 receipt_entries.append({
                     'deal_id': rdid,
                     'original_deal_id': rdid,
@@ -651,7 +677,7 @@ class SpotBusinessSheetBuilder:
                     'version': rev.get('version') or d_snap.get('version', 1),
                     'confirmation_stage': d_snap.get('confirmation_stage') or 'revision_confirmed',
                     'trade_day': d_snap.get('trade_day'),
-                    'fields': dict(d_snap.get('fields') or {}),
+                    'fields': eff_fields,
                     'evidence_text': d_snap.get('evidence_text') or '',
                 })
             for rc in receipt_entries:
@@ -854,6 +880,10 @@ class SpotBusinessSheetBuilder:
                 risk_txt = ' / '.join(k for k in (risk_txt, description) if k)
             if leg.get('ref_yield_pct') is not None:
                 notes.append(label + '对应收益率 ' + str(leg['ref_yield_pct']) + '%')
+        for lot_side, lots in (qf.get('volume_lots') or {}).items():
+            if isinstance(lots, list) and len(lots) > 1:
+                side_lbl = '买侧' if lot_side == 'bid' else '卖侧'
+                notes.append(f"{side_lbl}异条件分档(首档量展示，分档明细: {_fmt_volume_parts(qf, lot_side)})")
         side_src = str(qf.get('side_source') or '')
         if side_src == 'default':
             notes.append('方向推断(原文无方向词，按ofr)')
@@ -881,8 +911,8 @@ class SpotBusinessSheetBuilder:
             'bid_volume_wan': bid_v,
             'ofr_price': ofr_p,
             'ofr_volume_wan': ofr_v,
-            'bid_volume_parts': _fmt_parts(qf.get('bid_volume_parts_wan')) if len(qf.get('bid_volume_parts_wan') or []) > 1 else '',
-            'ofr_volume_parts': _fmt_parts(qf.get('ofr_volume_parts_wan')) if len(qf.get('ofr_volume_parts_wan') or []) > 1 else '',
+            'bid_volume_parts': _fmt_volume_parts(qf, 'bid'),
+            'ofr_volume_parts': _fmt_volume_parts(qf, 'ofr'),
             'net_price': qf.get('net_price'),
             'full_price': qf.get('full_price'),
             'valuation_cnbd': qf.get('valuation_cnbd'),

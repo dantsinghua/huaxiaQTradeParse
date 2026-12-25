@@ -413,9 +413,11 @@ def project_money_rows(message: dict, result: dict, *, es_resolved=None,
         row = _row('行情' if quote.get('publication') else '询价', fields)
         if quote.get('independent_offer'):
             row['independent_offer'] = True
-            if fields.get('ticket_condition'):
-                row['ticket_condition'] = dict(fields['ticket_condition'])
-                row['ticket_label'] = fields.get('ticket_label')
+        if fields.get('ticket_condition'):
+            row['ticket_condition'] = dict(fields['ticket_condition'])
+            row['ticket_label'] = fields.get('ticket_label')
+        elif fields.get('min_ticket_wan') is not None:
+            row['min_ticket_wan'] = fields['min_ticket_wan']
         if quote.get('status') in ('withdrawn', 'cancelled'):
             row['_risk'] = '已撤回报价'
         else:

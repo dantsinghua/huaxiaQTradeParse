@@ -11,7 +11,7 @@ from decimal import Decimal, localcontext
 
 _AMT_CN_AFTER = re.compile(
     r'(?:[ \t]+(?=\d|T\+)|[ \t]*(?:$|[\r\n,，。;；:：+＋、!?！？)）]|隔夜|\d+(?:[DM]|天|日|个月)|利率|收益率|'
-    r'净价|全价|价格?|出|借|收|买入?|卖出?|成交|给[我你]|明天|今天|清算|到期|行权|bid|ofr|offer|done|改为|改成|调整为))', re.I)
+    r'净价|全价|价格?|出|借|收|买入?|卖出?|成交|给[我你]|明天|今天|清算|到期|行权|起步|起量|起|以上|以下|以内|bid|ofr|offer|done|改为|改成|调整为))', re.I)
 _AMT_HUNDRED = r'百万元?(?=' + _AMT_CN_AFTER.pattern + r')'
 AMOUNT_NUMBER_PATTERN = r'(?:(?:\d{1,3}(?:[,，]\d{3})+|\d+)(?:[.．]\d+)?|[.．]\d+)'
 AMOUNT_UNIT_PATTERN = rf'(?:kw|ed|k|w|e|千万元?|{_AMT_HUNDRED}|个亿|亿元|万元|亿|万|元)'
@@ -32,7 +32,7 @@ _AMT_TOKEN = (r'(?:\d+(?:,+\d+)*(?:\.\d+)*|\.\d+)'
               r'(?:(?![A-Za-z0-9])|(?=\d+(?:\.\d+)?[ \t]*%))))?')
 _AMT_CANDIDATE = re.compile(r'(?<![\d.])' + _AMT_TOKEN + r'(?:(?:[ \t]*\+)+[ \t]*' + _AMT_TOKEN + r')*', re.I)
 _AMT_FIELD = re.compile(
-    r'(?:金额|规模|本金|总额|总量|数量|(?<![整散])量|合计|总计|总共|面额|面值|分户|多户|加总)'
+    r'(?:金额|规模|本金|总额|总量|数量|(?<![整散少小大有无没余增减限放海巨足全常通起])量|合计|总计|总共|面额|面值|分户|多户|加总)'
     r'(?:[（(]\s*(' + AMOUNT_UNIT_PATTERN + r')\s*[)）])?\s*'
     r'(?:(?:更正|改|调整|增|减|加|追加|变)(?:为|成|到|至)?|为|是|从|[:：=])?\s*$', re.I)
 _AMT_OTHER_FIELD = re.compile(
@@ -53,6 +53,7 @@ _AMT_CN = re.compile(AMOUNT_CN_PATTERN)
 _AMT_CN_DIGIT = str.maketrans('一二三四五六七八九两', '1234567892')
 _AMT_CN_BEFORE = re.compile(
     r'(?:^|[\r\n,，。;；:：+＋、=%％(（]|\d[ \t]+|(?:金额|数量|量|面额|面值|规模|本金|合计|总共|总额|分户)(?:从|由|是|为)?|'
+    r'单笔|起量|起点|最低|至少|最少|'
     r'出|借|收|买入?|卖出?|融入|要|拿|给[我你]?|来|成交|隔夜|\d+(?:[DM]|天|日|个月)|bid|ofr|offer|done|'
     r'改[量为成到至]?|调整[为成到至]?|增加?|减少?|追加|更正[为成到至]?)[ \t]*$', re.I)
 _AMT_CN_PROTECTED = re.compile(
@@ -201,6 +202,14 @@ def amount_expression_spans(text, *, domain='money'):
             if not default or re.search(r'[+-]\s*$', before) or re.match(r'\s*[+-]', after):
                 rejected.append((start, end))
                 continue
+        if field and not (explicit or grouped) and field[0].strip() == '量' and not field[1]:
+            # 无单位、无冒号/改量词的孤立“量 1.53”可能是利率而非非法金额，不写入 rejected 毒化 _rates。
+            if '.' in expr and ',' not in expr and not expr.endswith('.00'):
+                try:
+                    if 1.0 <= float(expr) <= 25.0:
+                        continue
+                except ValueError:
+                    pass
         if not (explicit or grouped or field):
             line_start = raw.rfind('\n', 0, start) + 1
             line_end = raw.find('\n', end)
@@ -290,7 +299,7 @@ _COLLATERAL = (
     (r'地方(?:债)?', '地方债'), (r'商金|商业银行金融债', '商业银行金融债'),
     (r'PPN', 'PPN'),
 )
-_TAG = re.compile(r'单笔整量|大整量|整量起|整量|不接受散量|散量|在账款|在账|在库|宽松|可早到账|一笔出|一笔|早还|上午还款|整')
+_TAG = re.compile(r'单笔整量|大整量|整量起|整量|不接受散量|散量|少量|小量|大量|有量|余量|在账款|在账|在库|宽松|可早到账|一笔出|一笔|早还|上午还款|整')
 _RATE = re.compile(r'(?<![\d.])(?:\d+\.\d+\s*%?|\d+\s*%)')
 
 
@@ -525,11 +534,13 @@ def _atom(text, evidence, inherited_direction=None, direction_evidence=None, for
         if item['amount_min_wan'] > item['amount_max_wan']:
             raise ValueError('reversed amount range')
         work = _blank(work, m.start(), m.end())
-    ticket_pattern = re.compile(r'(?:单笔\s*)?(' + _A + r'|\d+(?:,\d{3})*)\s*(?:起|以上)', re.I)
+    ticket_pattern = re.compile(
+        r'(?:(?:单笔\s*)?(' + _A + r'|(?<![\d.])(?:\d{1,3}(?:,\d{3})+|[5-9]\d|[1-9]\d{2,})(?![\d.]))\s*(?:起步|起量|起(?!息|算|点|始|止|效)|以上)'
+        r'|(?:起量|起点|最低|至少|最少)\s*[:：]?\s*(' + _A + r'))', re.I)
     for m in list(ticket_pattern.finditer(work)):
         if 'min_ticket_wan' in item:
             raise ValueError('multiple ticket thresholds')
-        item['min_ticket_wan'] = _amount(m[1])
+        item['min_ticket_wan'] = _amount(m[1] or m[2])
         work = _blank(work, m.start(), m.end())
     for m in list(_AMOUNT.finditer(work)):
         if 'amount_wan' in item:
@@ -541,6 +552,22 @@ def _atom(text, evidence, inherited_direction=None, direction_evidence=None, for
         else:
             item['amount_wan'] = _amount(m[0])
             work = _blank(work, m.start(), m.end())
+    if 'amount_wan' not in item and 'amount_min_wan' not in item:
+        amt_scan = before_tenor
+        if (direction in ('借', '出') and (subject_match or cp_match)
+                and not re.search(r'借|出|融入|融出|收|隔夜|O/N|[1-9]\d*\s*(?:[DdMm天日]|个月)', amt_scan, re.I)):
+            anchor = subject_match or cp_match
+            if anchor.end() > 0 and amt_scan[anchor.end() - 1] == ' ':
+                amt_scan = amt_scan[:anchor.end() - 1] + direction + amt_scan[anchor.end():]
+        bare_amts, _ = amount_expression_spans(amt_scan, domain='money')
+        for a, b, total, _ in bare_amts:
+            tok = work[a:b].translate(_AMT_ASCII).strip()
+            if not tok or not re.fullmatch(r'0\.\d{1,4}', tok):
+                continue
+            if 'amount_wan' in item:
+                raise ValueError('unpaired amounts')
+            item['amount_wan'] = total
+            work = _blank(work, a, b)
     for m in list(_NUMBER.finditer(work)):
         raw = m[0].strip()
         field = 'rate_pct' if '.' in raw or raw.endswith('%') else 'amount_wan'
@@ -548,6 +575,8 @@ def _atom(text, evidence, inherited_direction=None, direction_evidence=None, for
             raise ValueError('unlabelled decimal following amount list')
         if field in item:
             raise ValueError('unpaired numbers')
+        if field == 'amount_wan' and re.fullmatch(r'1{1,6}', raw):
+            raise ValueError('presence ack not amount')
         num_val = float(raw.rstrip('%').replace(',', ''))
         if field == 'amount_wan' and num_val < 1.0:
             raise ValueError('amount below minimum 1 wan')
@@ -557,7 +586,7 @@ def _atom(text, evidence, inherited_direction=None, direction_evidence=None, for
         raise ValueError('multiple amount representations')
     # The remaining vocabulary is structural or conversational, not silently
     # discarded business qualifiers. Unrecognised clauses must reach the model.
-    fillers = r'有老板出出吗|有老板出吗|谁出|求出|快来救救我|也能|继续|新增|再出出|开始|或者|只有|最后|还剩|一共|我要|老板|有吗|定价|方向|期限|单笔|在出|正回购|逆回购|出借|借出|融入|融出|压券|押券|对券|出|借|收|早|好|我|的|吗|起|可|只押|押|给|到|done'
+    fillers = r'有老板出出吗|有老板出吗|谁出|求出|快来救救我|早上好|上午好|下午好|早安|早早|支持|也能|继续|新增|再出出|开始|或者|只有|最后|还剩|一共|我要|老板|有吗|定价|方向|期限|单笔|在出|正回购|逆回购|出借|借出|融入|融出|压券|押券|对券|出|借|收|早|好|我|的|吗|起|可|只押|押|给|到|done'
     work = re.sub(fillers, '', work, flags=re.I)
     if re.sub(r'[\s，,；;:：。！!？?~～+%()（）/\\]', '', work):
         raise ValueError('unrecognised financial syntax')
@@ -612,7 +641,10 @@ def _split_line(line):
 def _price_branches(text):
     # Conditions belong to one base quote, never become independent offers.
     _, price_work = _conditions(text)
-    for a, b, _, _ in _repo_amount_lists(price_work):
+    valid_amts, invalid_amts = amount_expression_spans(price_work, domain='money')
+    if invalid_amts:
+        raise ValueError('invalid or ambiguous amount')
+    for a, b, _, _ in valid_amts:
         price_work = _blank(price_work, a, b)
     for m in list(_AMOUNT.finditer(price_work)) + list(_TENOR.finditer(price_work)):
         price_work = _blank(price_work, m.start(), m.end())
@@ -642,20 +674,23 @@ def parse_repo(text, *, subject_for=None):
         return None
     if '对券' in text.replace('宽松对券', ''):
         return None
+    # 仅把「<前档利率/数字>、<下档期限>」（如「早上好~出7d 1.5、14d 1.51~」）之间的顿号视作同句并列分隔，
+    # 不改动「1.66% 出隔夜、出7D 整量」等共享利率句式（交由 fb_shared_rate 专属处理）。
+    text_norm = re.sub(r'(?<=\d)\s*、\s*(?=(?:隔夜|O/?N|\d+\s*[dDmM天日月]))', ' ', text, flags=re.I)
     try:
-        formal = bool(re.search(r'(?:本方户|本方账户|对手方户|本方交易员|方向|期限)\s*[:：]', text)
-                      or re.search(r'方向\s+(?:借|出|正回购|逆回购)', text))
+        formal = bool(re.search(r'(?:本方户|本方账户|对手方户|本方交易员|方向|期限)\s*[:：]', text_norm)
+                      or re.search(r'方向\s+(?:借|出|正回购|逆回购)', text_norm))
         if formal:
             return {'intents': ['REPO_ELEMENTS'], 'items': [
-                _atom(text, text, force_kind='REPO_ELEMENTS', subject_for=subject_for)]}
+                _atom(text_norm, text, force_kind='REPO_ELEMENTS', subject_for=subject_for)]}
         global_direction = None
         try:
-            global_direction = _direction(text)
+            global_direction = _direction(text_norm)
         except ValueError:
             pass
         # A standalone trailing collateral policy governs this paragraph.
         global_suffix = ''
-        lines = text.splitlines()
+        lines = text_norm.splitlines()
         if len(lines) > 1 and re.fullmatch(r'\s*压券宽松\s*', lines[-1]):
             global_suffix = lines.pop()
         blocks = []
@@ -663,8 +698,8 @@ def parse_repo(text, *, subject_for=None):
         for line in re.split(r'[\n；;]', '\n'.join(lines)):
             if not line.strip():
                 continue
-            if re.fullmatch(r'\s*(?:出借|借出|出|借|融入|融出|正回购|逆回购|散量|整量)\s*[:：]?\s*', line):
-                header = line
+            if re.fullmatch(r'\s*(?:(?:早安|早上好|早早|早)[~～，,！!\s]*)?(?:还)?(?:出借|借出|出|借|融入|融出|正回购|逆回购|散量|整量)\s*[:：]?\s*', line):
+                header = re.sub(r'还(?=[借出])', '', line)
                 continue
             if not _TENOR.search(line) and blocks and not _direction(line):
                 blocks[-1][0] += '\n' + line

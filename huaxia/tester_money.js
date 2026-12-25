@@ -103,7 +103,13 @@
         return '单笔' + op + (value >= 10000 ? value / 10000 + '亿' : value + '万');
       }
     }
-    if (row.min_ticket_wan != null) return '单笔' + row.min_ticket_wan + '万起';
+    if (row.min_ticket_wan != null) {
+      const value = Number(row.min_ticket_wan);
+      if (Number.isFinite(value) && value > 0) {
+        return '单笔≥' + (value >= 10000 ? value / 10000 + '亿' : value + '万');
+      }
+      return '单笔' + row.min_ticket_wan + '万起';
+    }
     return row.independent_offer && row.amount_wan == null && !present(row['我方报量']) &&
       !present(row['对方报量']) && !row.ticket_condition ? '未设起量' : '';
   }
@@ -219,10 +225,11 @@
           const cell = row.insertCell();
           const origin = meta && i < firstField ? meta : values;
           const value = field === '接收方' ? recipient(origin['发送方'],origin[field]) : origin[field];
-          const offer = kind === 'actual' && values.independent_offer &&
-            (field === '我方报价' || field === '对方报价') && present(value);
+          const isQuoteCol = kind === 'actual' && (field === '我方报价' || field === '对方报价') && present(value);
+          const offer = isQuoteCol && values.independent_offer;
+          const hasTicket = isQuoteCol && Boolean(values.ticket_label || values.ticket_condition || values.min_ticket_wan != null);
           cell.textContent = offer ? quoteRate(value) : display(field, value);
-          if (offer) {
+          if (offer || hasTicket) {
             const label = ticketLabel(values);
             if (label) cell.append(make('span','money-used',label));
           }

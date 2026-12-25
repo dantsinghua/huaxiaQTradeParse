@@ -17,6 +17,25 @@ from scripts.compact_dify_graph import compact_graph
 
 MODEL = 'dify-test-proxy'
 FILES = {'spot': 'huaxia-spot-bond-context.yml', 'money': 'huaxia-context.yml'}
+BANK_MODEL_FILE = ROOT / 'deploy' / 'dify' / 'bank_model.json'
+RELEASE_DIRS = {'shim': ROOT / 'examples' / 'dify' / 'compact-shim', 'bank': ROOT / 'examples' / 'dify' / 'compact-bank'}
+# 事件节点重答一次：Dify 原生结构化输出校验失败时同一节点自动重试，再由代码节点按同一份 schema 复核。
+EVENT_RETRY = {'retry_enabled': True, 'max_retries': 1, 'retry_interval': 500}
+
+
+def bank_model_config():
+    cfg = json.loads(BANK_MODEL_FILE.read_text(encoding='utf-8'))
+    for key in ('provider', 'model', 'vision_provider', 'vision_model', 'context_size', 'event_max_tokens', 'ocr_max_tokens'):
+        if not cfg.get(key):
+            raise ValueError('BANK_MODEL_CONFIG_MISSING_' + key.upper())
+    return cfg
+
+
+def completion_params(is_ocr, cfg=None):
+    """两套配置共用：启用「思考模式」参数并取值关闭，温度 0，输出上限按 8192 上下文预留。"""
+    cfg = cfg or bank_model_config()
+    return {'temperature': 0, 'enable_thinking': False,
+            'max_tokens': int(cfg['ocr_max_tokens'] if is_ocr else cfg['event_max_tokens'])}
 FORMAT = (
     '\n\n只返回一个 JSON 对象。键名和字符串使用双引号，成员用英文逗号分隔。'
     '可选项没有依据时直接省略。保留必填项、有效数值、明确的否定值和清空指令。'
@@ -29,12 +48,20 @@ EXTRA = {
 }
 
 
+def _schema_types(rule):
+    t = rule['type']
+    return t if isinstance(t, list) else [t]
+
+
 def _contract(schema):
-    """验证生成器与沙箱校验器支持的契约范围，出现新约束时停止构建。"""
+    """验证生成器与沙箱校验器支持的契约范围，出现新约束或 nullable/enum 失配时停止构建。"""
     supported = {'type', 'enum', 'items', 'properties', 'required', 'additionalProperties'}
-    kinds = schema['type'] if isinstance(schema['type'], list) else [schema['type']]
+    kinds = _schema_types(schema)
     if set(schema) - supported or set(kinds) - {'object', 'array', 'string', 'boolean', 'number', 'null'}:
         raise ValueError('UNSUPPORTED_SHIM_SCHEMA')
+    if 'enum' in schema:
+        if ('null' in kinds) != (None in schema['enum']):
+            raise ValueError('NULLABLE_ENUM_MISMATCH')
     if 'object' in kinds:
         if schema.get('additionalProperties') is not False:
             raise ValueError('OPEN_SHIM_SCHEMA')
@@ -44,14 +71,66 @@ def _contract(schema):
         _contract(schema['items'])
 
 
+def _schema_self_check_cases(schema):
+    """按当前 schema 动态生成自测用例，确保 model_json_check.check_json 与 Dify 原生 JSON Schema 100% 一致。"""
+    cases = [
+        ('{"events":[]}', 'yes'),
+        ('{}', 'no'),
+        ('{"events":[], "unknown":0}', 'no'),
+        ('{"events":null}', 'no'),
+    ]
+    props = schema.get('properties') or {}
+    for key, rule in props.items():
+        if key != 'events' and 'null' in _schema_types(rule):
+            cases.append((json.dumps({'events': [], key: None}, ensure_ascii=False), 'yes'))
+    ev_rule = (props.get('events') or {}).get('items') or {}
+    ev_props = ev_rule.get('properties') or {}
+    ev_req = list(ev_rule.get('required') or ())
+    if ev_req:
+        req_key = ev_req[0]
+        req_rule = ev_props.get(req_key) or {}
+        req_enum = [v for v in (req_rule.get('enum') or ()) if v is not None]
+        if req_enum:
+            if 'null' not in _schema_types(req_rule):
+                cases.append((json.dumps({'events': [{req_key: None}]}, ensure_ascii=False), 'no'))
+            ev_null = {req_key: req_enum[0]}
+            for k, r in ev_props.items():
+                if k != req_key and 'null' in _schema_types(r):
+                    ev_null[k] = None
+            if len(ev_null) > 1:
+                cases.append((json.dumps({'events': [ev_null]}, ensure_ascii=False), 'yes'))
+    col_rule = props.get('collateral_items')
+    if isinstance(col_rule, dict) and 'array' in _schema_types(col_rule):
+        item_props = (col_rule.get('items') or {}).get('properties') or {}
+        bond_props = ((item_props.get('bond_items') or {}).get('items') or {}).get('properties') or {}
+        if 'null' in _schema_types(item_props.get('evidence_text', {'type': 'string'})) and 'null' in _schema_types(
+            bond_props.get('evidence_text', {'type': 'string'})
+        ):
+            cases.append((
+                json.dumps(
+                    {
+                        'events': [],
+                        'collateral_items': [
+                            {'kind': 'BOND_LIST', 'evidence_text': None, 'bond_items': [{'evidence_text': None}]}
+                        ],
+                    },
+                    ensure_ascii=False,
+                ),
+                'yes',
+            ))
+    return cases
+
+
 def _checker(schema, name, *, last=False):
     _contract(schema)
     source = (ROOT / 'huaxia/model_json_check.py').read_text(encoding='utf-8')
     source += '\n\ndef main(text):\n    return check_json(text, ' + repr(schema) + ')\n'
     code = inject_sandbox_marker(source)
-    tests = [(('{"events":[]}',), None), (('{}',), None), (('{"events":[], "unknown":0}',), None)]
+    cases = _schema_self_check_cases(schema)
+    tests = [((payload,), None) for payload, _ in cases]
+    expected = [ans for _, ans in cases]
     results = verify_sandbox_code(name, code, tests, expect_called=('check_json', '_validate'))
-    if [v['ok'] for v in results] != ['yes', 'no', 'no']:
+    if [v['ok'] for v in results] != expected:
         raise ValueError('SHIM_SCHEMA_SELF_CHECK_FAILED')
     if last:
         # 二次调用也要校验实际传给归约器的文本。不能用分离的 structured_output 替代它。
@@ -90,7 +169,8 @@ def _with_retry(graph, nodes, origin, domain, y):
     _place(origin, x, y)
     _place(gate, x + 1850, y)
     data['title'] = '提取验券事件' if 'collateral' in ident else '提取对话事件'
-    # 兼容模型的文本接口只消费提示。首答在 Dify 代码节点中按同一份 schema 验证。
+    # 首答与纠正节点都开启 Dify 原生结构化输出并配置同一份模板（由 Dify 注入模型，不再在提示词里重复整份 schema），
+    # 首答文本再由代码节点按同一份 schema 严格复核，不合格只纠正一次。
     system = data['prompt_template'][0]
     if system['role'] != 'system':
         raise ValueError('SYSTEM_PROMPT_MISSING')
@@ -108,8 +188,6 @@ def _with_retry(graph, nodes, origin, domain, y):
         for key in ('our_price_form', 'counter_price_form', 'delivery_date_full_cn', 'counter_market_quote_id'):
             fields[key] = {'type': ['string', 'null']}
         fields['counter_market_quote_side'] = {'type': ['string', 'null'], 'enum': ['bid', 'ofr', 'bilateral', 'both', None]}
-    schema_header = ('仅输出满足下列 JSON Schema 的对象。\n' +
-                     json.dumps(data['structured_output']['schema'], ensure_ascii=False, separators=(',', ':')) + '\n\n')
     repair = copy.deepcopy(origin)
     repair['id'] = retry
     _place(repair, x + 935, y + 132)
@@ -117,12 +195,13 @@ def _with_retry(graph, nodes, origin, domain, y):
     for m in repair['data']['prompt_template']:
         m['id'] = retry + '-' + m['role']
     repair['data']['prompt_template'][0]['text'] = (
-        schema_header + repair['data']['prompt_template'][0]['text'] +
+        repair['data']['prompt_template'][0]['text'] +
         '\n上次输出未通过结构校验（{{#' + check + '.reason#}}）。请重新阅读相同原文，'
         '只输出一份合法 JSON。先检查每个事件的必填字段，再删除未声明的字段。不要输出代码围栏。')
-    schema = data.pop('structured_output')['schema']
-    data['structured_output_enabled'] = False
-    system['text'] = schema_header + system['text']
+    repair['data']['retry_config'] = {'retry_enabled': False, 'max_retries': 0, 'retry_interval': 500}
+    schema = data['structured_output']['schema']
+    data['structured_output_enabled'] = True
+    data['retry_config'] = dict(EVENT_RETRY)
     checker = node(check, 'code', '检查模型输出结构', {
         'code_language': 'python3', 'code': _checker(schema, check),
         'variables': [selector('text', ident, 'text')],
@@ -161,6 +240,7 @@ def _with_retry(graph, nodes, origin, domain, y):
 def build(domain, *, profile='shim', compact=False):
     if profile not in ('shim', 'bank'):
         raise ValueError('MODEL_PROFILE_INVALID')
+    cfg = bank_model_config()
     path = ROOT / 'dify' / FILES[domain]
     doc = yaml.safe_load(path.read_text(encoding='utf-8'))
     doc['app']['name'] += ' · shim' if profile == 'shim' else ' · 行内'
@@ -173,15 +253,36 @@ def build(domain, *, profile='shim', compact=False):
         v = n['data']
         if v['model']['provider'] != 'langgenius/openai_api_compatible/openai_api_compatible':
             raise ValueError('UNSUPPORTED_PROVIDER')
+        is_ocr = n['id'] == 'ocr'
+        v['model']['completion_params'] = completion_params(is_ocr, cfg)
         if profile == 'shim':
             v['model']['name'] = MODEL
-        if n['id'] != 'ocr':
+        else:
+            v['model']['provider'] = cfg['vision_provider' if is_ocr else 'provider']
+            v['model']['name'] = cfg['vision_model' if is_ocr else 'model']
+        if not is_ocr:
             y = 90 + 330 * int('collateral' in n['id']) + (680 if domain == 'money' else 380) * int(n['id'].startswith('image'))
             _with_retry(graph, nodes, n, domain, y)
     _place(nodes['join'], 4850, 355)
     _place(nodes['outlet'], 5170, 355)
     # 在校验、纠错和模型配置完毕后收敛互斥路径。标准源图仍可原样重建。
     return compact_graph(doc) if compact else doc
+
+
+def dump_release(doc):
+    return yaml.safe_dump(doc, allow_unicode=True, sort_keys=False, width=120)
+
+
+def write_release(domains=None):
+    """每次重建正式工作流后同步生成本地 shim 与行内发布版，两者仅模型绑定不同。"""
+    written = []
+    for domain in domains or tuple(FILES):
+        for profile, folder in RELEASE_DIRS.items():
+            folder.mkdir(parents=True, exist_ok=True)
+            target = folder / FILES[domain]
+            target.write_text(dump_release(build(domain, profile=profile, compact=True)), encoding='utf-8')
+            written.append(target)
+    return written
 
 
 def main(argv=None):
@@ -200,7 +301,7 @@ def main(argv=None):
     if not args.overwrite and any(p.exists() for p in paths.values()):
         raise FileExistsError('OUTPUT_EXISTS')
     for name, doc in docs.items():
-        paths[name].write_text(yaml.safe_dump(doc, allow_unicode=True, sort_keys=False, width=120), encoding='utf-8')
+        paths[name].write_text(dump_release(doc), encoding='utf-8')
     return paths
 
 

@@ -2296,5 +2296,267 @@ class BatchDifyFallbackAndErrorDistinctionTests(unittest.TestCase):
                 browser.close()
 
 
+class BatchGoldComparisonAndImportGuardrailTests(unittest.TestCase):
+    """三业务（现券、资金、模糊匹配）标注列防静默丢标、首屏 4 列对比表（含「是否一致」列）与原始语料引导验收测试。"""
+
+    def test_terminal_gold_header_aliases_and_no_silent_downgrade_to_raw(self):
+        # 1) 资金 8 列 + 别名表头「折扣（百分比）」与「折扣(%)」在 auto 模式下识别为 gold
+        for discount_col in ("折扣（百分比）", "折扣(%)"):
+            money_gold_alias = tuple(discount_col if h == "折扣" else h for h in MONEY_GOLD_FIELDS)
+            wb = make_xlsx([
+                TERMINAL_EIGHT + money_gold_alias,
+                ("发送", "交易员甲", "外部", "对手乙", "乙总", "某银行", "2026-12-23 10:00:00", "借7D 3000万 1.65%",
+                 "询价", "借", "正回购", "7D", 1.65, 3000) + (None,) * 11 + (95,),
+            ])
+            mode, items = import_workbook("money-alias.xlsx", wb, mode="auto", domain=MONEY_DOMAIN)
+            self.assertEqual(mode, "gold", discount_col)
+            self.assertEqual(items[0]["gold"][0]["discount"], "95")
+
+        # 2) 现券 8 列 + 别名表头「证券名称」在 auto 模式下识别为 gold
+        spot_gold_alias = tuple("证券名称" if h == "证券简称" else h for h in SPOT_GOLD_FIELDS)
+        spot_wb = make_xlsx([
+            TERMINAL_EIGHT + spot_gold_alias,
+            ("发送", "交易员甲", "外部", "对手甲", "甲总", "某券商", "2026-12-23 10:00:00", "240006.IB bid 2.15 3000万",
+             "询价", "240006.IB", "24附息国债06", "bid", 2.15, 3000) + (None,) * 7,
+        ])
+        spot_mode, spot_items = import_workbook("spot-alias.xlsx", spot_wb, mode="auto", domain="spot_bond")
+        self.assertEqual(spot_mode, "gold")
+        self.assertEqual(spot_items[0]["gold"][0]["name"], "24附息国债06")
+
+        # 3) 8 列后跟残缺或跨业务标注列，在 auto 模式下必须明确报错，禁止静默降级成 raw 丢弃标注
+        partial_spot = make_xlsx([
+            TERMINAL_EIGHT + ("意图", "证券代码"),
+            ("发送", "交易员甲", "外部", "对手甲", "甲总", "某券商", "2026-12-23 10:00:00", "240006.IB bid 2.15 3000万", "询价", "240006.IB"),
+        ])
+        with self.assertRaisesRegex(ValueError, "八列后请使用本业务的带标注模板"):
+            import_workbook("spot-partial.xlsx", partial_spot, mode="auto", domain="spot_bond")
+
+        cross_domain = make_xlsx([
+            TERMINAL_EIGHT + SPOT_GOLD_FIELDS,
+            ("发送", "交易员甲", "外部", "对手甲", "甲总", "某券商", "2026-12-23 10:00:00", "借7D 3000万 1.65%") + (None,) * len(SPOT_GOLD_FIELDS),
+        ])
+        with self.assertRaisesRegex(ValueError, "八列后请使用本业务的带标注模板"):
+            import_workbook("wrong-domain.xlsx", cross_domain, mode="auto", domain=MONEY_DOMAIN)
+
+        # 4) 8 列后仅带普通备注列（非业务标注字段）仍按 raw 导入
+        raw_with_note = make_xlsx([
+            TERMINAL_EIGHT + ("自定义备注",),
+            ("发送", "交易员甲", "外部", "对手甲", "甲总", "某券商", "2026-12-23 10:00:00", "240006.IB bid 2.15 3000万", "说明"),
+        ])
+        raw_mode, _ = import_workbook("spot-note.xlsx", raw_with_note, mode="auto", domain="spot_bond")
+        self.assertEqual(raw_mode, "raw")
+
+        # 5) 模糊匹配第 2 列表头兼容「预期结果 / 期望结果 / 标准结果 / 标注」
+        for alias_hdr in ("预期结果", "期望结果", "标准结果", "标注"):
+            fwb = make_xlsx([("输入文本", alias_hdr), ("华夏理财买110066.IB", "110066")])
+            fmode, fitems = import_workbook("fuzzy-alias.xlsx", fwb, mode="auto", domain="es_fuzzy")
+            self.assertEqual(fmode, "gold", alias_hdr)
+            self.assertEqual(fitems[0]["gold_text"], "110066")
+
+    @unittest.skipUnless(sync_playwright is not None, "需要 Playwright 才可运行浏览器端到端测试")
+    def test_playwright_three_domains_gold_comparison_above_fold_and_raw_hint(self):
+        """Playwright E2E：验证现券、资金、模糊匹配三业务首屏 4 列对比表（含是否一致）、全业务一致筛选、列表统计与原始语料引导。"""
+        es_service = _get_shared_es_service()
+        token = secrets.token_hex(16)
+        hub = SessionEngineHub(
+            engine_mode="dsl",
+            llm_enabled=False,
+            es_service=es_service,
+            start_background_workers=False,
+            tester_sandbox=True,
+        )
+        self.addCleanup(hub.close)
+        rec_server = MsgReceiverHTTPServer(
+            ("127.0.0.1", 0),
+            make_receiver_handler(hub, api_token=token, tester_private=True),
+        )
+        rec_thread = threading.Thread(target=rec_server.serve_forever, kwargs={"poll_interval": 0.01}, daemon=True)
+        rec_thread.start()
+        self.addCleanup(rec_server.server_close)
+        self.addCleanup(rec_thread.join, 3)
+        self.addCleanup(rec_server.shutdown)
+
+        gateway = web.ReceiverGatewayClient(f"http://127.0.0.1:{rec_server.server_port}", api_key=token, timeout=30)
+        gateway.private_test_backend = True
+        budget = BatchRowBudget()
+        spot_batches = BatchService(
+            lambda: configured_parser(tester_gateway=gateway, domain="spot_bond"),
+            domain="spot_bond",
+            row_budget=budget,
+            replay_gateway=gateway,
+        )
+        money_batches = BatchService(
+            lambda: configured_parser(tester_gateway=gateway, domain=MONEY_DOMAIN),
+            domain=MONEY_DOMAIN,
+            row_budget=budget,
+            replay_gateway=gateway,
+        )
+        web_server = web.TesterWebHTTPServer(
+            ("127.0.0.1", 0),
+            web.make_tester_handler(
+                gateway,
+                web.MockDownstreamStore(),
+                {},
+                preset_catalog=[],
+                batch_service=spot_batches,
+                money_batch_service=money_batches,
+            ),
+        )
+        web_thread = threading.Thread(target=web_server.serve_forever, kwargs={"poll_interval": 0.01}, daemon=True)
+        web_thread.start()
+        self.addCleanup(web_server.server_close)
+        self.addCleanup(web_thread.join, 3)
+        self.addCleanup(web_server.shutdown)
+        base_url = f"http://127.0.0.1:{web_server.server_port}"
+
+        spot_gold_wb = make_xlsx([
+            TERMINAL_EIGHT + SPOT_GOLD_FIELDS,
+            ("发送", "交易员甲", "外部", "对手甲", "甲总", "国泰君安", "2026-12-23 10:00:00", "240006.IB bid 2.15 3000万",
+             "询价", "240006.IB", None, "bid", 2.15, 3000, None, None, None, None, None, None, None),
+            ("发送", "交易员甲", "外部", "对手甲", "甲总", "国泰君安", "2026-12-23 10:01:00", "240007.IB ofr 2.135 4000万",
+             "询价", "240007.IB", None, "ofr", 2.136, 4000, None, None, None, None, None, None, None),
+        ])
+        money_gold_wb = make_xlsx([
+            TERMINAL_EIGHT + MONEY_GOLD_FIELDS,
+            ("发送", "交易员甲", "外部", "对手乙", "乙总", "中信信托", "2026-12-23 10:00:00", "我借7天3000万，利率1.65%",
+             "询价", "借", "正回购", "7D", 1.65, 3000) + (None,) * 12,
+            ("发送", "交易员甲", "外部", "对手乙", "乙总", "中信信托", "2026-12-23 10:01:00", "我出隔夜4000万，1.55%",
+             "询价", "出", "逆回购", "隔夜", 1.56, 4000) + (None,) * 12,
+        ])
+        money_raw_wb = make_xlsx([
+            TERMINAL_EIGHT,
+            ("发送", "交易员甲", "外部", "对手乙", "乙总", "中信信托", "2026-12-23 10:00:00", "我借7天3000万，利率1.65%"),
+            ("发送", "交易员甲", "外部", "对手乙", "乙总", "中信信托", "2026-12-23 10:01:00", "我出隔夜4000万，1.55%"),
+        ])
+        fuzzy_gold_wb = make_xlsx([
+            ("输入文本", "预期结果"),
+            ("华夏理财买110066.IB", "110066"),
+            ("买110066.IB", "浦发转债"),
+        ])
+
+        with sync_playwright() as pw:
+            executable = _resolve_linux_chromium(pw) if os.name != "nt" else None
+            options = {"channel": "msedge"} if os.name == "nt" else ({"executable_path": executable} if executable else {})
+            browser = pw.chromium.launch(headless=True, **options)
+            context = browser.new_context(viewport={"width": 1440, "height": 900})
+            page = context.new_page()
+            page_errors: list[str] = []
+            page.on("pageerror", lambda exc: page_errors.append(str(exc)))
+            try:
+                page.goto(base_url + "/batch")
+
+                # 1) 现券带标注：首屏对比表在 .turn-inspector 之上 + 4 列含「是否一致」 + 左侧「一致/不一致」筛选
+                page.locator("#open-create-modal").click()
+                page.locator("#batch-spot").click()
+                page.locator("#file").set_input_files({"name": "spot-gold-compare.xlsx", "mimeType": MIME, "buffer": spot_gold_wb})
+                expect(page.locator("#batch-detail-view")).to_be_visible(timeout=15000)
+                expect(page.locator("#phase")).to_have_text("已完成", timeout=20000)
+                expect(page.locator("#passFilter")).to_be_visible()
+                page.locator("#passFilter").click()
+                expect(page.locator("#rows .message")).to_have_count(1)
+                expect(page.locator("#details .compare-table thead th")).to_have_text(["对比项", "行方标注（预期）", "实测结果", "是否一致"])
+                expect(page.locator("#details .compare-table td.verdict-col").first).to_have_text("一致")
+                self.assertNotIn("不一致", page.locator("#details .compare-table td.verdict-col").all_text_contents())
+
+                page.locator('[data-filter="fail"]').click()
+                expect(page.locator("#rows .message")).to_have_count(1)
+                expect(page.locator("#details")).to_have_attribute("aria-busy", "false")
+                expect(page.locator("#details .turn-inspector")).to_be_visible()
+                expect(page.locator("#details tr.diff th")).to_have_text("本方价格")
+                expect(page.locator("#details tr.diff td")).to_have_text(["2.136", "2.135", "不一致"])
+                spot_cmp_box = page.locator("#details .compare-table").first.bounding_box()
+                spot_turn_box = page.locator("#details .turn-inspector").first.bounding_box()
+                self.assertIsNotNone(spot_cmp_box)
+                self.assertIsNotNone(spot_turn_box)
+                self.assertLess(spot_cmp_box["y"], spot_turn_box["y"], "现券标注对比表应排在「本轮解析」卡片上方")
+
+                # 2) 资金带标注：首屏纵向 4 列对比卡在 .turn-inspector 之上 + 保留 23 列 .money-table + 左侧「一致/不一致」筛选
+                page.locator("#back-to-list").click()
+                page.locator("#open-create-modal").click()
+                page.locator("#batch-money").click()
+                page.locator("#file").set_input_files({"name": "money-gold-compare.xlsx", "mimeType": MIME, "buffer": money_gold_wb})
+                expect(page.locator("#batch-detail-view")).to_be_visible(timeout=15000)
+                expect(page.locator("#phase")).to_have_text("已完成", timeout=20000)
+                expect(page.locator("#passFilter")).to_be_visible()
+                page.locator("#passFilter").click()
+                expect(page.locator("#rows .message")).to_have_count(1)
+                expect(page.locator("#details")).to_have_attribute("aria-busy", "false")
+                expect(page.locator("#details .money-compare-table thead th")).to_have_text(["对比项", "标注预期", "实测结果", "是否一致"])
+                expect(page.locator("#details .money-compare-table td.verdict-col").first).to_have_text("一致")
+
+                page.locator('[data-filter="fail"]').click()
+                expect(page.locator("#rows .message")).to_have_count(1)
+                expect(page.locator("#details")).to_have_attribute("aria-busy", "false")
+                expect(page.locator("#details .turn-inspector")).to_be_visible()
+                expect(page.locator("#details tr.money-diff th")).to_have_text("我方报价")
+                expect(page.locator("#details tr.money-diff td")).to_have_text(["1.56%", "1.55%", "不一致"])
+                expect(page.locator("#details .money-table").first.locator("thead th")).to_have_count(23)
+                money_cmp_box = page.locator("#details .money-compare-table").first.bounding_box()
+                money_turn_box = page.locator("#details .turn-inspector").first.bounding_box()
+                self.assertIsNotNone(money_cmp_box)
+                self.assertIsNotNone(money_turn_box)
+                self.assertLess(money_cmp_box["y"], money_turn_box["y"], "资金标注对比表应排在「本轮解析」卡片上方")
+
+                # 3) 模糊匹配带标注：4 列对比表（含是否一致） + 一致/不一致筛选
+                page.locator("#back-to-list").click()
+                page.locator("#open-create-modal").click()
+                page.locator("#batch-es").click()
+                _set_fuzzy_top_k(page, "3")
+                _set_fuzzy_entity_types(page, {"institution", "bond"})
+                page.locator("#file").set_input_files({"name": "fuzzy-gold-compare.xlsx", "mimeType": MIME, "buffer": fuzzy_gold_wb})
+                expect(page.locator("#batch-detail-view")).to_be_visible(timeout=15000)
+                expect(page.locator("#phase")).to_have_text("已完成", timeout=20000)
+                expect(page.locator("#passFilter")).to_be_visible()
+                page.locator("#passFilter").click()
+                expect(page.locator("#rows .message")).to_have_count(1)
+                expect(page.locator("#details")).to_have_attribute("aria-busy", "false")
+                expect(page.locator("#details .fuzzy-compare-table thead th")).to_have_text(["输入文本", "标注结果（预期）", "实测匹配结果", "是否一致"])
+                expect(page.locator("#details .fuzzy-compare-table td.verdict-col")).to_have_text("一致")
+
+                page.locator('[data-filter="fail"]').click()
+                expect(page.locator("#rows .message")).to_have_count(1)
+                expect(page.locator("#details")).to_have_attribute("aria-busy", "false")
+                expect(page.locator("#details .turn-inspector")).to_be_visible()
+                expect(page.locator("#details .fuzzy-compare-table tr.fuzzy-diff td.verdict-col")).to_have_text("不一致")
+                fuzzy_cmp_box = page.locator("#details .fuzzy-compare-table").first.bounding_box()
+                fuzzy_turn_box = page.locator("#details .turn-inspector").first.bounding_box()
+                self.assertIsNotNone(fuzzy_cmp_box)
+                self.assertIsNotNone(fuzzy_turn_box)
+                self.assertLess(fuzzy_cmp_box["y"], fuzzy_turn_box["y"])
+
+                # 4) 原始语料（无标注）：展示明确引导条，且补传标注后立即展示对比表
+                page.locator("#back-to-list").click()
+                page.locator("#open-create-modal").click()
+                page.locator("#batch-money").click()
+                page.locator("#file").set_input_files({"name": "money-raw-guidance.xlsx", "mimeType": MIME, "buffer": money_raw_wb})
+                expect(page.locator("#batch-detail-view")).to_be_visible(timeout=15000)
+                expect(page.locator("#phase")).to_have_text("已完成", timeout=20000)
+                expect(page.locator("#details .raw-compare-hint")).to_be_visible()
+                expect(page.locator("#details .raw-compare-hint")).to_contain_text("原始语料")
+
+                # 返回列表页核验 11 列表头不变、且文件名列展示带标注统计与原始语料标记
+                page.locator("#back-to-list").click()
+                headers = [h.strip() for h in page.locator("#batch-task-table thead th").all_text_contents()]
+                self.assertEqual(headers, EXPECTED_LIST_HEADERS)
+                for fname in ("spot-gold-compare.xlsx", "money-gold-compare.xlsx", "fuzzy-gold-compare.xlsx"):
+                    row_el = page.locator("#batch-task-tbody tr", has_text=fname).first
+                    expect(row_el.locator("td").nth(0)).to_contain_text("带标注")
+                    expect(row_el.locator("td").nth(0)).to_contain_text("一致 1 · 不一致 1")
+                raw_row_el = page.locator("#batch-task-tbody tr", has_text="money-raw-guidance.xlsx").first
+                expect(raw_row_el.locator("td").nth(0)).to_contain_text("原始语料")
+
+                # 进原始语料详情页后补传标注，确认立即切为带对比项的 4 列对比表
+                raw_row_el.locator('[data-action="detail"]').click()
+                expect(page.locator("#details .raw-compare-hint")).to_be_visible()
+                page.locator("#labelFile").set_input_files({"name": "money-gold-compare.xlsx", "mimeType": MIME, "buffer": money_gold_wb})
+                expect(page.locator("#details .money-compare-table")).to_be_visible(timeout=15000)
+                expect(page.locator("#details .raw-compare-hint")).to_have_count(0)
+
+                self.assertEqual(page_errors, [], f"三业务对比测试出现未捕获 JS 异常: {page_errors}")
+            finally:
+                context.close()
+                browser.close()
+
+
 if __name__ == "__main__":
     unittest.main()

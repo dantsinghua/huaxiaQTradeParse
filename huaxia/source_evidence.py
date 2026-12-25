@@ -136,6 +136,7 @@ def numeric_source_values(text, field, *, include_parts=True, contextual=False):
             continue
         if field == 'amount_wan':
             if (kind == 'number' and monetary and '.' not in token['text']
+                    and not re.fullmatch(r'1{1,6}', token['text'])
                     and not re.search(r'[\d.+\-A-Za-z]$', raw[max(0, a - 1):a])
                     and not re.match(r'[\d.A-Za-z]|\s*(?:[+\-]|折|笔|个|档|只)', raw[b:b + 8])
                     and (not contextual or re.match(r'(?:\s|[,，。!?？！;；]|$)', raw[b:b + 1]))

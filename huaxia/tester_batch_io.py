@@ -42,7 +42,7 @@ _LOCAL = timezone(timedelta(hours=8))
 _OPTIONAL = {'发送时间': 'time', '行方标注复核': 'reason', '会话': 'group', '本方身份': 'trader', '收发方向': 'direction',
              '发送方机构': 'sender_org', '接收方机构': 'receiver_org'}
 _NAMES = {h.casefold(): k for h, k in zip(BATCH_FIELDS, BATCH_KEYS, strict=True)} | _OPTIONAL | {
-    FEEDBACK_COLUMN: 'bank_feedback', '行方核对范围': 'bank_scope',
+    '证券名称': 'name', FEEDBACK_COLUMN: 'bank_feedback', '行方核对范围': 'bank_scope',
 }
 _GOLD = (*KEYS[4:], 'reason')
 _MONEY_NAMES = {h.casefold(): k for h, k in zip(MONEY_HEADERS, MONEY_KEYS, strict=True)} | {
@@ -55,6 +55,11 @@ _MONEY_NAMES = {h.casefold(): k for h, k in zip(MONEY_HEADERS, MONEY_KEYS, stric
 }
 _MONEY_ROLES = ('我方', '对方')
 _MONEY_GOLD = (*MONEY_KEYS[len(MESSAGE_KEYS):], 'reason')
+_ALL_GOLD_KEYS = frozenset((*_GOLD, *_MONEY_GOLD, 'bank_feedback', 'bank_scope'))
+_ALL_GOLD_ALIASES = frozenset(
+    h for h, key in chain(_NAMES.items(), _MONEY_NAMES.items()) if key in _ALL_GOLD_KEYS
+)
+_FUZZY_GOLD_HEADER_ALIASES = ('匹配结果', '标注结果', '预期结果', '期望结果', '标准结果', '标注')
 _PERCENT_HEADERS = frozenset(h for h, key in _MONEY_NAMES.items() if key in MONEY_RATES)
 
 _MAIN = 'http://schemas.openxmlformats.org/spreadsheetml/2006/main'
@@ -770,7 +775,7 @@ def _is_own_party_name(name, identity_profile=None):
     return False
 
 
-def _role(fields, trader, tab, row, note_direction, *, identity_profile=None):
+def _role(fields, trader, tab, row, note_direction, *, identity_profile=None, has_note=False):
     sender = fields['sender'].strip()
     receiver = fields.get('receiver', '').strip()
     our = fields.get('trader', '').strip() or trader.strip()
@@ -779,7 +784,7 @@ def _role(fields, trader, tab, row, note_direction, *, identity_profile=None):
     receiver_org = fields.get('receiver_org', '').strip()
     if explicit:
         sent = explicit == 'sent'
-    elif our:
+    elif our and (not receiver or our in (sender, receiver)):
         sent = sender == our
     elif note_direction:
         sent = note_direction == 'sent'
@@ -807,6 +812,8 @@ def _role(fields, trader, tab, row, note_direction, *, identity_profile=None):
                 sent = True
             elif sender_peer and not receiver_peer:
                 sent = False
+            elif receiver and not has_note:
+                sent = _private_direction(sender, receiver, our, identity_profile, tab, row) == 'sent'
             else:
                 sent = sender_own
     if sent:
@@ -879,6 +886,20 @@ def _money_parties(fields, context, tab, row, *, trader='', identity_profile=Non
     if context:
         directions.add(context[1] == 'sent')
     if not directions:
+        sender_org = fields.get('sender_org', '').strip()
+        receiver_org = fields.get('receiver_org', '').strip()
+        if sender_org or receiver_org:
+            s_tier = classify_institution_tier(sender_org, identity_profile) if sender_org else None
+            r_tier = classify_institution_tier(receiver_org, identity_profile) if receiver_org else None
+            if s_tier is not None and s_tier >= 2 and r_tier is not None and r_tier >= 2:
+                raise _location(tab, row, '收发双方的本方机构身份冲突，请核对机构配置')
+            if s_tier is not None and s_tier >= 2:
+                directions.add(True)
+            elif r_tier is not None and r_tier >= 2:
+                directions.add(False)
+            elif s_tier == 0 and not _is_own_party_name(sender, identity_profile):
+                directions.add(False)
+    if not directions:
         directions.add(_private_direction(sender, receiver, our, identity_profile, tab, row) == 'sent')
     if not directions:
         raise _location(tab, row, '资金使用姓名时，请补充收发方向、角色或有效的序号批注')
@@ -894,15 +915,23 @@ def _terminal_columns(values, mode, tab, row, *, money):
     if parsed is None:
         raise _location(tab, row, '八列表头或列次序错误')
     columns, meta_width = parsed
-    names = tuple(v.strip() for v in values)
-    labels, keys = (MONEY_HEADERS, MONEY_KEYS) if money else (BATCH_FIELDS, BATCH_KEYS)
-    labels = labels[len(MESSAGE_KEYS):]
+    names = tuple(v.strip().lstrip('\ufeff') for v in values)
+    keys = MONEY_KEYS if money else BATCH_KEYS
+    expected_keys = tuple(keys[len(MESSAGE_KEYS):])
+    alias_map = _MONEY_NAMES if money else _NAMES
     is_output = '解析状态' in names and '核对状态' not in names
-    gold = not is_output and names[meta_width:meta_width + len(labels)] == tuple(labels)
-    if mode == 'gold' and not gold:
-        raise _location(tab, row, '八列后请使用本业务的带标注模板')
+    normalized_slice = tuple(
+        alias_map.get(v.casefold()) for v in names[meta_width:meta_width + len(expected_keys)]
+    )
+    gold = (not is_output) and normalized_slice == expected_keys
+    if not gold and mode != 'raw':
+        trailing_gold = (not is_output) and any(
+            v.casefold() in _ALL_GOLD_ALIASES for v in names[meta_width:] if v
+        )
+        if mode == 'gold' or trailing_gold:
+            raise _location(tab, row, '八列后请使用本业务的带标注模板')
     if gold and mode != 'raw':
-        columns.update({k: i for i, k in enumerate(keys[len(MESSAGE_KEYS):], meta_width)})
+        columns.update({k: i for i, k in enumerate(expected_keys, meta_width)})
         if '行方标注复核' in names:
             columns['reason'] = names.index('行方标注复核')
         if not money:
@@ -939,19 +968,85 @@ def _terminal_item(fields, title, tab, row, value, use_1904):
     return item
 
 
-def terminal_text_messages(rows):
-    """支持模拟对话中粘贴的八列 TSV 及 CSV，包含带引号换行的单元格。"""
+def terminal_text_messages(rows, header=None):
+    """支持模拟对话中粘贴的 7/8/9 列终端 TSV 及 CSV，包含带引号换行的单元格。"""
+    col_map = None
+    if header is not None:
+        parsed = parse_terminal_header(header)
+        if parsed is None:
+            raise _Invalid('八列表头或列次序错误')
+        col_map = parsed[0]
     items = []
     for n, cells in enumerate(rows, 2):
-        values = [_text(x) for x in cells[:8]]
-        if not any(v.strip() for v in values):
-            continue
-        fields = dict(zip(TERMINAL_KEYS, values + [''] * 8))
-        items.append(_terminal_item(fields, '', 0, n, fields['time'], False))
+        if col_map is not None:
+            values = [_text(x) for x in cells]
+            if not any(v.strip() for v in values):
+                continue
+            fields = {k: (values[i] if i < len(values) else '') for k, i in col_map.items()}
+        else:
+            values = [_text(x) for x in cells[:8]]
+            if not any(v.strip() for v in values):
+                continue
+            fields = dict(zip(TERMINAL_KEYS, values + [''] * 8))
+        items.append(_terminal_item(fields, '', 0, n, fields.get('time', ''), False))
     if not items:
         raise _Invalid('没有有效消息')
     order_terminal_items(items)
     return [playback_message(a) for a in items]
+
+
+def _order_legacy_five_gold_items(items: list[dict]) -> None:
+    """旧五列带标注表（无分组/批注/引用/行方专页）按时间正序稳定重排并重建会话序号。"""
+    from huaxia.terminal_messages import _inherit_plain_five_dates
+
+    dated_days = [it['time'].split('T', 1)[0] for it in items if 'T' in (it.get('time') or '')]
+    base_day = min(dated_days) if dated_days else datetime.now(_LOCAL).date().isoformat()
+
+    def _raw_dt(stamp: str):
+        if not stamp:
+            return None
+        full = stamp if 'T' in stamp else (base_day + 'T' + stamp)
+        dt = datetime.fromisoformat(full)
+        return dt.replace(tzinfo=_LOCAL) if dt.tzinfo is None else dt
+
+    # 若原表非空时间已单调非降，保留原始 time（不覆写跨会话空白时间）与既有会话分段。
+    timed_dts = [_raw_dt(it.get('time') or '') for it in items]
+    non_null_dts = [dt for dt in timed_dts if dt is not None]
+    if all(a <= b for a, b in zip(non_null_dts, non_null_dts[1:])):
+        for it in items:
+            it.pop('_five_gold_serial', None)
+        return
+
+    _inherit_plain_five_dates(items)
+
+    def _time_key(item: dict):
+        dt = _raw_dt(item.get('time') or '')
+        if dt is None:
+            return (1, datetime.max.replace(tzinfo=_LOCAL))
+        return (0, dt)
+
+    keys = {id(it): _time_key(it) for it in items}
+    sorted_items = sorted(items, key=lambda it: (keys[id(it)], it['tab'], it['row']))
+    if sorted_items == items:
+        for it in items:
+            it.pop('_five_gold_serial', None)
+        return
+    items[:] = sorted_items
+    sessions: dict[tuple, tuple[int, str]] = {}
+    next_session = 0
+    for number, it in enumerate(items, 1):
+        sent = it['direction'] == 'sent'
+        our_org = it.get('sender_org' if sent else 'receiver_org', '') or ''
+        peer_org = it.get('receiver_org' if sent else 'sender_org', '') or ''
+        pair = (it['our'], it['peer'], our_org, peer_org)
+        last, session = sessions.get(pair, (0, ''))
+        has_serial = it.pop('_five_gold_serial', False)
+        seq = it['seq'] if has_serial and (not session or it['seq'] > last) else last + 1
+        if not session or seq <= last:
+            next_session += 1
+            session = f's{next_session}'
+        sessions[pair] = (seq, session)
+        it.update(seq=seq, mid=f'm{number}', session=session, chronological=True)
 
 
 def is_legacy_batch_header(values):
@@ -1097,6 +1192,7 @@ def _read(filename, raw, mode, trader, *, money=False, identity_profile=None, te
                         row,
                         context[1] if context else '',
                         identity_profile=identity_profile,
+                        has_note=(row in notes),
                     )
                 restored = context is not None and not group
                 sessions_by_group = note_groups if restored else groups
@@ -1148,6 +1244,8 @@ def _read(filename, raw, mode, trader, *, money=False, identity_profile=None, te
                     current['restored_session'] = session
                 elif plain_five:
                     current['_has_serial'] = bool(serial)
+                elif mode == 'gold' and 'receiver' in columns and not context:
+                    current['_five_gold_serial'] = bool(serial)
                 if 'bank_feedback' in detail:
                     # 整条消息没有标注时仍需计入行方分母，不能为此伪造业务档位。
                     current['bank_input'] = True
@@ -1208,12 +1306,29 @@ def _read(filename, raw, mode, trader, *, money=False, identity_profile=None, te
             order_terminal_items(items)
         except ValueError as exc:
             raise _Invalid(str(exc)) from None
+        for idx, item in enumerate(items, 1):
+            item['source_order'] = idx
         return mode, items
     if all('_has_serial' in item for item in items):
         order_plain_five_items(items)
     else:
         for item in items:
             item.pop('_has_serial', None)
+        if (
+            mode == 'gold'
+            and all('_five_gold_serial' in item for item in items)
+            and not any(
+                item.get('group') or item.get('restored_session') or item.get('reply_mid') or item.get('bank_input')
+                for item in items
+            )
+            and any(item.get('time') for item in items)
+        ):
+            _order_legacy_five_gold_items(items)
+        else:
+            for item in items:
+                item.pop('_five_gold_serial', None)
+    for idx, item in enumerate(items, 1):
+        item['source_order'] = idx
     if not money:
         _complete_spot_parties(items)
         attach_previous_private_messages(items)
@@ -1283,7 +1398,7 @@ def _read_fuzzy(filename: str, raw: bytes, mode: str) -> tuple[str, list[dict]]:
                 if len(headers) == 1:
                     sheet_mode = 'raw'
                     gold_col = None
-                elif len(headers) >= 2 and headers[1] in ('匹配结果', '标注结果'):
+                elif len(headers) >= 2 and headers[1] in _FUZZY_GOLD_HEADER_ALIASES:
                     if len(headers) == 2 or (len(headers) == 4 and tuple(headers[2:]) == ('是否一致', '匹配结果')):
                         sheet_mode = 'gold'
                         gold_col = 1

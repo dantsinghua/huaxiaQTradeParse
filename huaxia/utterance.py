@@ -6,7 +6,7 @@ _CV_HOLD = re.compile(r'不(?:用|要|必|再)?(?:修改|更正|改|动|变|撤|
 _CV_CHANGE = re.compile(r'改(?:为|到|成|下|一下|量|价|户|名|期|清算)?|调(?:整|高|低)|更正|换(?:户|券)|加量|减量|(?:数量|金额|价格|量|价|清算|交割)(?:增加|减少|换成)')
 _CV_NEW = re.compile(r'另(?:外)?(?:起|开|一笔|一单|出|收|借|报)|新(?:开|来|增|报)|(?:再|继续)(?:退|出|来|要|拿|收|借|报)|退(?:到|至)?\s*\d+.*出')
 _CV_CONDITIONAL = re.compile(
-    r'如果|假如|假设|如若|只要|要是|万一|除非|一旦|的话|等.{0,10}(?:确认|同意|批准)|(?:没|未|不)(?:通过|批准|同意)'
+    r'如果|假如|假设|如若|只要|要是|万一|除非|一旦|的话|等.{0,12}(?:确认|同意|批准|通过|审批|回话|通知)|(?:没|未|不)(?:通过|批准|同意)'
     r'|(?:不给|不能|没法|无法)(?:改价?|谈|让步|松口)|(?:改|谈)不(?:了|下来|成)|看着不对'
     r'|(?<![可还])不行(?:\s*[,，；;]|的话|就|(?:直接)?点(?:了|吧|了?吧))'
 )
@@ -575,6 +575,10 @@ _MD_CAPTION = re.compile(r'(?=[^\d?？]{1,48}$)(?=.*[券押质债])(?=.*(?:清�
 _MD_ACCEPT = re.compile(
     r'(?:好的?|ok+|可以|没问题|收到|行|确认|同意|接受)?[，,、。！!\s]*(?:确认)?(?:成交|done|已成)'
     r'(?:了|确认)?[。！!~～\s]*',re.I)
+_MD_COUNT_PREFIX = re.compile(
+    r'^(?:(?:共|一共|总共|合计)\s*)?(?<!第)(?:\d{1,2}|[一二两三四五六七八九十]{1,3})\s*笔'
+    r'(?:资金|回购|交易|询价|出|借|融入|融出)?\s*[：:]\s*'
+)
 _MD_TALK = re.compile(r'如果|假如|要是|是否|可以吗|[?？]|撤销|取消|改为|改成|不改|不要|别动|另(?:开|起|借|出|报)|'
                       r'继续|(?:再|另外)(?:出|借|报|拿|来)|先成|收到了?|好的|谢谢')
 
@@ -619,14 +623,25 @@ def _md_layout(text):
     if not re.sub(r'宽松|对券|验券|兑券|[押压]券?|上清|中债|利率债|信用债|存单|评级|AAA?[+＋-]?|'
                   r'任意|不限|均可|[、,，/ \t]', '', line, flags=re.I):
         return 'quote', 'footer'
+    count_m = _MD_COUNT_PREFIX.match(line)
+    if count_m:
+        body = line[count_m.end():].strip()
+        if not body:
+            return 'ticket', 'count_header'
+        if qty and _MD_PAYEE.search(body):
+            if not (terms and _MD_SIDE.search(body) and _MD_PRICE.search(_MD_AMOUNT_TOKEN.sub(' ', body))):
+                return 'ticket', 'allocation'
+        if terms and qty and re.match(r'^[\w（）()—－-]{2,48}?[ \t]*(?=借|出|融入|融出)', body):
+            return 'ticket', 'account'
     if terms and qty and re.match(r'^[\w（）()—－-]{2,48}?[ \t]*(?=借|出|融入|融出)', line):
         return 'ticket', 'account'
     if terms and (rate or qty):
-        if len(terms) > 1 or _MD_TIER.search(line) and rate and re.match(r'^(?:借|出|正回购|逆回购|融入|融出|单笔|隔夜|\d)', line):
+        qline = re.sub(r'^(?:早上好|上午好|下午好|早安|早早|早)[~～，,！!。\s]+', '', line)
+        if len(terms) > 1 or _MD_TIER.search(qline) and rate and re.match(r'^(?:还)?(?:借|出|正回购|逆回购|融入|融出|单笔|隔夜|\d)', qline):
             return 'quote', 'row'
-        if re.match(r'^(?:出|借|融入|融出|逆回购|正回购|隔夜|O/N|\d)', line, re.I):
+        if re.match(r'^(?:还)?(?:出|借|融入|融出|逆回购|正回购|隔夜|O/N|\d)', qline, re.I):
             return 'quote', 'plain'
-    if re.fullmatch(r'(?:出|借|融出|融入|整量|散量)[：:]?', line):
+    if re.fullmatch(r'(?:(?:早上好|上午好|下午好|早安|早早|早)[~～，,！!。\s]+)?(?:还)?(?:出借|借出|出|借|融出|融入|整量|散量)[：:]?', line):
         return 'quote', 'heading'
     return '', ''
 
@@ -683,7 +698,7 @@ def money_document_spans(raw):
             while i < len(rows) and rows[i][2] == kind:
                 end = rows[i][1]
                 i += 1
-        elif len(fields) < 3 and tags.count('allocation') + tags.count('account') < 2:
+        elif len(fields) < 3 and tags.count('allocation') + tags.count('account') < (1 if 'count_header' in tags else 2):
             if 'header' not in tags or not (_MD_TENOR.search(raw[start:end]) and _MD_AMOUNT.search(raw[start:end])):
                 continue
         if kind == 'ticket' and tags.count('allocation') >= 2:
@@ -698,7 +713,7 @@ def money_document_spans(raw):
                     break
                 end = right
                 i += 1
-        if (kind == 'ticket' and all(item == 'account' for item in tags) and i < len(rows)
+        if (kind == 'ticket' and all(item in ('account', 'count_header') for item in tags) and i < len(rows)
                 and not rows[i][2] and not _MD_TALK.search(raw[rows[i][0]:rows[i][1]])
                 and not re.search(r'拿|要|来|问|给我|接|改|成交|借|出', raw[rows[i][0]:rows[i][1]])):
             # 只有账户行、尾部又有无法定性的附言时仍按整条核对，避免只投递已识别的部分。

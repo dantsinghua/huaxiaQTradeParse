@@ -1153,7 +1153,8 @@ def cc_apply_item(records, message, item, *, issues=(), previous_id=None, index=
                 positions = []
             else:
                 amount = incoming[0].get('face_amount_wan')
-                if amount is None or amount < 1:
+                has_unit = bool(re.search(r'\d+(?:\.\d+)?\s*(?:kw?|w|e|亿|万|元|万元|亿元)', str(message.get('raw_text') or ''), re.I))
+                if amount is None or (amount <= 0 if has_unit else amount < 1):
                     return cc_review(item, warnings + ['COLLATERAL_DETAILS_UNRESOLVED'])
                 if old[idx].get('face_amount_wan') == amount:
                     return parent, None, warnings

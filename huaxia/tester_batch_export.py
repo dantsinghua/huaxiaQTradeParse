@@ -33,12 +33,54 @@ _STATES = {
     'missing': '未解析',
 }
 _MAX_EXCEL_CELL_CHARS = 32_767
+_FORMULA_PREFIX_CHARS = ('=', '@', '\t', '\r')
+_PURE_NUMBER_RE = re.compile(r'^[+-]?(?:\d+(?:\.\d*)?|\.\d+)$')
+_BOOK_DASH_RE = re.compile(r'^--(?:\*)?/')
 
 
 def _safe_excel_cell(value):
     if isinstance(value, str) and len(value) > _MAX_EXCEL_CELL_CHARS:
         return value[:_MAX_EXCEL_CELL_CHARS - 3] + '...'
     return value
+
+
+def _needs_quote_prefix(value) -> bool:
+    """识别可能被 Excel/WPS 解释为公式或 DDE 命令的文本前缀，排除纯数字与常见现券盘口 `--/`。"""
+    if not isinstance(value, str) or not value:
+        return False
+    ch = value[0]
+    if ch in _FORMULA_PREFIX_CHARS:
+        return True
+    if ch in ('+', '-'):
+        stripped = value.strip()
+        if _PURE_NUMBER_RE.fullmatch(stripped) or _BOOK_DASH_RE.match(stripped) or stripped in ('-', '--'):
+            return False
+        return True
+    return False
+
+
+def _with_quote_prefix_styles(xml: bytes | str) -> tuple[bytes, dict[int, int]]:
+    """为所有基础单元格样式派生带 OOXML quotePrefix="1" 的防御样式，防公式注入且保持无损原文回读。"""
+    ET.register_namespace('', NS)
+    sheet = ET.fromstring(xml)
+    xfs = sheet.find('{*}cellXfs')
+    if xfs is None:
+        return (xml.encode('utf-8') if isinstance(xml, str) else xml), {}
+    base_count = len(xfs)
+    qp_styles: dict[int, int] = {}
+    for idx in range(base_count):
+        cloned = deepcopy(xfs[idx])
+        cloned.set('quotePrefix', '1')
+        qp_styles[idx] = len(xfs)
+        xfs.append(cloned)
+    xfs.set('count', str(len(xfs)))
+    return ET.tostring(sheet, encoding='utf-8', xml_declaration=True), qp_styles
+
+
+def _cell_style(value, style: int, qp_styles: dict[int, int]) -> int:
+    if _needs_quote_prefix(value):
+        return qp_styles.get(style, style)
+    return style
 _RATES = {MONEY_LABELS[key] for key in MONEY_RATES}
 _LABELS = {
     'pass': '一致',
@@ -177,7 +219,8 @@ def _deal_receipt_rows(job):
             )
 
 
-def _write_deal_sheet(book, writer, sheet_id, headers, widths, rows):
+def _write_deal_sheet(book, writer, sheet_id, headers, widths, rows, qp_styles=None):
+    qp_map = qp_styles or {}
     with book.open(f'xl/worksheets/sheet{sheet_id}.xml', 'w') as sheet:
         def write(text):
             sheet.write(text.encode('utf-8'))
@@ -186,7 +229,9 @@ def _write_deal_sheet(book, writer, sheet_id, headers, widths, rows):
             write(f'<row r="{number}" ht="36" customHeight="1">')
             style = 4 if number == 1 else 5 + number % 2
             for col, value in enumerate(cells, 1):
-                write(writer._cell(f'{colname(col)}{number}', _safe_excel_cell(value), style))
+                safe_val = _safe_excel_cell(value)
+                eff_style = style if number == 1 else _cell_style(safe_val, style, qp_map)
+                write(writer._cell(f'{colname(col)}{number}', safe_val, eff_style))
             write('</row>')
 
         write(f'<worksheet xmlns="{NS}"><sheetViews><sheetView workbookViewId="0">'
@@ -212,7 +257,7 @@ def export_fuzzy_batch(job, *, sink=None, export_mode=None):
     headers = ['输入文本', '标注结果', '是否一致', '匹配结果'] if is_gold else ['输入文本', '匹配结果']
     widths = (52, 42, 16, 60) if is_gold else (58, 64)
     writer = Workbook(sheet_name)
-    styles = writer._styles()
+    styles, qp_styles = _with_quote_prefix_styles(writer._styles())
     out_sink = sink if sink is not None else BytesIO()
     pkg_rel = 'http://schemas.openxmlformats.org/package/2006/relationships'
     xlsx_ct = 'application/vnd.openxmlformats-officedocument.spreadsheetml'
@@ -294,7 +339,8 @@ def export_fuzzy_batch(job, *, sink=None, export_mode=None):
                 height = min(405, max(28, 21 * (1 + text_val.count('\n') + len(text_val) // 40) + 12))
                 output(f'<row r="{r}" ht="{height}" customHeight="1">')
                 for col_idx, (val, style) in enumerate(cells, 1):
-                    output(writer._cell(f'{colname(col_idx)}{r}', _safe_excel_cell(str(val)), style))
+                    safe_val = _safe_excel_cell(str(val))
+                    output(writer._cell(f'{colname(col_idx)}{r}', safe_val, _cell_style(safe_val, style, qp_styles)))
                 output('</row>')
                 r += 1
             output('</sheetData></worksheet>')
@@ -340,8 +386,8 @@ def export_batch(job, *, sink=None, export_mode=None):
             if any(key in row for row in job.rows.values()):
                 extra_columns.append(key)
                 headers.append(label)
-    for key, label in (('sender_org', '发送方机构'), ('receiver_org', '接收方机构')):
-        if any(key in row for row in job.rows.values()):
+    for key, label in (('our_org', '本方机构'), ('sender_org', '发送方机构'), ('receiver_org', '接收方机构')):
+        if any(row.get(key) for row in job.rows.values()):
             extra_columns.append(key)
             headers.append(label)
     bank = gold and not money and any(row.get('bank_review') for row in job.rows.values())
@@ -355,7 +401,7 @@ def export_batch(job, *, sink=None, export_mode=None):
         headers.extend(('行方判定', '行方分类', '复跑结论', '复跑差异字段', '行方核对依据'))
     writer = Workbook('资金测试' if money else '现券测试')
     widths = {
-        '工作流编号': 42, '运行编号': 42, '对方机构': 30, '对方姓名|昵称': 22,
+        '工作流编号': 42, '运行编号': 42, '本方机构': 26, '对方机构': 30, '对方姓名|昵称': 22,
         '本方产品': 35, '对方产品': 35, '买入方': 35, '卖出方': 35, '会话标识': 28,
         '发送方': 20,
         '接收方': 20,
@@ -384,7 +430,8 @@ def export_batch(job, *, sink=None, export_mode=None):
     inputs = {} if terminal else {m['mid']: m for m in getattr(job, 'items', ()) if m.get('session') and m.get('direction')}
     note_column = len(BATCH_FIELDS) + 1 if gold and not money else 3
     notes = []
-    styles, percent = _money_styles(writer._styles()) if money else (writer._styles(), {})
+    base_styles, percent = _money_styles(writer._styles()) if money else (writer._styles(), {})
+    styles, qp_styles = _with_quote_prefix_styles(base_styles)
     auxiliary = []
     if not money and getattr(job, 'deal_revisions', None):
         auxiliary.append((DEAL_CHANGE_SHEET, DEAL_CHANGE_HEADERS,
@@ -501,7 +548,8 @@ def export_batch(job, *, sink=None, export_mode=None):
                                 value = float(value)
                             if type(value) in (int, float):
                                 style = percent[style, value % 1 != 0]
-                        output(writer._cell(f'{colname(j)}{r}', _safe_excel_cell(value), style))
+                        safe_val = _safe_excel_cell(value)
+                        output(writer._cell(f'{colname(j)}{r}', safe_val, _cell_style(safe_val, style, qp_styles)))
                     output('</row>')
                     r += 1
             output('</sheetData>')
@@ -513,5 +561,5 @@ def export_batch(job, *, sink=None, export_mode=None):
         if notes:
             _write_notes(book, note_column, notes)
         for sheet_id, (_, head, sizes, entries) in enumerate(auxiliary, 2):
-            _write_deal_sheet(book, writer, sheet_id, head, sizes, entries)
+            _write_deal_sheet(book, writer, sheet_id, head, sizes, entries, qp_styles=qp_styles)
     return None if sink is not None else out_sink.getvalue()

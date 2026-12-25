@@ -1,0 +1,10 @@
+{
+  "_说明": "行内 Dify 1.18 发布版模型绑定。每次重建工作流时由 scripts/build_shim_workflows.py 自动写入 examples/dify/compact-bank，本地 compact-shim 与其提示词、结构化输出模板、思考开关完全一致，仅模型名不同。",
+  "provider": "langgenius/openai_api_compatible/openai_api_compatible",
+  "model": "Qwen3.8-27B-CmWP",
+  "vision_provider": "langgenius/openai_api_compatible/openai_api_compatible",
+  "vision_model": "Qwen3.8-27B-CmWP",
+  "context_size": 8192,
+  "event_max_tokens": 1536,
+  "ocr_max_tokens": 2048
+}

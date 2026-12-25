@@ -65,7 +65,7 @@ def _money_inline_source(path, *names):
 
 def _money_snapshot_factory():
     # 视图中的 _row、_fields、_discount 等短名称限制在闭包内，避免改变内核的同名规则。
-    source = '\n'.join([
+    body = '\n'.join([
         'import re',
         'EsFuzzyService = object',
         'is_generic_boilerplate_span = lambda _text: False',
@@ -78,8 +78,11 @@ def _money_snapshot_factory():
         _money_inline_source('repo_parser/fuzzy_enrichment.py'),
         _money_inline_source('repo_parser/business_view.py'),
         _money_inline_source('repo_parser/money_rows.py'),
-        'return _MoneyMasterSnapshot, enrich_repo_result_with_fuzzy_entities, project_money_workflow_rows',
     ])
+    source = prune_unused_top_level(
+        body,
+        ('_MoneyMasterSnapshot', 'enrich_repo_result_with_fuzzy_entities', 'project_money_workflow_rows'),
+    ) + '\nreturn _MoneyMasterSnapshot, enrich_repo_result_with_fuzzy_entities, project_money_workflow_rows'
     return (
         'def _make_money_snapshot():\n' + textwrap.indent(source, '    ') + '\n'
         '_MONEY_SNAPSHOT_CACHE = None\n'
@@ -228,6 +231,21 @@ def verify_money_context_sandbox(document: dict) -> None:
     verify_money_deal_flow_sandbox(codes['pre'], codes['textmerge'])
 
 
+def _money_split_packages() -> tuple[tuple[str, tuple[str, ...]], ...]:
+    from huaxia.money_amendments import INLINE_MODULES as AMENDMENT_MODS
+    from huaxia.funding_blocks_pkg import INLINE_MODULES as FUNDING_MODS
+    from huaxia.money_workflow import INLINE_MODULES as WORKFLOW_MODS
+    return (
+        ('huaxia/money_amendments', tuple(AMENDMENT_MODS)),
+        ('huaxia/funding_blocks_pkg', tuple(FUNDING_MODS)),
+        ('huaxia/money_workflow', tuple(WORKFLOW_MODS)),
+    )
+
+
+def _inline_pkg_source(pkg_rel: str, modules: tuple[str, ...]) -> str:
+    return '\n'.join(_strip_future((ROOT / pkg_rel / name).read_text(encoding='utf-8')) for name in modules)
+
+
 def build():
     amount_source, repo_source = amount_and_repo_sources()
     repo_factory=(
@@ -265,12 +283,13 @@ def build():
         + '    return _get_context_collateral_bundle()[3](*a, **kw)\n'
     )
     single_contract=json.loads((ROOT/'schemas/contract.json').read_text())
+    validator_body = 'CONTRACT = ' + repr(single_contract) + '\n' + _strip_future((ROOT/'huaxia/guard.py').read_text())
+    validator_body = prune_unused_top_level(validator_body, ('validate', 'amount_to_wan', 'discount_to_ratio'))
     validator_factory=(
         '\nCONTRACT = None\n'
         + 'def _make_context_collateral_validator():\n'
         + '    global CONTRACT\n'
-        + '    CONTRACT = '+repr(single_contract)+'\n'
-        + textwrap.indent(_strip_future((ROOT/'huaxia/guard.py').read_text()),'    ')
+        + textwrap.indent(validator_body,'    ')
         + '\n    return validate, amount_to_wan, discount_to_ratio\n'
         + '_CONTEXT_VALIDATOR_CACHE = None\n'
         + 'def _get_context_validator_bundle():\n'
@@ -285,17 +304,18 @@ def build():
         + 'def discount_to_ratio(*a, **kw):\n'
         + '    return _get_context_validator_bundle()[2](*a, **kw)\n'
     )
+    (amend_rel, amend_mods), (funding_rel, funding_mods), (wf_rel, wf_mods) = _money_split_packages()
     collateral_code=_strip_future((ROOT/'huaxia/context_collateral.py').read_text())
     quote_code=_strip_future((ROOT/'huaxia/quote_conditions.py').read_text())
-    amendment_code=_strip_future((ROOT/'huaxia/context_amendments.py').read_text())
+    amendment_code=_inline_pkg_source(amend_rel, amend_mods)
     security_code=_strip_future((ROOT/'huaxia/prompt_injection.py').read_text())
     brokers_code=_strip_future((ROOT/'huaxia/money_brokers.py').read_text())
     matching_code='\n'.join(_strip_future((ROOT/('huaxia/'+name+'.py')).read_text()) for name in ('prompt_injection','source_evidence','entity_resolution','release_policy','context_matching'))
     core=amount_source+'\n'+'\n'.join(_strip_future((ROOT/'huaxia'/name).read_text())
                    for name in ('identity.py', 'workflow_wire.py', 'message_scope.py', 'utterance.py', 'conversation_state.py', 'context_engine.py'))
-    adapters=_strip_future((ROOT/'huaxia/context_workflow.py').read_text())
+    adapters=_inline_pkg_source(wf_rel, wf_mods)
     guards=_strip_future((ROOT/'huaxia/context_guards.py').read_text())
-    guards+='\n'+_strip_future((ROOT/'huaxia/funding_blocks.py').read_text())
+    guards+='\n'+_inline_pkg_source(funding_rel, funding_mods)
     ocr_code=_strip_future((ROOT/'huaxia/ocr_normalize.py').read_text())
     # 收敛资金多档归属核验与独立成交账本进入工作流（彻底消除宿主二道改写，且剥离宿主专用 dataclasses/Path/ROOT）
     rules_src = _strip_future((ROOT/'huaxia/repo_parser/rules.py').read_text()).split('\n# --- HOST_ONLY_REPO_RULE_ENGINE ---', 1)[0]
@@ -328,10 +348,10 @@ def build():
     schema={'type':'object','properties':{'events':{'type':'array','items':event_schema}},'required':['events'],'additionalProperties':False}
     repo_schema=json.loads(json.dumps(schema))
     bond_fields={k:{'type':['boolean','null'] if k=='perpetual_flag' else ['number','null'] if k.endswith('_wan') or k in ('quantity','discount_ratio') else ['string','null']} for k in single_contract['bond_defaults']}
-    bond_fields['evidence_text']={'type':'string'}
+    bond_fields['evidence_text']={'type':['string','null']}
     item_fields={k:{'type':['string','null']} for k in sorted(set(single_contract['request_defaults'])|set(single_contract['bond_group_defaults'])) if k!='bond_items'}
-    item_fields.update(kind={'type':'string','enum':['COLLATERAL_REQUEST','COLLATERAL_RESULT','BOND_LIST']},evidence_text={'type':'string'},bond_items={'type':'array','items':{'type':'object','properties':bond_fields,'additionalProperties':False}})
-    schema['properties']['collateral_items']={'type':'array','items':{'type':'object','properties':item_fields,'required':['kind','bond_items'],'additionalProperties':False}}
+    item_fields.update(kind={'type':'string','enum':['COLLATERAL_REQUEST','COLLATERAL_RESULT','BOND_LIST']},evidence_text={'type':['string','null']},bond_items={'type':'array','items':{'type':'object','properties':bond_fields,'additionalProperties':False}})
+    schema['properties']['collateral_items']={'type':['array','null'],'items':{'type':'object','properties':item_fields,'required':['kind','bond_items'],'additionalProperties':False}}
     outputs=lambda keys:{key:{'type':'string','children':None} for key in keys}
     def condition(ident,title,source,output,x,y=250):
         return node(ident,'if-else',title,{'cases':[{'case_id':'true','id':'true','logical_operator':'and','conditions':[{'id':ident+'-condition','varType':'string','variable_selector':[source,output],'comparison_operator':'is','value':'yes'}]}]},x,y)
@@ -469,7 +489,9 @@ def main():
     data=header+yaml.safe_dump(build(),allow_unicode=True,sort_keys=False,width=120);p.write_text(data,encoding='utf-8')
     target_118=build_dify_118_main(quiet=True)
     target_difytest=build_money_difytest(quiet=True)
-    manifest={f.relative_to(ROOT).as_posix():hashlib.sha256(f.read_bytes()).hexdigest() for f in [p,target_118,target_difytest,ROOT/'huaxia/identity.py',ROOT/'huaxia/workflow_wire.py',ROOT/'huaxia/context_engine.py',ROOT/'huaxia/context_fast_rules.py',ROOT/'huaxia/repo_rules.py',ROOT/'huaxia/quote_conditions.py',ROOT/'huaxia/context_amendments.py',ROOT/'huaxia/context_guards.py',ROOT/'huaxia/ocr_normalize.py',ROOT/'huaxia/entity_resolution.py',ROOT/'huaxia/source_evidence.py',ROOT/'huaxia/release_policy.py',ROOT/'huaxia/context_matching.py',ROOT/'huaxia/collateral_rules.py',ROOT/'huaxia/context_collateral.py',ROOT/'huaxia/guard.py',ROOT/'schemas/contract.json',ROOT/'huaxia/context_workflow.py',ROOT/'prompts/context-events.txt',ROOT/'prompts/context-collateral-events.txt',ROOT/'schemas/context-contract.json',ROOT/'schemas/quote-conditions.json']}
+    from scripts.build_shim_workflows import write_release
+    release_paths=write_release(('money',))
+    manifest={f.relative_to(ROOT).as_posix():hashlib.sha256(f.read_bytes()).hexdigest() for f in [p,target_118,target_difytest,*release_paths,ROOT/'deploy/dify/bank_model.json',ROOT/'huaxia/model_json_check.py',ROOT/'scripts/build_shim_workflows.py',ROOT/'scripts/compact_dify_graph.py',ROOT/'huaxia/identity.py',ROOT/'huaxia/workflow_wire.py',ROOT/'huaxia/context_engine.py',ROOT/'huaxia/context_fast_rules.py',ROOT/'huaxia/repo_rules.py',ROOT/'huaxia/quote_conditions.py',ROOT/'huaxia/context_amendments.py',ROOT/'huaxia/context_guards.py',ROOT/'huaxia/ocr_normalize.py',ROOT/'huaxia/entity_resolution.py',ROOT/'huaxia/source_evidence.py',ROOT/'huaxia/release_policy.py',ROOT/'huaxia/context_matching.py',ROOT/'huaxia/collateral_rules.py',ROOT/'huaxia/context_collateral.py',ROOT/'huaxia/guard.py',ROOT/'schemas/contract.json',ROOT/'huaxia/context_workflow.py',ROOT/'prompts/context-events.txt',ROOT/'prompts/context-collateral-events.txt',ROOT/'schemas/context-contract.json',ROOT/'schemas/quote-conditions.json']}
     manifest['huaxia/prompt_injection.py']=hashlib.sha256((ROOT/'huaxia/prompt_injection.py').read_bytes()).hexdigest()
     manifest['huaxia/message_scope.py']=hashlib.sha256((ROOT/'huaxia/message_scope.py').read_bytes()).hexdigest()
     manifest['huaxia/conversation_state.py']=hashlib.sha256((ROOT/'huaxia/conversation_state.py').read_bytes()).hexdigest()
@@ -481,7 +503,17 @@ def main():
                       'huaxia/repo_parser/money_rows.py','huaxia/repo_parser/mq_format.py','huaxia/money_fields.py',
                       'huaxia/es_sync_fuzzy.py','huaxia/persistence.py'):
         manifest[extra_rel]=hashlib.sha256((ROOT/extra_rel).read_bytes()).hexdigest()
+    for pkg_rel, mods in _money_split_packages():
+        for name in ('__init__.py', *mods):
+            rel = f'{pkg_rel}/{name}'
+            manifest[rel] = hashlib.sha256((ROOT / rel).read_bytes()).hexdigest()
+    for subpkg in ('huaxia/es_fuzzy', 'huaxia/persistence_store'):
+        sub_dir = ROOT / subpkg
+        if sub_dir.is_dir():
+            for fp in sorted(sub_dir.glob('*.py')):
+                manifest[fp.relative_to(ROOT).as_posix()] = hashlib.sha256(fp.read_bytes()).hexdigest()
     (ROOT/'dify/context-manifest.json').write_text(json.dumps(manifest,ensure_ascii=False,indent=2));print(json.dumps({'dsl':str(p),'sha256':manifest[p.relative_to(ROOT).as_posix()],'dsl_118':str(target_118),'sha256_118':manifest[target_118.relative_to(ROOT).as_posix()],'dsl_difytest':str(target_difytest),'sha256_difytest':manifest[target_difytest.relative_to(ROOT).as_posix()]},ensure_ascii=False))
+    print(json.dumps({'release': [t.relative_to(ROOT).as_posix() for t in release_paths]}, ensure_ascii=False))
 
 
 if __name__=='__main__':main()

@@ -11,11 +11,11 @@
 # ==============================================================================
 set -eu
 
-SCRIPT_DIR=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
+SCRIPT_DIR=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd -P)
 if [ -f "$SCRIPT_DIR/../../huaxia/msg_receiver_service.py" ]; then
-    ROOT_DIR=$(CDPATH= cd -- "$SCRIPT_DIR/../.." && pwd)
+    ROOT_DIR=$(CDPATH= cd -- "$SCRIPT_DIR/../.." && pwd -P)
 elif [ -f "$SCRIPT_DIR/../huaxia/msg_receiver_service.py" ]; then
-    ROOT_DIR=$(CDPATH= cd -- "$SCRIPT_DIR/.." && pwd)
+    ROOT_DIR=$(CDPATH= cd -- "$SCRIPT_DIR/.." && pwd -P)
 else
     ROOT_DIR="$SCRIPT_DIR"
 fi

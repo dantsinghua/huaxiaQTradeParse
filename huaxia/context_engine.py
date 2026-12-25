@@ -360,11 +360,29 @@ def _rates(text):
 
 
 def _quote_limits(text):
-    amount=NUM+r'\s*(?:kw|k|w|e|亿元|万元|亿|万|元)'
-    tokens=re.findall(r'(?:起量|起点|最低|至少|最少)\s*('+amount+r')|('+amount+r')\s*(?:起|以上)',text,re.I)
-    limits=[v for pair in tokens for token in pair if token for v in _amounts(token)]
-    marker=bool(re.search(r'起量|起点|最低|至少|最少|[一二三四五六七八九十百千万亿0-9.]+\s*(?:kw|k|w|e|亿|万)\s*起',text,re.I))
-    return {'min_ticket_wan':max(limits) if limits else None,'unresolved_quote_conditions':marker and not limits}
+    conv = globals().get('chinese_amount_view')
+    if conv is None:
+        from huaxia.repo_rules import chinese_amount_view as conv
+    src = conv(text)
+    qnum = r'(?:\d{1,3}(?:,\d{3})+|\d+)(?:\.\d+)?'
+    amount = qnum + r'\s*(?:kw|k|w|e|千万元?|百万元?|个亿|亿元|万元|亿|万|元)'
+    unitless = r'(?:\d{1,3}(?:,\d{3})+|[5-9]\d|[1-9]\d{2,})'
+    qi = r'(?:起步|起量|起(?!息|算|点|始|止|效)|以上)'
+    tokens = re.findall(
+        r'(?:起量|起点|最低|至少|最少)\s*[:：]?\s*(' + amount + r')'
+        r'|(' + amount + r')\s*' + qi + r'|单笔\s*(' + unitless + r')\s*' + qi,
+        src, re.I,
+    )
+    limits = [v for a, b, c in tokens for v in (_amounts(a or b) if (a or b) else _amounts(c + '万'))]
+    qi_m = r'(?:起步|起量|起(?!息|算|点|始|止|效))'
+    marker = bool(re.search(
+        r'起量|起点|最低|至少|最少|'
+        r'(?:' + amount + r'|[一二两三四五六七八九十几多]+[百千万亿]'
+        r'|(?<![\d.])' + unitless + r'(?![\d.])'
+        r'|单笔\s*[一二两三四五六七八九十百千万亿0-9.,]+\s*(?:kw|k|w|e|千万元?|百万元?|个亿|亿元|万元|亿|万|元)?)\s*' + qi_m,
+        src, re.I,
+    ))
+    return {'min_ticket_wan': max(limits) if limits else None, 'unresolved_quote_conditions': marker and not limits}
 
 
 def _quote_amount_eligible(quote,amount,raw=''):
@@ -459,20 +477,20 @@ _RELATIVE_VALUE = re.compile(
     r'|(?:负|[-－−﹣])\s*\d+\.\d+'
     r'|(?:至少|最[多少高低]|大约|大概|不[超低少多]于?|约|起量|下限|上限|限额|超过|不满)\s*[:：]?\s*\d'
     r'|(?<![\d.])\d+(?:\.\d+)?(?:\s*(?:kw|[kwe]|亿元?|万元?|元|[%％]))?\s*'
-    r'(?:以上|以下|以内|左右|上下|附近|起(?:步|量|做|借)?|[至到~～—-]\s*\d|或(?:者)?\s*\d|还是\s*\d)', re.I)
+    r'(?:以上|以下|以内|左右|上下|附近|起(?:步|量|做|借|(?!息|算|点|始|止|效))|[至到~～—-]\s*\d|或(?:者)?\s*\d|还是\s*\d)', re.I)
 
 
 def _exact_money_terms(raw, amounts=(), rates=()):
-    """校验报价提议或清单行。区间、门槛、带符号以及低于 1 万元的量价不能当作精确值。"""
-    if _RELATIVE_VALUE.search(SETTLEMENT_SPAN.sub(' ', raw)):
-        return False
+    """校验报价提议或清单行。区间、门槛、带符号以及非正数或无单位低于 1 万的量价不能当作精确值。"""
     raw_nc = re.sub(r'(?<=\d),(?=\d{3}(?:\D|$))', '', str(raw or ''))
+    if _RELATIVE_VALUE.search(SETTLEMENT_SPAN.sub(' ', raw_nc)):
+        return False
     _, rejected_sums = _amount_sum_spans(raw)
     if rejected_sums:
         return False
     s = _financial_source(raw_nc, 'amount_wan')
     for m in re.finditer(r'(?<![\d.])(' + NUM + r')\s*(?:(kw|k|w|e)(?![A-Za-z0-9])|(亿元|万元|亿|万|元))', s, re.I):
-        if float(Decimal(m[1]) * UNITS[(m[2] or m[3]).lower()]) < 1.0:
+        if float(Decimal(m[1]) * UNITS[(m[2] or m[3]).lower()]) <= 0:
             return False
     try:
         for value in amounts:
@@ -610,7 +628,7 @@ def _check_field(key,value,sources,state,inquiry,event):
             if shorthand:
                 basis=_shorthand_basis(state,sources[0])
                 if basis:values.append(basis[0]+int(shorthand[1])/100)
-        if key=='amount_wan' and re.fullmatch(r'\s*\d+\s*[?？]?\s*',text):
+        if key=='amount_wan' and re.fullmatch(r'\s*\d+\s*[?？]?\s*',text) and not re.fullmatch(r'\s*1{1,6}\s*[?？]?\s*',text):
             pending=state.get('pending_question') or {}
             if pending.get('question_field')=='amount_wan' and pending.get('target_id')==inquiry.get('inquiry_id'):
                 values.append(float(re.search(r'\d+',text)[0]))
@@ -998,7 +1016,7 @@ def _patch(state,inquiry,fields,sources,event,message):
     delta=event.get('amount_delta_wan')
     computed_total=None
     if delta is not None:
-        if isinstance(delta,bool) or not isinstance(delta,(int,float)) or not math.isfinite(delta) or not old_amount or abs(delta) < 1:
+        if isinstance(delta,bool) or not isinstance(delta,(int,float)) or not math.isfinite(delta) or not old_amount or abs(delta) <= 0:
             raise ContextError('AMOUNT_DELTA_INVALID')
         raw=message['raw_text']
         if delta>0 and not re.search(r'加|增|多发',raw):raise ContextError('INCREASE_WITHOUT_EVIDENCE')
@@ -1509,20 +1527,33 @@ def apply_events(message,state,events):
                                 and q.get('split_from_quote_id') and q['fields'].get('tenor')==bare_tenor),None)
                     if clone is not None:
                         continue
-                limits=_quote_limits(message['raw_text'])
+                limit_source=message['raw_text']
+                limits=_quote_limits(limit_source)
                 # 多档同报时，门槛属于原行。跨档公共说明仍由结构化条件分支判定。
                 if offer_lines and len(offer_lines)==len(events):
                     line=offer_lines[idx]
                     if (event.get('fields',{}).get('tenor') in _source_tenors(line)
                             and event['fields'].get('rate_pct') in _rates(line)):
+                        limit_source=line
                         limits=_quote_limits(line)
                 condition_meta={}
                 condition_parent=None
                 quote_fields=dict(event.get('fields',{}))
-                if limits['min_ticket_wan'] is not None and len(_amounts(message['raw_text']))==1:
-                    # A minimum ticket is not an explicitly offered total balance.
-                    quote_fields.pop('amount_wan',None)
+                if limits['min_ticket_wan'] is not None and quote_fields.get('amount_wan') == limits['min_ticket_wan']:
+                    strip_lim = globals().get('qc_strip_ticket_limits')
+                    if strip_lim is None and not (globals().get('_DIFY_SANDBOX') or '__file__' not in globals()):
+                        from huaxia.quote_conditions import qc_strip_ticket_limits as strip_lim
+                    if not _amounts(strip_lim(limit_source) if callable(strip_lim) else limit_source):
+                        quote_fields.pop('amount_wan', None)
                 _patch(state,holder,quote_fields,event.get('field_sources'),event,message)
+                if limits['min_ticket_wan'] is not None and not holder['fields'].get('ticket_condition'):
+                    mk_cond = globals().get('qc_ticket_condition')
+                    if mk_cond is None:
+                        from huaxia.quote_conditions import qc_ticket_condition as mk_cond
+                    t_cond, t_label = mk_cond(limits['min_ticket_wan'], 'gte')
+                    holder['fields']['min_ticket_wan'] = limits['min_ticket_wan']
+                    holder['fields']['ticket_condition'] = t_cond
+                    holder['fields']['ticket_label'] = t_label
                 if _explicit_quote_reprice(message['raw_text']):
                     parents=[q for q in state['quotes'] if q.get('status') not in ('cancelled','withdrawn') and not q.get('superseded_by_quote_id') and q['sender_id']==message['sender_id'] and q['message_direction']==message['message_direction'] and
                              q['fields'].get('tenor')==holder['fields'].get('tenor') and q['fields'].get('funding_direction')==holder['fields'].get('funding_direction')]
@@ -1545,6 +1576,10 @@ def apply_events(message,state,events):
                                 'condition_evaluation_required':bool(details['pricing_conditions']),
                                 'source_text_complete':message.get('source_text_complete') is not False and prior.get('source_text_complete') is not False,
                                 'extraction_status':'needs_review' if prior.get('source_text_complete') is False or message.get('source_text_complete') is False else 'parsed'}
+                            if prior.get('independent_offer'):condition_meta['independent_offer']=True
+                        else:
+                            for k in ('min_ticket_wan','max_ticket_exclusive_wan','ticket_condition','ticket_label'):
+                                if prior['fields'].get(k) is not None and holder['fields'].get(k) is None:holder['fields'][k]=copy.deepcopy(prior['fields'][k])
                 state['quotes'].append({'quote_id':_id('q-',message,idx),'source_message_id':message['message_id'],
                     'message_time':message['message_time'],'message_direction':message['message_direction'],'sender_id':message['sender_id'],
                     'source_text_complete':message.get('source_text_complete',True),
@@ -1741,12 +1776,49 @@ def _message_model_view(message):
     keys = ("message_id", "conversation_id", "source_account_id", "sender_id", "message_time",
             "message_direction", "raw_text", "content_type", "conversation_type", "source_text_complete",
             "reply_to_message_id", "target_quote_id", "reference_source_account_id", "reference_conversation_id")
-    result = {k: message[k] for k in keys if k in message}
+    result = {k: message[k] for k in keys if message.get(k) is not None}
+    if result.get("source_text_complete") is True:
+        result.pop("source_text_complete", None)
+    if result.get("content_type") == "text":
+        result.pop("content_type", None)
     reference = message.get("reply_reference")
     if isinstance(reference, dict):
-        result["reply_reference"] = {k: reference[k] for k in
-            ("message_id", "source_account_id", "conversation_id", "status") if k in reference}
+        ref_v = {k: reference[k] for k in ("message_id", "source_account_id", "conversation_id", "status") if reference.get(k) is not None}
+        if ref_v:
+            result["reply_reference"] = ref_v
     return result
+
+
+def _slim_prompt_fields(fields):
+    if not isinstance(fields, dict):
+        return {}
+    out = {}
+    for k, v in fields.items():
+        if k not in CONTEXT_FIELDS and k not in ('min_ticket_wan', 'ticket_label', 'collateral_types', 'rating_requirement_raw'):
+            continue
+        if v is None or v == '' or v == [] or v == {}:
+            continue
+        out[k] = v
+    return out
+
+
+def _slim_field_sources(fs):
+    if not isinstance(fs, dict):
+        return {}
+    out = {}
+    for k, p in fs.items():
+        if k not in CONTEXT_FIELDS:
+            continue
+        if isinstance(p, dict):
+            mids = p.get('message_ids') or []
+            qid = p.get('quote_id')
+            if qid:
+                out[k] = {'message_ids': mids, 'quote_id': qid}
+            elif mids:
+                out[k] = mids
+        elif isinstance(p, list) and p:
+            out[k] = p
+    return out
 
 
 def model_prompt_payload(message, state, history=None):
@@ -1776,26 +1848,29 @@ def model_prompt_payload(message, state, history=None):
     pinned_refs.discard('')
 
     valid_history = []
-    tail_hist_start = max(0, len(history) - 16)
+    tail_hist_start = max(0, len(history) - 8)
     for idx, old in enumerate(history):
-        if idx < tail_hist_start and (not reply_mid or old.get('message_id') != reply_mid):
+        is_ref_hist = bool(reply_mid and old.get('message_id') == reply_mid)
+        if idx < tail_hist_start and not is_ref_hist:
             continue
         if _privacy_filtered(old) or ((state.get('sources') or {}).get(old.get('message_id')) or {}).get('diagnostic_only'):
             continue
         if old.get('conversation_id') == message['conversation_id'] and old.get('source_account_id') == message['source_account_id'] and (_date(old) in (state['business_date'], _date(message))) and (_instant(old) <= _instant(message)):
-            item = {k: old.get(k) for k in ('message_id', 'sender_id', 'message_direction', 'message_time', 'raw_text')}
-            if len(item.get('raw_text') or '') > 2500:
-                item['raw_text'] = item['raw_text'][:2500]
+            item = {k: old.get(k) for k in ('message_id', 'sender_id', 'message_direction', 'message_time', 'raw_text') if old.get(k) is not None}
+            cap = 2500 if is_ref_hist else 800
+            if len(item.get('raw_text') or '') > cap:
+                item['raw_text'] = item['raw_text'][:cap]
                 item['history_text_truncated'] = True
             valid_history.append(item)
 
     all_current = _state_output(state, [], message)['current_results']
-    tail_inq_start = max(0, len(all_current) - 16)
+    tail_inq_start = max(0, len(all_current) - 8)
     current_view = []
     for idx, inquiry in enumerate(all_current):
         is_pinned_inq = (
             inquiry.get('inquiry_id') in pinned_refs
             or inquiry.get('business_quote_id') in pinned_refs
+            or inquiry.get('status') in ('draft', 'needs_clarification')
             or bool(reply_mid and reply_mid in (inquiry.get('created_message_id'), inquiry.get('updated_message_id')))
         )
         if idx < tail_inq_start and not is_pinned_inq:
@@ -1806,22 +1881,54 @@ def model_prompt_payload(message, state, history=None):
             rate_proof = (inquiry.get('field_sources') or {}).get('rate_pct')
             if isinstance(rate_proof, dict) and rate_proof.get('quote_id'):
                 pinned_refs.add(rate_proof['quote_id'])
-        current_view.append({k: inquiry.get(k) for k in ('inquiry_id', 'version', 'fields', 'status', 'missing_fields', 'issues', 'field_sources', 'counterparty_sender_id')})
+        iq_row = {
+            'inquiry_id': inquiry.get('inquiry_id'),
+            'version': inquiry.get('version'),
+            'status': inquiry.get('status'),
+            'fields': _slim_prompt_fields(inquiry.get('fields')),
+        }
+        fs_slim = _slim_field_sources(inquiry.get('field_sources'))
+        if fs_slim:
+            iq_row['field_sources'] = fs_slim
+        if inquiry.get('missing_fields'):
+            iq_row['missing_fields'] = inquiry['missing_fields']
+        if inquiry.get('issues'):
+            iq_row['issues'] = inquiry['issues']
+        if inquiry.get('counterparty_sender_id'):
+            iq_row['counterparty_sender_id'] = inquiry['counterparty_sender_id']
+        current_view.append(iq_row)
 
     active_quotes = [q for q in state['quotes'] if q.get('status') not in ('cancelled','withdrawn') and not q.get('superseded_by_quote_id')]
-    tail_quote_start = max(0, len(active_quotes) - 20)
+    latest_by_td = {}
+    for q in active_quotes:
+        qf = q.get('fields') or {}
+        if qf.get('tenor'):
+            latest_by_td[(qf.get('tenor'), qf.get('funding_direction'))] = q.get('quote_id')
+    latest_td_ids = set(latest_by_td.values())
+    tail_quote_start = max(0, len(active_quotes) - 10)
     quotes = []
     for idx, q in enumerate(active_quotes):
         is_pinned_q = (
             q.get('quote_id') in pinned_refs
             or q.get('business_quote_id') in pinned_refs
+            or q.get('quote_id') in latest_td_ids
             or bool(reply_mid and q.get('source_message_id') == reply_mid)
         )
         if idx < tail_quote_start and not is_pinned_q:
             continue
-        item = {k: q.get(k) for k in ('quote_id', 'source_message_id', 'message_time', 'message_direction', 'sender_id', 'source_text_complete', 'min_ticket_wan', 'unresolved_quote_conditions')}
-        item['fields'] = {k: v for k, v in q['fields'].items() if k in CONTEXT_FIELDS and v is not None}
-        item['field_sources'] = {k: p.get('message_ids', []) for k, p in q.get('field_sources', {}).items() if k in CONTEXT_FIELDS}
+        item = {k: q.get(k) for k in ('quote_id', 'source_message_id', 'message_time', 'message_direction', 'sender_id') if q.get(k) is not None}
+        if q.get('source_text_complete') is False:
+            item['source_text_complete'] = False
+        if q.get('min_ticket_wan') is not None:
+            item['min_ticket_wan'] = q['min_ticket_wan']
+        if q.get('unresolved_quote_conditions'):
+            item['unresolved_quote_conditions'] = True
+        item['fields'] = _slim_prompt_fields(q.get('fields'))
+        smid = q.get('source_message_id')
+        qfs = {k: p.get('message_ids', []) for k, p in q.get('field_sources', {}).items()
+               if k in CONTEXT_FIELDS and p.get('message_ids') and p.get('message_ids') != [smid]}
+        if qfs:
+            item['field_sources'] = qfs
         quotes.append(item)
 
     profile = extract_identity_profile(message, state)
